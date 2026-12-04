@@ -1,0 +1,862 @@
+//! Drawing: one column from 40 columns / 20 rows up. Hints shrink in steps (`fit`) instead of
+//! being cut mid-word.
+
+use super::{App, Import, Item, OrchForm, Overlay, Picker, Screen, logo};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Clear, Paragraph},
+};
+use rip_proto::{EventKind, Provider, Role, State, Thread};
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const COL: u16 = 76;
+
+impl App {
+    pub(super) fn draw(&mut self, f: &mut Frame) {
+        if self.overlay.is_some() {
+            self.view_h = f.area().height.saturating_sub(4) as usize;
+            return self.draw_overlay(f);
+        }
+        match self.screen {
+            Screen::Home => self.draw_home(f),
+            Screen::Thread => self.draw_thread(f),
+        }
+    }
+
+    // ---- home --------------------------------------------------------------------------
+
+    fn draw_home(&self, f: &mut Frame) {
+        let area = f.area();
+        let rows = logo::rows(area.width, area.height);
+        let items = self.items();
+        let [logo_a, _, menu_a, _, input_a, caption_a, bar_a] = Layout::vertical([
+            Constraint::Length(rows.len() as u16),
+            Constraint::Length(1),
+            Constraint::Length(items.len() as u16),
+            Constraint::Fill(1),
+            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        f.render_widget(
+            Paragraph::new(logo::lines(
+                &rows,
+                area.width,
+                self.t,
+                self.anim,
+                self.truecolor,
+            )),
+            logo_a,
+        );
+
+        let menu_a = column(menu_a, 60);
+        let on = self.menu.min(items.len() - 1);
+        let lines: Vec<Line> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let (label, key) = item_text(*it);
+                let used = 2 + label.chars().count() + key.chars().count();
+                let st = if i == on {
+                    Style::new().fg(Color::Cyan).bold()
+                } else {
+                    Style::new()
+                };
+                Line::from(vec![
+                    Span::styled(format!("{}{label}", if i == on { "▸ " } else { "  " }), st),
+                    Span::raw(" ".repeat((menu_a.width as usize).saturating_sub(used).max(1))),
+                    Span::styled(key, Style::new().dark_gray()),
+                ])
+            })
+            .collect();
+        f.render_widget(Paragraph::new(lines), menu_a);
+
+        self.draw_input(f, column(input_a, COL), "Ask anything…");
+
+        let w = column(caption_a, COL);
+        let left = format!(
+            " {}",
+            if self.claude {
+                "claude · default"
+            } else {
+                "grok · acp"
+            }
+        );
+        let room = (w.width as usize).saturating_sub(left.chars().count() + 1);
+        let right = fit(&["ctrl+p switch provider ", "ctrl+p switch ", ""], room);
+        f.render_widget(
+            spread(
+                vec![Span::styled(left, Style::new().fg(Color::Cyan))],
+                vec![Span::styled(right, Style::new().dark_gray())],
+                w.width as usize,
+            ),
+            w,
+        );
+
+        let w = column(bar_a, COL);
+        let right = if !self.connected {
+            Some(Span::styled("● disconnected", Style::new().red().bold()))
+        } else if w.width >= 60 {
+            Some(Span::styled("● connected", Style::new().green().dim()))
+        } else {
+            None
+        };
+        let room = (w.width as usize).saturating_sub(right.as_ref().map_or(0, Span::width) + 1);
+        let left = if !self.status.is_empty() {
+            vec![Span::styled(clip(&self.status, room), Style::new().red())]
+        } else {
+            let branch = self
+                .branch
+                .as_ref()
+                .map_or(String::new(), |b| format!("{b} "));
+            let path = short_path(&self.cwd, room.saturating_sub(branch.chars().count()));
+            vec![
+                Span::styled(branch, Style::new().fg(Color::Magenta).bold()),
+                Span::styled(path, Style::new().dark_gray()),
+            ]
+        };
+        f.render_widget(
+            spread(left, right.into_iter().collect(), w.width as usize),
+            w,
+        );
+    }
+
+    /// The prompt box; its text keeps its tail in view, where typing happens.
+    fn draw_input(&self, f: &mut Frame, a: Rect, placeholder: &str) {
+        let room = (a.width as usize).saturating_sub(5);
+        let n = self.input.chars().count();
+        let shown: String = self.input.chars().skip(n.saturating_sub(room)).collect();
+        let body = if self.input.is_empty() {
+            Span::styled(clip(placeholder, room), Style::new().dark_gray())
+        } else {
+            Span::raw(shown.clone())
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled("❯ ", Style::new().fg(Color::Cyan).bold()),
+                body,
+            ]))
+            .block(ratatui::widgets::Block::bordered().border_style(Style::new().fg(Color::Cyan))),
+            a,
+        );
+        f.set_cursor_position((a.x + 3 + shown.chars().count() as u16, a.y + 1));
+    }
+
+    // ---- thread view -------------------------------------------------------------------
+
+    fn draw_thread(&mut self, f: &mut Frame) {
+        let area = f.area();
+        let pend: Vec<String> = self
+            .pending()
+            .iter()
+            .map(|e| approval_what(&e.payload))
+            .collect();
+        let sel = self.req.min(pend.len().saturating_sub(1));
+        let shown = pend.len().min(if area.height >= 24 { 4 } else { 2 });
+        let [head, chat, waiting, input, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(if pend.is_empty() { 0 } else { 1 + shown as u16 }),
+            Constraint::Length(3),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+
+        f.render_widget(self.header(area.width as usize), head);
+
+        let lines = self.transcript(chat.width as usize);
+        let h = chat.height as usize;
+        self.view_h = h;
+        self.scroll = self.scroll.min(lines.len().saturating_sub(h));
+        let end = lines.len() - self.scroll;
+        f.render_widget(
+            Paragraph::new(lines[end.saturating_sub(h)..end].to_vec()),
+            chat,
+        );
+
+        if !pend.is_empty() {
+            let w = waiting.width as usize;
+            let title = format!(" approvals {}/{} ", sel + 1, pend.len());
+            let keys = fit(
+                &["a allow · d deny · [ ] pick", "a/d · [ ]", ""],
+                w.saturating_sub(title.chars().count()),
+            );
+            let mut lines = vec![Line::styled(
+                format!("{title}{keys}"),
+                Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
+            )];
+            // The window that keeps the picked request in view.
+            let first = (sel + 1).saturating_sub(shown);
+            lines.extend(
+                pend.iter()
+                    .enumerate()
+                    .skip(first)
+                    .take(shown)
+                    .map(|(i, what)| {
+                        let st = if i == sel {
+                            Style::new().fg(Color::Yellow).bold()
+                        } else {
+                            Style::new().fg(Color::Yellow).dim()
+                        };
+                        Line::styled(
+                            clip(&format!("{} {what}", if i == sel { "▸" } else { " " }), w),
+                            st,
+                        )
+                    }),
+            );
+            f.render_widget(Paragraph::new(lines), waiting);
+        }
+
+        self.draw_input(
+            f,
+            input,
+            if pend.is_empty() {
+                "message"
+            } else {
+                "a allow · d deny"
+            },
+        );
+
+        let w = area.width as usize;
+        let line = if !self.connected {
+            Line::styled(
+                format!(
+                    " {}",
+                    fit(
+                        &["disconnected: reconnecting to ripd…", "disconnected"],
+                        w - 1
+                    )
+                ),
+                Style::new().red().bold(),
+            )
+        } else if !self.status.is_empty() {
+            Line::styled(
+                format!(" {}", clip(&self.status, w - 1)),
+                Style::new().red(),
+            )
+        } else {
+            let hints: &[&str] = if pend.is_empty() {
+                &[
+                    "esc home · ctrl+r threads · ctrl+n new · pgup/pgdn scroll · ctrl+q quit",
+                    "esc home · ctrl+r threads · pgup/pgdn scroll · ctrl+q quit",
+                    "esc home · ctrl+r threads · ctrl+q quit",
+                    "esc home · ctrl+r threads",
+                    "esc home",
+                ]
+            } else {
+                &[
+                    "a allow · d deny · [ ] pick · esc home · ctrl+q quit",
+                    "a allow · d deny · [ ] pick · esc home",
+                    "a/d · [ ] · esc home",
+                    "esc home",
+                ]
+            };
+            Line::styled(format!(" {}", fit(hints, w - 1)), Style::new().dark_gray())
+        };
+        f.render_widget(line, foot);
+    }
+
+    /// `claude · 1a2b3c4d · running · title · worktree rip/x · C`, the tail dropped when it does not fit.
+    fn header(&self, w: usize) -> Line<'static> {
+        let Some(id) = &self.current else {
+            return Line::default();
+        };
+        let Some(t) = self.cur() else {
+            return Line::styled(
+                format!(" {} …", &id[..8.min(id.len())]),
+                Style::new().dark_gray(),
+            );
+        };
+        let sep = if w < 56 { " " } else { " · " };
+        let (state, _, color) = state_style(t.state);
+        let head = format!(" {}{sep}{}{sep}", provider_name(&t.provider), &t.id[..8]);
+        let used = head.chars().count() + state.len() + sep.len();
+        let role = match t.role {
+            Role::Plain => "",
+            Role::Coordinator { .. } => "C",
+            Role::Worker { .. } => "W",
+        };
+        let worktree = t
+            .worktree
+            .as_ref()
+            .map(|x| format!("worktree {}", x.branch));
+        let tails = [
+            [
+                worktree.clone(),
+                (!role.is_empty()).then(|| role.to_string()),
+            ],
+            [None, (!role.is_empty()).then(|| role.to_string())],
+            [None, None],
+        ]
+        .map(|p| {
+            p.into_iter()
+                .flatten()
+                .map(|s| format!("{sep}{s}"))
+                .collect::<String>()
+        });
+        let label = self.label(t);
+        // Take the fullest tail that still leaves 8 columns for the title.
+        let tail = tails
+            .iter()
+            .find(|x| used + x.chars().count() + 8 <= w)
+            .unwrap_or(&tails[2]);
+        let room = w.saturating_sub(used + tail.chars().count());
+        Line::from(vec![
+            Span::styled(head, Style::new().dark_gray()),
+            Span::styled(state, Style::new().fg(color).bold()),
+            Span::styled(sep, Style::new().dark_gray()),
+            Span::styled(clip(&label, room), Style::new().bold()),
+            Span::styled(tail.clone(), Style::new().dark_gray()),
+        ])
+    }
+
+    /// Events -> display lines. AgentText chunks are glued into one message here, not in the DB.
+    fn transcript(&self, w: usize) -> Vec<Line<'static>> {
+        let Some(id) = &self.current else {
+            return vec![];
+        };
+        let pending = self.chosen().map(|e| e.seq);
+        let mut out: Vec<Line> = vec![];
+        let mut agent = String::new();
+        for ev in self.events.get(id).into_iter().flatten() {
+            if ev.kind != EventKind::AgentText && !agent.is_empty() {
+                wrap(&mut out, &std::mem::take(&mut agent), w, Style::new(), "");
+            }
+            let p = &ev.payload;
+            match ev.kind {
+                EventKind::AgentText => agent.push_str(p["text"].as_str().unwrap_or_default()),
+                EventKind::UserMsg => {
+                    out.push(Line::default());
+                    wrap(
+                        &mut out,
+                        p["text"].as_str().unwrap_or_default(),
+                        w,
+                        Style::new().fg(Color::Cyan).bold(),
+                        "❯ ",
+                    );
+                }
+                EventKind::ToolCall => out.push(cut(
+                    format!("  › {} {}", flat(&p["name"]), brief(&p["input"])),
+                    w,
+                    Style::new().fg(Color::Yellow).dim(),
+                )),
+                EventKind::ToolResult => {
+                    let bad = p["is_error"] == true;
+                    out.push(cut(
+                        format!(
+                            "    {} {}",
+                            if bad { "✕" } else { "↳" },
+                            flat(&p["content"])
+                        ),
+                        w,
+                        if bad {
+                            Style::new().fg(Color::Red).dim()
+                        } else {
+                            Style::new().dark_gray()
+                        },
+                    ));
+                }
+                EventKind::Error => wrap(
+                    &mut out,
+                    &flat(&p["message"]),
+                    w,
+                    Style::new().fg(Color::Red),
+                    "✕ ",
+                ),
+                EventKind::Info => wrap(
+                    &mut out,
+                    &flat(&p["message"]),
+                    w,
+                    Style::new().dark_gray().italic(),
+                    "",
+                ),
+                EventKind::ApprovalRequest => {
+                    let what = approval_what(p);
+                    if Some(ev.seq) == pending {
+                        let hl = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
+                        out.push(Line::default());
+                        out.push(cut(format!(" APPROVAL NEEDED: {what}"), w, hl));
+                        out.push(cut(
+                            format!(" {}  (a allow, d deny)", options(&p["options"])),
+                            w,
+                            hl,
+                        ));
+                    } else {
+                        out.push(cut(
+                            format!("  ? {what}"),
+                            w,
+                            Style::new().fg(Color::Yellow).dim(),
+                        ));
+                    }
+                }
+                EventKind::StateChanged => {}
+            }
+        }
+        wrap(&mut out, &agent, w, Style::new(), "");
+        if out.is_empty() {
+            out.push(Line::styled(" no messages yet", Style::new().dark_gray()));
+        }
+        out
+    }
+
+    // ---- overlays ----------------------------------------------------------------------
+
+    fn draw_overlay(&self, f: &mut Frame) {
+        let area = f.area();
+        f.render_widget(Clear, area);
+        let [head, body, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let w = area.width as usize;
+        let hints: &[&str] = match &self.overlay {
+            Some(Overlay::Picker(p)) => {
+                self.draw_picker(f, p, head, body);
+                &[
+                    "type to filter · ↑↓ select · enter open · esc close",
+                    "↑↓ select · enter open · esc close",
+                    "enter open · esc close",
+                ]
+            }
+            Some(Overlay::Import(m)) => {
+                self.draw_import(f, m, head, body);
+                &[
+                    "space mark · a all · enter import · esc close",
+                    "space mark · a all · enter · esc",
+                    "space · a all · enter · esc",
+                ]
+            }
+            Some(Overlay::Orch(o)) => {
+                self.draw_orch(f, o, head, body);
+                &[
+                    "tab field · enter start · esc cancel",
+                    "tab · enter start · esc",
+                ]
+            }
+            None => &[],
+        };
+        let line = if self.status.is_empty() {
+            Line::styled(format!(" {}", fit(hints, w - 1)), Style::new().dark_gray())
+        } else {
+            Line::styled(
+                format!(" {}", clip(&self.status, w - 1)),
+                Style::new().red(),
+            )
+        };
+        f.render_widget(line, foot);
+    }
+
+    fn draw_picker(&self, f: &mut Frame, p: &Picker, head: Rect, body: Rect) {
+        let w = body.width as usize;
+        let rows = self.picked(&p.filter);
+        f.render_widget(bar("Resume", &format!("{} threads", rows.len()), w), head);
+        let [filter_a, list_a] =
+            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(body);
+        let room = w.saturating_sub(3);
+        let n = p.filter.chars().count();
+        let shown: String = p.filter.chars().skip(n.saturating_sub(room)).collect();
+        f.render_widget(
+            Line::from(vec![
+                Span::styled(" /", Style::new().fg(Color::Cyan).bold()),
+                if p.filter.is_empty() {
+                    Span::styled(" filter", Style::new().dark_gray())
+                } else {
+                    Span::raw(format!(" {shown}"))
+                },
+            ]),
+            filter_a,
+        );
+        f.set_cursor_position((filter_a.x + 3 + shown.chars().count() as u16, filter_a.y));
+        if rows.is_empty() {
+            f.render_widget(
+                Line::styled(" no matching threads", Style::new().dark_gray()),
+                list_a,
+            );
+            return;
+        }
+        let h = list_a.height as usize;
+        let sel = p.sel.min(rows.len() - 1);
+        let first = (sel + 1).saturating_sub(h);
+        let lines: Vec<Line> = rows
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take(h)
+            .map(|(i, t)| self.picker_row(t, i == sel, w))
+            .collect();
+        f.render_widget(Paragraph::new(lines), list_a);
+    }
+
+    /// `▸ ● claude  title            t3 5m`, workers indented under their coordinator.
+    fn picker_row(&self, t: &Thread, on: bool, w: usize) -> Line<'static> {
+        let (state, glyph, color) = state_style(t.state);
+        let role = match t.role {
+            Role::Plain => "",
+            Role::Coordinator { .. } => "C ",
+            Role::Worker { .. } => "  W ",
+        };
+        let last = self.events.get(&t.id).and_then(|e| e.last()).map(|e| e.ts);
+        let tail = format!(
+            "{}{}",
+            if t.imported_from.is_some() { " t3" } else { "" },
+            last.map_or(String::new(), |ts| format!(" {}", age(ts)))
+        );
+        let head = format!("{}{role}", if on { "▸ " } else { "  " });
+        let prov = provider_name(&t.provider);
+        // Wide terminals also spell the state out.
+        let word = if w >= 70 {
+            format!(" {state:<8}")
+        } else {
+            String::new()
+        };
+        let fixed = head.chars().count() + 2 + prov.chars().count() + 1 + word.chars().count();
+        let room = w.saturating_sub(fixed + tail.chars().count() + 1);
+        let label = clip(&self.label(t), room);
+        let pad = " ".repeat(room.saturating_sub(label.chars().count()) + 1);
+        let line = Line::from(vec![
+            Span::raw(head),
+            Span::styled(format!("{glyph} "), Style::new().fg(color)),
+            Span::styled(prov, Style::new().dark_gray()),
+            Span::styled(word, Style::new().fg(color)),
+            Span::raw(format!(" {label}{pad}")),
+            Span::styled(tail, Style::new().dark_gray()),
+        ]);
+        if on {
+            line.style(Style::new().add_modifier(Modifier::REVERSED))
+        } else {
+            line
+        }
+    }
+
+    fn draw_import(&self, f: &mut Frame, m: &Import, head: Rect, body: Rect) {
+        let w = body.width as usize;
+        f.render_widget(
+            bar(
+                "Import from T3 Code",
+                &format!("{} selected", m.marked.len()),
+                w,
+            ),
+            head,
+        );
+        // Two lines per thread.
+        let per = (body.height as usize / 2).max(1);
+        let sel = m.sel.min(self.t3.len().saturating_sub(1));
+        let first = (sel + 1).saturating_sub(per);
+        let mut lines: Vec<Line> = vec![];
+        for (i, t) in self.t3.iter().enumerate().skip(first).take(per) {
+            let done = t.imported_thread.is_some();
+            let mark = if done {
+                "[✓]"
+            } else if m.marked.contains(&t.t3_thread_id) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let state = if done {
+                "imported"
+            } else if t.resumable {
+                "resumable"
+            } else {
+                "history only"
+            };
+            let arch = if t.archived { " · archived" } else { "" };
+            let prov = t.provider.trim_end_matches("Agent");
+            let date = t.updated_at.get(5..10).unwrap_or("");
+            let tiers = [
+                format!("{prov} · {} msgs · {date} · {state}{arch}", t.message_count),
+                format!("{prov} · {} msgs · {state}{arch}", t.message_count),
+                format!("{} msgs · {state}{arch}", t.message_count),
+            ];
+            let two = [
+                format!(
+                    "{}{mark} {}",
+                    if i == sel { "▸ " } else { "  " },
+                    clip(&t.title, w.saturating_sub(7))
+                ),
+                format!("      {}", fit(&tiers, w.saturating_sub(6))),
+            ];
+            let st = match (done, i == sel) {
+                (_, true) => Style::new().add_modifier(Modifier::REVERSED),
+                (true, _) => Style::new().dark_gray(),
+                _ => Style::new(),
+            };
+            lines.extend(two.into_iter().map(|s| Line::styled(s, st)));
+        }
+        f.render_widget(Paragraph::new(lines), body);
+    }
+
+    fn draw_orch(&self, f: &mut Frame, o: &OrchForm, head: Rect, body: Rect) {
+        let w = body.width as usize;
+        f.render_widget(bar("Orchestrate", "coordinator thread", w), head);
+        let row = |i: usize, label: &str, val: &str| {
+            let s = if i == o.field {
+                Style::new().fg(Color::Cyan)
+            } else {
+                Style::new()
+            };
+            let room = w.saturating_sub(11);
+            let n = val.chars().count();
+            let val: String = val.chars().skip(n.saturating_sub(room)).collect();
+            Line::from(vec![
+                Span::styled(format!(" {label:<9}"), s.bold()),
+                Span::styled(val, s),
+            ])
+        };
+        let lines = vec![
+            Line::styled(
+                format!(" in {}", short_path(&self.cwd, w.saturating_sub(4))),
+                Style::new().dark_gray(),
+            ),
+            Line::default(),
+            row(0, "slug", &o.slug),
+            row(
+                1,
+                "provider",
+                if o.claude { "< claude >" } else { "< grok >" },
+            ),
+            row(2, "prompt", &o.prompt),
+            Line::default(),
+            Line::styled(
+                format!(
+                    " {}",
+                    fit(
+                        &[
+                            "one coordinator per slug · ctrl+p provider",
+                            "ctrl+p provider"
+                        ],
+                        w.saturating_sub(1)
+                    )
+                ),
+                Style::new().dark_gray(),
+            ),
+        ];
+        f.render_widget(Paragraph::new(lines), body);
+        let text = [o.slug.as_str(), "", o.prompt.as_str()][o.field];
+        if o.field != 1 {
+            let room = w.saturating_sub(11);
+            f.set_cursor_position((
+                body.x + 10 + text.chars().count().min(room) as u16,
+                body.y + 2 + o.field as u16,
+            ));
+        }
+    }
+}
+
+// ---- helpers -----------------------------------------------------------------------------
+
+fn item_text(it: Item) -> (String, &'static str) {
+    match it {
+        Item::New => ("New thread".into(), "ctrl+n"),
+        Item::Resume => ("Resume".into(), "ctrl+r"),
+        Item::Orch => ("Orchestrate".into(), "ctrl+o"),
+        Item::Import(n) => (format!("Import from T3 Code ({n})"), "ctrl+t"),
+        Item::Quit => ("Quit".into(), "ctrl+q"),
+    }
+}
+
+/// `a` centred in at most `max` columns.
+fn column(a: Rect, max: u16) -> Rect {
+    let w = a.width.min(max);
+    Rect::new(a.x + (a.width - w) / 2, a.y, w, a.height)
+}
+
+/// The longest option that fits in `w` columns; when none does, the last one clipped.
+pub(super) fn fit<S: AsRef<str>>(opts: &[S], w: usize) -> String {
+    opts.iter()
+        .map(AsRef::as_ref)
+        .find(|o| o.chars().count() <= w)
+        .map_or_else(
+            || clip(opts.last().map_or("", AsRef::as_ref), w),
+            String::from,
+        )
+}
+
+/// `left`, then `right` flush against the right edge.
+fn spread<'a>(mut left: Vec<Span<'a>>, right: Vec<Span<'a>>, w: usize) -> Line<'a> {
+    let l: usize = left.iter().map(Span::width).sum();
+    let r: usize = right.iter().map(Span::width).sum();
+    left.push(Span::raw(" ".repeat(w.saturating_sub(l + r).max(1))));
+    left.extend(right);
+    Line::from(left)
+}
+
+fn bar(title: &str, right: &str, w: usize) -> Line<'static> {
+    let room = w.saturating_sub(title.chars().count() + 3);
+    Line::from(vec![
+        Span::styled(
+            format!(" {title} "),
+            Style::new().fg(Color::Black).bg(Color::Cyan).bold(),
+        ),
+        Span::styled(format!(" {}", clip(right, room)), Style::new().dark_gray()),
+    ])
+}
+
+pub(super) fn state_style(s: State) -> (&'static str, &'static str, Color) {
+    match s {
+        State::Idle => ("idle", "●", Color::Green),
+        State::Running => ("running", "◉", Color::Yellow),
+        State::AwaitingApproval => ("approval", "◆", Color::Magenta),
+        State::Failed => ("failed", "✕", Color::Red),
+    }
+}
+
+pub(super) fn provider_name(p: &Provider) -> String {
+    match p {
+        Provider::Claude { .. } => "claude".into(),
+        Provider::Acp { command } => command
+            .first()
+            .map_or("acp".into(), |c| c.rsplit('/').next().unwrap_or(c).into()),
+    }
+}
+
+/// Time since `ts` (unix ms) as `now`, `5m`, `3h`, `2d`.
+fn age(ts: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64);
+    let s = ((now - ts) / 1000).max(0);
+    match s {
+        0..60 => "now".into(),
+        60..3600 => format!("{}m", s / 60),
+        3600..86400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86400),
+    }
+}
+
+/// `$HOME` as `~`; when still longer than `max`, leading directories shrink to their first
+/// letter one by one (`~/.t/projects/ripperdoc-tui`), then the head is cut.
+pub(super) fn short_path(p: &str, max: usize) -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let p = match p.strip_prefix(&home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => p.to_string(),
+    };
+    let mut parts: Vec<String> = p.split('/').map(String::from).collect();
+    for i in 0..parts.len().saturating_sub(1) {
+        if parts.join("/").chars().count() <= max {
+            break;
+        }
+        if !parts[i].is_empty() && parts[i] != "~" {
+            let keep = if parts[i].starts_with('.') { 2 } else { 1 };
+            parts[i] = parts[i].chars().take(keep).collect();
+        }
+    }
+    let s = parts.join("/");
+    let n = s.chars().count();
+    if n <= max {
+        s
+    } else {
+        format!(
+            "…{}",
+            s.chars()
+                .skip(n - max.saturating_sub(1))
+                .collect::<String>()
+        )
+    }
+}
+
+fn approval_what(p: &Value) -> String {
+    let tc = &p["tool_call"];
+    format!("{} {}", flat(&tc["title"]), brief(&tc["rawInput"])).replace('\n', " ")
+}
+
+fn options(o: &Value) -> String {
+    o.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x["name"].as_str())
+        .collect::<Vec<_>>()
+        .join(" / ")
+}
+
+/// Word-wrap at `w` columns, keeping the message's own newlines and indentation; `first` leads
+/// the first row and the rest are indented by its width. Words longer than a row are split.
+pub(super) fn wrap(out: &mut Vec<Line<'static>>, text: &str, w: usize, style: Style, first: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let pad = first.chars().count();
+    let room = w.saturating_sub(pad).max(1);
+    let mut lead = first.to_string();
+    for para in text.replace('\t', "    ").split('\n') {
+        for row in fold(para, room) {
+            out.push(Line::styled(format!("{lead}{row}"), style));
+            lead = " ".repeat(pad);
+        }
+    }
+}
+
+fn fold(para: &str, room: usize) -> Vec<String> {
+    let body = para.trim_start_matches(' ');
+    let ind = (para.len() - body.len()).min(room / 2);
+    let blank = || " ".repeat(ind);
+    let (mut rows, mut cur, mut n, mut fresh) = (vec![], blank(), ind, true);
+    for word in body.split(' ') {
+        let wl = word.chars().count();
+        if !fresh && n + 1 + wl > room {
+            rows.push(std::mem::replace(&mut cur, blank()));
+            (n, fresh) = (ind, true);
+        }
+        if !fresh {
+            cur.push(' ');
+            n += 1;
+        }
+        for ch in word.chars() {
+            if n >= room {
+                rows.push(std::mem::replace(&mut cur, blank()));
+                n = ind;
+            }
+            cur.push(ch);
+            n += 1;
+        }
+        fresh = false;
+    }
+    rows.push(cur);
+    rows
+}
+
+pub(super) fn clip(s: &str, w: usize) -> String {
+    if s.chars().count() <= w {
+        s.to_string()
+    } else {
+        format!(
+            "{}…",
+            s.chars().take(w.saturating_sub(1)).collect::<String>()
+        )
+    }
+}
+
+fn cut(s: String, w: usize, style: Style) -> Line<'static> {
+    Line::styled(clip(&s.replace('\n', " "), w), style)
+}
+
+/// Text of a payload value: plain strings, ACP/Claude content blocks, else compact JSON.
+pub(super) fn flat(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(flat).collect::<Vec<_>>().join(" "),
+        Value::Object(o) => o
+            .get("text")
+            .or_else(|| o.get("content"))
+            .map_or_else(|| v.to_string(), flat),
+        _ => v.to_string(),
+    }
+}
+
+/// One-line summary of a tool input: its command or path when it has one.
+fn brief(input: &Value) -> String {
+    ["command", "file_path", "path", "pattern", "url"]
+        .iter()
+        .find_map(|k| input[k].as_str())
+        .map_or_else(|| flat(input), String::from)
+}

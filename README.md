@@ -8,11 +8,30 @@ Created in [T3 Code](https://t3.codes).
 
 ripd holds an exclusive lock on `$RIPPERDOC_HOME/ripd.lock` for its whole life; a second `ripd` on the same home exits with
 an error before it touches the socket. `rip` starts a missing daemon detached (own session, output in `ripd.log`), so clients
-that start together end up on one ripd. The TUI follows the thread list (`threads.subscribe`) and the selected transcript
-over streams; after a ripd restart it shows "disconnected", reconnects with backoff (never starting a daemon itself) and
+that start together end up on one ripd. The TUI (see below) follows the thread list (`threads.subscribe`) and the open
+thread's transcript over streams; after a ripd restart it shows "disconnected", reconnects with backoff (never starting a daemon itself) and
 resumes from the last event it has. Several approvals can wait in one thread: pick one with `[` / `]` or the arrows, answer
 with `a` / `d`. A coordinator thread's first message is a preamble from ripd (its tools, the bookkeeping duties and the
 program's standing orders); a Failed coordinator is woken by new inbox entries like an idle one.
+
+## TUI
+
+`rip` without arguments opens a one-column TUI that works from 40 columns x 20 rows (phone terminals): **Home** (animated
+logo, menu, prompt), a full-screen **thread view** and full-screen overlays. A prompt typed on Home + Enter starts a thread
+in the current directory with the current provider (`ctrl+p` switches claude/grok; Claude threads use
+`permission_mode: default`) and opens it.
+
+| Where | Keys |
+| --- | --- |
+| everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code, `ctrl+q` / `ctrl+c` quit (agents keep running) |
+| Home | arrows + Enter pick a menu entry, `ctrl+p` provider, `esc` clears the prompt |
+| thread | `esc` Home, PgUp/PgDn/`ctrl+u`/`ctrl+d` scroll (it follows the tail again at the bottom), `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
+| picker | type to filter, arrows, Enter opens |
+| import | space marks, `a` marks all, Enter imports the marked threads (or the one under the cursor) and opens the first |
+
+`RIPPERDOC_NO_ANIM=1` freezes the logo (static gradient, no glitch). The logo is drawn in 24-bit colour when `COLORTERM` says
+`truecolor`/`24bit`, else with the 256-colour palette. Only Home animates (~20 fps); every other screen redraws on events
+only.
 
 ## Worktree per thread
 

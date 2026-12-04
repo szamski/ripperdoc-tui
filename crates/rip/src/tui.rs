@@ -1,27 +1,34 @@
-//! Terminal UI: a pure ripd client. The thread list comes from one `threads.subscribe` stream, the
-//! transcript of the selected thread from one `events.subscribe` stream replayed from the last
-//! cached `seq`. Both streams reconnect on their own, so a ripd restart only shows as "disconnected".
+//! Terminal UI: a pure ripd client with one column, so it works in a phone-sized terminal. Home
+//! (logo, menu, prompt), a full-screen thread view and full-screen overlays (resume picker, T3
+//! import, Orchestrate form). The thread list comes from one `threads.subscribe` stream, the
+//! transcript of the open thread from one `events.subscribe` stream replayed from the last cached
+//! `seq`. Both streams reconnect on their own, so a ripd restart only shows as "disconnected".
+
+mod logo;
+#[cfg(test)]
+mod tests;
+mod ui;
 
 use crate::conn::{Closer, Conn, grok};
 use anyhow::Result;
 use ratatui::{
-    DefaultTerminal, Frame,
+    DefaultTerminal,
     crossterm::event::{self, Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
-    layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style, Stylize},
-    text::{Line, Span, Text},
-    widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
 };
-use rip_proto::{Decision, Event, EventKind, Provider, Role, State, Thread, pending_approvals};
+use rip_proto::{
+    Decision, Event, EventKind, Provider, Role, T3Imported, T3Thread, Thread,
+    orch::{CoordinatorParams, ProviderChoice},
+    pending_approvals,
+};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn run() -> Result<()> {
@@ -33,17 +40,46 @@ pub fn run() -> Result<()> {
 }
 
 #[derive(PartialEq, Clone, Copy)]
-enum Focus {
-    List,
-    Input,
+enum Screen {
+    Home,
+    Thread,
 }
 
-/// New-thread form: provider, cwd, prompt.
-struct Form {
+/// A full-screen layer over Home or the thread view; it owns the keyboard while open.
+enum Overlay {
+    Picker(Picker),
+    Import(Import),
+    Orch(OrchForm),
+}
+
+#[derive(Default)]
+struct Picker {
+    filter: String,
+    sel: usize,
+}
+
+/// `marked` holds T3 thread ids; the rows themselves are `App::t3`.
+#[derive(Default)]
+struct Import {
+    sel: usize,
+    marked: HashSet<String>,
+}
+
+/// Orchestrate form: slug, provider, prompt (`field` 0, 1, 2).
+struct OrchForm {
+    slug: String,
     claude: bool,
-    cwd: String,
     prompt: String,
     field: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Item {
+    New,
+    Resume,
+    Orch,
+    Import(usize),
+    Quit,
 }
 
 /// Net -> UI messages; `epoch` tells a stale transcript stream from the current one.
@@ -56,6 +92,8 @@ enum Msg {
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
+/// ~20 fps, only while the logo moves.
+const FRAME: Duration = Duration::from_millis(50);
 
 /// A subscription on its own connection, reopened with growing pauses until stopped. Reopening
 /// never starts a daemon: whoever restarts ripd may want different flags.
@@ -177,19 +215,35 @@ struct App {
     /// Threads as ripd lists them; `threads` is the same in display order.
     raw: Vec<Thread>,
     threads: Vec<Thread>,
-    list: ListState,
     events: HashMap<String, Vec<Event>>,
     /// (thread, seq) of approval requests this TUI already answered.
-    answered: std::collections::HashSet<(String, u64)>,
-    /// Index into the selected thread's pending approvals.
+    answered: HashSet<(String, u64)>,
+    /// Index into the open thread's pending approvals.
     req: usize,
     connected: bool,
-    focus: Focus,
+    screen: Screen,
+    /// The thread of the thread view; may be missing from `threads` for a moment after creation.
+    current: Option<String>,
+    overlay: Option<Overlay>,
+    /// Selected row of the home menu.
+    menu: usize,
     input: String,
-    form: Option<Form>,
+    /// Provider of the next new thread (claude or grok).
+    claude: bool,
     /// Transcript lines hidden below the viewport; 0 follows the tail.
     scroll: usize,
+    /// Height of the transcript viewport at the last draw, for page-sized scrolling.
+    view_h: usize,
     status: String,
+    cwd: String,
+    branch: Option<String>,
+    /// `t3.list` of `cwd`: what the import overlay shows.
+    t3: Vec<T3Thread>,
+    anim: bool,
+    truecolor: bool,
+    /// Seconds since start, set before each draw; fixed at 0 without animation.
+    t: f32,
+    dirty: bool,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     sub: Option<Sub>,
@@ -200,22 +254,32 @@ struct App {
 impl App {
     fn new(conn: Conn) -> Self {
         let (tx, rx) = mpsc::channel();
-        // Lives as long as the process: the UI exits by returning from `main`.
-        threads_stream(tx.clone());
         Self {
             conn,
             raw: vec![],
             threads: vec![],
-            list: ListState::default(),
             events: Default::default(),
             answered: Default::default(),
             req: 0,
             connected: true,
-            focus: Focus::List,
+            screen: Screen::Home,
+            current: None,
+            overlay: None,
+            menu: 0,
             input: String::new(),
-            form: None,
+            claude: true,
             scroll: 0,
+            view_h: 10,
             status: String::new(),
+            cwd: std::env::current_dir()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            branch: None,
+            t3: vec![],
+            anim: !std::env::var_os("RIPPERDOC_NO_ANIM").is_some_and(|v| !v.is_empty() && v != "0"),
+            truecolor: logo::truecolor(),
+            t: 0.0,
+            dirty: true,
             tx,
             rx,
             sub: None,
@@ -225,23 +289,53 @@ impl App {
     }
 
     fn run(&mut self, term: &mut DefaultTerminal) -> Result<()> {
+        self.branch = git_branch(&self.cwd);
+        self.refresh_t3();
+        // Lives as long as the process: the UI exits by returning from `main`.
+        threads_stream(self.tx.clone());
+        let start = Instant::now();
         while !self.quit {
             while let Ok(m) = self.rx.try_recv() {
                 self.net(m);
+                self.dirty = true;
             }
-            term.draw(|f| self.draw(f))?;
-            if event::poll(Duration::from_millis(100))?
-                && let Term::Key(k) = event::read()?
-                && k.kind == KeyEventKind::Press
-            {
-                self.key(k);
+            // Only the home logo moves; everywhere else a frame is drawn for an event, not a clock.
+            let moving = self.moving();
+            if moving || self.dirty {
+                self.t = if self.anim {
+                    start.elapsed().as_secs_f32()
+                } else {
+                    0.0
+                };
+                term.draw(|f| self.draw(f))?;
+                self.dirty = false;
+            }
+            if event::poll(if moving {
+                FRAME
+            } else {
+                Duration::from_millis(100)
+            })? {
+                match event::read()? {
+                    Term::Key(k) if k.kind == KeyEventKind::Press => {
+                        self.key(k);
+                        self.dirty = true;
+                    }
+                    Term::Resize(..) => self.dirty = true,
+                    _ => {}
+                }
             }
         }
         Ok(())
     }
 
-    fn selected(&self) -> Option<&Thread> {
-        self.list.selected().and_then(|i| self.threads.get(i))
+    fn moving(&self) -> bool {
+        self.anim && self.screen == Screen::Home && self.overlay.is_none()
+    }
+
+    /// The open thread, once ripd has told us about it.
+    fn cur(&self) -> Option<&Thread> {
+        let id = self.current.as_ref()?;
+        self.threads.iter().find(|t| &t.id == id)
     }
 
     fn call(&mut self, method: &str, params: Value) -> Option<Value> {
@@ -258,27 +352,47 @@ impl App {
         }
     }
 
-    /// Store a thread (new or changed) and keep the selection on the same thread.
+    /// An unreadable or failing `t3.list` is just "nothing to import" here; `rip import t3` says why.
+    fn refresh_t3(&mut self) {
+        self.t3 = self
+            .conn
+            .call("t3.list", json!({"cwd": self.cwd}))
+            .ok()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+    }
+
+    fn t3_new(&self) -> usize {
+        self.t3
+            .iter()
+            .filter(|t| t.imported_thread.is_none())
+            .count()
+    }
+
+    fn items(&self) -> Vec<Item> {
+        let mut v = vec![Item::New, Item::Resume, Item::Orch];
+        if self.t3_new() > 0 {
+            v.push(Item::Import(self.t3_new()));
+        }
+        v.push(Item::Quit);
+        v
+    }
+
+    /// Store a thread (new or changed).
     fn upsert(&mut self, t: Thread) {
         match self.raw.iter_mut().find(|x| x.id == t.id) {
             Some(x) => *x = t,
             None => self.raw.push(t),
         }
-        self.rebuild();
-    }
-
-    fn rebuild(&mut self) {
-        let keep = self.selected().map(|t| t.id.clone());
         self.threads = tree(self.raw.clone());
-        let i = keep.and_then(|id| self.threads.iter().position(|t| t.id == id));
-        self.list
-            .select(i.or((!self.threads.is_empty()).then_some(0)));
-        self.subscribe();
     }
 
-    /// Make the transcript stream follow the selected thread, replaying only what the cache lacks.
+    /// Make the transcript stream follow the open thread, replaying only what the cache lacks.
     fn subscribe(&mut self) {
-        let Some(id) = self.selected().map(|t| t.id.clone()) else {
+        let Some(id) = self.current.clone() else {
+            if let Some(old) = self.sub.take() {
+                old.stream.stop();
+            }
             return;
         };
         if self.sub.as_ref().is_some_and(|s| s.thread == id) {
@@ -296,6 +410,24 @@ impl App {
         });
     }
 
+    fn open_thread(&mut self, id: String) {
+        self.screen = Screen::Thread;
+        self.current = Some(id);
+        self.overlay = None;
+        self.input.clear();
+        self.scroll = 0;
+        self.req = 0;
+        self.status.clear();
+        self.subscribe();
+    }
+
+    fn go_home(&mut self) {
+        self.screen = Screen::Home;
+        self.current = None;
+        self.scroll = 0;
+        self.subscribe();
+    }
+
     fn net(&mut self, m: Msg) {
         match m {
             Msg::Snapshot(list) => {
@@ -305,10 +437,11 @@ impl App {
                         self.conn = c;
                     }
                     self.status.clear();
+                    self.refresh_t3();
                 }
                 self.connected = true;
+                self.threads = tree(list.clone());
                 self.raw = list;
-                self.rebuild();
             }
             Msg::Thread(t) => self.upsert(t),
             Msg::Down => self.connected = false,
@@ -323,15 +456,15 @@ impl App {
         }
     }
 
-    /// Approval requests of the selected thread that wait for an answer, oldest first.
+    /// Approval requests of the open thread that wait for an answer, oldest first.
     fn pending(&self) -> Vec<&Event> {
-        let Some(t) = self.selected() else {
+        let Some(id) = &self.current else {
             return vec![];
         };
-        let evs = self.events.get(&t.id).map_or(&[][..], Vec::as_slice);
+        let evs = self.events.get(id).map_or(&[][..], Vec::as_slice);
         pending_approvals(evs)
             .into_iter()
-            .filter(|e| !self.answered.contains(&(t.id.clone(), e.seq)))
+            .filter(|e| !self.answered.contains(&(id.clone(), e.seq)))
             .collect()
     }
 
@@ -341,25 +474,134 @@ impl App {
         p.get(self.req.min(p.len().saturating_sub(1))).copied()
     }
 
+    /// What names a thread: T3 title, program, first prompt, worktree branch, directory.
+    fn label(&self, t: &Thread) -> String {
+        let text = match (&t.imported_from, &t.role) {
+            (Some(i), _) => i.title.clone(),
+            (_, Role::Coordinator { program }) => format!("orchestrate {program}"),
+            (_, Role::Worker { unit, .. }) => format!("worker {unit}"),
+            _ => self
+                .events
+                .get(&t.id)
+                .and_then(|e| e.iter().find(|e| e.kind == EventKind::UserMsg))
+                .map(|e| ui::flat(&e.payload["text"]))
+                .or_else(|| t.worktree.as_ref().map(|w| w.branch.clone()))
+                .unwrap_or_else(|| t.cwd.rsplit('/').next().unwrap_or(&t.cwd).to_string()),
+        };
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn provider(&self) -> Provider {
+        if self.claude {
+            // Explicit: the user's own default mode (e.g. auto) would never ask.
+            Provider::Claude {
+                permission_mode: Some("default".into()),
+            }
+        } else {
+            grok()
+        }
+    }
+
     fn key(&mut self, k: KeyEvent) {
-        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('c') {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && matches!(k.code, KeyCode::Char('c' | 'q')) {
             self.quit = true;
             return;
         }
-        if self.form.is_some() {
-            return self.form_key(k);
+        if self.overlay.is_some() {
+            return self.overlay_key(k);
         }
-        let h = 10;
+        if ctrl {
+            match k.code {
+                KeyCode::Char('n') => self.create(None),
+                KeyCode::Char('r') => self.open_picker(),
+                KeyCode::Char('o') => self.open_orch(),
+                KeyCode::Char('t') => self.open_import(),
+                KeyCode::Char('p') if self.screen == Screen::Home => self.claude = !self.claude,
+                KeyCode::Char('u') if self.screen == Screen::Thread => {
+                    self.scroll += (self.view_h / 2).max(1)
+                }
+                KeyCode::Char('d') if self.screen == Screen::Thread => {
+                    self.scroll = self.scroll.saturating_sub((self.view_h / 2).max(1))
+                }
+                _ => {}
+            }
+            return;
+        }
+        match self.screen {
+            Screen::Home => self.home_key(k),
+            Screen::Thread => self.thread_key(k),
+        }
+    }
+
+    /// Text typed into the prompt; Alt/Ctrl chords are never text.
+    fn type_into_input(&mut self, k: KeyEvent) {
         match k.code {
-            KeyCode::PageUp => self.scroll += h,
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(h),
-            KeyCode::Tab => {
-                self.focus = if self.focus == Focus::List {
-                    Focus::Input
-                } else {
-                    Focus::List
+            KeyCode::Backspace => {
+                self.input.pop();
+            }
+            KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::ALT) => self.input.push(c),
+            _ => {}
+        }
+    }
+
+    fn home_key(&mut self, k: KeyEvent) {
+        let n = self.items().len();
+        match k.code {
+            KeyCode::Up => self.menu = self.menu.saturating_sub(1),
+            KeyCode::Down => self.menu = (self.menu + 1).min(n - 1),
+            KeyCode::Esc => self.input.clear(),
+            KeyCode::Enter if self.input.is_empty() => {
+                let item = self.items()[self.menu.min(n - 1)];
+                self.activate(item);
+            }
+            KeyCode::Enter => {
+                let text = std::mem::take(&mut self.input);
+                self.create(Some(text));
+            }
+            _ => self.type_into_input(k),
+        }
+    }
+
+    fn activate(&mut self, item: Item) {
+        match item {
+            Item::New => self.create(None),
+            Item::Resume => self.open_picker(),
+            Item::Orch => self.open_orch(),
+            Item::Import(_) => self.open_import(),
+            Item::Quit => self.quit = true,
+        }
+    }
+
+    /// A new thread in the current directory; with a prompt it starts the first turn. On failure
+    /// the prompt goes back to the input.
+    fn create(&mut self, prompt: Option<String>) {
+        let p = json!({"provider": self.provider(), "cwd": self.cwd, "prompt": prompt});
+        match self
+            .call("thread.create", p)
+            .and_then(|t| serde_json::from_value::<Thread>(t).ok())
+        {
+            Some(t) => {
+                let id = t.id.clone();
+                self.upsert(t);
+                self.open_thread(id);
+            }
+            None => {
+                if let Some(p) = prompt {
+                    self.input = p;
                 }
             }
+        }
+    }
+
+    fn thread_key(&mut self, k: KeyEvent) {
+        let h = self.view_h.saturating_sub(1).max(1);
+        match k.code {
+            KeyCode::Esc => self.go_home(),
+            KeyCode::PageUp => self.scroll += h,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(h),
+            KeyCode::Up if self.input.is_empty() => self.scroll += 1,
+            KeyCode::Down if self.input.is_empty() => self.scroll = self.scroll.saturating_sub(1),
             KeyCode::Char(c @ ('a' | 'd')) if self.input.is_empty() && self.chosen().is_some() => {
                 self.answer(if c == 'a' {
                     Decision::Allow
@@ -378,52 +620,13 @@ impl App {
                     (at + 1).min(last)
                 };
             }
-            KeyCode::Enter => {
-                if self.input.is_empty() {
-                    self.focus = Focus::Input;
-                } else {
-                    self.send();
-                }
-            }
-            _ if self.focus == Focus::Input => match k.code {
-                KeyCode::Esc => self.focus = Focus::List,
-                KeyCode::Backspace => {
-                    self.input.pop();
-                }
-                KeyCode::Char(c) => self.input.push(c),
-                _ => {}
-            },
-            KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('n') => {
-                let cwd = std::env::current_dir().unwrap_or_default();
-                self.form = Some(Form {
-                    claude: true,
-                    cwd: cwd.display().to_string(),
-                    prompt: String::new(),
-                    field: 2,
-                });
-            }
-            KeyCode::Char('j') | KeyCode::Down => self.step(1),
-            KeyCode::Char('k') | KeyCode::Up => self.step(-1),
-            _ => {}
+            KeyCode::Enter if !self.input.is_empty() => self.send(),
+            _ => self.type_into_input(k),
         }
-    }
-
-    fn step(&mut self, d: isize) {
-        if self.threads.is_empty() {
-            return;
-        }
-        let i = self.list.selected().unwrap_or(0) as isize + d;
-        self.list
-            .select(Some(i.clamp(0, self.threads.len() as isize - 1) as usize));
-        self.scroll = 0;
-        self.req = 0;
-        self.subscribe();
     }
 
     fn send(&mut self) {
-        let Some(id) = self.selected().map(|t| t.id.clone()) else {
-            self.status = "no thread selected (n creates one)".into();
+        let Some(id) = self.current.clone() else {
             return;
         };
         let text = std::mem::take(&mut self.input);
@@ -440,7 +643,7 @@ impl App {
 
     fn answer(&mut self, decision: Decision) {
         let (Some(id), Some((seq, rid))) = (
-            self.selected().map(|t| t.id.clone()),
+            self.current.clone(),
             self.chosen().map(|e| {
                 (
                     e.seq,
@@ -460,317 +663,227 @@ impl App {
         }
     }
 
-    fn form_key(&mut self, k: KeyEvent) {
-        let Some(f) = self.form.as_mut() else { return };
+    // ---- overlays ----------------------------------------------------------------------
+
+    fn open_picker(&mut self) {
+        self.status.clear();
+        self.overlay = Some(Overlay::Picker(Picker::default()));
+    }
+
+    fn open_orch(&mut self) {
+        self.status.clear();
+        self.overlay = Some(Overlay::Orch(OrchForm {
+            slug: String::new(),
+            claude: self.claude,
+            prompt: String::new(),
+            field: 0,
+        }));
+    }
+
+    fn open_import(&mut self) {
+        self.status.clear();
+        self.refresh_t3();
+        if self.t3.is_empty() {
+            self.status = "no T3 Code threads for this directory".into();
+        } else {
+            self.overlay = Some(Overlay::Import(Import::default()));
+        }
+    }
+
+    /// Each handler gets its state by value and returns it to stay open, `None` to close.
+    fn overlay_key(&mut self, k: KeyEvent) {
+        let Some(o) = self.overlay.take() else { return };
+        self.overlay = match o {
+            Overlay::Picker(p) => self.picker_key(p, k).map(Overlay::Picker),
+            Overlay::Import(i) => self.import_key(i, k).map(Overlay::Import),
+            Overlay::Orch(f) => self.orch_key(f, k).map(Overlay::Orch),
+        };
+    }
+
+    /// Threads whose label, provider, state, id or directory contain every word of `filter`.
+    fn picked(&self, filter: &str) -> Vec<&Thread> {
+        let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
+        self.threads
+            .iter()
+            .filter(|t| {
+                let hay = format!(
+                    "{} {} {} {}",
+                    self.label(t),
+                    ui::provider_name(&t.provider),
+                    t.id,
+                    t.cwd
+                )
+                .to_lowercase();
+                words.iter().all(|w| hay.contains(w))
+            })
+            .collect()
+    }
+
+    fn picker_key(&mut self, mut p: Picker, k: KeyEvent) -> Option<Picker> {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let n = self.picked(&p.filter).len();
         match k.code {
-            KeyCode::Esc => self.form = None,
-            KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 3,
-            KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 2) % 3,
+            KeyCode::Esc => return None,
+            KeyCode::Char('r') if ctrl => return None,
+            KeyCode::Char('u') if ctrl => p.filter.clear(),
             KeyCode::Enter => {
-                let f = self.form.take().unwrap();
-                let provider = if f.claude {
-                    // Explicit: the user's own default mode (e.g. auto) would never ask.
-                    Provider::Claude {
-                        permission_mode: Some("default".into()),
-                    }
-                } else {
-                    grok()
-                };
-                let prompt = (!f.prompt.is_empty()).then_some(f.prompt);
-                let p = json!({"provider": provider, "cwd": f.cwd, "prompt": prompt});
-                if let Some(t) = self
-                    .call("thread.create", p)
-                    .and_then(|t| serde_json::from_value::<Thread>(t).ok())
-                {
-                    let id = t.id.clone();
-                    self.upsert(t);
-                    self.list
-                        .select(self.threads.iter().position(|x| x.id == id));
-                    self.scroll = 0;
-                    self.req = 0;
-                    self.subscribe();
+                if let Some(id) = self.picked(&p.filter).get(p.sel).map(|t| t.id.clone()) {
+                    self.open_thread(id);
+                    return None;
                 }
             }
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if f.field == 0 => {
+            KeyCode::Up => p.sel = p.sel.saturating_sub(1),
+            KeyCode::Down => p.sel = (p.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::PageUp => p.sel = p.sel.saturating_sub(self.view_h.max(1)),
+            KeyCode::PageDown => p.sel = (p.sel + self.view_h.max(1)).min(n.saturating_sub(1)),
+            KeyCode::Backspace => {
+                p.filter.pop();
+            }
+            KeyCode::Char(c)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                p.filter.push(c)
+            }
+            _ => {}
+        }
+        // The list shrinks while typing; the selection must stay on a row.
+        p.sel = p.sel.min(self.picked(&p.filter).len().saturating_sub(1));
+        Some(p)
+    }
+
+    fn import_key(&mut self, mut m: Import, k: KeyEvent) -> Option<Import> {
+        let n = self.t3.len();
+        match k.code {
+            KeyCode::Esc => return None,
+            KeyCode::Up => m.sel = m.sel.saturating_sub(1),
+            KeyCode::Down => m.sel = (m.sel + 1).min(n.saturating_sub(1)),
+            KeyCode::PageUp => m.sel = m.sel.saturating_sub(self.view_h.max(1)),
+            KeyCode::PageDown => m.sel = (m.sel + self.view_h.max(1)).min(n.saturating_sub(1)),
+            KeyCode::Char(' ') => {
+                if let Some(t) = self.t3.get(m.sel).filter(|t| t.imported_thread.is_none())
+                    && !m.marked.remove(&t.t3_thread_id)
+                {
+                    m.marked.insert(t.t3_thread_id.clone());
+                }
+            }
+            KeyCode::Char('a') => {
+                let free: Vec<&String> = self
+                    .t3
+                    .iter()
+                    .filter(|t| t.imported_thread.is_none())
+                    .map(|t| &t.t3_thread_id)
+                    .collect();
+                if free.iter().all(|id| m.marked.contains(*id)) {
+                    m.marked.clear();
+                } else {
+                    m.marked = free.into_iter().cloned().collect();
+                }
+            }
+            KeyCode::Enter => {
+                // Nothing marked: act on the row under the cursor.
+                let ids: Vec<String> = if m.marked.is_empty() {
+                    match self.t3.get(m.sel) {
+                        Some(t) => match &t.imported_thread {
+                            Some(id) => {
+                                self.open_thread(id.clone());
+                                return None;
+                            }
+                            None => vec![t.t3_thread_id.clone()],
+                        },
+                        None => vec![],
+                    }
+                } else {
+                    self.t3
+                        .iter()
+                        .filter(|t| m.marked.contains(&t.t3_thread_id))
+                        .map(|t| t.t3_thread_id.clone())
+                        .collect()
+                };
+                let done = self
+                    .call("t3.import", json!({"cwd": self.cwd, "t3_thread_ids": ids}))
+                    .and_then(|v| serde_json::from_value::<Vec<T3Imported>>(v).ok());
+                if let Some(first) = done.and_then(|d| d.into_iter().next()) {
+                    self.refresh_t3();
+                    self.open_thread(first.thread_id);
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some(m)
+    }
+
+    fn orch_key(&mut self, mut f: OrchForm, k: KeyEvent) -> Option<OrchForm> {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => return None,
+            KeyCode::Char('p') if ctrl => f.claude = !f.claude,
+            KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 3,
+            KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 2) % 3,
+            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if f.field == 1 => {
                 f.claude = !f.claude
+            }
+            KeyCode::Enter => {
+                if f.slug.trim().is_empty() || f.prompt.trim().is_empty() {
+                    self.status = "slug and prompt are required".into();
+                } else {
+                    let p = CoordinatorParams {
+                        program: f.slug.trim().into(),
+                        provider: if f.claude {
+                            ProviderChoice::Claude
+                        } else {
+                            ProviderChoice::Grok
+                        },
+                        cwd: self.cwd.clone(),
+                        prompt: f.prompt.clone(),
+                        permission_mode: f.claude.then(|| "default".into()),
+                    };
+                    if let Some(t) = self
+                        .call("orch.coordinator", json!(p))
+                        .and_then(|t| serde_json::from_value::<Thread>(t).ok())
+                    {
+                        let id = t.id.clone();
+                        self.upsert(t);
+                        self.open_thread(id);
+                        return None;
+                    }
+                }
             }
             KeyCode::Backspace => {
                 match f.field {
-                    1 => f.cwd.pop(),
+                    0 => f.slug.pop(),
                     2 => f.prompt.pop(),
                     _ => None,
                 };
             }
-            KeyCode::Char(c) => match f.field {
-                1 => f.cwd.push(c),
-                2 => f.prompt.push(c),
-                _ => {}
-            },
+            KeyCode::Char(c)
+                if !k
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                match f.field {
+                    0 => f.slug.push(c),
+                    2 => f.prompt.push(c),
+                    _ => {}
+                }
+            }
             _ => {}
         }
-    }
-
-    fn draw(&mut self, f: &mut Frame) {
-        let pend: Vec<(u64, String)> = self
-            .pending()
-            .iter()
-            .map(|e| (e.seq, approval_what(&e.payload)))
-            .collect();
-        let sel = self.req.min(pend.len().saturating_sub(1));
-        let [main, waiting, input, help] = Layout::vertical([
-            Constraint::Fill(1),
-            Constraint::Length(if pend.is_empty() {
-                0
-            } else {
-                pend.len().min(4) as u16 + 2
-            }),
-            Constraint::Length(3),
-            Constraint::Length(1),
-        ])
-        .areas(f.area());
-        let [side, chat] =
-            Layout::horizontal([Constraint::Length(34), Constraint::Fill(1)]).areas(main);
-
-        let items: Vec<ListItem> = self.threads.iter().map(thread_item).collect();
-        let focused = |on: bool| Style::new().fg(if on { Color::Cyan } else { Color::DarkGray });
-        f.render_stateful_widget(
-            List::new(items)
-                .block(
-                    Block::bordered()
-                        .title(if self.connected {
-                            " threads "
-                        } else {
-                            " threads (disconnected) "
-                        })
-                        .border_style(focused(self.focus == Focus::List)),
-                )
-                .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
-            side,
-            &mut self.list,
-        );
-
-        let title = self.selected().map_or(" - ".to_string(), |t| {
-            format!(" {} {} ", &t.id[..8], provider_name(&t.provider))
-        });
-        let lines = self.transcript(chat.width.saturating_sub(2) as usize);
-        let h = chat.height.saturating_sub(2) as usize;
-        self.scroll = self.scroll.min(lines.len().saturating_sub(h));
-        let end = lines.len() - self.scroll;
-        f.render_widget(
-            Paragraph::new(Text::from(lines[end.saturating_sub(h)..end].to_vec()))
-                .block(Block::bordered().title(title)),
-            chat,
-        );
-
-        if !pend.is_empty() {
-            // The window of at most four rows that keeps the picked request in view.
-            let first = (sel + 1).saturating_sub(4);
-            let lines: Vec<Line> = pend
-                .iter()
-                .enumerate()
-                .skip(first)
-                .take(4)
-                .map(|(i, (_, what))| {
-                    let st = if i == sel {
-                        Style::new().add_modifier(Modifier::REVERSED)
-                    } else {
-                        Style::new().fg(Color::Yellow)
-                    };
-                    Line::styled(format!(" {}/{} {what}", i + 1, pend.len()), st)
-                })
-                .collect();
-            f.render_widget(
-                Paragraph::new(lines).block(
-                    Block::bordered()
-                        .title(" pending approvals ")
-                        .border_style(Style::new().fg(Color::Yellow)),
-                ),
-                waiting,
-            );
-        }
-        f.render_widget(
-            Paragraph::new(self.input.as_str()).block(
-                Block::bordered()
-                    .title(if pend.is_empty() {
-                        " message ".to_string()
-                    } else {
-                        format!(
-                            " approval {}/{}: a = allow, d = deny, [ ] or arrows pick ",
-                            sel + 1,
-                            pend.len()
-                        )
-                    })
-                    .border_style(focused(self.focus == Focus::Input)),
-            ),
-            input,
-        );
-        if self.focus == Focus::Input && self.form.is_none() {
-            f.set_cursor_position((
-                input.x
-                    + 1
-                    + self
-                        .input
-                        .chars()
-                        .count()
-                        .min((input.width as usize).saturating_sub(3)) as u16,
-                input.y + 1,
-            ));
-        }
-
-        let hint = if self.form.is_some() {
-            "Tab field | Space provider | Enter create | Esc cancel"
-        } else {
-            "j/k select | Enter send | n new | a/d allow/deny | [ ] pick request | Tab focus | PgUp/PgDn scroll | q quit"
-        };
-        let line = if !self.connected {
-            Line::from("disconnected: reconnecting to ripd...")
-                .red()
-                .bold()
-        } else if self.status.is_empty() {
-            Line::from(hint).dark_gray()
-        } else {
-            Line::from(self.status.as_str()).red()
-        };
-        f.render_widget(line, help);
-
-        if let Some(form) = &self.form {
-            let area = centered(f.area(), 100, 5);
-            f.render_widget(Clear, area);
-            let row = |i: usize, label: &str, val: &str| {
-                let s = if i == form.field {
-                    Style::new().fg(Color::Cyan)
-                } else {
-                    Style::new()
-                };
-                // Long values show their tail, where typing happens.
-                let room = (area.width as usize).saturating_sub(12);
-                let n = val.chars().count();
-                let val = if n > room {
-                    format!("…{}", val.chars().skip(n - room + 1).collect::<String>())
-                } else {
-                    val.to_string()
-                };
-                Line::from(vec![
-                    Span::styled(format!("{label:<9}"), s.bold()),
-                    Span::styled(val, s),
-                ])
-            };
-            f.render_widget(
-                Paragraph::new(vec![
-                    row(
-                        0,
-                        "provider",
-                        if form.claude {
-                            "< claude >"
-                        } else {
-                            "< grok >"
-                        },
-                    ),
-                    row(1, "cwd", &form.cwd),
-                    row(2, "prompt", &form.prompt),
-                ])
-                .block(Block::bordered().title(" new thread ")),
-                area,
-            );
-        }
-    }
-
-    /// Events -> display lines. AgentText chunks are glued into one message here, not in the DB.
-    fn transcript(&self, w: usize) -> Vec<Line<'static>> {
-        let Some(t) = self.selected() else {
-            return vec![Line::from("no threads yet: press n")];
-        };
-        let pending = self.chosen().map(|e| e.seq);
-        let mut out: Vec<Line> = vec![];
-        let mut agent = String::new();
-        for ev in self.events.get(&t.id).into_iter().flatten() {
-            if ev.kind != EventKind::AgentText && !agent.is_empty() {
-                wrap(&mut out, &std::mem::take(&mut agent), w, Style::new());
-            }
-            let p = &ev.payload;
-            match ev.kind {
-                EventKind::AgentText => agent.push_str(p["text"].as_str().unwrap_or_default()),
-                EventKind::UserMsg => {
-                    out.push(Line::default());
-                    wrap(
-                        &mut out,
-                        &format!("> {}", p["text"].as_str().unwrap_or_default()),
-                        w,
-                        Style::new().fg(Color::Cyan).bold(),
-                    );
-                }
-                EventKind::ToolCall => out.push(cut(
-                    format!("  * {} {}", flat(&p["name"]), brief(&p["input"])),
-                    w,
-                    Style::new().fg(Color::Yellow).dim(),
-                )),
-                EventKind::ToolResult => {
-                    let bad = p["is_error"] == true;
-                    out.push(cut(
-                        format!(
-                            "    {} {}",
-                            if bad { "x" } else { "->" },
-                            flat(&p["content"])
-                        ),
-                        w,
-                        if bad {
-                            Style::new().fg(Color::Red).dim()
-                        } else {
-                            Style::new().dark_gray()
-                        },
-                    ));
-                }
-                EventKind::Error => wrap(
-                    &mut out,
-                    &format!("error: {}", flat(&p["message"])),
-                    w,
-                    Style::new().fg(Color::Red),
-                ),
-                EventKind::Info => wrap(
-                    &mut out,
-                    &flat(&p["message"]),
-                    w,
-                    Style::new().dark_gray().italic(),
-                ),
-                EventKind::ApprovalRequest => {
-                    let what = approval_what(p);
-                    if Some(ev.seq) == pending {
-                        let hl = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
-                        out.push(Line::default());
-                        out.push(cut(format!(" APPROVAL NEEDED: {what}"), w, hl));
-                        out.push(Line::styled(
-                            format!(" {}  (a = allow, d = deny)", options(&p["options"])),
-                            hl,
-                        ));
-                    } else {
-                        out.push(cut(
-                            format!("  ? {what}"),
-                            w,
-                            Style::new().fg(Color::Yellow).dim(),
-                        ));
-                    }
-                }
-                EventKind::StateChanged => {}
-            }
-        }
-        wrap(&mut out, &agent, w, Style::new());
-        out
+        Some(f)
     }
 }
 
-fn centered(a: Rect, w: u16, h: u16) -> Rect {
-    let w = w.min(a.width);
-    let h = h.min(a.height);
-    Rect::new(a.x + (a.width - w) / 2, a.y + (a.height - h) / 2, w, h)
-}
-
-fn provider_name(p: &Provider) -> String {
-    match p {
-        Provider::Claude { .. } => "claude".into(),
-        Provider::Acp { command } => command
-            .first()
-            .map_or("acp".into(), |c| c.rsplit('/').next().unwrap_or(c).into()),
-    }
+/// Current branch of `cwd`, if it is a checkout on one.
+fn git_branch(cwd: &str) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .args(["-C", cwd, "branch", "--show-current"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !b.is_empty()).then_some(b)
 }
 
 /// Workers right after their coordinator; a worker whose coordinator is gone stays where it was.
@@ -791,117 +904,4 @@ fn tree(threads: Vec<Thread>) -> Vec<Thread> {
         );
     }
     out
-}
-
-fn thread_item(t: &Thread) -> ListItem<'static> {
-    let (name, color) = match t.state {
-        State::Idle => ("idle", Color::Green),
-        State::Running => ("running", Color::Yellow),
-        State::AwaitingApproval => ("approval", Color::Magenta),
-        State::Failed => ("failed", Color::Red),
-    };
-    let home = std::env::var("HOME").unwrap_or_default();
-    let mut cwd = match t.cwd.strip_prefix(&home) {
-        Some(rest) if !home.is_empty() => format!("~{rest}"),
-        _ => t.cwd.clone(),
-    };
-    let n = cwd.chars().count();
-    if n > 30 {
-        cwd = format!("…{}", cwd.chars().skip(n - 29).collect::<String>());
-    }
-    // A worktree's path is long and says little; its branch is what identifies it.
-    if let Some(w) = &t.worktree {
-        cwd = format!("worktree {}", w.branch);
-    }
-    let marker = match t.role {
-        Role::Plain => "",
-        Role::Coordinator { .. } => "C ",
-        Role::Worker { .. } => "  W ",
-    };
-    ListItem::new(Text::from(vec![
-        Line::from(vec![
-            Span::raw(format!(
-                "{marker}{} {:<7} ",
-                &t.id[..8],
-                provider_name(&t.provider)
-            )),
-            Span::styled(name, Style::new().fg(color).bold()),
-        ]),
-        Line::styled(
-            format!(
-                "{}  {cwd}",
-                if matches!(t.role, Role::Worker { .. }) {
-                    "  "
-                } else {
-                    ""
-                }
-            ),
-            Style::new().dark_gray(),
-        ),
-    ]))
-}
-
-fn approval_what(p: &Value) -> String {
-    let tc = &p["tool_call"];
-    format!("{} {}", flat(&tc["title"]), brief(&tc["rawInput"])).replace('\n', " ")
-}
-
-fn options(o: &Value) -> String {
-    o.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x["name"].as_str())
-        .collect::<Vec<_>>()
-        .join(" / ")
-}
-
-/// Hard-wrap at `w` chars, keeping the message's own newlines.
-fn wrap(out: &mut Vec<Line<'static>>, text: &str, w: usize, style: Style) {
-    if text.is_empty() {
-        return;
-    }
-    for l in text.split('\n') {
-        let cs: Vec<char> = l.chars().collect();
-        if cs.is_empty() {
-            out.push(Line::default());
-        }
-        for c in cs.chunks(w.max(1)) {
-            out.push(Line::styled(c.iter().collect::<String>(), style));
-        }
-    }
-}
-
-fn cut(s: String, w: usize, style: Style) -> Line<'static> {
-    let s = s.replace('\n', " ");
-    let s = if s.chars().count() > w {
-        format!(
-            "{}…",
-            s.chars().take(w.saturating_sub(1)).collect::<String>()
-        )
-    } else {
-        s
-    };
-    Line::styled(s, style)
-}
-
-/// Text of a payload value: plain strings, ACP/Claude content blocks, else compact JSON.
-fn flat(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        Value::Array(a) => a.iter().map(flat).collect::<Vec<_>>().join(" "),
-        Value::Object(o) => o
-            .get("text")
-            .or_else(|| o.get("content"))
-            .map_or_else(|| v.to_string(), flat),
-        _ => v.to_string(),
-    }
-}
-
-/// One-line summary of a tool input: its command or path when it has one.
-fn brief(input: &Value) -> String {
-    ["command", "file_path", "path", "pattern", "url"]
-        .iter()
-        .find_map(|k| input[k].as_str())
-        .map_or_else(|| flat(input), String::from)
 }
