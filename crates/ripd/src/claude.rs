@@ -72,6 +72,14 @@ async fn session(
     if let Some(mode) = permission_mode {
         cmd.args(["--permission-mode", mode]);
     }
+    // A coordinator gets ripd's own tools and nothing else; they are pre-approved so a turn driven
+    // by a wake message never stalls on a prompt nobody is there to answer.
+    if let Some((command, args)) = hub.mcp_server(t) {
+        let cfg =
+            json!({"mcpServers": {"ripd": {"type": "stdio", "command": command, "args": args}}});
+        cmd.args(["--mcp-config", &cfg.to_string(), "--strict-mcp-config"]);
+        cmd.args(["--allowedTools", "mcp__ripd"]);
+    }
     if let Some(sid) = &resume {
         cmd.args(["--resume", sid]);
     }

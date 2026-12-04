@@ -1,5 +1,7 @@
 //! Domain types and JSON-RPC 2.0 messages shared by `ripd` and `rip`.
 
+pub mod orch;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -31,6 +33,23 @@ pub enum State {
     Failed,
 }
 
+/// Place of a thread in an Orchestrate program. Workers hang under the coordinator that
+/// delegated them; a plain thread is not part of any program.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    Plain,
+    Coordinator {
+        program: String,
+    },
+    Worker {
+        program: String,
+        parent: ThreadId,
+        unit: String,
+    },
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
@@ -39,6 +58,8 @@ pub struct Thread {
     pub cwd: String,
     pub state: State,
     pub provider_session: Option<String>,
+    #[serde(default)]
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

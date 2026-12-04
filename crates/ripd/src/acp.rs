@@ -78,9 +78,15 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
         .map_err(|e| anyhow!(e))?;
     let mut next_id = 2;
     let mut session_id = None;
+    // Coordinators get ripd's MCP server (stdio entry: name, command, args, env).
+    let mcp: Vec<Value> = hub
+        .mcp_server(&t)
+        .map(|(command, args)| json!({"name": "ripd", "command": command, "args": args, "env": []}))
+        .into_iter()
+        .collect();
     if let Some(prev) = &t.provider_session {
         if init["agentCapabilities"]["loadSession"] == true {
-            let params = json!({"sessionId": prev, "cwd": t.cwd, "mcpServers": []});
+            let params = json!({"sessionId": prev, "cwd": t.cwd, "mcpServers": mcp});
             let load = tokio::time::timeout(
                 handshake,
                 call(&mut stdin, &mut lines, next_id, "session/load", params),
@@ -126,7 +132,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     &mut lines,
                     id,
                     "session/new",
-                    json!({"cwd": t.cwd, "mcpServers": []}),
+                    json!({"cwd": t.cwd, "mcpServers": mcp}),
                 ),
             )
             .await

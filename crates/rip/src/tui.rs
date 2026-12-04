@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
 };
-use rip_proto::{Decision, Event, EventKind, Provider, State, Thread};
+use rip_proto::{Decision, Event, EventKind, Provider, Role, State, Thread};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -76,7 +76,7 @@ struct App {
 
 impl App {
     fn new(mut conn: Conn) -> Result<Self> {
-        let threads = conn.threads()?;
+        let threads = tree(conn.threads()?);
         let (tx, rx) = mpsc::channel();
         let mut list = ListState::default();
         list.select((!threads.is_empty()).then_some(0));
@@ -143,7 +143,7 @@ impl App {
         let keep = self.selected().map(|t| t.id.clone());
         match self.conn.threads() {
             Ok(ts) => {
-                self.threads = ts;
+                self.threads = tree(ts);
                 let i = keep.and_then(|id| self.threads.iter().position(|t| t.id == id));
                 self.list
                     .select(i.or((!self.threads.is_empty()).then_some(0)));
@@ -597,6 +597,26 @@ fn provider_name(p: &Provider) -> String {
     }
 }
 
+/// Workers right after their coordinator; a worker whose coordinator is gone stays where it was.
+fn tree(threads: Vec<Thread>) -> Vec<Thread> {
+    let worker_of = |t: &Thread| match &t.role {
+        Role::Worker { parent, .. } => Some(parent.clone()),
+        _ => None,
+    };
+    let is_child = |t: &Thread| worker_of(t).is_some_and(|p| threads.iter().any(|c| c.id == p));
+    let mut out = Vec::with_capacity(threads.len());
+    for t in threads.iter().filter(|t| !is_child(t)) {
+        out.push(t.clone());
+        out.extend(
+            threads
+                .iter()
+                .filter(|w| worker_of(w).as_ref() == Some(&t.id))
+                .cloned(),
+        );
+    }
+    out
+}
+
 fn thread_item(t: &Thread) -> ListItem<'static> {
     let (name, color) = match t.state {
         State::Idle => ("idle", Color::Green),
@@ -613,12 +633,31 @@ fn thread_item(t: &Thread) -> ListItem<'static> {
     if n > 30 {
         cwd = format!("…{}", cwd.chars().skip(n - 29).collect::<String>());
     }
+    let marker = match t.role {
+        Role::Plain => "",
+        Role::Coordinator { .. } => "C ",
+        Role::Worker { .. } => "  W ",
+    };
     ListItem::new(Text::from(vec![
         Line::from(vec![
-            Span::raw(format!("{} {:<7} ", &t.id[..8], provider_name(&t.provider))),
+            Span::raw(format!(
+                "{marker}{} {:<7} ",
+                &t.id[..8],
+                provider_name(&t.provider)
+            )),
             Span::styled(name, Style::new().fg(color).bold()),
         ]),
-        Line::styled(format!("  {cwd}"), Style::new().dark_gray()),
+        Line::styled(
+            format!(
+                "{}  {cwd}",
+                if matches!(t.role, Role::Worker { .. }) {
+                    "  "
+                } else {
+                    ""
+                }
+            ),
+            Style::new().dark_gray(),
+        ),
     ]))
 }
 

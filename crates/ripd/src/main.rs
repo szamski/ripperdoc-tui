@@ -1,11 +1,14 @@
 mod acp;
 mod claude;
 mod hub;
+mod orch;
 
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, CreateParams, Rpc, SendParams, SubscribeParams, home_dir, socket_path,
+    ApprovalParams, CreateParams, Rpc, SendParams, SubscribeParams, home_dir,
+    orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
+    socket_path,
 };
 use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, sync::Arc};
@@ -90,7 +93,14 @@ async fn serve(hub: Arc<Hub>, stream: UnixStream) {
         };
         let _ = out
             .send(reply.map_or_else(
-                |e| Rpc::err(id.clone(), -32000, format!("{e:#}")),
+                |e| {
+                    let code = match e.downcast_ref::<orch::OrchError>() {
+                        Some(orch::OrchError::NotFound(_)) => CODE_NOT_FOUND,
+                        Some(orch::OrchError::NotInit(_)) => CODE_NOT_INIT,
+                        _ => -32000,
+                    };
+                    Rpc::err(id.clone(), code, format!("{e:#}"))
+                },
                 |v| Rpc::ok(id.clone(), v),
             ))
             .await;
@@ -110,6 +120,10 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             json!({})
         }
         "thread.list" => serde_json::to_value(hub.threads()?)?,
+        "orch" => hub.orch(parse::<OrchCall>(params)?).await?,
+        "orch.coordinator" => {
+            serde_json::to_value(hub.coordinator(parse::<CoordinatorParams>(params)?).await?)?
+        }
         "approval.respond" => {
             let p: ApprovalParams = parse(params)?;
             hub.approve(&p.thread, p.request_id, p.decision).await?;

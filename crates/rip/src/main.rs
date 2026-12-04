@@ -1,4 +1,7 @@
 mod conn;
+mod gt;
+mod mcp;
+mod orch;
 mod tui;
 
 use anyhow::{Context, Result, anyhow};
@@ -36,6 +39,15 @@ enum Cli {
         /// Print raw event JSON, one per line.
         #[arg(long)]
         json: bool,
+    },
+    /// The orchestrator bookkeeping of the Orchestrate playbook (drop-in for the `orch` CLI).
+    Orch(orch::OrchArgs),
+    /// MCP server (stdio) with the coordinator tools; ripd injects it into coordinator threads.
+    Mcp {
+        #[arg(long)]
+        thread: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
     },
     /// Answer a pending approval request.
     Approve {
@@ -77,7 +89,17 @@ enum Dec {
 }
 
 fn main() -> Result<()> {
-    match Args::parse().cmd.unwrap_or(Cli::Tui) {
+    // orch exits 1 on a usage error (clap says 2, which orch reserves for "not found").
+    let args = Args::try_parse().unwrap_or_else(|e| {
+        if e.use_stderr() && std::env::args().nth(1).as_deref() == Some("orch") {
+            let _ = e.print();
+            std::process::exit(1);
+        }
+        e.exit()
+    });
+    match args.cmd.unwrap_or(Cli::Tui) {
+        Cli::Orch(a) => std::process::exit(orch::exit_code(a)),
+        Cli::Mcp { thread, socket } => mcp::run(&thread, socket.as_deref()),
         Cli::Tui => tui::run(),
         Cli::Daemon => {
             let ripd = std::env::current_exe()?.with_file_name("ripd");

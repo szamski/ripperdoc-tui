@@ -7,9 +7,25 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     os::unix::{net::UnixStream, process::CommandExt},
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+/// An error answer from ripd; the code tells `rip orch` which exit code it maps to.
+#[derive(Debug)]
+pub struct RpcFail {
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for RpcFail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcFail {}
 
 pub fn grok() -> Provider {
     Provider::Acp {
@@ -71,7 +87,17 @@ pub struct Conn {
 
 impl Conn {
     pub fn open() -> Result<Self> {
-        let w = connect()?;
+        Self::on(connect()?)
+    }
+
+    /// Connect to a socket that must already be served (no daemon autostart).
+    pub fn open_at(sock: &Path) -> Result<Self> {
+        let w = UnixStream::connect(sock)
+            .with_context(|| format!("connecting to {}", sock.display()))?;
+        Self::on(w)
+    }
+
+    fn on(w: UnixStream) -> Result<Self> {
         Ok(Self {
             r: BufReader::new(w.try_clone()?),
             w,
@@ -98,7 +124,11 @@ impl Conn {
                 .ok_or_else(|| anyhow!("ripd closed the connection"))?;
             if m.id == Some(json!(id)) {
                 return match m.error {
-                    Some(e) => bail!("{}", e.message),
+                    Some(e) => Err(RpcFail {
+                        code: e.code,
+                        message: e.message,
+                    }
+                    .into()),
                     None => Ok(m.result.unwrap_or(Value::Null)),
                 };
             }

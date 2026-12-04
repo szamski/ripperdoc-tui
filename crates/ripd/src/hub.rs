@@ -1,13 +1,16 @@
 //! Event store (SQLite is the source of truth), live fan-out and the agent supervisor.
 
-use crate::{acp, claude};
+use crate::{acp, claude, orch};
 use anyhow::{Result, anyhow, bail};
-use rip_proto::{CreateParams, Decision, Event, EventKind, Provider, State, Thread};
+use rip_proto::{
+    CreateParams, Decision, Event, EventKind, Provider, Role, State, Thread,
+    orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -27,6 +30,10 @@ pub struct Hub {
     agents: Mutex<HashMap<String, mpsc::Sender<Cmd>>>,
     /// How long an agent process may sit without a turn before `retire` lets it go.
     pub idle: Duration,
+    home: PathBuf,
+    rip_bin: PathBuf,
+    /// Coordinator thread ids to try waking; a task drains it so sync code can ask for a wake.
+    wake: mpsc::UnboundedSender<String>,
 }
 
 fn now_ms() -> i64 {
@@ -49,6 +56,40 @@ fn save(db: &Connection, t: &Thread) -> Result<()> {
     Ok(())
 }
 
+/// The agent's last message of the turn that just ended: the final run of `agent_text` events
+/// (state and info events do not break it, tool calls do). A turn with no text reports its error.
+fn turn_report(db: &Connection, thread: &str, failed: bool) -> Result<String> {
+    let mut st = db.prepare(
+        "SELECT kind, payload FROM events WHERE thread = ?1 ORDER BY seq DESC LIMIT 5000",
+    )?;
+    let rows = st.query_map([thread], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })?;
+    let (mut parts, mut error) = (vec![], None);
+    for r in rows {
+        let (kind, payload) = r?;
+        let payload: Value = serde_json::from_str(&payload)?;
+        match kind.as_str() {
+            "agent_text" => parts.push(payload["text"].as_str().unwrap_or_default().to_string()),
+            "state_changed" | "info" => {}
+            "error" if parts.is_empty() => {
+                error.get_or_insert(payload["message"].as_str().unwrap_or_default().to_string());
+            }
+            "user_msg" => break,
+            _ if !parts.is_empty() => break,
+            _ => {}
+        }
+    }
+    parts.reverse();
+    let text = parts.concat();
+    Ok(match (text.trim().is_empty(), error) {
+        (false, Some(e)) if failed => format!("error: {e}\n\n{text}"),
+        (false, _) => text,
+        (true, Some(e)) => format!("error: {e}"),
+        (true, None) => "(no output)".into(),
+    })
+}
+
 impl Hub {
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         let db = Connection::open(path)?;
@@ -60,6 +101,8 @@ impl Hub {
                  kind TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (thread, seq)
              ) WITHOUT ROWID;",
         )?;
+        db.execute_batch(orch::SCHEMA)?;
+        let (wake, mut woken) = mpsc::unbounded_channel::<String>();
         let hub = Arc::new(Self {
             db: Mutex::new(db),
             live: Default::default(),
@@ -70,6 +113,23 @@ impl Hub {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(600),
             ),
+            home: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+            rip_bin: std::env::var_os("RIPPERDOC_RIP_BIN").map_or_else(
+                || {
+                    std::env::current_exe()
+                        .map_or_else(|_| "rip".into(), |p| p.with_file_name("rip"))
+                },
+                PathBuf::from,
+            ),
+            wake,
+        });
+        let waker = hub.clone();
+        tokio::spawn(async move {
+            while let Some(id) = woken.recv().await {
+                if let Err(e) = waker.wake_coordinator(&id).await {
+                    eprintln!("ripd: waking {id}: {e:#}");
+                }
+            }
         });
         // No agent process survives a restart, so a turn that was in flight can never finish.
         for t in hub.threads()? {
@@ -80,6 +140,10 @@ impl Hub {
                     json!({"message": "ripd restarted while a turn was in progress"}),
                 )?;
                 hub.set_state(&t.id, State::Failed)?;
+            }
+            // Entries that were pushed but never announced before the restart.
+            if matches!(t.role, Role::Coordinator { .. }) {
+                let _ = hub.wake.send(t.id.clone());
             }
         }
         Ok(hub)
@@ -171,11 +235,61 @@ impl Hub {
 
     fn set_state_locked(&self, db: &Connection, id: &str, state: State) -> Result<()> {
         let mut t = load(db, id)?;
-        if t.state != state {
-            t.state = state;
-            save(db, &t)?;
-            self.append(db, id, EventKind::StateChanged, json!({"state": state}))?;
+        if t.state == state {
+            return Ok(());
         }
+        let turn_ended = matches!(t.state, State::Running | State::AwaitingApproval)
+            && matches!(state, State::Idle | State::Failed);
+        t.state = state;
+        // The state change and the inbox entry it causes commit together, so a crash can neither
+        // lose the entry nor, with the dedupe key (thread + seq), write it twice.
+        let tx = db.unchecked_transaction()?;
+        save(db, &t)?;
+        let ev = self.append(db, id, EventKind::StateChanged, json!({"state": state}))?;
+        if turn_ended && let Role::Worker { program, unit, .. } = &t.role {
+            self.worker_done(db, &t, program, unit, ev.seq, state == State::Failed)?;
+        }
+        tx.commit()?;
+        match &t.role {
+            Role::Coordinator { .. } if state == State::Idle => {
+                let _ = self.wake.send(id.into());
+            }
+            Role::Worker { parent, .. } if turn_ended => {
+                let _ = self.wake.send(parent.clone());
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// A worker's turn ended: push an inbox entry (done/failed, report = the agent's last message
+    /// of the turn). The text is also written to a file, because an `orch` pointer is a path.
+    fn worker_done(
+        &self,
+        db: &Connection,
+        t: &Thread,
+        program: &str,
+        unit: &str,
+        seq: u64,
+        failed: bool,
+    ) -> Result<()> {
+        let text = turn_report(db, &t.id, failed)?;
+        let dir = self.home.join("reports").join(program);
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("{unit}-{seq}.md").replace('/', "_"));
+        std::fs::write(&path, &text)?;
+        orch::inbox_insert(
+            db,
+            program,
+            (
+                &t.id,
+                unit,
+                if failed { "failed" } else { "done" },
+                &path.display().to_string(),
+            ),
+            Some(&text),
+            Some(&format!("{}:{seq}", t.id)),
+        )?;
         Ok(())
     }
 
@@ -198,14 +312,13 @@ impl Hub {
     }
 
     /// Check-and-set under one lock, so two concurrent sends cannot both start a turn.
-    fn begin_turn(&self, id: &str, text: &str) -> Result<Thread> {
-        let db = self.db.lock().unwrap();
-        let t = load(&db, id)?;
+    fn begin_turn(&self, db: &Connection, id: &str, text: &str) -> Result<Thread> {
+        let t = load(db, id)?;
         if matches!(t.state, State::Running | State::AwaitingApproval) {
             bail!("thread is busy ({:?})", t.state);
         }
-        self.append(&db, id, EventKind::UserMsg, json!({"text": text}))?;
-        self.set_state_locked(&db, id, State::Running)?;
+        self.append(db, id, EventKind::UserMsg, json!({"text": text}))?;
+        self.set_state_locked(db, id, State::Running)?;
         Ok(t)
     }
 
@@ -223,6 +336,7 @@ impl Hub {
             cwd: p.cwd,
             state: State::Idle,
             provider_session: None,
+            role: Role::Plain,
         };
         save(&self.db.lock().unwrap(), &t)?;
         if let Some(prompt) = p.prompt {
@@ -236,17 +350,61 @@ impl Hub {
         // "agent found": it either sees Running and keeps the agent, or removes it before we look.
         let tx = {
             let mut agents = self.agents.lock().unwrap();
-            let t = self.begin_turn(id, &text)?;
+            let t = self.begin_turn(&self.db.lock().unwrap(), id, &text)?;
             agents
                 .entry(id.into())
                 .or_insert_with(|| self.spawn(t))
                 .clone()
         };
+        self.deliver(id, tx, text).await
+    }
+
+    async fn deliver(&self, id: &str, tx: mpsc::Sender<Cmd>, text: String) -> Result<()> {
         if tx.send(Cmd::Send(text)).await.is_err() {
             self.set_state(id, State::Failed)?;
             bail!("agent process just exited, send again");
         }
         Ok(())
+    }
+
+    /// Tell an idle coordinator what its workers finished: one `[ripd] inbox: N new` message for
+    /// everything not yet announced. A busy coordinator is skipped; it is woken again by its own
+    /// transition to Idle, so completions during a turn are delivered as one message. Failed ones
+    /// are left alone: a human has to look at them first.
+    async fn wake_coordinator(self: &Arc<Self>, id: &str) -> Result<()> {
+        let (tx, text) = {
+            let mut agents = self.agents.lock().unwrap();
+            let db = self.db.lock().unwrap();
+            let t = load(&db, id)?;
+            let Role::Coordinator { program } = &t.role else {
+                return Ok(());
+            };
+            if t.state != State::Idle {
+                return Ok(());
+            }
+            let n: i64 = db.query_row(
+                "SELECT COUNT(*) FROM inbox WHERE program = ?1 AND announced = 0",
+                [program],
+                |r| r.get(0),
+            )?;
+            if n == 0 {
+                return Ok(());
+            }
+            db.execute(
+                "UPDATE inbox SET announced = 1 WHERE program = ?1 AND announced = 0",
+                [program],
+            )?;
+            let text = format!("[ripd] inbox: {n} new");
+            let t = self.begin_turn(&db, id, &text)?;
+            (
+                agents
+                    .entry(id.into())
+                    .or_insert_with(|| self.spawn(t))
+                    .clone(),
+                text,
+            )
+        };
+        self.deliver(id, tx, text).await
     }
 
     /// Called by an agent that has been quiet for `idle`: true means it was unregistered and must
@@ -313,5 +471,182 @@ impl Hub {
             }
         });
         tx
+    }
+
+    // ---- Orchestrate ------------------------------------------------------------------------
+
+    /// The MCP server a coordinator's agent gets: `rip mcp` bound to its thread. Workers and
+    /// plain threads get none.
+    pub fn mcp_server(&self, t: &Thread) -> Option<(String, Vec<String>)> {
+        matches!(t.role, Role::Coordinator { .. }).then(|| {
+            (
+                self.rip_bin.display().to_string(),
+                [
+                    "mcp",
+                    "--thread",
+                    &t.id,
+                    "--socket",
+                    &rip_proto::socket_path().display().to_string(),
+                ]
+                .map(String::from)
+                .to_vec(),
+            )
+        })
+    }
+
+    fn provider(choice: ProviderChoice, permission_mode: Option<String>) -> Provider {
+        match choice {
+            ProviderChoice::Claude => Provider::Claude { permission_mode },
+            ProviderChoice::Grok => Provider::Acp {
+                command: ["grok", "agent", "stdio"].map(String::from).to_vec(),
+            },
+        }
+    }
+
+    /// `rip orch coordinator`: a thread that runs the program. One per program.
+    pub async fn coordinator(self: &Arc<Self>, p: CoordinatorParams) -> Result<Thread> {
+        if !Path::new(&p.cwd).is_dir() {
+            bail!("cwd is not a directory: {}", p.cwd);
+        }
+        let program = orch::slug(&p.program)?;
+        let t = Thread {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: p.cwd.clone(),
+            provider: Self::provider(p.provider, p.permission_mode),
+            cwd: p.cwd,
+            state: State::Idle,
+            provider_session: None,
+            role: Role::Coordinator {
+                program: program.clone(),
+            },
+        };
+        {
+            let db = self.db.lock().unwrap();
+            orch::run(&db, &program, Op::Init)?;
+            if let Some(c) = db.query_row(
+                "SELECT coordinator FROM programs WHERE slug = ?1",
+                [&program],
+                |r| r.get::<_, Option<String>>(0),
+            )? {
+                return Err(orch::user(format!(
+                    "program {program} already has coordinator thread {c}"
+                )));
+            }
+            save(&db, &t)?;
+            db.execute(
+                "UPDATE programs SET coordinator = ?2 WHERE slug = ?1",
+                params![program, t.id],
+            )?;
+        }
+        self.send(&t.id, p.prompt).await?;
+        self.thread(&t.id)
+    }
+
+    /// The `orch` RPC: one bookkeeping op for a program, named directly or through the
+    /// coordinator thread whose MCP server asks.
+    pub async fn orch(self: &Arc<Self>, c: OrchCall) -> Result<Value> {
+        let (program, coordinator) = {
+            let db = self.db.lock().unwrap();
+            match (&c.program, &c.thread) {
+                (_, Some(id)) => match load(&db, id)?.role {
+                    Role::Coordinator { program } => (program, Some(id.clone())),
+                    _ => return Err(orch::user(format!("thread {id} is not a coordinator"))),
+                },
+                (Some(p), None) => {
+                    let coord = db
+                        .query_row(
+                            "SELECT coordinator FROM programs WHERE slug = ?1",
+                            [p],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .optional()?
+                        .flatten();
+                    (p.clone(), coord)
+                }
+                (None, None) => return Err(orch::user("orch needs a program or a thread")),
+            }
+        };
+        match c.op {
+            Op::Delegate(d) => {
+                let coord = coordinator.ok_or_else(|| {
+                    orch::user(format!("program {program} has no coordinator thread"))
+                })?;
+                Ok(serde_json::to_value(
+                    self.delegate(&coord, &program, d).await?,
+                )?)
+            }
+            op => orch::run(&self.db.lock().unwrap(), &program, op),
+        }
+    }
+
+    /// Unit + worker thread + first turn, in that order, so a worker that finishes instantly
+    /// already has its unit. A brief missing any required field spawns nothing.
+    async fn delegate(
+        self: &Arc<Self>,
+        coord: &str,
+        program: &str,
+        d: DelegateParams,
+    ) -> Result<Delegated> {
+        let missing = d.brief.missing();
+        if !missing.is_empty() {
+            return Err(orch::user(format!(
+                "brief is missing required field(s): {}; nothing was spawned",
+                missing.join(", ")
+            )));
+        }
+        let cwd = match d.cwd {
+            Some(c) => c,
+            None => self.thread(coord)?.cwd,
+        };
+        if !Path::new(&cwd).is_dir() {
+            return Err(orch::user(format!("cwd is not a directory: {cwd}")));
+        }
+        let (t, prompt) = {
+            let db = self.db.lock().unwrap();
+            orch::need(&db, program)?;
+            let unit = orch::unit_id(&db, program, d.unit)?;
+            let track = orch::track(d.track)?;
+            let prompt =
+                orch::render_prompt(program, &unit, &d.brief, &orch::standing(&db, program)?);
+            let dir = self.home.join("briefs").join(program);
+            std::fs::create_dir_all(&dir)?;
+            let brief_path = dir.join(format!("{unit}.md").replace('/', "_"));
+            std::fs::write(&brief_path, &prompt)?;
+            let t = Thread {
+                id: uuid::Uuid::new_v4().to_string(),
+                project: cwd.clone(),
+                provider: Self::provider(d.provider, d.permission_mode),
+                cwd,
+                state: State::Idle,
+                provider_session: None,
+                role: Role::Worker {
+                    program: program.into(),
+                    parent: coord.into(),
+                    unit: unit.clone(),
+                },
+            };
+            orch::unit_insert(
+                &db,
+                program,
+                (
+                    &unit,
+                    &track,
+                    "in-flight",
+                    &brief_path.display().to_string(),
+                ),
+                Some(&t.id),
+            )?;
+            save(&db, &t)?;
+            (t, prompt)
+        };
+        let Role::Worker { unit, .. } = &t.role else {
+            unreachable!()
+        };
+        let out = Delegated {
+            unit: unit.clone(),
+            thread: t.id.clone(),
+        };
+        self.send(&t.id, prompt).await?;
+        Ok(out)
     }
 }
