@@ -1,5 +1,6 @@
-//! Terminal UI: a pure ripd client. The thread list is polled once a second; the transcript of the
-//! selected thread comes from one `events.subscribe` stream, replayed from the last cached `seq`.
+//! Terminal UI: a pure ripd client. The thread list comes from one `threads.subscribe` stream, the
+//! transcript of the selected thread from one `events.subscribe` stream replayed from the last
+//! cached `seq`. Both streams reconnect on their own, so a ripd restart only shows as "disconnected".
 
 use crate::conn::{Closer, Conn, grok};
 use anyhow::Result;
@@ -11,16 +12,20 @@ use ratatui::{
     text::{Line, Span, Text},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph},
 };
-use rip_proto::{Decision, Event, EventKind, Provider, Role, State, Thread};
+use rip_proto::{Decision, Event, EventKind, Provider, Role, State, Thread, pending_approvals};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
-    sync::mpsc,
-    time::{Duration, Instant},
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 pub fn run() -> Result<()> {
-    let mut app = App::new(Conn::open()?)?;
+    let mut app = App::new(Conn::open()?);
     let mut term = ratatui::init();
     let res = app.run(&mut term);
     ratatui::restore();
@@ -41,24 +46,144 @@ struct Form {
     field: usize,
 }
 
-/// Net -> UI messages; `epoch` tells a stale stream from the current one.
+/// Net -> UI messages; `epoch` tells a stale transcript stream from the current one.
 enum Msg {
+    /// The whole thread list, on every (re)connect.
+    Snapshot(Vec<Thread>),
+    Thread(Thread),
+    Down,
     Event(u64, Event),
-    Closed(u64),
+}
+
+const PAUSE: Duration = Duration::from_millis(250);
+
+/// A subscription on its own connection, reopened with growing pauses until stopped. Reopening
+/// never starts a daemon: whoever restarts ripd may want different flags.
+struct Stream {
+    stop: Arc<AtomicBool>,
+    open: Arc<Mutex<Option<Closer>>>,
+}
+
+impl Stream {
+    /// `session` runs on each new connection and returns whether it got subscribed; `down` runs
+    /// after each lost attempt and returns false once nobody listens any more.
+    fn spawn(
+        mut session: impl FnMut(Conn) -> bool + Send + 'static,
+        down: impl Fn() -> bool + Send + 'static,
+    ) -> Self {
+        let s = Self {
+            stop: Arc::default(),
+            open: Arc::default(),
+        };
+        let (stop, open) = (s.stop.clone(), s.open.clone());
+        std::thread::spawn(move || {
+            let mut pause = PAUSE;
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok(c) = Conn::attach() {
+                    *open.lock().unwrap() = c.closer().ok();
+                    // `stop()` may have run before the closer was stored.
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if session(c) {
+                        pause = PAUSE;
+                    }
+                }
+                open.lock().unwrap().take();
+                if stop.load(Ordering::Relaxed) || !down() {
+                    return;
+                }
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_secs(5));
+            }
+        });
+        s
+    }
+
+    fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(c) = self.open.lock().unwrap().take() {
+            c.shutdown();
+        }
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(m: rip_proto::Rpc, method: &str) -> Option<T> {
+    (m.method.as_deref() == Some(method))
+        .then(|| serde_json::from_value(m.params.unwrap_or_default()).ok())
+        .flatten()
+}
+
+fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
+    let down = tx.clone();
+    Stream::spawn(
+        move |mut c| {
+            let Ok(list) = c
+                .call("threads.subscribe", json!({}))
+                .and_then(|v| Ok(serde_json::from_value::<Vec<Thread>>(v)?))
+            else {
+                return false;
+            };
+            if tx.send(Msg::Snapshot(list)).is_err() {
+                return true;
+            }
+            while let Ok(Some(m)) = c.read() {
+                if let Some(t) = decode(m, "thread")
+                    && tx.send(Msg::Thread(t)).is_err()
+                {
+                    break;
+                }
+            }
+            true
+        },
+        move || down.send(Msg::Down).is_ok(),
+    )
+}
+
+/// Resumes after the last event it passed on, so a reconnect repeats nothing and skips nothing.
+fn events_stream(tx: mpsc::Sender<Msg>, epoch: u64, thread: String, mut next: u64) -> Stream {
+    Stream::spawn(
+        move |mut c| {
+            if c.call(
+                "events.subscribe",
+                json!({"thread": thread, "from_seq": next}),
+            )
+            .is_err()
+            {
+                return false;
+            }
+            while let Ok(Some(m)) = c.read() {
+                if let Some(ev) = decode::<Event>(m, "event") {
+                    next = ev.seq + 1;
+                    if tx.send(Msg::Event(epoch, ev)).is_err() {
+                        break;
+                    }
+                }
+            }
+            true
+        },
+        || true,
+    )
 }
 
 struct Sub {
     thread: String,
     epoch: u64,
-    closer: Closer,
+    stream: Stream,
 }
 
 struct App {
     conn: Conn,
+    /// Threads as ripd lists them; `threads` is the same in display order.
+    raw: Vec<Thread>,
     threads: Vec<Thread>,
     list: ListState,
     events: HashMap<String, Vec<Event>>,
-    answered: HashSet<String>,
+    /// (thread, seq) of approval requests this TUI already answered.
+    answered: std::collections::HashSet<(String, u64)>,
+    /// Index into the selected thread's pending approvals.
+    req: usize,
+    connected: bool,
     focus: Focus,
     input: String,
     form: Option<Form>,
@@ -73,17 +198,19 @@ struct App {
 }
 
 impl App {
-    fn new(mut conn: Conn) -> Result<Self> {
-        let threads = tree(conn.threads()?);
+    fn new(conn: Conn) -> Self {
         let (tx, rx) = mpsc::channel();
-        let mut list = ListState::default();
-        list.select((!threads.is_empty()).then_some(0));
-        Ok(Self {
+        // Lives as long as the process: the UI exits by returning from `main`.
+        threads_stream(tx.clone());
+        Self {
             conn,
-            threads,
-            list,
+            raw: vec![],
+            threads: vec![],
+            list: ListState::default(),
             events: Default::default(),
             answered: Default::default(),
+            req: 0,
+            connected: true,
             focus: Focus::List,
             input: String::new(),
             form: None,
@@ -94,16 +221,11 @@ impl App {
             sub: None,
             epoch: 0,
             quit: false,
-        })
+        }
     }
 
     fn run(&mut self, term: &mut DefaultTerminal) -> Result<()> {
-        let mut last_tick = Instant::now() - Duration::from_secs(1);
         while !self.quit {
-            if last_tick.elapsed() >= Duration::from_secs(1) {
-                last_tick = Instant::now();
-                self.refresh();
-            }
             while let Ok(m) = self.rx.try_recv() {
                 self.net(m);
             }
@@ -127,8 +249,8 @@ impl App {
             Ok(v) => Some(v),
             Err(e) => {
                 self.status = format!("{e:#}");
-                // The daemon may have died; reopening starts it again.
-                if let Ok(c) = Conn::open() {
+                // The daemon may have restarted; the next call then goes through.
+                if let Ok(c) = Conn::attach() {
                     self.conn = c;
                 }
                 None
@@ -136,27 +258,25 @@ impl App {
         }
     }
 
-    /// Poll the thread list (keeping the selection on the same thread) and keep the stream alive.
-    fn refresh(&mut self) {
-        let keep = self.selected().map(|t| t.id.clone());
-        match self.conn.threads() {
-            Ok(ts) => {
-                self.threads = tree(ts);
-                let i = keep.and_then(|id| self.threads.iter().position(|t| t.id == id));
-                self.list
-                    .select(i.or((!self.threads.is_empty()).then_some(0)));
-            }
-            Err(e) => {
-                self.status = format!("{e:#}");
-                if let Ok(c) = Conn::open() {
-                    self.conn = c;
-                }
-            }
+    /// Store a thread (new or changed) and keep the selection on the same thread.
+    fn upsert(&mut self, t: Thread) {
+        match self.raw.iter_mut().find(|x| x.id == t.id) {
+            Some(x) => *x = t,
+            None => self.raw.push(t),
         }
+        self.rebuild();
+    }
+
+    fn rebuild(&mut self) {
+        let keep = self.selected().map(|t| t.id.clone());
+        self.threads = tree(self.raw.clone());
+        let i = keep.and_then(|id| self.threads.iter().position(|t| t.id == id));
+        self.list
+            .select(i.or((!self.threads.is_empty()).then_some(0)));
         self.subscribe();
     }
 
-    /// Make the stream follow the selected thread, replaying only what the cache lacks.
+    /// Make the transcript stream follow the selected thread, replaying only what the cache lacks.
     fn subscribe(&mut self) {
         let Some(id) = self.selected().map(|t| t.id.clone()) else {
             return;
@@ -165,73 +285,60 @@ impl App {
             return;
         }
         if let Some(old) = self.sub.take() {
-            old.closer.shutdown();
+            old.stream.stop();
         }
         self.epoch += 1;
         let from = self.events.get(&id).map_or(0, |e| e.len() as u64) + 1;
-        let opened = Conn::open().and_then(|mut c| {
-            c.call("events.subscribe", json!({"thread": id, "from_seq": from}))?;
-            Ok(c)
-        });
-        let mut c = match opened {
-            Ok(c) => c,
-            Err(e) => {
-                self.status = format!("{e:#}");
-                return;
-            }
-        };
-        let Ok(closer) = c.closer() else { return };
-        let (epoch, tx) = (self.epoch, self.tx.clone());
-        std::thread::spawn(move || {
-            while let Ok(Some(m)) = c.read() {
-                if m.method.as_deref() == Some("event")
-                    && let Ok(ev) = serde_json::from_value(m.params.unwrap_or_default())
-                    && tx.send(Msg::Event(epoch, ev)).is_err()
-                {
-                    return;
-                }
-            }
-            let _ = tx.send(Msg::Closed(epoch));
-        });
         self.sub = Some(Sub {
+            stream: events_stream(self.tx.clone(), self.epoch, id.clone(), from),
             thread: id,
-            epoch,
-            closer,
+            epoch: self.epoch,
         });
     }
 
     fn net(&mut self, m: Msg) {
         match m {
-            Msg::Closed(g) if self.sub.as_ref().is_some_and(|s| s.epoch == g) => self.sub = None,
+            Msg::Snapshot(list) => {
+                if !self.connected {
+                    // Calls made on the old connection would fail once more.
+                    if let Ok(c) = Conn::attach() {
+                        self.conn = c;
+                    }
+                    self.status.clear();
+                }
+                self.connected = true;
+                self.raw = list;
+                self.rebuild();
+            }
+            Msg::Thread(t) => self.upsert(t),
+            Msg::Down => self.connected = false,
             Msg::Event(g, ev) if self.sub.as_ref().is_some_and(|s| s.epoch == g) => {
                 let cache = self.events.entry(ev.thread.clone()).or_default();
-                if ev.seq != cache.len() as u64 + 1 {
-                    return;
+                // The stream resumes from the cache's end, so anything else is a stray.
+                if ev.seq == cache.len() as u64 + 1 {
+                    cache.push(ev);
                 }
-                if ev.kind == EventKind::StateChanged
-                    && let Ok(s) = serde_json::from_value(ev.payload["state"].clone())
-                    && let Some(t) = self.threads.iter_mut().find(|t| t.id == ev.thread)
-                {
-                    t.state = s;
-                }
-                cache.push(ev);
             }
-            _ => {}
+            Msg::Event(..) => {}
         }
     }
 
-    /// The request to answer: the newest approval request of the selected thread, if it waits.
-    fn pending(&self) -> Option<&Event> {
-        let t = self.selected()?;
-        if t.state != State::AwaitingApproval {
-            return None;
-        }
-        self.events.get(&t.id)?.iter().rev().find(|e| {
-            e.kind == EventKind::ApprovalRequest
-                && !self
-                    .answered
-                    .contains(e.payload["request_id"].as_str().unwrap_or_default())
-        })
+    /// Approval requests of the selected thread that wait for an answer, oldest first.
+    fn pending(&self) -> Vec<&Event> {
+        let Some(t) = self.selected() else {
+            return vec![];
+        };
+        let evs = self.events.get(&t.id).map_or(&[][..], Vec::as_slice);
+        pending_approvals(evs)
+            .into_iter()
+            .filter(|e| !self.answered.contains(&(t.id.clone(), e.seq)))
+            .collect()
+    }
+
+    /// The pending request `a`/`d` answer: the one picked with `[`/`]`.
+    fn chosen(&self) -> Option<&Event> {
+        let p = self.pending();
+        p.get(self.req.min(p.len().saturating_sub(1))).copied()
     }
 
     fn key(&mut self, k: KeyEvent) {
@@ -253,12 +360,23 @@ impl App {
                     Focus::List
                 }
             }
-            KeyCode::Char(c @ ('a' | 'd')) if self.input.is_empty() && self.pending().is_some() => {
+            KeyCode::Char(c @ ('a' | 'd')) if self.input.is_empty() && self.chosen().is_some() => {
                 self.answer(if c == 'a' {
                     Decision::Allow
                 } else {
                     Decision::Deny
                 });
+            }
+            KeyCode::Char('[' | ']') | KeyCode::Left | KeyCode::Right
+                if self.input.is_empty() && !self.pending().is_empty() =>
+            {
+                let last = self.pending().len() - 1;
+                let at = self.req.min(last);
+                self.req = if matches!(k.code, KeyCode::Char('[') | KeyCode::Left) {
+                    at.saturating_sub(1)
+                } else {
+                    (at + 1).min(last)
+                };
             }
             KeyCode::Enter => {
                 if self.input.is_empty() {
@@ -299,6 +417,7 @@ impl App {
         self.list
             .select(Some(i.clamp(0, self.threads.len() as isize - 1) as usize));
         self.scroll = 0;
+        self.req = 0;
         self.subscribe();
     }
 
@@ -320,16 +439,23 @@ impl App {
     }
 
     fn answer(&mut self, decision: Decision) {
-        let (Some(id), Some(rid)) = (
+        let (Some(id), Some((seq, rid))) = (
             self.selected().map(|t| t.id.clone()),
-            self.pending()
-                .and_then(|e| e.payload["request_id"].as_str().map(String::from)),
+            self.chosen().map(|e| {
+                (
+                    e.seq,
+                    e.payload["request_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                )
+            }),
         ) else {
             return;
         };
         let p = json!({"thread": id, "request_id": rid, "decision": decision});
         if self.call("approval.respond", p).is_some() {
-            self.answered.insert(rid);
+            self.answered.insert((id, seq));
             self.status.clear();
         }
     }
@@ -352,11 +478,16 @@ impl App {
                 };
                 let prompt = (!f.prompt.is_empty()).then_some(f.prompt);
                 let p = json!({"provider": provider, "cwd": f.cwd, "prompt": prompt});
-                if let Some(t) = self.call("thread.create", p) {
-                    self.refresh();
-                    let i = self.threads.iter().position(|x| x.id == t["id"]);
-                    self.list.select(i);
+                if let Some(t) = self
+                    .call("thread.create", p)
+                    .and_then(|t| serde_json::from_value::<Thread>(t).ok())
+                {
+                    let id = t.id.clone();
+                    self.upsert(t);
+                    self.list
+                        .select(self.threads.iter().position(|x| x.id == id));
                     self.scroll = 0;
+                    self.req = 0;
                     self.subscribe();
                 }
             }
@@ -380,8 +511,19 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
-        let [main, input, help] = Layout::vertical([
+        let pend: Vec<(u64, String)> = self
+            .pending()
+            .iter()
+            .map(|e| (e.seq, approval_what(&e.payload)))
+            .collect();
+        let sel = self.req.min(pend.len().saturating_sub(1));
+        let [main, waiting, input, help] = Layout::vertical([
             Constraint::Fill(1),
+            Constraint::Length(if pend.is_empty() {
+                0
+            } else {
+                pend.len().min(4) as u16 + 2
+            }),
             Constraint::Length(3),
             Constraint::Length(1),
         ])
@@ -395,7 +537,11 @@ impl App {
             List::new(items)
                 .block(
                     Block::bordered()
-                        .title(" threads ")
+                        .title(if self.connected {
+                            " threads "
+                        } else {
+                            " threads (disconnected) "
+                        })
                         .border_style(focused(self.focus == Focus::List)),
                 )
                 .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
@@ -416,14 +562,43 @@ impl App {
             chat,
         );
 
-        let waiting = self.pending().is_some();
+        if !pend.is_empty() {
+            // The window of at most four rows that keeps the picked request in view.
+            let first = (sel + 1).saturating_sub(4);
+            let lines: Vec<Line> = pend
+                .iter()
+                .enumerate()
+                .skip(first)
+                .take(4)
+                .map(|(i, (_, what))| {
+                    let st = if i == sel {
+                        Style::new().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::new().fg(Color::Yellow)
+                    };
+                    Line::styled(format!(" {}/{} {what}", i + 1, pend.len()), st)
+                })
+                .collect();
+            f.render_widget(
+                Paragraph::new(lines).block(
+                    Block::bordered()
+                        .title(" pending approvals ")
+                        .border_style(Style::new().fg(Color::Yellow)),
+                ),
+                waiting,
+            );
+        }
         f.render_widget(
             Paragraph::new(self.input.as_str()).block(
                 Block::bordered()
-                    .title(if waiting {
-                        " approval pending: a = allow, d = deny "
+                    .title(if pend.is_empty() {
+                        " message ".to_string()
                     } else {
-                        " message "
+                        format!(
+                            " approval {}/{}: a = allow, d = deny, [ ] or arrows pick ",
+                            sel + 1,
+                            pend.len()
+                        )
                     })
                     .border_style(focused(self.focus == Focus::Input)),
             ),
@@ -445,9 +620,13 @@ impl App {
         let hint = if self.form.is_some() {
             "Tab field | Space provider | Enter create | Esc cancel"
         } else {
-            "j/k select | Enter send | n new | a/d allow/deny | Tab focus | PgUp/PgDn scroll | q quit"
+            "j/k select | Enter send | n new | a/d allow/deny | [ ] pick request | Tab focus | PgUp/PgDn scroll | q quit"
         };
-        let line = if self.status.is_empty() {
+        let line = if !self.connected {
+            Line::from("disconnected: reconnecting to ripd...")
+                .red()
+                .bold()
+        } else if self.status.is_empty() {
             Line::from(hint).dark_gray()
         } else {
             Line::from(self.status.as_str()).red()
@@ -501,7 +680,7 @@ impl App {
         let Some(t) = self.selected() else {
             return vec![Line::from("no threads yet: press n")];
         };
-        let pending = self.pending().map(|e| e.seq);
+        let pending = self.chosen().map(|e| e.seq);
         let mut out: Vec<Line> = vec![];
         let mut agent = String::new();
         for ev in self.events.get(&t.id).into_iter().flatten() {
@@ -554,8 +733,7 @@ impl App {
                     Style::new().dark_gray().italic(),
                 ),
                 EventKind::ApprovalRequest => {
-                    let tc = &p["tool_call"];
-                    let what = format!("{} {}", flat(&tc["title"]), brief(&tc["rawInput"]));
+                    let what = approval_what(p);
                     if Some(ev.seq) == pending {
                         let hl = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
                         out.push(Line::default());
@@ -661,6 +839,11 @@ fn thread_item(t: &Thread) -> ListItem<'static> {
             Style::new().dark_gray(),
         ),
     ]))
+}
+
+fn approval_what(p: &Value) -> String {
+    let tc = &p["tool_call"];
+    format!("{} {}", flat(&tc["title"]), brief(&tc["rawInput"])).replace('\n', " ")
 }
 
 fn options(o: &Value) -> String {

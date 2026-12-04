@@ -395,3 +395,101 @@ fn delegate_report_wake_and_restart() {
     );
     let _ = std::fs::remove_dir_all(&env.home);
 }
+
+impl Env {
+    /// The first event of a thread, read from a fresh subscription.
+    fn first_event(&self, thread: &str) -> Value {
+        let w = UnixStream::connect(self.home.join("ripd.sock")).unwrap();
+        w.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        writeln!(
+            &w,
+            r#"{{"jsonrpc":"2.0","id":1,"method":"events.subscribe","params":{{"thread":"{thread}","from_seq":1}}}}"#
+        )
+        .unwrap();
+        let mut r = BufReader::new(&w);
+        let mut l = String::new();
+        r.read_line(&mut l).unwrap();
+        l.clear();
+        r.read_line(&mut l).unwrap();
+        serde_json::from_str::<Value>(&l).unwrap()["params"].clone()
+    }
+}
+
+#[test]
+fn coordinator_preamble_and_failed_wake() {
+    let home = std::env::temp_dir().join(format!("rip-orch-pre-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    let grok = home.join("bin/grok");
+    std::fs::write(&grok, FAKE_GROK).unwrap();
+    std::fs::set_permissions(&grok, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let env = Env {
+        path: format!(
+            "{}:{}",
+            home.join("bin").display(),
+            std::env::var("PATH").unwrap()
+        ),
+        log: home.join("agents.log"),
+        home,
+    };
+    let daemon = env.ripd();
+    env.orch(&["init"]);
+    env.orch(&["standing", "add", "Keep PRs small"]);
+    let out = env
+        .rip()
+        .args(["orch", "coordinator", "prog", "--provider", "grok", "--cwd"])
+        .arg(&env.home)
+        .arg("slow start")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let coordinator = String::from_utf8(out.stdout).unwrap().trim().to_string();
+
+    // The preamble is the first user message, once, with the standing orders pasted in.
+    until("first prompt", 10, || !env.log_lines("PROMPT").is_empty());
+    let first = env.first_event(&coordinator);
+    let text = first["payload"]["text"].as_str().unwrap();
+    assert_eq!(first["kind"], "user_msg");
+    assert!(
+        text.starts_with("You are the coordinator of the orchestrate program \"prog\"")
+            && text.contains("mcp__ripd__")
+            && text.contains("unit_set")
+            && text.contains("ledger_record")
+            && text.contains("1. Keep PRs small")
+            && text.ends_with("slow start\n"),
+        "{text}"
+    );
+    assert!(env.log_lines("PROMPT")[0].contains("1. Keep PRs small"));
+
+    // A restart in the middle of that (slow) turn leaves the coordinator Failed ...
+    drop(daemon);
+    let _daemon = env.ripd();
+    let state = |env: &Env| env.threads()[0]["state"].as_str().unwrap().to_string();
+    assert_eq!(state(&env), "failed");
+
+    // ... and a worker's report still wakes it, with the plain wake message, not a second preamble.
+    let mut mcp = Mcp::start(&env, &coordinator);
+    let (is_error, text) = mcp.tool(
+        "delegate",
+        json!({"brief": brief("say pong"), "provider": "grok", "cwd": env.home, "unit": "w1"}),
+    );
+    assert!(!is_error, "{text}");
+    until("wake of the failed coordinator", 15, || {
+        !env.wake_prompts().is_empty()
+    });
+    assert!(env.wake_prompts()[0].contains("[ripd] inbox: 1 new"));
+    until("coordinator idle", 10, || state(&env) == "idle");
+    assert_eq!(
+        env.log_lines("PROMPT")
+            .iter()
+            .filter(|l| l.contains("You are the coordinator"))
+            .count(),
+        1
+    );
+    drop(mcp);
+    let _ = std::fs::remove_dir_all(&env.home);
+}

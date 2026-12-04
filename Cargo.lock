@@ -1410,6 +1410,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "ratatui",
  "rip-proto",
  "rustls",

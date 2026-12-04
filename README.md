@@ -4,6 +4,16 @@
 
 Created in [T3 Code](https://t3.codes).
 
+## One daemon per home
+
+ripd holds an exclusive lock on `$RIPPERDOC_HOME/ripd.lock` for its whole life; a second `ripd` on the same home exits with
+an error before it touches the socket. `rip` starts a missing daemon detached (own session, output in `ripd.log`), so clients
+that start together end up on one ripd. The TUI follows the thread list (`threads.subscribe`) and the selected transcript
+over streams; after a ripd restart it shows "disconnected", reconnects with backoff (never starting a daemon itself) and
+resumes from the last event it has. Several approvals can wait in one thread: pick one with `[` / `]` or the arrows, answer
+with `a` / `d`. A coordinator thread's first message is a preamble from ripd (its tools, the bookkeeping duties and the
+program's standing orders); a Failed coordinator is woken by new inbox entries like an idle one.
+
 ## Worktree per thread
 
 ```sh

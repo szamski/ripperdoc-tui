@@ -944,26 +944,38 @@ pub fn export(db: &Connection, program: &str, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn numbered(standing: &[StandingLine]) -> String {
+    if standing.is_empty() {
+        return "(none)".into();
+    }
+    standing
+        .iter()
+        .map(|s| format!("{}. {}", s.number, s.line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The prompt a worker starts with: the brief in the playbook's shape, with the program's
 /// standing orders pasted in, so a worker never needs the coordinator chat.
 pub fn render_prompt(program: &str, unit: &str, b: &Brief, standing: &[StandingLine]) -> String {
-    let orders = if standing.is_empty() {
-        "(none)".to_string()
-    } else {
-        standing
-            .iter()
-            .map(|s| format!("{}. {}", s.number, s.line))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
     let mut out = format!(
         "You are a worker on unit \"{unit}\" of the orchestrate program \"{program}\". A coordinator wrote this brief; it cannot answer questions, so act on it as written and end with a final message in the REPORT shape.\n"
     );
     for (name, value) in b.fields() {
         out.push_str(&format!("\n{}\n{}\n", name.to_uppercase(), value.trim()));
     }
-    out.push_str(&format!("\nSTANDING\n{orders}\n"));
+    out.push_str(&format!("\nSTANDING\n{}\n", numbered(standing)));
     out
+}
+
+/// First message of a coordinator thread, ahead of the user's own prompt. Only ever sent once:
+/// later turns (wakes, resumes) continue the same conversation.
+pub fn render_coordinator_prompt(program: &str, standing: &[StandingLine], task: &str) -> String {
+    format!(
+        "You are the coordinator of the orchestrate program \"{program}\", run by ripd. Your tools are mcp__ripd__* (delegate, inbox_drain, unit_set, ledger_record, ledger_check, gate_open, status, standing). Workers report on their own; ripd sends you a message when new inbox entries arrive. After every inbox_drain, set the state of each reported unit with unit_set, and when a unit has a PR and a SHA, record the verdict with ledger_record. Follow the standing orders; workers get them in their briefs too.\n\nSTANDING\n{}\n\nTASK\n{}\n",
+        numbered(standing),
+        task.trim()
+    )
 }
 
 #[cfg(test)]

@@ -7,17 +7,20 @@ mod ws;
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, CreateParams, Rpc, SendParams, SubscribeParams, home_dir,
+    ApprovalParams, CreateParams, Rpc, SendParams, SubscribeParams, Thread, home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
     socket_path,
 };
 use serde_json::{Value, json};
-use std::{os::unix::fs::PermissionsExt, sync::Arc};
+use std::{fs::TryLockError, io::Write, os::unix::fs::PermissionsExt, sync::Arc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
-    sync::{broadcast::error::RecvError, mpsc},
+    sync::{
+        broadcast::{self, error::RecvError},
+        mpsc,
+    },
 };
 
 #[tokio::main]
@@ -27,10 +30,30 @@ async fn main() -> Result<()> {
     // The socket has no auth; the directory permissions are the access control.
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
     let ws_addr = ws::addr_from_args()?;
-    let sock = socket_path();
-    if UnixStream::connect(&sock).await.is_ok() {
-        bail!("ripd is already running on {}", sock.display());
+    // One ripd per home, decided before anything else is touched. The kernel drops the lock with
+    // the process, and the file is not inherited by agent children (std opens with O_CLOEXEC).
+    let lock_path = home.join("ripd.lock");
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&lock_path)?;
+    match lock.try_lock() {
+        Ok(()) => {
+            // Only for humans and tests: the lock itself, not this pid, is what excludes a second ripd.
+            lock.set_len(0)?;
+            writeln!(&lock, "{}", std::process::id())?;
+        }
+        Err(TryLockError::WouldBlock) => bail!(
+            "ripd is already running for {} (pid {}; lock {})",
+            home.display(),
+            std::fs::read_to_string(&lock_path)
+                .unwrap_or_default()
+                .trim(),
+            lock_path.display()
+        ),
+        Err(TryLockError::Error(e)) => return Err(e.into()),
     }
+    let sock = socket_path();
     // Bound before the old socket is touched, so a taken port leaves a failed start harmless.
     let ws_listener = match ws_addr {
         Some(addr) => Some((TcpListener::bind(addr).await?, ws::token()?)),
@@ -50,6 +73,7 @@ async fn main() -> Result<()> {
     }
 
     let mut term = signal(SignalKind::terminate())?;
+    let _lock = lock;
     loop {
         tokio::select! {
             conn = listener.accept() => {
@@ -100,7 +124,17 @@ async fn handle(hub: &Arc<Hub>, out: &mpsc::Sender<Rpc>, line: &str) {
         return;
     };
     let params = req.params.unwrap_or(Value::Null);
-    let reply = if method == "events.subscribe" {
+    let reply = if method == "threads.subscribe" {
+        // The ack carries the current list; every later change follows as a `thread` notification.
+        match hub.watch_threads() {
+            Ok((list, rx)) => {
+                let _ = out.send(Rpc::ok(id, json!(list))).await;
+                tokio::spawn(forward_threads(hub.clone(), out.clone(), rx));
+                return;
+            }
+            Err(e) => Err(e),
+        }
+    } else if method == "events.subscribe" {
         // Respond first, then stream, so the client sees the ack before any event.
         match parse::<SubscribeParams>(params).and_then(|p| hub.thread(&p.thread).map(|_| p)) {
             Ok(p) => {
@@ -152,6 +186,34 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         }
         _ => bail!("unknown method: {method}"),
     })
+}
+
+/// Each thread change as a full `Thread`, so a client just replaces its copy. A lagging client
+/// gets the whole list again, which is idempotent for the same reason.
+async fn forward_threads(
+    hub: Arc<Hub>,
+    out: mpsc::Sender<Rpc>,
+    mut rx: broadcast::Receiver<Thread>,
+) {
+    loop {
+        let batch = tokio::select! {
+            _ = out.closed() => return,
+            t = rx.recv() => match t {
+                Ok(t) => vec![t],
+                Err(RecvError::Lagged(_)) => hub.threads().unwrap_or_default(),
+                Err(RecvError::Closed) => return,
+            },
+        };
+        for t in batch {
+            if out
+                .send(Rpc::notification("thread", json!(t)))
+                .await
+                .is_err()
+            {
+                return;
+            }
+        }
+    }
 }
 
 /// Replay from `from_seq`, then live. The broadcast subscription is taken before the first DB

@@ -68,13 +68,20 @@ fn start_daemon() -> Result<()> {
     } else {
         "ripd".into()
     };
-    // ponytail: own process group shields it from terminal Ctrl-C; a real setsid needs libc.
-    Command::new(&ripd)
-        .stdin(Stdio::null())
+    // Own session: no controlling terminal, so a Ctrl-C or a closed terminal never reaches it.
+    // The race of two clients autostarting at once is settled by ripd's lock, not here.
+    let mut cmd = Command::new(&ripd);
+    cmd.stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .process_group(0)
-        .spawn()
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe, and nothing else runs between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        })
+    };
+    cmd.spawn()
         .with_context(|| format!("starting {}", ripd.display()))?;
     Ok(())
 }
@@ -89,7 +96,7 @@ fn connect() -> Result<UnixStream> {
     loop {
         match UnixStream::connect(&sock) {
             Ok(s) => return Ok(s),
-            Err(e) if t.elapsed() > Duration::from_secs(5) => {
+            Err(e) if t.elapsed() > Duration::from_secs(10) => {
                 bail!(
                     "started ripd but cannot reach {}: {e} (see ripd.log)",
                     sock.display()
@@ -172,6 +179,14 @@ impl Conn {
         match REMOTE.get() {
             Some((uri, token)) => remote(uri, token),
             None => Self::on(connect()?),
+        }
+    }
+
+    /// Like `open` but never starts a daemon: for reconnecting, where a restart is someone else's call.
+    pub fn attach() -> Result<Self> {
+        match REMOTE.get() {
+            Some((uri, token)) => remote(uri, token),
+            None => Self::open_at(&socket_path()),
         }
     }
 

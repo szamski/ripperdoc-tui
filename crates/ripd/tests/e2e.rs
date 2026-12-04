@@ -493,3 +493,229 @@ fn claude_approval_idle_resume_and_fallback() {
     drop(c);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+fn short_home(name: &str) -> PathBuf {
+    let home = std::env::temp_dir().join(format!("rd-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    home
+}
+
+#[test]
+fn second_ripd_on_the_same_home_refuses() {
+    let home = short_home("lock");
+    let _daemon = start(&home);
+    let mut c = Client::connect(&home);
+    let second = Command::new(env!("CARGO_BIN_EXE_ripd"))
+        .env("RIPPERDOC_HOME", &home)
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        !second.status.success() && err.contains("already running"),
+        "{err}"
+    );
+    // It refused before touching the socket: the first daemon still answers on it.
+    assert!(
+        c.call("thread.list", json!({}))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        Client::connect(&home)
+            .call("thread.list", json!({}))
+            .is_array()
+    );
+    drop(c);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn threads_subscription_streams_create_and_state() {
+    let home = short_home("threads");
+    let agent = script(&home, "load-agent.sh", LOAD_AGENT);
+    let _daemon = start(&home);
+    let mut watcher = Client::connect(&home);
+    assert!(
+        watcher
+            .call("threads.subscribe", json!({}))
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let t = Client::connect(&home).call(
+        "thread.create",
+        json!({"provider": {"acp": {"command": [agent]}}, "cwd": home, "prompt": "go"}),
+    );
+    let id = t["id"].as_str().unwrap();
+    // Created idle, then the turn: running, idle. Every message is the full thread.
+    let mut states = vec![];
+    while states.last() != Some(&"idle".to_string()) || states.len() < 3 {
+        let m = watcher.read();
+        assert_eq!(m.method.as_deref(), Some("thread"));
+        let t = m.params.unwrap();
+        assert_eq!(t["id"], id);
+        states.push(t["state"].as_str().unwrap().to_string());
+    }
+    assert_eq!(states, ["idle", "running", "idle"]);
+    drop(watcher);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// Two permission requests at once (ids 98 and 99); the responses are logged in arrival order.
+const TWO_APPROVALS: &str = r#"#!/bin/sh
+chunk() { echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"'"$1"'"}}}}'; }
+req() { echo '{"jsonrpc":"2.0","id":'$1',"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t'$1'","title":"tool'$1'"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"},{"optionId":"no","name":"No","kind":"reject_once"}]}}'; }
+read l; echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read l; echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}'
+read l
+req 98; req 99
+read a; echo "$a" >> "$PWD/resp.log"
+read b; echo "$b" >> "$PWD/resp.log"
+chunk done
+echo '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
+cat >/dev/null
+"#;
+
+fn state_of(c: &mut Client, id: &str) -> String {
+    let list = c.call("thread.list", json!({}));
+    let t = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == id)
+        .unwrap();
+    t["state"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn parallel_approvals_and_stale_after_restart() {
+    let home = short_home("appr");
+    let agent = script(&home, "two.sh", TWO_APPROVALS);
+    let daemon = start(&home);
+    let mut c = Client::connect(&home);
+    let id = c.call(
+        "thread.create",
+        json!({"provider": {"acp": {"command": [agent]}}, "cwd": home, "prompt": "go"}),
+    )["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut s = Client::connect(&home);
+    s.call("events.subscribe", json!({"thread": id, "from_seq": 1}));
+    let mut evs: Vec<Value> = vec![];
+    while evs
+        .iter()
+        .filter(|e| e["kind"] == "approval_request")
+        .count()
+        < 2
+    {
+        evs.push(s.next_event());
+    }
+    let as_events = |evs: &[Value]| -> Vec<rip_proto::Event> {
+        evs.iter()
+            .map(|e| serde_json::from_value(e.clone()).unwrap())
+            .collect()
+    };
+    assert_eq!(rip_proto::pending_approvals(&as_events(&evs)).len(), 2);
+
+    // The second request is answered first; the thread keeps waiting for the first.
+    let respond = |c: &mut Client, rid: &str, d: &str| {
+        c.call(
+            "approval.respond",
+            json!({"thread": id, "request_id": rid, "decision": d}),
+        )
+    };
+    respond(&mut c, "99", "allow");
+    let log = home.join("resp.log");
+    let t = Instant::now();
+    while std::fs::read_to_string(&log).unwrap_or_default().is_empty() {
+        assert!(
+            t.elapsed() < Duration::from_secs(5),
+            "agent got no response"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(state_of(&mut c, &id), "awaiting_approval");
+    respond(&mut c, "98", "deny");
+    while !evs.last().is_some_and(|e| is_state(e, "idle")) {
+        evs.push(s.next_event());
+    }
+    let states: Vec<&str> = evs
+        .iter()
+        .filter(|e| e["kind"] == "state_changed")
+        .map(|e| e["payload"]["state"].as_str().unwrap())
+        .collect();
+    assert_eq!(states, ["running", "awaiting_approval", "running", "idle"]);
+    let resp = std::fs::read_to_string(&log).unwrap();
+    let resp: Vec<&str> = resp.lines().collect();
+    assert!(
+        resp[0].contains(r#""id":99"#) && resp[0].contains(r#""optionId":"yes""#),
+        "{resp:?}"
+    );
+    assert!(
+        resp[1].contains(r#""id":98"#) && resp[1].contains(r#""optionId":"no""#),
+        "{resp:?}"
+    );
+    assert!(rip_proto::pending_approvals(&as_events(&evs)).is_empty());
+
+    // A second turn stalls on the same two requests; a restart cuts it off.
+    std::fs::remove_file(&log).unwrap();
+    drop((s, c));
+    drop(daemon);
+    let daemon = start(&home);
+    let mut c = Client::connect(&home);
+    c.call("thread.send", json!({"thread": id, "text": "again"}));
+    let mut s = Client::connect(&home);
+    s.call("events.subscribe", json!({"thread": id, "from_seq": 1}));
+    let mut evs: Vec<Value> = vec![];
+    while evs
+        .iter()
+        .filter(|e| e["kind"] == "approval_request")
+        .count()
+        < 4
+    {
+        evs.push(s.next_event());
+    }
+    assert_eq!(rip_proto::pending_approvals(&as_events(&evs)).len(), 2);
+    drop((s, c));
+    drop(daemon);
+    let _daemon = start(&home);
+    let mut c = Client::connect(&home);
+    assert_eq!(state_of(&mut c, &id), "failed");
+    let all = Client::connect(&home).collect(1, &id, |_, ev| {
+        is_state(ev, "failed") && ev["seq"].as_u64().unwrap() > evs.len() as u64
+    });
+    // Both requests of the dead process are stale, though the thread was waiting for them.
+    assert!(
+        all.iter()
+            .filter(|e| e["kind"] == "approval_request")
+            .count()
+            >= 4
+    );
+    assert!(rip_proto::pending_approvals(&as_events(&all)).is_empty());
+    c.id += 1;
+    writeln!(
+        c.w,
+        "{}",
+        serde_json::to_string(&Rpc::request(
+            c.id,
+            "approval.respond",
+            json!({"thread": id, "request_id": "99", "decision": "allow"})
+        ))
+        .unwrap()
+    )
+    .unwrap();
+    let err = c.read().error.expect("a stale approval must be refused");
+    assert!(
+        err.message.contains("no pending approval"),
+        "{}",
+        err.message
+    );
+    drop(c);
+    let _ = std::fs::remove_dir_all(&home);
+}

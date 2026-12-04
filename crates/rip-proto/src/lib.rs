@@ -106,6 +106,64 @@ pub enum Decision {
     Deny,
 }
 
+/// Approval requests still waiting for an answer, oldest first. The log records no answers, so
+/// this is what follows the last state change away from `awaiting_approval`: answering the last
+/// request, a finished turn and a ripd restart (Error + Failed) all end with such a change.
+pub fn pending_approvals(events: &[Event]) -> Vec<&Event> {
+    let mut out: Vec<&Event> = events
+        .iter()
+        .rev()
+        .take_while(|e| {
+            e.kind != EventKind::StateChanged || e.payload["state"] == "awaiting_approval"
+        })
+        .filter(|e| e.kind == EventKind::ApprovalRequest)
+        .collect();
+    out.reverse();
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ev(seq: u64, kind: EventKind, payload: Value) -> Event {
+        Event {
+            thread: "t".into(),
+            seq,
+            ts: 0,
+            kind,
+            payload,
+        }
+    }
+
+    #[test]
+    fn pending_approvals_end_at_the_last_state_change() {
+        use EventKind::*;
+        let st = |seq, s| ev(seq, StateChanged, json!({ "state": s }));
+        let req = |seq, id| ev(seq, ApprovalRequest, json!({ "request_id": id }));
+        let ids = |evs: &[Event]| -> Vec<String> {
+            pending_approvals(evs)
+                .iter()
+                .map(|e| e.payload["request_id"].as_str().unwrap().into())
+                .collect()
+        };
+        let mut log = vec![st(1, "running"), req(2, "a"), st(3, "awaiting_approval")];
+        log.push(req(4, "b"));
+        assert_eq!(ids(&log), ["a", "b"]);
+        // Both answered: the thread went back to running.
+        log.push(st(5, "running"));
+        assert!(ids(&log).is_empty());
+        // After a restart a request from the old process is stale, even when the id repeats.
+        log.extend([req(6, "a"), st(7, "awaiting_approval")]);
+        assert_eq!(ids(&log), ["a"]);
+        log.extend([ev(8, Error, json!({})), st(9, "failed"), st(10, "running")]);
+        log.extend([req(11, "a"), st(12, "awaiting_approval")]);
+        assert_eq!(pending_approvals(&log)[0].seq, 11);
+        assert_eq!(pending_approvals(&log).len(), 1);
+    }
+}
+
 // ---- JSON-RPC 2.0 -------------------------------------------------------
 
 /// One struct for requests, notifications and responses: ripd's own protocol and

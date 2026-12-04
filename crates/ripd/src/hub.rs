@@ -34,6 +34,8 @@ pub struct Hub {
     rip_bin: PathBuf,
     /// Coordinator thread ids to try waking; a task drains it so sync code can ask for a wake.
     wake: mpsc::UnboundedSender<String>,
+    /// Every thread as it was just created or changed state (`threads.subscribe`).
+    changes: broadcast::Sender<Thread>,
 }
 
 fn now_ms() -> i64 {
@@ -174,6 +176,7 @@ impl Hub {
                 PathBuf::from,
             ),
             wake,
+            changes: broadcast::channel(256).0,
         });
         let waker = hub.clone();
         tokio::spawn(async move {
@@ -210,6 +213,20 @@ impl Hub {
         let mut st = db.prepare("SELECT data FROM threads ORDER BY rowid")?;
         let rows = st.query_map([], |r| r.get::<_, String>(0))?;
         rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+    }
+
+    /// Take the subscription before the list, so a change in between shows up in both and the
+    /// last message of a thread is always its newest state.
+    pub fn watch_threads(&self) -> Result<(Vec<Thread>, broadcast::Receiver<Thread>)> {
+        let rx = self.changes.subscribe();
+        Ok((self.threads()?, rx))
+    }
+
+    /// Save a new thread and announce it.
+    fn insert(&self, db: &Connection, t: &Thread) -> Result<()> {
+        save(db, t)?;
+        let _ = self.changes.send(t.clone());
+        Ok(())
     }
 
     pub fn sender(&self, thread: &str) -> broadcast::Sender<Event> {
@@ -302,6 +319,7 @@ impl Hub {
             self.worker_done(db, &t, program, unit, ev.seq, state == State::Failed)?;
         }
         tx.commit()?;
+        let _ = self.changes.send(t.clone());
         match &t.role {
             Role::Coordinator { .. } if state == State::Idle => {
                 let _ = self.wake.send(id.into());
@@ -403,7 +421,7 @@ impl Hub {
             role: Role::Plain,
             worktree,
         };
-        save(&self.db.lock().unwrap(), &t)?;
+        self.insert(&self.db.lock().unwrap(), &t)?;
         if let Some(prompt) = p.prompt {
             self.send(&t.id, prompt).await?;
         }
@@ -478,8 +496,9 @@ impl Hub {
 
     /// Tell an idle coordinator what its workers finished: one `[ripd] inbox: N new` message for
     /// everything not yet announced. A busy coordinator is skipped; it is woken again by its own
-    /// transition to Idle, so completions during a turn are delivered as one message. Failed ones
-    /// are left alone: a human has to look at them first.
+    /// transition to Idle, so completions during a turn are delivered as one message. A Failed
+    /// one is woken too (a send resumes it); marking entries announced first keeps a coordinator
+    /// that fails at once from being retried for the same entries.
     async fn wake_coordinator(self: &Arc<Self>, id: &str) -> Result<()> {
         let (tx, text) = {
             let mut agents = self.agents.lock().unwrap();
@@ -488,7 +507,7 @@ impl Hub {
             let Role::Coordinator { program } = &t.role else {
                 return Ok(());
             };
-            if t.state != State::Idle {
+            if matches!(t.state, State::Running | State::AwaitingApproval) {
                 return Ok(());
             }
             let n: i64 = db.query_row(
@@ -630,7 +649,7 @@ impl Hub {
             },
             worktree: None,
         };
-        {
+        let prompt = {
             let db = self.db.lock().unwrap();
             orch::run(&db, &program, Op::Init)?;
             if let Some(c) = db.query_row(
@@ -642,13 +661,14 @@ impl Hub {
                     "program {program} already has coordinator thread {c}"
                 )));
             }
-            save(&db, &t)?;
+            self.insert(&db, &t)?;
             db.execute(
                 "UPDATE programs SET coordinator = ?2 WHERE slug = ?1",
                 params![program, t.id],
             )?;
-        }
-        self.send(&t.id, p.prompt).await?;
+            orch::render_coordinator_prompt(&program, &orch::standing(&db, &program)?, &p.prompt)
+        };
+        self.send(&t.id, prompt).await?;
         self.thread(&t.id)
     }
 
@@ -767,7 +787,7 @@ impl Hub {
                 ),
                 Some(&t.id),
             )?;
-            save(&db, &t)?;
+            self.insert(&db, &t)?;
             (t, prompt)
         };
         let Role::Worker { unit, .. } = &t.role else {
