@@ -5,7 +5,7 @@
 use super::{
     App, Screen, local_ms, md,
     tools::{self, Status, Subs, is_agent_call, summary},
-    ui::{approval_what, brief, clip, flat, options, wrap},
+    ui::{approval_what, brief, clip, flat, wrap},
 };
 use ratatui::{
     style::{Color, Style},
@@ -240,7 +240,7 @@ struct Ctx<'a> {
 }
 
 /// One stored event (`AgentText` runs are glued by the caller).
-fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize, chosen: Option<u64>) {
+fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
     let p = &ev.payload;
     match ev.kind {
         EventKind::UserMsg => {
@@ -319,25 +319,67 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize, cho
                 "",
             );
         }
-        EventKind::ApprovalRequest => {
-            sep(out, last, Blk::Note);
-            let what = approval_what(p);
-            if Some(ev.seq) == chosen {
-                let hl = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
-                for row in [
-                    format!(" APPROVAL NEEDED: {what}"),
-                    format!(" {}  (a allow, d deny)", options(&p["options"])),
-                ] {
-                    out.push(padded(vec![Span::styled(clip(&row, w), hl)], w, hl));
-                }
-            } else {
-                out.push(Line::styled(
-                    clip(&format!("  ? {what}"), w),
-                    Style::new().fg(Color::Yellow).dim(),
-                ));
-            }
-        }
-        EventKind::StateChanged | EventKind::Task => {}
+        // An approval is drawn by `approval`, outside the tool groups.
+        EventKind::ApprovalRequest | EventKind::StateChanged | EventKind::Task => {}
+    }
+}
+
+/// What became of an approval request, as far as the log says (it records no answers): the tool
+/// ran (`Some(true)`) or ripd's own "Denied by the user" came back (`Some(false)`). A tool that
+/// failed for another reason says nothing about the answer.
+fn outcome(all: &[Event], req: &Event) -> Option<bool> {
+    let id = req.payload["tool_call"]["toolCallId"].as_str()?;
+    let r = all[(req.seq as usize).min(all.len())..]
+        .iter()
+        .find(|e| e.kind == EventKind::ToolResult && e.payload["id"] == id)?;
+    if r.payload["is_error"] != true {
+        Some(true)
+    } else if flat(&r.payload["content"])
+        .to_lowercase()
+        .contains("denied")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `◆ Approval: Bash rm -rf target` in full (it is what the user decides on), wrapped under the
+/// mark; once answered `✓ allowed` / `✕ denied` closes it. The keys live in the bar below the
+/// transcript, so a pending request is not drawn as a second set of buttons.
+fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
+    sep(out, last, Blk::Tool);
+    let pending = pending_approvals(c.all).iter().any(|p| p.seq == ev.seq);
+    let mut st = Style::new().fg(Color::Yellow);
+    if !pending {
+        st = st.dim();
+    } else if Some(ev.seq) == c.chosen {
+        st = st.bold();
+    }
+    let from = out.len();
+    wrap(
+        out,
+        &format!("Approval: {}", approval_what(&ev.payload)),
+        c.w,
+        st,
+        "◆ ",
+    );
+    let Some(allowed) = outcome(c.all, ev) else {
+        return;
+    };
+    let (text, color) = if allowed {
+        ("✓ allowed", Color::Green)
+    } else {
+        ("✕ denied", Color::Red)
+    };
+    let used = out[from..].last().map_or(0, Line::width);
+    if used + 2 + text.width() <= c.w {
+        out[from..]
+            .last_mut()
+            .unwrap()
+            .push_span(Span::styled(format!("  {text}"), Style::new().fg(color)));
+    } else {
+        out.push(Line::styled(format!("  {text}"), Style::new().fg(color)));
     }
 }
 
@@ -435,7 +477,7 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                         .as_str()
                         .is_none_or(|id| !c.subs.by_id.contains_key(id)))
             {
-                event(out, last, e, c.w, c.chosen);
+                event(out, last, e, c.w);
             }
         }
         return;
@@ -546,7 +588,7 @@ fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
 /// message, and the tool calls between messages are one group. `tail`: the slice ends where the
 /// transcript does, so its last group may still be growing.
 fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tail: bool) {
-    // Everything but the user's own messages, errors and approvals is agent work.
+    // Everything but the user's own messages and errors is agent work.
     let ci = Ctx {
         w: c.w.saturating_sub(IND),
         ..*c
@@ -593,14 +635,18 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                 worked(out, last, &evs[i], c);
                 i += 1;
             }
+            EventKind::ApprovalRequest => {
+                thoughts(out, last, c, evs[i].seq, evs[i].seq);
+                let from = out.len();
+                approval(out, last, &evs[i], &ci);
+                indent(out, from);
+                i += 1;
+            }
             kind => {
                 thoughts(out, last, c, evs[i].seq, evs[i].seq);
                 let from = out.len();
-                let wide = matches!(
-                    kind,
-                    EventKind::UserMsg | EventKind::Error | EventKind::ApprovalRequest
-                );
-                event(out, last, &evs[i], if wide { c.w } else { ci.w }, c.chosen);
+                let wide = matches!(kind, EventKind::UserMsg | EventKind::Error);
+                event(out, last, &evs[i], if wide { c.w } else { ci.w });
                 if !wide {
                     indent(out, from);
                 }
@@ -748,7 +794,27 @@ impl App {
         let thought = self.live.get(&id).and_then(Live::thought);
         // What is drawn afresh each time: the approvals still pending and everything after them,
         // and the last message (more of it may follow in the same run of events).
-        let approval = pending_approvals(evs).first().map(|e| e.seq as usize - 1);
+        // An approval just answered stays too until its outcome is known (the result of the tool
+        // comes after it).
+        let unsettled = || {
+            let from = evs
+                .iter()
+                .rposition(|e| {
+                    matches!(
+                        e.kind,
+                        EventKind::UserMsg | EventKind::AgentText | EventKind::Error
+                    )
+                })
+                .map_or(0, |i| i + 1);
+            evs[from..]
+                .iter()
+                .position(|e| e.kind == EventKind::ApprovalRequest && outcome(evs, e).is_none())
+                .map(|i| from + i)
+        };
+        let approval = pending_approvals(evs)
+            .first()
+            .map(|e| e.seq as usize - 1)
+            .or_else(unsettled);
         let mut cut = approval.unwrap_or(evs.len());
         let tool = |e: &Event| {
             matches!(

@@ -2,7 +2,8 @@
 //! Rex window. `rx` appends `S <id> <epoch> <command>` when a command starts and
 //! `E <id> <epoch> <rc>` when it ends to LOG; this pane lists the last commands that fit, newest at
 //! the bottom: spinner and live time while running, then a tick or a cross with the duration. It
-//! exits when the OWNER pid (the agent) is gone, or on `q` / `ctrl+c`.
+//! exits when the OWNER pid (the agent) is gone, or on `q` / `ctrl+c`. With `--idle-exit SECS` it
+//! also exits once no command has run for SECS seconds (`closing in 42s` shows in the last minute).
 
 use crate::tui::{
     chat::{SPIN, duration},
@@ -85,6 +86,24 @@ pub struct View<'a> {
     /// Animation step: spinner frame and gradient drift.
     pub tick: u64,
     pub truecolor: bool,
+    /// Seconds until the idle exit, once it is under a minute away.
+    pub closing: Option<i64>,
+}
+
+/// Seconds left before an idle pane closes; `None` while a command runs. The idle time counts from
+/// the end of the last command, or from `born` (the start of the pane) when none ever ran. The pane
+/// closes when this goes below zero, i.e. when more than `idle` seconds have passed.
+pub fn idle_left(cmds: &[Cmd], now: i64, born: i64, idle: u64) -> Option<i64> {
+    if cmds.iter().any(|c| c.end.is_none()) {
+        return None;
+    }
+    let since = cmds
+        .iter()
+        .filter_map(|c| c.end)
+        .map(|e| e.0)
+        .max()
+        .unwrap_or(born);
+    Some(idle as i64 - (now - since))
 }
 
 const MARK: &str = "╶┤ RIPPERDOC ├╴";
@@ -111,9 +130,18 @@ fn header(v: &View, w: usize) -> [Line<'static>; HEADER] {
         Style::new().bold(),
     ));
     let sub = format!("{} · pid {}", clean(v.app), clean(v.owner));
+    let note = v
+        .closing
+        .map_or(String::new(), |s| format!(" · closing in {s}s"));
     [
         Line::from(top),
-        Line::styled(clip(&sub, w), Style::new().dark_gray()),
+        Line::from(vec![
+            Span::styled(
+                clip(&sub, w.saturating_sub(note.chars().count())),
+                Style::new().dark_gray(),
+            ),
+            Span::styled(clip(&note, w), Style::new().fg(Color::Yellow).dim()),
+        ]),
     ]
 }
 
@@ -159,6 +187,12 @@ pub fn draw(f: &mut Frame, v: &View) {
     f.render_widget(Paragraph::new(lines), f.area());
 }
 
+fn epoch() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
 /// `kill(pid, 0)`: EPERM still means the process exists.
 fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the pid exists; `owner` is validated to be > 1.
@@ -173,7 +207,7 @@ fn osc_app(app: &str) -> String {
         .collect()
 }
 
-pub fn run(app: &str, window: &str, owner: &str, log: &Path) -> Result<()> {
+pub fn run(app: &str, window: &str, owner: &str, log: &Path, idle: Option<u64>) -> Result<()> {
     let owner = match owner {
         "none" => None,
         o => Some(
@@ -186,7 +220,7 @@ pub fn run(app: &str, window: &str, owner: &str, log: &Path) -> Result<()> {
     print!("\x1b]7501;state=idle:app={}\x1b\\", osc_app(app));
     std::io::stdout().flush()?;
     let mut term = ratatui::try_init()?;
-    let res = event_loop(&mut term, app, window, owner, log);
+    let res = event_loop(&mut term, app, window, owner, log, idle);
     ratatui::restore();
     res
 }
@@ -197,18 +231,22 @@ fn event_loop(
     window: &str,
     owner: Option<i32>,
     log: &Path,
+    idle: Option<u64>,
 ) -> Result<()> {
     let (start, tc) = (Instant::now(), truecolor());
     let owner_s = owner.map_or("none".into(), |p| p.to_string());
+    let born = epoch();
     loop {
         if owner.is_some_and(|p| !alive(p)) {
             return Ok(());
         }
         let text = std::fs::read(log).unwrap_or_default();
         let cmds = parse(&String::from_utf8_lossy(&text));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
+        let now = epoch();
+        let left = idle.and_then(|i| idle_left(&cmds, now, born, i));
+        if left.is_some_and(|l| l < 0) {
+            return Ok(());
+        }
         let view = View {
             window,
             app,
@@ -217,6 +255,7 @@ fn event_loop(
             now,
             tick: start.elapsed().as_millis() as u64 / 200,
             truecolor: tc,
+            closing: left.filter(|l| *l < 60),
         };
         term.draw(|f| draw(f, &view))?;
         // Faster while something runs (spinner, live time), slow when idle.
@@ -309,6 +348,15 @@ mod tests {
     }
 
     fn render(cmds: &[Cmd], w: u16, h: u16) -> (Vec<String>, Terminal<TestBackend>) {
+        render_closing(cmds, w, h, None)
+    }
+
+    fn render_closing(
+        cmds: &[Cmd],
+        w: u16,
+        h: u16,
+        closing: Option<i64>,
+    ) -> (Vec<String>, Terminal<TestBackend>) {
         let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
         let v = View {
             window: "Etap 11a",
@@ -318,6 +366,7 @@ mod tests {
             now: 1000,
             tick: 0,
             truecolor: true,
+            closing,
         };
         term.draw(|f| draw(f, &v)).unwrap();
         let buf = term.backend().buffer().clone();
@@ -384,6 +433,41 @@ mod tests {
         for (w, h) in [(1, 1), (8, 2), (16, 3), (40, 1)] {
             render(&sample(), w, h);
         }
+    }
+
+    #[test]
+    fn idle_left_counts_from_the_last_end_or_the_start() {
+        // Nothing ever ran: from the start of the pane.
+        assert_eq!(idle_left(&[], 1000, 700, 900), Some(600));
+        assert_eq!(idle_left(&[], 1601, 700, 900), Some(-1));
+        // The newest end wins, not the last line.
+        let done = [
+            cmd("1", 900, "a", Some((950, 0))),
+            cmd("2", 800, "b", Some((920, 1))),
+        ];
+        assert_eq!(idle_left(&done, 1000, 0, 900), Some(850));
+        // Exactly SECS ago is still open; one more second closes it.
+        assert_eq!(idle_left(&done, 1850, 0, 900), Some(0));
+        assert_eq!(idle_left(&done, 1851, 0, 900), Some(-1));
+        // A running command (even an old one) keeps the pane open.
+        let busy = [
+            cmd("1", 100, "a", Some((110, 0))),
+            cmd("2", 120, "sleep", None),
+        ];
+        assert_eq!(idle_left(&busy, 99999, 0, 900), None);
+    }
+
+    #[test]
+    fn closing_note_shows_in_the_header_only_when_given() {
+        let (rows, _) = render_closing(&sample(), 40, 4, Some(42));
+        assert_eq!(
+            rows[1].trim_end(),
+            "claude-code · pid 4242 · closing in 42s"
+        );
+        let (rows, _) = render_closing(&sample(), 24, 4, Some(5));
+        assert_eq!(rows[1].trim_end(), "claude-… · closing in 5s");
+        let (rows, _) = render(&sample(), 40, 4);
+        assert_eq!(rows[1].trim_end(), "claude-code · pid 4242");
     }
 
     #[test]

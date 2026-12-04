@@ -244,3 +244,25 @@ transcript as history, labelled with its T3 title in `rip ls`. The next `rip sen
 session when it still exists (Claude `--resume`, ACP `session/load`); otherwise it starts a new session whose first
 message carries the earlier conversation. ripd reads `~/.t3/userdata/statev2.sqlite` (override: `RIPPERDOC_T3_DB`)
 read-only, also for remote clients. Details: [docs/t3-import.md](docs/t3-import.md).
+
+## Rex key mode
+
+[Rex](https://www.superlogical.com/rex) users get a key mode that opens ripperdoc threads from the keyboard. Add one line to
+Rex's `init.lua` (adjust the path to this repository), then run `rex config reload`:
+
+```lua
+dofile(os.getenv("HOME") .. "/.t3/projects/ripperdoc-tui/contrib/rex/ripperdoc.lua")
+```
+
+Press `cmd+shift+r` (change `ENTER_KEY` at the top of [contrib/rex/ripperdoc.lua](contrib/rex/ripperdoc.lua)), then one key;
+the mode ends after it:
+
+| key | |
+| --- | --- |
+| `n` / `shift+n` | new thread (`rip`) in a split to the right / in a new tab, in the current pane's directory |
+| `t` / `shift+t` | pick a thread (newest first; title, folder, state and agent shown) and open it (`rip tui --thread ID`) in a split / a new tab |
+| `esc` | leave the mode |
+
+The picker reads `rip ls --json` (`[{id,title,cwd,state,agent,updated_at}]`, newest first, `updated_at` in unix
+milliseconds). The script runs `~/.local/bin/rip`; set `RIP_BIN` in Rex's environment to use another binary. There is no key
+for Orchestrate: its form exists only inside the TUI (`ctrl+o`).

@@ -186,7 +186,7 @@ fn thread_view_renders_at_all_sizes() {
             "reply text",
             "⏺ Bash  ls -la",
             "↳ total 0",
-            "APPROVAL NEEDED",
+            "◆ Approval: Bash rm x",
             "approvals 1/1",
             "Esc:home",
         ] {
@@ -1717,7 +1717,8 @@ fn ctrl_t_still_imports_on_home_and_an_approval_is_never_folded() {
     a.events.insert(id.into(), evs);
     let text = render(&mut a, 45, 24);
     assert!(text.contains("◈ Ran 3 commands"), "{text}");
-    assert!(text.contains("APPROVAL NEEDED: Bash rm x"), "{text}");
+    assert!(text.contains("◆ Approval: Bash rm x"), "{text}");
+    assert!(!text.contains("APPROVAL NEEDED"), "{text}");
 }
 
 #[test]
@@ -2451,4 +2452,152 @@ fn fold_lines_are_found_under_the_indent_and_children_are_not() {
     assert!(!chat::is_fold_line(&line(&["◆ ", "Thought"])));
     assert!(!chat::is_fold_line(&line(&["◈ is a diamond"])));
     assert!(!chat::is_fold_line(&line(&[])));
+}
+
+fn approval_log(id: &str, cmd: &str) -> Vec<Event> {
+    vec![
+        ev(id, 1, EventKind::UserMsg, json!({"text": "clean up"})),
+        ev(
+            id,
+            2,
+            EventKind::ToolCall,
+            json!({"id": "tu1", "name": "Bash", "input": {"command": cmd}}),
+        ),
+        ev(
+            id,
+            3,
+            EventKind::ApprovalRequest,
+            json!({"request_id": "r1",
+                   "tool_call": {"toolCallId": "tu1", "title": "Bash", "rawInput": {"command": cmd}},
+                   "options": [{"name": "Allow"}, {"name": "Deny"}]}),
+        ),
+        ev(
+            id,
+            4,
+            EventKind::StateChanged,
+            json!({"state": "awaiting_approval"}),
+        ),
+    ]
+}
+
+#[test]
+fn a_pending_approval_is_one_line_in_the_transcript_and_the_bar_stays_the_control() {
+    let (mut a, _l) = app();
+    let id = "7010aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    a.events
+        .insert(id.into(), approval_log(id, "rm -rf target"));
+    // ctrl+t folds nothing that matters here: the request looks the same either way.
+    for open_tools in [false, true] {
+        a.tools_open = open_tools;
+        let text = render(&mut a, 120, 36);
+        let rows = rows_of(&text);
+        assert!(
+            rows.contains(&"    ◆ Approval: Bash rm -rf target"),
+            "{text}"
+        );
+        for gone in ["APPROVAL NEEDED", "Allow / Deny", "a allow, d deny"] {
+            assert!(!text.contains(gone), "{gone:?} is back\n{text}");
+        }
+        // The bar says it once more: its title, the request and the state.
+        assert!(text.contains("approvals 1/1"), "{text}");
+        assert!(text.contains("◆ Waiting for approval"), "{text}");
+        assert_eq!(
+            text.matches("rm -rf target").count(),
+            2 + usize::from(open_tools),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_long_approval_wraps_on_a_narrow_screen_and_is_never_cut() {
+    let (mut a, _l) = app();
+    let id = "7011aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    let cmd = "rm -rf target && cargo clean --manifest-path crates/rip/Cargo.toml && echo finished";
+    a.events.insert(id.into(), approval_log(id, cmd));
+    let text = render(&mut a, 45, 30);
+    let rows = rows_of(&text);
+    let at = rows
+        .iter()
+        .position(|r| r.starts_with("   ◆ Approval:"))
+        .unwrap();
+    assert_eq!(
+        rows[at..at + 3],
+        [
+            "   ◆ Approval: Bash rm -rf target && cargo",
+            "     clean --manifest-path",
+            "     crates/rip/Cargo.toml && echo finished",
+        ],
+        "{text}"
+    );
+    assert!(!text.contains("APPROVAL NEEDED"), "{text}");
+    assert!(text.contains("approvals 1/1"), "{text}");
+}
+
+#[test]
+fn an_answered_approval_keeps_its_line_and_says_how_it_went() {
+    let (mut a, _l) = app();
+    let id = "7012aa11-1";
+    open(&mut a, id, State::Running);
+    let mut evs = approval_log(id, "rm -rf target");
+    evs.push(ev(
+        id,
+        5,
+        EventKind::StateChanged,
+        json!({"state": "running"}),
+    ));
+    a.events.insert(id.into(), evs.clone());
+    // Answered, the tool has not reported yet: the line stays, no verdict yet.
+    let text = render(&mut a, 120, 36);
+    assert!(
+        rows_of(&text).contains(&"    ◆ Approval: Bash rm -rf target"),
+        "{text}"
+    );
+    assert!(!text.contains("approvals 1/1"), "{text}");
+    // The tool ran: allowed.
+    evs.push(ev(
+        id,
+        6,
+        EventKind::ToolResult,
+        json!({"id": "tu1", "content": "ok", "is_error": false}),
+    ));
+    a.events.insert(id.into(), evs.clone());
+    let text = render(&mut a, 120, 36);
+    assert!(
+        rows_of(&text).contains(&"    ◆ Approval: Bash rm -rf target  ✓ allowed"),
+        "{text}"
+    );
+    // A message after it settles the line for good, in a narrow pane too.
+    evs.push(ev(id, 7, EventKind::AgentText, json!({"text": "done"})));
+    a.events.insert(id.into(), evs.clone());
+    let text = render(&mut a, 45, 30);
+    assert!(
+        rows_of(&text).contains(&"   ◆ Approval: Bash rm -rf target  ✓ allowed"),
+        "{text}"
+    );
+    // Denied: ripd's own message comes back as the tool's error. Any other failure says nothing
+    // about the answer. (Fresh threads: the stored lines of an old one never change.)
+    for (n, content, line) in [
+        (
+            1,
+            "Denied by the user",
+            "    ◆ Approval: Bash rm -rf target  ✕ denied",
+        ),
+        (2, "boom", "    ◆ Approval: Bash rm -rf target"),
+    ] {
+        let id = format!("7013aa1{n}-1");
+        let (mut a, _l) = app();
+        open(&mut a, &id, State::Running);
+        evs[5] = ev(
+            &id,
+            6,
+            EventKind::ToolResult,
+            json!({"id": "tu1", "content": content, "is_error": true}),
+        );
+        a.events.insert(id, evs.clone());
+        let text = render(&mut a, 120, 36);
+        assert!(rows_of(&text).contains(&line), "{text}");
+    }
 }

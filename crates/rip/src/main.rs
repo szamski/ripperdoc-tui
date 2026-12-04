@@ -10,7 +10,7 @@ mod tui;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use conn::Conn;
-use rip_proto::{Decision, Event, EventKind, Provider, T3Imported, T3Thread, Thread};
+use rip_proto::{Decision, Event, EventKind, Provider, Role, T3Imported, T3Thread, Thread};
 use serde_json::json;
 use std::{io::Write, os::unix::process::CommandExt, path::PathBuf};
 
@@ -80,7 +80,12 @@ enum Cli {
         force: bool,
     },
     /// List threads.
-    Ls,
+    Ls {
+        /// Print a JSON array, newest first: [{id,title,cwd,state,agent,updated_at}] (updated_at
+        /// in unix milliseconds). Read by contrib/rex/ripperdoc.lua.
+        #[arg(long)]
+        json: bool,
+    },
     /// Replay a thread's events from --from (inclusive), then follow live. Ctrl-C to stop.
     Tail {
         thread: String,
@@ -104,6 +109,9 @@ enum Cli {
     },
     /// Status pane of the `rx` shell wrapper: the window's commands, live (`rx --home` in Rust).
     RxHome {
+        /// Close the pane (exit 0) once nothing has run for this many seconds.
+        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
+        idle_exit: Option<u64>,
         app: String,
         window: String,
         /// Pid whose exit closes the pane, or `none`.
@@ -203,13 +211,14 @@ fn main() -> Result<()> {
         e.exit()
     });
     if let Some(Cli::RxHome {
+        idle_exit,
         app,
         window,
         owner,
         log,
     }) = &args.cmd
     {
-        return rxhome::run(app, window, owner, log); // local pane: ignores --remote
+        return rxhome::run(app, window, owner, log, *idle_exit); // local pane: ignores --remote
     }
     let local_only = matches!(args.cmd, Some(Cli::Token | Cli::Daemon { .. }));
     if let Some(url) = &args.remote {
@@ -310,9 +319,15 @@ fn main() -> Result<()> {
             )?;
             Ok(())
         }
-        Cli::Ls => {
-            let threads: Vec<Thread> =
+        Cli::Ls { json } => {
+            let mut threads: Vec<Thread> =
                 serde_json::from_value(Conn::open()?.call("thread.list", json!({}))?)?;
+            if json {
+                threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+                let rows: Vec<_> = threads.iter().map(ls_json_row).collect();
+                println!("{}", serde_json::to_string(&rows)?);
+                return Ok(());
+            }
             for t in threads {
                 let provider = match &t.provider {
                     Provider::Claude { .. } => "claude".to_string(),
@@ -478,6 +493,32 @@ fn import_t3(all: bool, list: bool, ids: Vec<String>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// One element of `rip ls --json`; the title is what the TUI would show, minus the first-prompt
+/// fallback (that needs the events; ripd sets `title` from it anyway).
+fn ls_json_row(t: &Thread) -> serde_json::Value {
+    let title = match (&t.title, &t.imported_from, &t.role) {
+        (Some(title), ..) => title.clone(),
+        (_, Some(i), _) => i.title.clone(),
+        (.., Role::Coordinator { program }) => format!("orchestrate {program}"),
+        (.., Role::Worker { unit, .. }) => format!("worker {unit}"),
+        _ => t.worktree.as_ref().map_or_else(
+            || t.cwd.rsplit('/').next().unwrap_or(&t.cwd).to_string(),
+            |w| w.branch.clone(),
+        ),
+    };
+    json!({
+        "id": t.id,
+        "title": title.split_whitespace().collect::<Vec<_>>().join(" "),
+        "cwd": t.cwd,
+        "state": t.state,
+        "agent": match &t.provider {
+            Provider::Claude { .. } => "claude",
+            Provider::Acp { .. } => "acp",
+        },
+        "updated_at": t.updated_at,
+    })
 }
 
 /// Write and flush; a closed pipe (`rip tail | head`) ends the process quietly.

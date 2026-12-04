@@ -100,6 +100,21 @@ fn import_t3_from_the_cli() {
         "{ls}"
     );
 
+    // `rip ls --json` (read by contrib/rex/ripperdoc.lua): the T3 title as title, newest first
+    // (both fixture threads share a message time, so only the order of updated_at is checked).
+    let rows: serde_json::Value = serde_json::from_str(&rip(&["ls", "--json"])).unwrap();
+    let rows = rows.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    let mut titles: Vec<_> = rows.iter().map(|r| r["title"].as_str().unwrap()).collect();
+    titles.sort();
+    assert_eq!(titles, ["First thread", "Second thread"]);
+    assert!(rows[0]["updated_at"].as_i64() >= rows[1]["updated_at"].as_i64());
+    for r in rows {
+        assert_eq!(r["cwd"], proj.canonicalize().unwrap().to_str().unwrap());
+        assert_eq!(r["agent"], "claude");
+        assert!(r["state"].is_string() && r["id"].as_str().unwrap().len() > 8);
+    }
+
     let pid = std::fs::read_to_string(home.join("ripd.lock")).unwrap();
     let _ = Command::new("kill").arg(pid.trim()).status();
     std::thread::sleep(Duration::from_millis(300));

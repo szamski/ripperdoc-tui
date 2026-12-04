@@ -1197,15 +1197,6 @@ pub(super) fn approval_what(p: &Value) -> String {
     format!("{} {}", flat(&tc["title"]), brief(&tc["rawInput"])).replace('\n', " ")
 }
 
-pub(super) fn options(o: &Value) -> String {
-    o.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|x| x["name"].as_str())
-        .collect::<Vec<_>>()
-        .join(" / ")
-}
-
 /// Word-wrap at `w` columns, keeping the message's own newlines and indentation; `first` leads
 /// the first row and the rest are indented by its width. Words longer than a row are split.
 pub(super) fn wrap(out: &mut Vec<Line<'static>>, text: &str, w: usize, style: Style, first: &str) {
