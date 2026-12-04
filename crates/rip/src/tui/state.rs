@@ -24,11 +24,7 @@ fn config_path(home: &Path) -> PathBuf {
 
 /// `key=value` of the config file (`#` comments).
 fn read_key(home: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(config_path(home)).ok()?;
-    text.lines()
-        .filter_map(|l| l.split_once('='))
-        .find(|(k, _)| k.trim() == key)
-        .map(|(_, v)| v.trim().to_string())
+    rip_proto::config_value(home, key)
 }
 
 /// Sets `key`, keeping every other line of the file.
@@ -60,6 +56,26 @@ pub fn read_mouse(home: &Path) -> bool {
 
 pub fn write_mouse(home: &Path, on: bool) -> io::Result<()> {
     write_key(home, "mouse", if on { "on" } else { "off" })
+}
+
+/// Tool groups and subagent blocks shown in full; collapsed unless the config says `tools=open`.
+pub fn read_tools(home: &Path) -> bool {
+    read_key(home, "tools").is_some_and(|v| v == "open")
+}
+
+pub fn write_tools(home: &Path, open: bool) -> io::Result<()> {
+    write_key(home, "tools", if open { "open" } else { "collapsed" })
+}
+
+/// The `model` of the user's own claude settings (read only): what a new Claude thread starts
+/// with. `None` when there is none, and the CLI picks.
+pub fn claude_default_model() -> Option<String> {
+    let path = PathBuf::from(std::env::var_os("HOME")?).join(".claude/settings.json");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    v["model"]
+        .as_str()
+        .filter(|m| !m.is_empty())
+        .map(String::from)
 }
 
 /// Where clipboard images wait to be sent.

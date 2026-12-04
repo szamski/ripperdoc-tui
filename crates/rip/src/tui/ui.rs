@@ -1,7 +1,7 @@
 //! Drawing: one column from 40 columns / 20 rows up. Hints shrink in steps (`fit`) instead of
 //! being cut mid-word.
 
-use super::{App, Import, Item, OrchForm, Overlay, Picker, Screen, logo};
+use super::{App, Import, Item, OrchForm, Overlay, Picker, Screen, logo, tools::short_model};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -88,7 +88,11 @@ impl App {
         let left = format!(
             " {}",
             if self.claude {
-                format!("claude · {}", self.mode)
+                let model = self
+                    .default_model
+                    .as_deref()
+                    .map_or("default".into(), short_model);
+                format!("claude · {model} · {}", self.mode)
             } else {
                 "grok · acp".into()
             }
@@ -255,12 +259,29 @@ impl App {
     fn thread_mode(&self) -> String {
         match self.cur().map(|t| &t.provider) {
             Some(Provider::Claude { permission_mode }) => {
+                // Before its first turn a thread has no model of its own: it will get the default.
+                let model = self
+                    .cur()
+                    .and_then(|t| t.model.as_ref())
+                    .or(self.default_model.as_ref())
+                    .map_or("default".into(), |m| short_model(m));
                 format!(
-                    "claude · {}",
+                    "claude · {model} · {}",
                     permission_mode.as_deref().unwrap_or("default")
                 )
             }
-            Some(p @ Provider::Acp { .. }) => format!("{} · acp", provider_name(p)),
+            Some(p @ Provider::Acp { .. }) => {
+                let name = provider_name(p);
+                // `grok · grok-4.7` says the name twice.
+                let model = self
+                    .cur()
+                    .and_then(|t| t.model.as_deref())
+                    .map(|m| m.strip_prefix(&format!("{name}-")).unwrap_or(m).to_string());
+                match model {
+                    Some(m) => format!("{name} · {m} · acp"),
+                    None => format!("{name} · acp"),
+                }
+            }
             None => String::new(),
         }
     }
@@ -278,6 +299,7 @@ impl App {
         let shown = pend.len().min(if area.height >= 24 { 4 } else { 2 });
         let chips = self.chips_line(area.width as usize);
         let working = self.activity_line(area.width as usize);
+        let agents = self.agents_running();
         let queued = self.queue_line(area.width as usize);
         // The row is there while the view is off the bottom (decided before the lines are laid out,
         // so it is blank for the moment a short transcript clamps the offset back to 0).
@@ -286,6 +308,7 @@ impl App {
             head,
             chat,
             pos,
+            agents_a,
             work,
             waiting,
             queue_a,
@@ -297,6 +320,7 @@ impl App {
             Constraint::Length(1),
             Constraint::Fill(1),
             Constraint::Length(u16::from(off_bottom)),
+            Constraint::Length(u16::from(agents > 0)),
             Constraint::Length(u16::from(working.is_some())),
             Constraint::Length(if pend.is_empty() { 0 } else { 1 + shown as u16 }),
             Constraint::Length(u16::from(queued.is_some())),
@@ -324,6 +348,19 @@ impl App {
                     Style::new().fg(Color::Black).bg(Color::Cyan),
                 ),
                 pos,
+            );
+        }
+        if agents > 0 {
+            let text = format!(
+                " ⧉ {agents} agent{} running",
+                if agents == 1 { "" } else { "s" }
+            );
+            f.render_widget(
+                Line::styled(
+                    clip(&text, agents_a.width as usize),
+                    Style::new().fg(Color::Cyan),
+                ),
+                agents_a,
             );
         }
         if let Some(line) = working {
@@ -448,10 +485,13 @@ impl App {
             } else if pend.is_empty() {
                 vec![
                     format!(
-                        "esc home · ctrl+r threads · ↑↓ scroll · ctrl+g mouse:{mouse} · ctrl+q quit"
+                        "esc home · ctrl+r threads · ctrl+t tools · ↑↓ scroll · ctrl+g mouse:{mouse} · ctrl+q quit"
                     ),
-                    format!("esc home · ctrl+r threads · ↑↓ scroll · ctrl+g mouse:{mouse}"),
-                    format!("esc home · ↑↓ scroll · ctrl+g mouse:{mouse} · ctrl+q quit"),
+                    format!(
+                        "esc home · ctrl+r threads · ctrl+t tools · ↑↓ scroll · ctrl+g mouse:{mouse}"
+                    ),
+                    format!("esc home · ctrl+t tools · ↑↓ scroll · ctrl+g mouse:{mouse}"),
+                    format!("esc home · ctrl+t tools · ctrl+g mouse:{mouse}"),
                     format!("esc home · ↑↓ scroll · ctrl+g mouse:{mouse}"),
                     "esc home · ctrl+r threads".into(),
                     "esc home".into(),

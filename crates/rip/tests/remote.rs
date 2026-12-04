@@ -84,6 +84,8 @@ fn remote_cli_and_worktree() {
         "build the workspace first: {}",
         ripd.display()
     );
+    // No real `claude` call to title the threads of a test.
+    std::fs::write(server.join("config"), "auto_title=off\n").unwrap();
     let _d = Daemon(
         Command::new(ripd)
             .env("RIPPERDOC_HOME", &server)

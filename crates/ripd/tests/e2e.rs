@@ -38,6 +38,8 @@ fn start(home: &Path) -> Daemon {
 }
 
 fn start_env(home: &Path, env: &[(&str, String)]) -> Daemon {
+    // No real `claude` call to title the threads of a test.
+    std::fs::write(home.join("config"), "auto_title=off\n").unwrap();
     let sock = home.join("ripd.sock");
     let _ = std::fs::remove_file(&sock);
     let d = Daemon(

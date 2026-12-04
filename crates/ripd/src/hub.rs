@@ -278,6 +278,32 @@ fn title_of(text: &str) -> Option<String> {
     }
 }
 
+/// What a thread's Rex window is called: the title, else the thread's role, else its folder.
+fn rx_window(t: &Thread) -> String {
+    match (&t.title, &t.role) {
+        (Some(title), _) => title.clone(),
+        (_, Role::Coordinator { program }) => format!("orchestrate {program}"),
+        (_, Role::Worker { unit, .. }) => format!("worker {unit}"),
+        _ => Path::new(&t.project)
+            .file_name()
+            .map_or_else(|| "agent".into(), |n| n.to_string_lossy().into_owned()),
+    }
+}
+
+/// The agent's answer as a title: its first line without quotes or closing punctuation, at most
+/// 60 characters. An answer that is not a few plain words (JSON, a paragraph) is no title.
+fn clean_title(out: &str) -> Option<String> {
+    let line = out.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line
+        .trim_matches(|c: char| "\"'`“”„«»*#".contains(c))
+        .trim_end_matches(['.', ':', ';', ','])
+        .trim();
+    if line.starts_with(['{', '[']) || line.split_whitespace().count() > 10 {
+        return None;
+    }
+    title_of(line)
+}
+
 /// Decides the type from the first bytes; the extension and the client's `mime` prove nothing.
 fn sniff_image(head: &[u8]) -> Option<&'static str> {
     match head {
@@ -415,6 +441,7 @@ impl Hub {
                 )?;
                 hub.set_state(&t.id, State::Failed)?;
             }
+            hub.close_tasks(&t.id)?;
             // Entries that were pushed but never announced before the restart.
             if matches!(t.role, Role::Coordinator { .. }) {
                 let _ = hub.wake.send(t.id.clone());
@@ -740,6 +767,160 @@ impl Hub {
         self.arm_seed_locked(&db, id)
     }
 
+    /// The model the agent says it runs (see `Thread::model`); clients hear of a change like of any
+    /// other change of the thread.
+    pub fn set_model(&self, id: &str, model: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut t = load(&db, id)?;
+        if t.model.as_deref() == Some(model) {
+            return Ok(());
+        }
+        t.model = Some(model.into());
+        save(&db, &t)?;
+        let _ = self.changes.send(t);
+        Ok(())
+    }
+
+    /// An agent process for `t`, started as `program`. Its environment names the thread for `rx`
+    /// (`~/.agents/bin/rx`, which the agents use for every shell command): the Rex session is the
+    /// folder the thread was started in, the window its title, the icon its agent. `rx` also reads
+    /// the window from `$RIPPERDOC_RX_WINDOW_FILE`, so a title that arrives later is used by the
+    /// next command without a new process. `RX_OWNER` is the pid of the agent itself (the shell
+    /// execs into it), so the window closes when the agent ends, not when some shell does.
+    pub fn agent_command(&self, t: &Thread, program: &str) -> tokio::process::Command {
+        let file = self.home.join("rx").join(&t.id);
+        self.write_rx_window(&file, t);
+        let session = Path::new(&t.project)
+            .file_name()
+            .map_or_else(|| "ripperdoc".into(), |n| n.to_string_lossy().into_owned());
+        let app = match &t.provider {
+            Provider::Claude { .. } => "claude-code".to_string(),
+            Provider::Acp { command } => Path::new(&command[0])
+                .file_name()
+                .map_or_else(|| "acp".into(), |n| n.to_string_lossy().into_owned()),
+        };
+        let mut cmd = tokio::process::Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"export RX_OWNER=$$; exec "$@""#,
+            "ripd-agent",
+            program,
+        ])
+        .env("RIPPERDOC_RX_SESSION", session)
+        .env("RIPPERDOC_RX_WINDOW", rx_window(t))
+        .env("RIPPERDOC_RX_APP", app)
+        .env("RIPPERDOC_RX_WINDOW_FILE", file);
+        cmd
+    }
+
+    fn write_rx_window(&self, file: &Path, t: &Thread) {
+        if let Some(dir) = file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(file, rx_window(t));
+    }
+
+    /// The first message of a plain thread: a one-shot, cheap `claude -p` turns it into a title
+    /// of a few words, in the background. Any failure leaves the title taken from the prompt.
+    /// Off with `auto_title=off` in the config.
+    fn auto_title(self: &Arc<Self>, id: String, text: String) {
+        if rip_proto::config_value(&self.home, "auto_title").is_some_and(|v| v == "off") {
+            return;
+        }
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let Some(title) = hub.title_from_agent(&text).await else {
+                return;
+            };
+            if let Err(e) = hub.set_title(&id, &text, title) {
+                eprintln!("ripd: title of {id}: {e:#}");
+            }
+        });
+    }
+
+    /// Runs in a directory of ripd's own, so no project settings or CLAUDE.md are loaded, with no
+    /// tools and no MCP servers; the message goes in on stdin (not in `ps`).
+    async fn title_from_agent(&self, text: &str) -> Option<String> {
+        use tokio::io::AsyncWriteExt;
+        let dir = self.home.join("title");
+        std::fs::create_dir_all(&dir).ok()?;
+        let mut child = tokio::process::Command::new("claude")
+            .args([
+                "-p",
+                "--model",
+                "haiku",
+                "--no-session-persistence",
+                "--output-format",
+                "text",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+            ])
+            .current_dir(dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let head: String = text.chars().take(600).collect();
+        let prompt = format!(
+            "Write a title of 2 to 5 words for a conversation that starts with the message below. \
+             Use the language of the message. Reply with the title only, no quotes and no \
+             punctuation.\n\nMessage:\n{head}\n"
+        );
+        let mut stdin = child.stdin.take()?;
+        stdin.write_all(prompt.as_bytes()).await.ok()?;
+        drop(stdin);
+        let out = tokio::time::timeout(Duration::from_secs(45), child.wait_with_output())
+            .await
+            .ok()?
+            .ok()?;
+        out.status
+            .success()
+            .then(|| clean_title(&String::from_utf8_lossy(&out.stdout)))?
+    }
+
+    /// Replaces the provisional title taken from `prompt`, unless something else named the thread
+    /// in the meantime.
+    fn set_title(&self, id: &str, prompt: &str, title: String) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut t = load(&db, id)?;
+        if t.title != title_of(prompt) {
+            return Ok(());
+        }
+        t.title = Some(title);
+        save(&db, &t)?;
+        self.write_rx_window(&self.home.join("rx").join(id), &t);
+        let _ = self.changes.send(t);
+        Ok(())
+    }
+
+    /// Subagents that never reported an end (their agent process is gone, or ripd restarted) are
+    /// stopped for good: one `task` event each, so a client does not show them running forever.
+    pub fn close_tasks(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut open: HashMap<String, Value> = HashMap::new();
+        let mut st = db.prepare(
+            "SELECT payload FROM events WHERE thread = ?1 AND kind = 'task' ORDER BY seq",
+        )?;
+        for p in st.query_map([id], |r| r.get::<_, String>(0))? {
+            let p: Value = serde_json::from_str(&p?)?;
+            let key = p["id"].as_str().unwrap_or_default().to_string();
+            if p["status"] == "running" {
+                open.insert(key, p);
+            } else {
+                open.remove(&key);
+            }
+        }
+        for (_, mut p) in open {
+            p["status"] = json!("stopped");
+            self.append(&db, id, EventKind::Task, p)?;
+        }
+        Ok(())
+    }
+
     fn arm_seed_locked(&self, db: &Connection, id: &str) -> Result<()> {
         db.execute("UPDATE t3_imports SET seed = 1 WHERE thread = ?1", [id])?;
         Ok(())
@@ -794,7 +975,8 @@ impl Hub {
     }
 
     /// Check-and-set under one lock, so two concurrent sends cannot both start a turn.
-    fn begin_turn(&self, db: &Connection, id: &str, m: &Msg) -> Result<Thread> {
+    /// The bool: this message gave the thread its (provisional) title, so it is the first one.
+    fn begin_turn(&self, db: &Connection, id: &str, m: &Msg) -> Result<(Thread, bool)> {
         let mut t = load(db, id)?;
         if matches!(t.state, State::Running | State::AwaitingApproval) {
             bail!("thread is busy ({:?})", t.state);
@@ -804,10 +986,12 @@ impl Hub {
             self.queue_notify(db, id);
         }
         // Coordinators and workers are named by their role; their first prompt is a long preamble.
+        let mut titled = false;
         if t.title.is_none() && t.role == Role::Plain && t.imported_from.is_none() {
             t.title = title_of(&m.text);
             if t.title.is_some() {
                 save(db, &t)?;
+                titled = true;
             }
         }
         let mut payload = json!({"text": m.text});
@@ -816,7 +1000,7 @@ impl Hub {
         }
         self.append(db, id, EventKind::UserMsg, payload)?;
         self.set_state_locked(db, id, State::Running)?;
-        Ok(t)
+        Ok((t, titled))
     }
 
     pub async fn create(self: &Arc<Self>, p: CreateParams) -> Result<Thread> {
@@ -849,6 +1033,7 @@ impl Hub {
             worktree,
             imported_from: None,
             title: None,
+            model: None,
             updated_at: 0,
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
@@ -981,7 +1166,10 @@ impl Hub {
         m: Msg,
         from_queue: Option<i64>,
     ) -> Result<bool> {
-        let t = self.begin_turn(db, id, &m)?;
+        let (t, titled) = self.begin_turn(db, id, &m)?;
+        if titled {
+            self.auto_title(id.into(), m.text.clone());
+        }
         if let Some(row) = from_queue {
             db.execute("DELETE FROM queue WHERE id = ?1", [row])?;
             self.queue_notify(db, id);
@@ -1410,7 +1598,7 @@ impl Hub {
                 [program],
             )?;
             let m = Msg::text(format!("[ripd] inbox: {n} new"));
-            let t = self.begin_turn(&db, id, &m)?;
+            let (t, _) = self.begin_turn(&db, id, &m)?;
             (
                 agents
                     .entry(id.into())
@@ -1481,6 +1669,9 @@ impl Hub {
                 }
                 ours
             };
+            if !hub.agents.lock().unwrap().contains_key(&id) {
+                let _ = hub.close_tasks(&id);
+            }
             // An exit while idle is not worth an event; one mid-turn is a failure.
             if current
                 && let Ok(t) = hub.thread(&id)
@@ -1601,6 +1792,7 @@ impl Hub {
                 title: f.title.clone(),
             })),
             title: title_of(&f.title),
+            model: None,
             updated_at: 0,
         };
         let resumable = t.provider_session.is_some();
@@ -1690,6 +1882,7 @@ impl Hub {
             worktree: None,
             imported_from: None,
             title: None,
+            model: None,
             updated_at: 0,
         };
         let prompt = {
@@ -1820,6 +2013,7 @@ impl Hub {
                 worktree,
                 imported_from: None,
                 title: None,
+                model: None,
                 updated_at: 0,
             };
             orch::unit_insert(
@@ -1866,6 +2060,26 @@ mod tests {
             assert_eq!(base64(raw.as_bytes()), enc);
         }
         assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    #[test]
+    fn an_agent_title_is_a_few_plain_words() {
+        for (out, want) in [
+            ("\"Fix Login Redirect.\"\n", Some("Fix Login Redirect")),
+            (
+                "\n  **Tune the cache**  \nmore text",
+                Some("Tune the cache"),
+            ),
+            ("{\"type\":\"result\"}", None),
+            ("[1, 2]", None),
+            ("", None),
+            (
+                "one two three four five six seven eight nine ten eleven",
+                None,
+            ),
+        ] {
+            assert_eq!(clean_title(out).as_deref(), want, "{out:?}");
+        }
     }
 
     #[test]

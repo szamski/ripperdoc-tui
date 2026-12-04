@@ -5,10 +5,14 @@ use crate::hub::{Cmd, Hub, Msg, image_data, tool_label};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{Decision, EventKind, Provider, Rpc, State, Thread};
 use serde_json::{Value, json};
-use std::{collections::HashMap, process::Stdio, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    process::Stdio,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{ChildStdin, ChildStdout, Command},
+    process::{ChildStdin, ChildStdout},
     sync::mpsc,
     time::Instant,
 };
@@ -57,7 +61,8 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     let Provider::Acp { command } = &t.provider else {
         unreachable!()
     };
-    let mut child = Command::new(&command[0])
+    let mut child = hub
+        .agent_command(&t, &command[0])
         .args(&command[1..])
         .current_dir(&t.cwd)
         .stdin(Stdio::piped())
@@ -96,7 +101,10 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
             .await;
             next_id += 1;
             match load {
-                Ok(Ok(Ok(_))) => session_id = Some(prev.clone()),
+                Ok(Ok(Ok(r))) => {
+                    set_model(hub, &t.id, &r)?;
+                    session_id = Some(prev.clone());
+                }
                 Ok(Ok(Err(e))) => {
                     hub.arm_seed(&t.id)?;
                     hub.emit(
@@ -142,6 +150,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
             .await
             .context("ACP handshake timed out")??
             .map_err(|e| anyhow!(e))?;
+            set_model(hub, &t.id, &s)?;
             s["sessionId"]
                 .as_str()
                 .map(String::from)
@@ -158,6 +167,10 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     let mut said = String::new();
     // approval request_id -> (agent's JSON-RPC id, permission options)
     let mut pending: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
+    // Sessions of running subagents (announced by the agent before they say anything), and the
+    // calls of the tool that starts them: those are shown as the subagent, not as a tool.
+    let mut children: HashSet<String> = HashSet::new();
+    let mut spawn_calls: HashSet<String> = HashSet::new();
 
     // Armed from the end of the last turn, not from the last byte: agents emit unrelated chatter.
     let mut deadline = Instant::now() + hub.idle;
@@ -234,9 +247,30 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     (Some(method), Some(id)) => {
                         write(&mut stdin, &Rpc::err(id, -32601, format!("{method} is not supported"))).await?;
                     }
+                    (Some("_x.ai/session_notification"), None) => {
+                        let params = m.params.unwrap_or_default();
+                        if let Some(p) = subagent_event(&params["update"], &mut children) {
+                            hub.emit(&t.id, EventKind::Task, p)?;
+                        }
+                    }
                     (Some("session/update"), None) => {
                         let params = m.params.unwrap_or_default();
                         let u = &params["update"];
+                        let call = u["toolCallId"].as_str().unwrap_or_default();
+                        if let Some(sub) = params["sessionId"].as_str().filter(|s| children.contains(*s)) {
+                            // What a subagent does goes to its block; its chatter goes nowhere.
+                            if let Some((kind, mut payload)) = map_update(u) {
+                                payload["parent"] = json!(sub);
+                                hub.emit(&t.id, kind, payload)?;
+                            }
+                            continue;
+                        }
+                        if is_spawn(u) {
+                            spawn_calls.insert(call.into());
+                        }
+                        if spawn_calls.contains(call) {
+                            continue;
+                        }
                         let chunk = u["content"]["text"].as_str().filter(|_| u["content"]["type"] == "text");
                         match (u["sessionUpdate"].as_str(), chunk) {
                             // The chunks of a message are one stored event, written when it is over.
@@ -354,6 +388,45 @@ fn map_update(u: &Value) -> Option<(EventKind, Value)> {
         }
         _ => None,
     }
+}
+
+/// ACP has no subagents of its own; Grok announces them in `_x.ai/session_notification`
+/// (`subagent_spawned` / `subagent_finished`, keyed by the id of the subagent session) and tags
+/// the tool that spawns one with `_meta["x.ai/tool"].kind == "task"`.
+fn subagent_event(u: &Value, children: &mut HashSet<String>) -> Option<Value> {
+    let id = u["subagent_id"].as_str()?;
+    match u["sessionUpdate"].as_str()? {
+        "subagent_spawned" => {
+            children.insert(u["child_session_id"].as_str().unwrap_or(id).into());
+            Some(
+                json!({"id": id, "status": "running", "description": u["description"], "background": false}),
+            )
+        }
+        "subagent_finished" => {
+            children.remove(u["child_session_id"].as_str().unwrap_or(id));
+            let status = match u["status"].as_str() {
+                Some("completed") => "completed",
+                Some("failed" | "error") => "failed",
+                _ => "stopped",
+            };
+            Some(
+                json!({"id": id, "status": status, "duration_ms": u["duration_ms"], "tools": u["tool_calls"]}),
+            )
+        }
+        _ => None,
+    }
+}
+
+fn is_spawn(u: &Value) -> bool {
+    u["_meta"]["x.ai/tool"]["kind"] == "task"
+}
+
+/// The model of a `session/new` or `session/load` answer (`models.currentModelId`), when given.
+fn set_model(hub: &Hub, thread: &str, answer: &Value) -> Result<()> {
+    if let Some(m) = answer["models"]["currentModelId"].as_str() {
+        hub.set_model(thread, m)?;
+    }
+    Ok(())
 }
 
 /// Pick the agent's own option of the right kind; with none to match, cancel rather than guess.

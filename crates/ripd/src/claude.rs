@@ -12,7 +12,6 @@ use std::{
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::Command,
     sync::mpsc,
     time::Instant,
 };
@@ -62,7 +61,7 @@ async fn session(
         unreachable!()
     };
     // --verbose is mandatory with -p + stream-json output.
-    let mut cmd = Command::new("claude");
+    let mut cmd = hub.agent_command(t, "claude");
     cmd.args([
         "-p",
         "--input-format",
@@ -111,6 +110,9 @@ async fn session(
     let mut pending: HashMap<String, Value> = HashMap::new();
     // tool_use_ids the user already answered; the final `permission_denials` would repeat a deny.
     let mut decided: HashSet<String> = HashSet::new();
+    // task_ids of the subagents started and not yet reported finished. A background one outlives
+    // the turn that launched it, so the process must not be retired while any is running.
+    let mut subagents: HashSet<String> = HashSet::new();
 
     // The message that replaces the turn being interrupted; it goes out when that turn's `result`
     // arrives. (A message written to stdin mid-turn is not taken into the turn: the CLI keeps it
@@ -218,7 +220,22 @@ async fn session(
                             hub.set_state(&t.id, State::Running)?;
                         }
                     }
-                    Some("stream_event") => stream(hub, &t.id, &v["event"]),
+                    // A subagent's own stream is not forwarded by the CLI today; if it ever is, it is
+                    // not the main thread's text.
+                    Some("stream_event") if v["parent_tool_use_id"].is_null() => stream(hub, &t.id, &v["event"]),
+                    Some("system") => match v["subtype"].as_str() {
+                        Some("init") => {
+                            if let Some(model) = v["model"].as_str() {
+                                hub.set_model(&t.id, model)?;
+                            }
+                        }
+                        Some("task_started" | "task_notification") => {
+                            if let Some(p) = task_event(&v, &mut subagents) {
+                                hub.emit(&t.id, EventKind::Task, p)?;
+                            }
+                        }
+                        _ => {}
+                    },
                     _ => {
                         // An interrupted turn ends with an error result (`terminal_reason:
                         // aborted_streaming`) that is the user's doing, not a failure.
@@ -226,7 +243,9 @@ async fn session(
                             && v["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted"));
                         let events = if aborted { vec![] } else { map(&v, permission_mode.as_deref(), &decided) };
                         for (kind, payload) in events {
+                            // The activity is the main agent's; a subagent's tools are in its block.
                             match kind {
+                                _ if payload["parent"].is_string() => {}
                                 EventKind::ToolCall => hub.set_activity(&t.id, "tool", Some(tool_label(&payload["name"], &payload["input"]))),
                                 EventKind::ToolResult => hub.set_activity(&t.id, "thinking", None),
                                 _ => {}
@@ -253,7 +272,7 @@ async fn session(
                 }
             }
             _ = tokio::time::sleep_until(deadline) => {
-                if hub.retire(&t.id) {
+                if subagents.is_empty() && hub.retire(&t.id) {
                     let _ = child.kill().await;
                     return Ok(Exit::Done);
                 }
@@ -371,22 +390,67 @@ fn stream(hub: &Hub, thread: &str, e: &Value) {
     }
 }
 
+/// A subagent's state from `task_started` / `task_notification`. Only agents count (the CLI
+/// reports its background shells the same way); `agents` holds the task ids of those running.
+fn task_event(v: &Value, agents: &mut HashSet<String>) -> Option<Value> {
+    let task = v["task_id"].as_str()?.to_string();
+    let id = v["tool_use_id"].as_str()?;
+    if v["subtype"] == "task_started" {
+        if v["task_type"] != "local_agent" {
+            return None;
+        }
+        agents.insert(task);
+        return Some(json!({
+            "id": id, "status": "running", "description": v["description"],
+            "background": v["is_backgrounded"].as_bool().unwrap_or(false),
+        }));
+    }
+    if !agents.remove(&task) {
+        return None;
+    }
+    let status = match v["status"].as_str() {
+        Some("completed") => "completed",
+        Some("failed" | "error") => "failed",
+        _ => "stopped",
+    };
+    Some(json!({
+        "id": id, "status": status, "description": v["description"],
+        "duration_ms": v["usage"]["duration_ms"],
+    }))
+}
+
 /// stream-json message -> events. Thinking blocks and system noise (hooks, init, ...) are dropped.
+/// What a subagent does carries `parent_tool_use_id`, the parent's `Agent` call: its tool calls and
+/// results are kept with `parent` set.
 fn map(
     v: &Value,
     permission_mode: Option<&str>,
     decided: &HashSet<String>,
 ) -> Vec<(EventKind, Value)> {
     let mut out = vec![];
+    let parent = v["parent_tool_use_id"].as_str();
+    let tag = |mut p: Value| {
+        if let Some(parent) = parent {
+            p["parent"] = json!(parent);
+        }
+        p
+    };
     match v["type"].as_str() {
         Some("assistant") => {
             for b in v["message"]["content"].as_array().into_iter().flatten() {
                 match b["type"].as_str() {
-                    Some("text") => out.push((EventKind::AgentText, json!({"text": b["text"]}))),
-                    Some("tool_use") => out.push((
-                        EventKind::ToolCall,
-                        json!({"id": b["id"], "name": b["name"], "input": b["input"]}),
-                    )),
+                    // A subagent's report comes back in the parent's tool result; its text is not
+                    // part of the main transcript.
+                    Some("text") if parent.is_none() => {
+                        out.push((EventKind::AgentText, json!({"text": b["text"]})))
+                    }
+                    Some("tool_use") => {
+                        let mut p = json!({"id": b["id"], "name": b["name"], "input": b["input"]});
+                        if matches!(b["name"].as_str(), Some("Agent" | "Task")) {
+                            p["subagent"] = json!(true);
+                        }
+                        out.push((EventKind::ToolCall, tag(p)));
+                    }
                     _ => {}
                 }
             }
@@ -394,7 +458,7 @@ fn map(
         Some("user") => {
             for b in v["message"]["content"].as_array().into_iter().flatten() {
                 if b["type"] == "tool_result" {
-                    out.push((EventKind::ToolResult, json!({"id": b["tool_use_id"], "content": b["content"], "is_error": b["is_error"].as_bool().unwrap_or(false)})));
+                    out.push((EventKind::ToolResult, tag(json!({"id": b["tool_use_id"], "content": b["content"], "is_error": b["is_error"].as_bool().unwrap_or(false)}))));
                 }
             }
         }

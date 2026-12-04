@@ -41,6 +41,8 @@ fn home(name: &str) -> PathBuf {
 }
 
 fn start(home: &Path, ws: Option<u16>) -> Daemon {
+    // No real `claude` call to title the threads of a test.
+    std::fs::write(home.join("config"), "auto_title=off\n").unwrap();
     let sock = home.join("ripd.sock");
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ripd"));
     cmd.env("RIPPERDOC_HOME", home);

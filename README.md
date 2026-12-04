@@ -25,7 +25,7 @@ an import) and how long ago it last did anything.
 
 | Where | Keys |
 | --- | --- |
-| everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code, `ctrl+q` quit (agents keep running; `ctrl+c` quits too, except while the agent works, see below), `ctrl+g` mouse capture on/off |
+| everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code (in a thread: tools open/collapsed, see below), `ctrl+q` quit (agents keep running; `ctrl+c` quits too, except while the agent works, see below), `ctrl+g` mouse capture on/off |
 | Home | arrows + Enter pick a menu entry, `ctrl+p` provider, `shift+tab` permission mode, `esc` clears the prompt and chips |
 | prompt | `shift+tab` permission mode, `/attach PATH`, `ctrl+v` paste a clipboard image (macOS), `ctrl+x` remove the last chip |
 | thread | `esc` Home, `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
@@ -82,11 +82,32 @@ is `session/cancel` and a new `session/prompt`.
 
 ## Permission mode (Claude)
 
-`shift+tab` walks `default` -> `acceptEdits` -> `auto` -> `plan`; the caption under the prompt shows it (`claude · plan`).
+`shift+tab` walks `default` -> `acceptEdits` -> `auto` -> `plan`; the caption under the prompt shows the agent, the model and the mode (`claude · opus-4.7 · plan`; the model is the one the
+agent reported, on Home the `model` of `~/.claude/settings.json`, read only; there is no model switching).
 On Home it is the mode of the next new thread and is remembered in `$RIPPERDOC_HOME/config` (`permission_mode=...`); in a thread
 it is sent with `thread.configure {thread, permission_mode}` and takes effect from the next turn: ripd restarts the claude
 process quietly with `--resume` when that turn begins (the turn in flight keeps its old mode). A grok thread shows `acp`: ACP has
 no such modes and `thread.configure` answers with an error.
+
+## Tools, subagents and titles
+
+Between two messages of the agent, tool calls and results collapse to one line: `⏺ 6 tools · Bash ×3 · Edit ×2 · Write   ctrl+t`,
+with `· 1 failed` in red when a tool failed and `now: Bash cargo test` while the group is still being written. `ctrl+t` in a
+thread opens or collapses all of them; the choice is kept as `tools=open|collapsed` in `$RIPPERDOC_HOME/config`. Approvals are
+never collapsed.
+
+A subagent is one line pinned to its call, `⧉ list files · running · 3 tools · 9s` (then `done` or `failed`), with its own tool
+calls in it when open; `⧉ N agents running` sits above the prompt while any runs. ripd stores `task` events (`{id, status,
+description, background, duration_ms?}`) and tags a subagent's tool calls/results with `parent`; its chatter is dropped. Claude:
+`parent_tool_use_id` and `system/task_*`; ACP: the child session's updates and grok's `_x.ai/session_notification`
+(`subagent_spawned|finished`). Background agents are followed until their notification; ones left when the agent process ends are
+marked `stopped`.
+
+After the first message ripd asks `claude -p --model haiku --no-session-persistence --output-format text` for a title of 2-5
+words (background, from `$RIPPERDOC_HOME/title`, the message on stdin) and keeps the prompt-derived one on any failure;
+`auto_title=off` in the config disables it. The agent process gets `RIPPERDOC_RX_SESSION` (folder), `RIPPERDOC_RX_WINDOW` (title),
+`RIPPERDOC_RX_APP`, `RIPPERDOC_RX_WINDOW_FILE` (`$RIPPERDOC_HOME/rx/<thread>`, kept current) and `RX_OWNER` (its pid). While a thread
+is open the TUI sets the terminal title (OSC 2) and the Rex status icon (OSC 7501 `app=`); Home is `ripperdoc`; both are restored on exit.
 
 ## Attachments
 

@@ -4,6 +4,7 @@
 
 use super::{
     App, Screen, md,
+    tools::{self, Status, Subs, is_agent_call},
     ui::{approval_what, brief, clip, flat, options, wrap},
 };
 use ratatui::{
@@ -67,6 +68,8 @@ pub(super) struct Sent {
 #[derive(Default)]
 pub(super) struct Cache {
     pub(super) w: usize,
+    /// What the lines were made with besides the width: the lines go stale when it changes.
+    sig: (bool, usize, i64),
     /// Events turned into `lines` so far.
     pub(super) n: usize,
     lines: Vec<Line<'static>>,
@@ -159,6 +162,19 @@ fn chip_names(attachments: &Value) -> Vec<String> {
             format!("[{kind}: {}]", flat(&a["name"]))
         })
         .collect()
+}
+
+/// What the lines of a stretch of events depend on besides the events.
+struct Ctx<'a> {
+    w: usize,
+    chosen: Option<u64>,
+    /// Tool groups and subagent blocks shown in full (`ctrl+t`).
+    open: bool,
+    subs: &'a Subs,
+    /// ripd's clock, for the age of a running subagent.
+    now: i64,
+    /// What the agent is doing this moment (`Bash: cargo test`), for the group still being written.
+    live: Option<&'a str>,
 }
 
 /// One stored event (`AgentText` runs are glued by the caller).
@@ -258,25 +274,191 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize, cho
                 ));
             }
         }
-        EventKind::StateChanged => {}
+        EventKind::StateChanged | EventKind::Task => {}
     }
 }
 
-/// Stored events in order; consecutive `AgentText`s (old threads stored one per chunk) are one message.
-fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], w: usize, chosen: Option<u64>) {
+/// `⧉ Count files · running · 5 tools · 32s`, the description cut to what the rest leaves.
+fn sub_line(s: &tools::Sub, w: usize, now: i64) -> Line<'static> {
+    let (label, color) = match s.status() {
+        Status::Running => ("running", Color::Cyan),
+        Status::Done => ("done", Color::Green),
+        Status::Failed => ("failed", Color::Red),
+        Status::Stopped => ("stopped", Color::DarkGray),
+    };
+    let n = s.tools();
+    let rest = format!(
+        " · {label} · {n} tool{} · {}",
+        if n == 1 { "" } else { "s" },
+        duration(Duration::from_secs(s.secs(now)))
+    );
+    let desc = clip(&s.desc, w.saturating_sub(2 + rest.width()).max(4));
+    let st = Style::new().fg(color);
+    let rest_st = if s.status() == Status::Done {
+        st.dim()
+    } else {
+        st
+    };
+    Line::from(vec![
+        Span::styled("⧉ ", st),
+        Span::styled(desc, Style::new().fg(color).bold()),
+        Span::styled(rest, rest_st),
+    ])
+}
+
+/// A run of tool calls and results between messages: collapsed to one summary line and a line per
+/// subagent, or (`ctrl+t`) every call and result in order with the subagents' tools under them.
+fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, growing: bool) {
+    let regular = |e: &Event| {
+        e.kind == EventKind::ToolCall && e.payload["parent"].is_null() && !is_agent_call(&e.payload)
+    };
+    // The block of a subagent is drawn where its home event is, once.
+    let home = |e: &Event| -> Option<&tools::Sub> {
+        let id = e.payload["id"].as_str()?;
+        let is_home = matches!(e.kind, EventKind::ToolCall | EventKind::Task)
+            && e.payload["parent"].is_null();
+        c.subs.by_id.get(id).filter(|s| is_home && s.home == e.seq)
+    };
+    let names: Vec<String> = evs
+        .iter()
+        .filter(|e| regular(e))
+        .map(|e| flat(&e.payload["name"]))
+        .collect();
+    let failed = evs
+        .iter()
+        .filter(|e| {
+            e.kind == EventKind::ToolResult
+                && e.payload["parent"].is_null()
+                && e.payload["is_error"] == true
+                && e.payload["id"]
+                    .as_str()
+                    .is_none_or(|id| !c.subs.by_id.contains_key(id))
+        })
+        .count();
+    let subs: Vec<&tools::Sub> = evs.iter().filter_map(home).collect();
+    if names.is_empty() && subs.is_empty() {
+        return;
+    }
+    sep(out, last, Blk::Tool);
+    if c.open {
+        for e in evs {
+            if let Some(s) = home(e) {
+                out.push(sub_line(s, c.w, c.now));
+                for ch in &s.children {
+                    let (glyph, st) = if ch.failed {
+                        ("  ✕ ", Style::new().fg(Color::Red).dim())
+                    } else {
+                        ("  ⏺ ", Style::new().fg(Color::Yellow).dim())
+                    };
+                    let text = clip(&ch.text, c.w.saturating_sub(4));
+                    out.push(Line::from(vec![
+                        Span::styled(glyph, st),
+                        Span::styled(text, Style::new().dark_gray()),
+                    ]));
+                }
+            } else if regular(e)
+                || (e.kind == EventKind::ToolResult
+                    && e.payload["parent"].is_null()
+                    && e.payload["id"]
+                        .as_str()
+                        .is_none_or(|id| !c.subs.by_id.contains_key(id)))
+            {
+                event(out, last, e, c.w, c.chosen);
+            }
+        }
+        return;
+    }
+    if !names.is_empty() {
+        let mut counts: Vec<(&str, usize)> = vec![];
+        for n in &names {
+            match counts.iter_mut().find(|(k, _)| k == n) {
+                Some((_, v)) => *v += 1,
+                None => counts.push((n, 1)),
+            }
+        }
+        counts.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
+        let n = names.len();
+        let mut spans = vec![
+            Span::styled("⏺ ", Style::new().fg(Color::Yellow).dim()),
+            Span::styled(
+                format!("{n} tool{}", if n == 1 { "" } else { "s" }),
+                Style::new().bold().dim(),
+            ),
+        ];
+        if failed > 0 {
+            spans.push(Span::styled(
+                format!(" · {failed} failed"),
+                Style::new().fg(Color::Red),
+            ));
+        }
+        let detail = match c.live.filter(|_| growing) {
+            Some(now) => format!("now: {}", now.replacen(": ", " ", 1)),
+            None => counts
+                .iter()
+                .map(|(k, v)| {
+                    if *v > 1 {
+                        format!("{k} ×{v}")
+                    } else {
+                        k.to_string()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" · "),
+        };
+        let used: usize = spans.iter().map(Span::width).sum::<usize>() + 3;
+        let hint = "   ctrl+t";
+        let room = c.w.saturating_sub(used);
+        let (detail, hint) = if detail.width() + hint.width() <= room {
+            (detail, hint)
+        } else {
+            (clip(&detail, room), "")
+        };
+        spans.push(Span::styled(
+            format!(" · {detail}"),
+            Style::new().dark_gray(),
+        ));
+        spans.push(Span::styled(hint, Style::new().dark_gray().dim()));
+        out.push(Line::from(spans));
+    }
+    out.extend(subs.into_iter().map(|s| sub_line(s, c.w, c.now)));
+}
+
+/// Stored events in order; consecutive `AgentText`s (old threads stored one per chunk) are one
+/// message, and the tool calls between messages are one group. `tail`: the slice ends where the
+/// transcript does, so its last group may still be growing.
+fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tail: bool) {
     let mut i = 0;
     while i < evs.len() {
-        if evs[i].kind == EventKind::AgentText {
-            let mut text = String::new();
-            while i < evs.len() && evs[i].kind == EventKind::AgentText {
-                text.push_str(evs[i].payload["text"].as_str().unwrap_or_default());
+        match evs[i].kind {
+            EventKind::AgentText => {
+                let mut text = String::new();
+                while i < evs.len() && evs[i].kind == EventKind::AgentText {
+                    text.push_str(evs[i].payload["text"].as_str().unwrap_or_default());
+                    i += 1;
+                }
+                sep(out, last, Blk::Agent);
+                out.extend(md::render(&text, c.w));
+            }
+            EventKind::ToolCall | EventKind::ToolResult | EventKind::Task => {
+                let j = i + evs[i..]
+                    .iter()
+                    .take_while(|e| {
+                        matches!(
+                            e.kind,
+                            EventKind::ToolCall
+                                | EventKind::ToolResult
+                                | EventKind::Task
+                                | EventKind::StateChanged
+                        )
+                    })
+                    .count();
+                group(out, last, &evs[i..j], c, tail && j == evs.len());
+                i = j;
+            }
+            _ => {
+                event(out, last, &evs[i], c.w, c.chosen);
                 i += 1;
             }
-            sep(out, last, Blk::Agent);
-            out.extend(md::render(&text, w));
-        } else {
-            event(out, last, &evs[i], w, chosen);
-            i += 1;
         }
     }
 }
@@ -311,7 +493,10 @@ impl App {
         match (&self.overlay, self.screen) {
             (Some(super::Overlay::Picker(_)), _) | (None, Screen::Home) => running(),
             (Some(_), _) => false,
-            (None, Screen::Thread) => self.current.as_deref().is_some_and(|id| self.working(id)),
+            (None, Screen::Thread) => {
+                self.current.as_deref().is_some_and(|id| self.working(id))
+                    || self.agents_running() > 0
+            }
         }
     }
 
@@ -362,31 +547,81 @@ impl App {
         let evs = self.events.get(&id).map_or(&[][..], Vec::as_slice);
         // What is drawn afresh each time: the approvals still pending and everything after them,
         // and the last message (more of it may follow in the same run of events).
-        let mut cut = pending_approvals(evs)
-            .first()
-            .map_or(evs.len(), |e| e.seq as usize - 1);
+        let approval = pending_approvals(evs).first().map(|e| e.seq as usize - 1);
+        let mut cut = approval.unwrap_or(evs.len());
+        let tool = |e: &Event| {
+            matches!(
+                e.kind,
+                EventKind::ToolCall | EventKind::ToolResult | EventKind::Task
+            )
+        };
+        // A group of tool calls at the end may still grow: it is drawn afresh too (an approval
+        // ends it).
+        let ends_in_tools = evs[..cut]
+            .iter()
+            .rev()
+            .find(|e| e.kind != EventKind::StateChanged)
+            .is_some_and(tool);
+        if approval.is_none() && ends_in_tools {
+            while cut > 0 && (tool(&evs[cut - 1]) || evs[cut - 1].kind == EventKind::StateChanged) {
+                cut -= 1;
+            }
+        }
         while cut > 0 && evs[cut - 1].kind == EventKind::AgentText {
             cut -= 1;
         }
+        let subs = tools::subs(evs);
+        let now = self.ripd_now();
+        // Elapsed times of subagents that run are in the cached lines too: they go stale each second.
+        let sig = (
+            self.tools_open,
+            subs.events,
+            if subs.running > 0 { now / 1000 } else { 0 },
+        );
         let cache = self.chat.entry(id.clone()).or_default();
         let resized = cache.w != w;
-        if resized || cache.n > cut {
+        if resized || cache.n > cut || cache.sig != sig {
             *cache = Cache {
                 w,
+                sig,
                 ..Default::default()
             };
         }
+        let live = self
+            .act
+            .get(&id)
+            .filter(|a| a.status == "tool")
+            .and_then(|a| a.detail.as_deref())
+            .filter(|_| {
+                self.sent.contains_key(&id)
+                    || self
+                        .threads
+                        .iter()
+                        .any(|t| t.id == id && t.state == State::Running)
+            });
+        let ctx = Ctx {
+            w,
+            chosen,
+            open: self.tools_open,
+            subs: &subs,
+            now,
+            live,
+        };
         run(
             &mut cache.lines,
             &mut cache.last,
             &evs[cache.n..cut],
-            w,
-            None,
+            &Ctx {
+                chosen: None,
+                live: None,
+                ..ctx
+            },
+            false,
         );
         cache.n = cut;
         let mut tail = vec![];
         let mut last = cache.last;
-        run(&mut tail, &mut last, &evs[cut..], w, chosen);
+        run(&mut tail, &mut last, &evs[cut..], &ctx, true);
         if let Some(s) = self.sent.get(&id) {
             sep(&mut tail, &mut last, Blk::User);
             user_block(&mut tail, &s.text, &s.chips, w, false);

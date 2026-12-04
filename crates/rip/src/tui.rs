@@ -13,6 +13,7 @@ mod state;
 mod tests;
 #[cfg(test)]
 mod tests_md;
+mod tools;
 mod ui;
 
 use crate::conn::{Closer, Conn, grok};
@@ -52,6 +53,8 @@ pub fn run() -> Result<()> {
     app.exe = state::Stamp::now();
     app.restore_view(state::take_view());
     app.mouse = state::read_mouse(&app.home);
+    app.tools_open = state::read_tools(&app.home);
+    app.default_model = state::claude_default_model();
     let mut term = init(app.mouse);
     let res = app.run(&mut term);
     restore();
@@ -64,6 +67,8 @@ pub fn run() -> Result<()> {
 /// shift or option, hence the `ctrl+g` switch.
 fn init(mouse: bool) -> DefaultTerminal {
     let term = ratatui::init();
+    // Keep the title the terminal had (pushed on its title stack) to put it back at the end.
+    print_now("\x1b[22;0t");
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
     if mouse {
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
@@ -77,7 +82,21 @@ fn restore() {
         DisableMouseCapture,
         DisableBracketedPaste
     );
+    print_now("\x1b[23;0t\x1b]7501;state=idle:app=\x1b\\");
     ratatui::restore();
+}
+
+fn print_now(s: &str) {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    let _ = out.write_all(s.as_bytes());
+    let _ = out.flush();
+}
+
+fn local_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
 }
 
 /// Lines per wheel notch (and per arrow press): a phone needs more than one to get anywhere.
@@ -362,6 +381,16 @@ struct App {
     queue: HashMap<String, QueueState>,
     /// Esc was pressed once on a working thread; the next one stops the agent.
     armed: bool,
+    /// Tool groups and subagent blocks are shown in full; `ctrl+t` in a thread, kept in the config.
+    tools_open: bool,
+    /// Local clock minus ripd's, from the last `activity` (0 on one machine).
+    skew: i64,
+    /// A fixed clock (unix ms) for tests.
+    now_ms: Option<i64>,
+    /// The model of the user's own claude settings: what a new Claude thread starts with.
+    default_model: Option<String>,
+    /// The last title / icon sequence written to the terminal.
+    osc: String,
     /// Wheel and touch scrolling (mouse capture); `ctrl+g` switches it and the config keeps it.
     mouse: bool,
     /// The terminal still has to be told about a change of `mouse`.
@@ -418,6 +447,11 @@ impl App {
             bottom: 0,
             queue: Default::default(),
             armed: false,
+            tools_open: false,
+            skew: 0,
+            now_ms: None,
+            default_model: None,
+            osc: String::new(),
             mouse: true,
             mouse_sync: false,
             status: String::new(),
@@ -472,6 +506,11 @@ impl App {
                 };
                 term.draw(|f| self.draw(f))?;
                 self.dirty = false;
+                let osc = self.osc();
+                if osc != self.osc {
+                    print_now(&osc);
+                    self.osc = osc;
+                }
             }
             if self.job.is_some() {
                 self.run_job();
@@ -554,6 +593,45 @@ impl App {
         *term = init(self.mouse);
         self.exe = before;
         self.status = format!("reload failed: {err}");
+    }
+
+    /// ripd's clock as far as we can tell (unix ms).
+    fn ripd_now(&self) -> i64 {
+        self.now_ms.unwrap_or_else(local_ms) - self.skew
+    }
+
+    /// Subagents of the open thread that are still running.
+    fn agents_running(&self) -> usize {
+        let evs = self
+            .current
+            .as_ref()
+            .and_then(|id| self.events.get(id))
+            .map_or(&[][..], Vec::as_slice);
+        tools::subs(evs).running
+    }
+
+    fn toggle_tools(&mut self) {
+        self.tools_open = !self.tools_open;
+        if let Err(e) = state::write_tools(&self.home, self.tools_open) {
+            self.status = format!("cannot save the choice: {e}");
+        }
+    }
+
+    /// Title and icon of the terminal: the open thread's title and agent, `ripperdoc` on Home.
+    fn osc(&self) -> String {
+        let (title, app, state) = match (self.screen, self.cur()) {
+            (Screen::Thread, Some(t)) => (
+                self.label(t),
+                match &t.provider {
+                    Provider::Claude { .. } => "claude-code".to_string(),
+                    p => ui::provider_name(p),
+                },
+                if self.busy(&t.id) { "working" } else { "idle" },
+            ),
+            _ => ("ripperdoc".into(), String::new(), "idle"),
+        };
+        let title: String = title.chars().filter(|c| !c.is_control()).collect();
+        format!("\x1b]2;{title}\x07\x1b]7501;state={state}:app={app}\x1b\\")
     }
 
     fn moving(&self) -> bool {
@@ -683,6 +761,7 @@ impl App {
                 self.upsert(*t);
             }
             Msg::Activity(id, Some(a)) => {
+                self.skew = local_ms() - a.now;
                 let ran = Duration::from_millis((a.now - a.since).max(0) as u64);
                 let start = Instant::now().checked_sub(ran).unwrap_or_else(Instant::now);
                 let act = chat::Act {
@@ -721,7 +800,10 @@ impl App {
                         EventKind::UserMsg => {
                             self.sent.remove(&ev.thread);
                         }
-                        EventKind::AgentText | EventKind::ToolCall => {
+                        // A subagent's tool call is not the end of the main agent's message.
+                        EventKind::AgentText | EventKind::ToolCall
+                            if ev.payload["parent"].is_null() =>
+                        {
                             self.live.remove(&ev.thread);
                         }
                         EventKind::StateChanged
@@ -848,6 +930,7 @@ impl App {
                 KeyCode::Char('v') => self.paste_clipboard(),
                 KeyCode::Char('r') => self.open_picker(),
                 KeyCode::Char('o') => self.open_orch(),
+                KeyCode::Char('t') if self.screen == Screen::Thread => self.toggle_tools(),
                 KeyCode::Char('t') => self.open_import(),
                 KeyCode::Char('p') if self.screen == Screen::Home => self.claude = !self.claude,
                 KeyCode::Char('s') if self.screen == Screen::Thread => self.send_with(true),

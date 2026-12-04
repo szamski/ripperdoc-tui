@@ -493,5 +493,6 @@ fn render(ev: &Event) -> String {
         EventKind::StateChanged => format!("\n[state: {}]\n", s("state")),
         EventKind::Info => format!("\n[info] {}\n", s("message")),
         EventKind::Error => format!("\n[error] {}\n", s("message")),
+        EventKind::Task => format!("\n[subagent {}] {}\n", s("status"), s("description")),
     }
 }

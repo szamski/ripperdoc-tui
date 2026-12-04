@@ -1,34 +1,44 @@
 //! The RIPPERDOC logo of the home screen: a neon gradient that drifts with time plus a periodic
 //! glitch. Colour and glitch are pure functions of (position, time), so tests can pin them down.
 //!
-//! The face ("scan": chunky two-column stems, cut corners, half blocks) lives in `GLYPHS` only;
-//! swapping the font means replacing that table (4 rows per letter, equal widths per letter).
+//! The face is the 10-row `ART` (RIPPER and DOC side by side). Smaller variants cut it at fixed
+//! columns: RIPPER over DOC, or RIP / PER / DOC on a phone using only the solid top rows. To
+//! swap the art, replace `ART` and the split columns.
 
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
 
-const GLYPHS: [(char, [&str; 4]); 7] = [
-    ('R', ["▄█▀▀▀▄", "██▄▄▄█", "██ ▀█▄", "██   ▀"]),
-    ('I', ["▀██▀", " ██ ", " ██ ", "▄██▄"]),
-    ('P', ["▄█▀▀▀▄", "██▄▄▄█", "██ ▀▀▀", "██    "]),
-    ('E', ["▄█▀▀▀▀", "██▄▄▄ ", "██    ", "▀█▄▄▄▄"]),
-    ('D', ["▄█▀▀▀▄", "██   █", "██   █", "▀█▄▄▄▀"]),
-    ('O', ["▄█▀▀▀▄", "██   █", "██   █", "▀█▄▄▄▀"]),
-    ('C', ["▄█▀▀▀▀", "██    ", "██    ", "▀█▄▄▄▄"]),
+/// The face, verbatim (row 0 starts with a space on purpose).
+const ART: [&str; 10] = [
+    " ██▀███   ██▓ ██▓███   ██▓███  ▓█████  ██▀███  ▓█████▄  ▒█████   ▄████▄",
+    "▓██ ▒ ██▒▓██▒▓██░  ██▒▓██░  ██▒▓█   ▀ ▓██ ▒ ██▒▒██▀ ██▌▒██▒  ██▒▒██▀ ▀█",
+    "▓██ ░▄█ ▒▒██▒▓██░ ██▓▒▓██░ ██▓▒▒███   ▓██ ░▄█ ▒░██   █▌▒██░  ██▒▒▓█    ▄",
+    "▒██▀▀█▄  ░██░▒██▄█▓▒ ▒▒██▄█▓▒ ▒▒▓█  ▄ ▒██▀▀█▄  ░▓█▄   ▌▒██   ██░▒▓▓▄ ▄██▒",
+    "░██▓ ▒██▒░██░▒██▒ ░  ░▒██▒ ░  ░░▒████▒░██▓ ▒██▒░▒████▓ ░ ████▓▒░▒ ▓███▀ ░",
+    "░ ▒▓ ░▒▓░░▓  ▒▓▒░ ░  ░▒▓▒░ ░  ░░░ ▒░ ░░ ▒▓ ░▒▓░ ▒▒▓  ▒ ░ ▒░▒░▒░ ░ ░▒ ▒  ░",
+    "  ░▒ ░ ▒░ ▒ ░░▒ ░     ░▒ ░      ░ ░  ░  ░▒ ░ ▒░ ░ ▒  ▒   ░ ▒ ▒░   ░  ▒",
+    "  ░░   ░  ▒ ░░░       ░░          ░     ░░   ░  ░ ░  ░ ░ ░ ░ ▒  ░",
+    "   ░      ░                       ░  ░   ░        ░        ░ ░  ░ ░",
+    "                                                ░               ░",
 ];
+/// Column where DOC starts (its D). Everything before it is RIPPER.
+const SPLIT_DOC: usize = 47;
+/// Column where PER starts (RIP is before it). Used by the phone variant only.
+const SPLIT_PER: usize = 21;
+/// Solid rows of each word on the phone; the drip below them is dropped.
+const PHONE_ROWS: usize = 5;
 
-/// One line of the face: `text` letter by letter with `gap` blanks between.
-fn word(text: &str, gap: usize) -> [String; 4] {
-    let glyph = |c: char| GLYPHS.iter().find(|(l, _)| *l == c).map(|(_, g)| g);
-    std::array::from_fn(|y| {
-        text.chars()
-            .filter_map(glyph)
-            .map(|g| g[y])
-            .collect::<Vec<_>>()
-            .join(&" ".repeat(gap))
-    })
+/// Columns each variant needs: the art width (or its widest part) plus one margin column.
+pub const WIDE_W: u16 = 74;
+pub const STACK_W: u16 = 48;
+pub const PHONE_W: u16 = 27;
+pub const MINI_W: u16 = 23;
+const NOISE: [char; 4] = ['█', '▓', '▒', '░'];
+
+fn width(s: &str) -> usize {
+    s.chars().count()
 }
 
 /// A circuit trace of exactly `w` columns (at least 10).
@@ -36,31 +46,57 @@ fn circuit(w: usize) -> String {
     format!("╶─┤·├{}┤·├─╴", "─".repeat(w - 10))
 }
 
-fn width(s: &str) -> usize {
-    s.chars().count()
+/// Columns `from..to` of each row, right-trimmed, all padded to the widest of them.
+fn cut(rows: &[Vec<char>], from: usize, to: usize) -> Vec<String> {
+    let parts: Vec<String> = rows
+        .iter()
+        .map(|r| {
+            let n = r.len();
+            r[from.min(n)..to.min(n)]
+                .iter()
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    let w = parts.iter().map(|p| width(p)).max().unwrap_or(0);
+    parts.iter().map(|p| format!("{p:<w$}")).collect()
 }
 
-/// Width of the one-line logo (gap 3); phone and minimal ones are derived the same way.
-pub const WIDE_W: u16 = 76;
-/// RIPPER above DOC, for ~45 columns.
-pub const STACK_W: u16 = 39;
-pub const MINI_W: u16 = 23;
-const NOISE: [char; 4] = ['█', '▓', '▒', '░'];
+/// A block of equal-width rows centred in `w` columns.
+fn centre(block: Vec<String>, w: usize) -> Vec<String> {
+    let bw = block.first().map_or(0, |r| width(r));
+    let pad = w.saturating_sub(bw) / 2;
+    block
+        .iter()
+        .map(|r| format!("{:pad$}{r:<rest$}", "", rest = w - pad))
+        .collect()
+}
 
-/// The largest variant that fits: the face on one line, the face on two (RIPPER / DOC), a spaced
-/// one-line title, or plain text. Every row of a variant has the same width.
+/// The largest variant that fits, in order: the whole art, RIPPER over DOC, RIP / PER / DOC,
+/// a spaced one-line title, or plain text. Every row of a variant has the same width.
 pub fn rows(w: u16, h: u16) -> Vec<String> {
-    if w >= WIDE_W && h >= 18 {
-        let mut r = word("RIPPERDOC", 3).to_vec();
+    let art: Vec<Vec<char>> = ART.iter().map(|r| r.chars().collect()).collect();
+    if w >= WIDE_W && h >= 23 {
+        let mut r = cut(&art, 0, usize::MAX);
         r.push(circuit(width(&r[0])));
         r
-    } else if w >= STACK_W && h >= 22 {
-        let (top, bottom) = (word("RIPPER", 1), word("DOC", 1));
-        let pad = (width(&top[0]) - width(&bottom[0])) / 2;
-        let mut r = top.to_vec();
-        r.extend(bottom.map(|b| format!("{:pad$}{b:<rest$}", "", rest = width(&top[0]) - pad)));
-        r.push(circuit(width(&top[0])));
+    } else if w >= STACK_W && h >= 26 {
+        let top = cut(&art, 0, SPLIT_DOC);
+        let tw = width(&top[0]);
+        let mut r = top;
+        r.extend(centre(cut(&art, SPLIT_DOC, usize::MAX), tw));
+        r.push(circuit(tw));
         r
+    } else if w >= PHONE_W && h >= 25 {
+        let solid = &art[..PHONE_ROWS];
+        let words = [
+            cut(solid, 0, SPLIT_PER),
+            cut(solid, SPLIT_PER, SPLIT_DOC),
+            cut(solid, SPLIT_DOC, usize::MAX),
+        ];
+        let pw = words.iter().map(|b| width(&b[0])).max().unwrap_or(0);
+        words.into_iter().flat_map(|b| centre(b, pw)).collect()
     } else if w >= MINI_W && h >= 12 {
         vec!["╶┤ R I P P E R D O C ├╴".into()]
     } else {

@@ -57,6 +57,7 @@ fn thread(id: &str, state: State) -> Thread {
         worktree: None,
         imported_from: None,
         title: None,
+        model: None,
         updated_at: 0,
     }
 }
@@ -125,9 +126,9 @@ fn home_renders_at_all_sizes() {
         assert!(text.contains('┌') && text.contains('┘'), "{w}x{h}\n{text}");
     }
     // The wide logo needs room; narrower screens get RIPPER over DOC, then the spaced title.
-    assert!(render(&mut a, 160, 40).contains("██▄▄▄█    ██    ██▄▄▄█"));
-    assert!(render(&mut a, 45, 30).contains("██▄▄▄█  ██  ██▄▄▄█"));
-    assert!(render(&mut a, 40, 20).contains("╶┤ R I P P E R D O C ├╴"));
+    assert!(render(&mut a, 160, 40).contains("██▀███   ██▓ ██▓███   ██▓███"));
+    assert!(render(&mut a, 45, 30).contains("▓█████▄  ▒█████"));
+    assert!(render(&mut a, 30, 20).contains("╶┤ R I P P E R D O C ├╴"));
     assert!(render(&mut a, 22, 20).contains("RIPPERDOC"));
 }
 
@@ -148,6 +149,7 @@ fn thread_view_renders_at_all_sizes() {
     let (mut a, _l) = app();
     let id = "1a2b3c4d-0000";
     let mut t = thread(id, State::AwaitingApproval);
+    a.tools_open = true;
     t.worktree = Some(Worktree {
         path: "/w".into(),
         branch: "rip/x".into(),
@@ -400,21 +402,27 @@ fn gradient_moves_with_time_and_falls_back_to_256_colours() {
 }
 
 #[test]
-fn every_logo_row_has_one_width() {
-    let same = |rows: &[String], n: usize, w: u16| {
-        assert_eq!(rows.len(), n);
+fn logo_variants_have_one_width_and_pick_by_size() {
+    let width_of = |rows: &[String]| {
+        let w = rows[0].chars().count();
         for r in rows {
-            assert_eq!(r.chars().count(), w as usize, "{r:?}");
+            assert_eq!(r.chars().count(), w, "{r:?}");
         }
+        w
     };
-    same(&logo::rows(160, 40), 5, logo::WIDE_W);
-    same(&logo::rows(45, 30), 9, logo::STACK_W);
-    same(&logo::rows(40, 20), 1, logo::MINI_W);
-    assert_eq!(logo::rows(20, 20), ["RIPPERDOC"]);
-    // The phone variant fits 40 columns of height 22 and the wide one 80x18.
-    assert_eq!(logo::rows(80, 18).len(), 5);
-    assert_eq!(logo::rows(39, 22).len(), 9);
-    assert_eq!(logo::rows(80, 17).len(), 1);
+    // wide: 10 art rows and the circuit line, 73 columns.
+    let wide = logo::rows(120, 40);
+    assert_eq!((wide.len(), width_of(&wide)), (11, 73));
+    // stack: RIPPER over DOC, 21 rows and the circuit line.
+    let stack = logo::rows(60, 30);
+    assert_eq!((stack.len(), width_of(&stack)), (21, 47));
+    // phone: RIP / PER / DOC, the 5 solid rows of each.
+    let phone = logo::rows(45, 30);
+    assert_eq!((phone.len(), width_of(&phone)), (15, 26));
+    // mini one-liner, then plain text.
+    let mini = logo::rows(30, 20);
+    assert_eq!((mini.len(), width_of(&mini)), (1, logo::MINI_W as usize));
+    assert_eq!(logo::rows(20, 10), ["RIPPERDOC"]);
 }
 
 #[test]
@@ -623,8 +631,9 @@ fn shift_tab_walks_the_modes_and_the_caption_shows_them() {
     a.key(tab);
     for size in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, size.0, size.1);
-        assert!(text.contains("claude · acceptEdits"), "{text}");
-        assert!(text.contains("shift+tab"), "{text}");
+        assert!(text.contains("claude · default · acceptEdits"), "{text}");
+        // The model name takes the room the key hint had on a narrow panel.
+        assert_eq!(text.contains("shift+tab"), size.0 >= 80, "{text}");
     }
     // The choice outlives the TUI, in the config file next to the other lines.
     std::fs::create_dir_all(&a.home).unwrap();
@@ -680,7 +689,7 @@ fn a_thread_shows_its_mode_and_attachments_in_the_transcript() {
             "▌ what is this?",
             "[img: red.png]",
             "[file: x.bin]",
-            "claude · plan",
+            "claude · default · plan",
         ] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
@@ -1083,6 +1092,7 @@ fn spinners_show_in_the_picker_and_on_home() {
 fn the_transcript_is_formatted_markdown_at_45_and_100_columns() {
     let (mut a, _l) = app();
     let id = "1177aa11-1";
+    a.tools_open = true;
     a.upsert(thread(id, State::Idle));
     a.screen = Screen::Thread;
     a.current = Some(id.into());
@@ -1531,4 +1541,358 @@ fn the_wheel_moves_the_selection_of_an_overlay() {
     };
     assert_eq!(p.sel, 0);
     assert_eq!(a.scroll, 0, "the transcript behind it does not move");
+}
+
+fn evt(id: &str, seq: u64, ts: i64, kind: EventKind, payload: Value) -> Event {
+    Event {
+        ts,
+        ..ev(id, seq, kind, payload)
+    }
+}
+
+fn call(id: &str, seq: u64, name: &str, cmd: &str) -> Event {
+    ev(
+        id,
+        seq,
+        EventKind::ToolCall,
+        json!({"id": format!("t{seq}"), "name": name, "input": {"command": cmd}}),
+    )
+}
+
+fn result(id: &str, seq: u64, of: u64, text: &str, bad: bool) -> Event {
+    ev(
+        id,
+        seq,
+        EventKind::ToolResult,
+        json!({"id": format!("t{of}"), "content": text, "is_error": bad}),
+    )
+}
+
+/// Six tool calls between two messages, one of them failed.
+fn tool_run(id: &str) -> Vec<Event> {
+    let mut v = vec![ev(id, 1, EventKind::UserMsg, json!({"text": "fix it"}))];
+    for (i, (name, bad)) in [
+        ("Bash", false),
+        ("Bash", true),
+        ("Edit", false),
+        ("Bash", false),
+        ("Edit", false),
+        ("Write", false),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let seq = 2 + 2 * i as u64;
+        v.push(call(id, seq, name, "cmd"));
+        v.push(result(
+            id,
+            seq + 1,
+            seq,
+            if *bad { "boom" } else { "ok" },
+            *bad,
+        ));
+    }
+    v.push(ev(
+        id,
+        14,
+        EventKind::AgentText,
+        json!({"text": "all done"}),
+    ));
+    v
+}
+
+#[test]
+fn tool_calls_between_messages_are_one_line_and_ctrl_t_opens_them() {
+    let (mut a, _l) = app();
+    let id = "7001aa11-1";
+    open(&mut a, id, State::Idle);
+    a.events.insert(id.into(), tool_run(id));
+    let text = render(&mut a, 80, 24);
+    let rows = rows_of(&text);
+    let sum = "⏺ 6 tools · 1 failed · Bash ×3 · Edit ×2 · Write   ctrl+t";
+    assert_eq!(rows.iter().filter(|r| r.trim() == sum).count(), 1, "{text}");
+    assert!(!text.contains("⏺ Bash"), "{text}");
+    assert!(
+        text.contains("all done") && text.contains("▌ fix it"),
+        "{text}"
+    );
+    // At 45 columns the failure still shows; the names are cut.
+    let narrow = render(&mut a, 45, 24);
+    assert!(
+        narrow.contains("⏺ 6 tools · 1 failed · Bash ×3"),
+        "{narrow}"
+    );
+    assert!(narrow.contains("ctrl+t tools"), "footer: {narrow}");
+    // ctrl+t opens every group (and keeps the choice), ctrl+t again folds them.
+    a.key(ctrl('t'));
+    assert!(a.tools_open && state::read_tools(&a.home));
+    let open_text = render(&mut a, 80, 30);
+    assert_eq!(open_text.matches("⏺ Bash  cmd").count(), 3, "{open_text}");
+    assert!(open_text.contains("  ✕ boom"), "{open_text}");
+    assert!(!open_text.contains("6 tools"), "{open_text}");
+    a.key(ctrl('t'));
+    assert!(!a.tools_open && !state::read_tools(&a.home));
+    assert!(render(&mut a, 80, 24).contains(sum));
+}
+
+#[test]
+fn ctrl_t_still_imports_on_home_and_an_approval_is_never_folded() {
+    let (mut a, l) = app();
+    let calls = answering(l, json!([]));
+    a.key(ctrl('t'));
+    assert_eq!(calls.try_recv().unwrap().0, "t3.list");
+    assert!(a.status.contains("no T3 Code threads"), "{}", a.status);
+    let id = "7002aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    let mut evs = tool_run(id);
+    evs.pop();
+    evs.push(ev(
+        id,
+        14,
+        EventKind::StateChanged,
+        json!({"state": "awaiting_approval"}),
+    ));
+    evs.push(ev(
+        id,
+        15,
+        EventKind::ApprovalRequest,
+        json!({"request_id": "r", "tool_call": {"title": "Bash", "rawInput": {"command": "rm x"}},
+               "options": [{"name": "Allow"}, {"name": "Deny"}]}),
+    ));
+    a.events.insert(id.into(), evs);
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains("⏺ 6 tools"), "{text}");
+    assert!(text.contains("APPROVAL NEEDED: Bash rm x"), "{text}");
+}
+
+#[test]
+fn the_group_being_written_shows_the_tool_in_use() {
+    let (mut a, _l) = app();
+    let id = "7003aa11-1";
+    open(&mut a, id, State::Running);
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            call(id, 2, "Read", "a"),
+            result(id, 3, 2, "x", false),
+            call(id, 4, "Bash", "cargo test"),
+            call(id, 5, "Edit", "b"),
+            call(id, 6, "Bash", "cargo test"),
+        ],
+    );
+    a.act
+        .insert(id.into(), working("tool", Some("Bash: cargo test"), 5));
+    let text = render(&mut a, 60, 20);
+    assert!(text.contains("⏺ 4 tools · now: Bash cargo test"), "{text}");
+    // The turn is over: names again.
+    a.act.remove(id);
+    a.upsert(thread(id, State::Idle));
+    assert!(render(&mut a, 60, 20).contains("⏺ 4 tools · Bash ×2 · Read · Edit"));
+}
+
+#[test]
+fn the_caption_names_the_model() {
+    let (mut a, _l) = app();
+    assert!(render(&mut a, 45, 24).contains("claude · default · default"));
+    a.default_model = Some("claude-opus-4-7".into());
+    assert!(render(&mut a, 45, 24).contains("claude · opus-4.7 · default"));
+    let id = "7004aa11-1";
+    let mut t = thread(id, State::Idle);
+    t.provider = Provider::Claude {
+        permission_mode: Some("auto".into()),
+    };
+    t.model = Some("claude-haiku-5-5".into());
+    a.upsert(t);
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    assert!(render(&mut a, 45, 24).contains("claude · haiku-5.5 · auto"));
+    let mut g = thread("7005aa11-1", State::Idle);
+    g.provider = crate::conn::grok();
+    g.model = Some("grok-4.7".into());
+    a.upsert(g);
+    a.current = Some("7005aa11-1".into());
+    assert!(render(&mut a, 45, 24).contains("grok · 4.7 · acp"));
+}
+
+fn subagent_run(id: &str, done: bool) -> Vec<Event> {
+    let t0 = 1_000_000;
+    let mut v = vec![
+        ev(id, 1, EventKind::UserMsg, json!({"text": "count"})),
+        evt(
+            id,
+            2,
+            t0,
+            EventKind::ToolCall,
+            json!({"id": "ag1", "name": "Agent", "subagent": true, "input": {"description": "Count files in the project"}}),
+        ),
+        evt(
+            id,
+            3,
+            t0,
+            EventKind::Task,
+            json!({"id": "ag1", "status": "running", "description": "Count files in the project", "background": true}),
+        ),
+        evt(
+            id,
+            4,
+            t0 + 1000,
+            EventKind::ToolCall,
+            json!({"id": "c1", "parent": "ag1", "name": "Bash", "input": {"command": "ls"}}),
+        ),
+        evt(
+            id,
+            5,
+            t0 + 2000,
+            EventKind::ToolResult,
+            json!({"id": "c1", "parent": "ag1", "content": "denied", "is_error": true}),
+        ),
+        evt(
+            id,
+            6,
+            t0 + 3000,
+            EventKind::ToolCall,
+            json!({"id": "c2", "parent": "ag1", "name": "Read", "input": {"file_path": "a.txt"}}),
+        ),
+        // A background agent's tool result says it was launched; that is not its end.
+        evt(
+            id,
+            7,
+            t0 + 3500,
+            EventKind::ToolResult,
+            json!({"id": "ag1", "content": "launched", "is_error": false}),
+        ),
+        evt(
+            id,
+            8,
+            t0 + 4000,
+            EventKind::ToolCall,
+            json!({"id": "t9", "name": "Bash", "input": {"command": "date"}}),
+        ),
+    ];
+    if done {
+        v.push(evt(
+            id,
+            9,
+            t0 + 9000,
+            EventKind::Task,
+            json!({"id": "ag1", "status": "completed", "duration_ms": 8600}),
+        ));
+    }
+    v
+}
+
+#[test]
+fn a_subagent_is_one_line_with_its_tools_and_time_and_a_counter_above_the_prompt() {
+    let (mut a, _l) = app();
+    let id = "7006aa11-1";
+    open(&mut a, id, State::Idle);
+    a.now_ms = Some(1_032_000);
+    a.events.insert(id.into(), subagent_run(id, false));
+    let text = render(&mut a, 45, 24);
+    let rows = rows_of(&text);
+    assert!(
+        rows.iter()
+            .any(|r| r.starts_with("⧉ Count files") && r.ends_with("running · 2 tools · 32s")),
+        "{text}"
+    );
+    assert!(
+        text.contains("⏺ 1 tool"),
+        "its own tools are not the subagent's: {text}"
+    );
+    assert!(
+        !text.contains("⏺ Bash  ls") && !text.contains("Read"),
+        "{text}"
+    );
+    let at = rows
+        .iter()
+        .position(|r| *r == " ⧉ 1 agent running")
+        .expect(&text);
+    assert!(
+        rows[at + 1].contains("┌"),
+        "the counter sits right above the prompt: {text}"
+    );
+    // Done: the counter goes, the time is the agent's own.
+    a.events.insert(id.into(), subagent_run(id, true));
+    let text = render(&mut a, 45, 24);
+    assert!(
+        text.lines()
+            .any(|r| r.starts_with("⧉ ") && r.ends_with("done · 2 tools · 8s")),
+        "{text}"
+    );
+    assert!(!text.contains("agent running"), "{text}");
+    // ctrl+t shows what it did.
+    a.key(ctrl('t'));
+    let text = render(&mut a, 45, 30);
+    assert!(
+        text.contains("  ⏺ Bash  ls")
+            && text.contains("  ✕ denied")
+            && text.contains("  ⏺ Read  a.txt"),
+        "{text}"
+    );
+    // A subagent that failed, or never reported an end, says so.
+    let mut evs = subagent_run(id, false);
+    evs.push(evt(
+        id,
+        9,
+        1_005_000,
+        EventKind::Task,
+        json!({"id": "ag1", "status": "failed", "duration_ms": 4000}),
+    ));
+    a.events.insert(id.into(), evs);
+    a.key(ctrl('t'));
+    assert!(render(&mut a, 60, 24).contains("failed · 2 tools · 4s"));
+}
+
+#[test]
+fn a_subagent_that_acp_announces_has_a_block_without_an_agent_call() {
+    let (mut a, _l) = app();
+    let id = "7007aa11-1";
+    open(&mut a, id, State::Running);
+    a.now_ms = Some(20_000);
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            evt(id, 2, 5000, EventKind::Task, json!({"id": "s1", "status": "running", "description": "Print the date"})),
+            evt(id, 3, 6000, EventKind::ToolCall, json!({"id": "c", "parent": "s1", "name": "run_terminal_command", "input": {"command": "date"}})),
+            evt(id, 4, 7000, EventKind::Task, json!({"id": "s1", "status": "completed", "duration_ms": 2100, "tools": 1})),
+            evt(id, 5, 8000, EventKind::Task, json!({"id": "s2", "status": "running", "description": "Count files"})),
+        ],
+    );
+    let text = render(&mut a, 60, 24);
+    assert!(
+        text.contains("⧉ Print the date · done · 1 tool · 2s"),
+        "{text}"
+    );
+    assert!(
+        text.contains("⧉ Count files · running · 0 tools · 12s"),
+        "{text}"
+    );
+    assert!(text.contains("⧉ 1 agent running"), "{text}");
+}
+
+#[test]
+fn the_terminal_gets_the_thread_title_and_agent_icon() {
+    let (mut a, _l) = app();
+    assert_eq!(
+        a.osc(),
+        "\x1b]2;ripperdoc\x07\x1b]7501;state=idle:app=\x1b\\"
+    );
+    let id = "7008aa11-1";
+    let mut t = thread(id, State::Running);
+    t.title = Some("fix the\nflaky test".into());
+    a.upsert(t);
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    assert_eq!(
+        a.osc(),
+        "\x1b]2;fix the flaky test\x07\x1b]7501;state=working:app=claude-code\x1b\\"
+    );
+    let mut g = thread("7009aa11-1", State::Idle);
+    g.provider = crate::conn::grok();
+    g.title = Some("grok job".into());
+    a.upsert(g);
+    a.current = Some("7009aa11-1".into());
+    assert!(a.osc().ends_with("state=idle:app=grok\x1b\\"));
 }

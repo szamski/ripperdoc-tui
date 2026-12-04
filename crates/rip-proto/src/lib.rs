@@ -4,7 +4,7 @@ pub mod orch;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub type ThreadId = String;
 
@@ -87,6 +87,10 @@ pub struct Thread {
     /// Set by ripd: the first prompt of a plain thread (max 60 characters), or the T3 title.
     #[serde(default)]
     pub title: Option<String>,
+    /// The model the agent reported when it last started (Claude: `system/init`, ACP: the
+    /// `models.currentModelId` of `session/new`), as the agent names it.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Unix milliseconds of the thread's last event; ripd fills it in whenever it reads the thread.
     #[serde(default)]
     pub updated_at: i64,
@@ -104,6 +108,11 @@ pub enum EventKind {
     Error,
     /// Neutral notice from ripd itself, e.g. an agent that cannot resume its session.
     Info,
+    /// A subagent changed state: `{id, status: running|completed|failed|stopped, description,
+    /// background, duration_ms?}`. `id` is the `id` of the parent's `ToolCall` that started it
+    /// (Claude: the `Agent` call) or the agent's own subagent id (ACP). The tool calls a subagent
+    /// makes are `ToolCall`/`ToolResult` events whose `parent` is that id.
+    Task,
 }
 
 /// What a running thread is doing right now. Never stored: ripd keeps it in memory for threads in
@@ -462,6 +471,16 @@ pub fn home_dir() -> PathBuf {
         return PathBuf::from(p).join("ripperdoc");
     }
     PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share/ripperdoc")
+}
+
+/// `key=value` of `$RIPPERDOC_HOME/config` (other lines are skipped): the TUI keeps its choices
+/// there and ripd reads its switches from it (`auto_title=off`).
+pub fn config_value(home: &Path, key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(home.join("config")).ok()?;
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == key)
+        .map(|(_, v)| v.trim().to_string())
 }
 
 pub fn socket_path() -> PathBuf {
