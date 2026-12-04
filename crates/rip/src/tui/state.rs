@@ -18,27 +18,14 @@ pub fn next_mode(cur: &str) -> &'static str {
     MODES[i.map_or(0, |i| (i + 1) % MODES.len())]
 }
 
-fn config_path(home: &Path) -> PathBuf {
-    home.join("config")
-}
-
 /// `key=value` of the config file (`#` comments).
 fn read_key(home: &Path, key: &str) -> Option<String> {
     rip_proto::config_value(home, key)
 }
 
 /// Sets `key`, keeping every other line of the file.
-fn write_key(home: &Path, key: &str, value: &str) -> io::Result<()> {
-    let path = config_path(home);
-    let old = std::fs::read_to_string(&path).unwrap_or_default();
-    let mut lines: Vec<String> = old
-        .lines()
-        .filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key))
-        .map(String::from)
-        .collect();
-    lines.push(format!("{key}={value}"));
-    std::fs::create_dir_all(home)?;
-    std::fs::write(path, lines.join("\n") + "\n")
+pub fn write_key(home: &Path, key: &str, value: &str) -> io::Result<()> {
+    rip_proto::write_config(home, key, value)
 }
 
 pub fn read_mode(home: &Path) -> Option<String> {
@@ -163,9 +150,11 @@ pub fn take_view() -> Option<View> {
 /// Become the `rip` on disk, same arguments and environment. Returns only on failure.
 pub fn exec_self() -> io::Error {
     match std::env::current_exe() {
-        Ok(exe) => std::process::Command::new(exe)
-            .args(std::env::args_os().skip(1))
-            .exec(),
+        Ok(exe) => {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.args(std::env::args_os().skip(1));
+            crate::resume::keep_for_exec(&mut cmd).exec()
+        }
         Err(e) => e,
     }
 }

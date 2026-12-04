@@ -3,8 +3,8 @@
 //! top of them, so a stored message replaces its live copy without a flicker or a duplicate.
 
 use super::{
-    App, Screen, md,
-    tools::{self, Status, Subs, is_agent_call},
+    App, Screen, local_ms, md,
+    tools::{self, Status, Subs, is_agent_call, summary},
     ui::{approval_what, brief, clip, flat, options, wrap},
 };
 use ratatui::{
@@ -16,8 +16,14 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
-pub(super) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+pub(crate) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+/// What opens a line a click folds or unfolds: a tool group, a tool call (opened), a subagent.
+const GROUP_MARK: &str = "◈ ";
+const CALL_MARK: &str = "⏺ ";
+const SUB_MARK: &str = "⧉ ";
 const USER_BG: Color = Color::Indexed(236);
+/// What agent work is set in under the user's message.
+const IND: usize = 2;
 const ERROR_BG: Color = Color::Indexed(52);
 
 /// What ripd streams for the open thread and has not stored (yet): the text of the message being
@@ -26,16 +32,33 @@ const ERROR_BG: Color = Color::Indexed(52);
 pub(super) struct Live {
     pub text: String,
     pub think: String,
+    /// When the thinking that is going on began; `None` once something else follows it.
+    since: Option<Instant>,
+    /// Time spent thinking so far, not counting what is going on now.
+    spent: Duration,
 }
 
 impl Live {
+    /// How long the agent has thought so far (ripd stores no thinking, so this is the only record
+    /// of it).
+    fn thought(&self) -> Option<Duration> {
+        let d = self.spent + self.since.map_or(Duration::ZERO, |s| s.elapsed());
+        (!d.is_zero()).then_some(d)
+    }
+
     pub(super) fn push(&mut self, kind: &str, text: &str) {
+        if kind != "thinking"
+            && let Some(s) = self.since.take()
+        {
+            self.spent += s.elapsed();
+        }
         match kind {
             "text" => {
                 self.think.clear();
                 self.text.push_str(text);
             }
             "thinking" => {
+                self.since.get_or_insert_with(Instant::now);
                 self.think.push_str(text);
                 // Only the last words are ever shown.
                 let cut = self.think.len().saturating_sub(300);
@@ -74,6 +97,8 @@ pub(super) struct Cache {
     pub(super) n: usize,
     lines: Vec<Line<'static>>,
     last: Blk,
+    /// `(seq of the event the thinking came before, how long)`; kept when the lines are redone.
+    thoughts: Vec<(u64, Duration)>,
 }
 
 /// The kind of block written last: blocks of one kind sit together, the others are set apart by
@@ -102,45 +127,78 @@ fn padded(mut spans: Vec<Span<'static>>, w: usize, bg: Style) -> Line<'static> {
     Line::from(spans)
 }
 
-/// The user's message: a colour bar on the left, the text on a slightly lighter row, attachments
-/// as chips under it.
-fn user_block(out: &mut Vec<Line<'static>>, text: &str, chips: &[String], w: usize, steer: bool) {
-    // A steering message (it cut the turn short) has a magenta bar and a `↪` in front.
-    let bar = Style::new()
+/// `21:50` in local time for a unix-ms timestamp; nothing for an unknown one.
+fn clock(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
+    }
+    let t = (ts / 1000) as libc::time_t;
+    // SAFETY: `localtime_r` only writes into the struct it is given.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return None;
+    }
+    Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
+}
+
+/// The user's message: a full-width band on a slightly lighter row, `❱` in front, the time at the
+/// right end of the first row (wide screens only), attachments as chips under it.
+fn user_block(
+    out: &mut Vec<Line<'static>>,
+    text: &str,
+    chips: &[String],
+    w: usize,
+    steer: bool,
+    at: Option<String>,
+) {
+    // A steering message (it cut the turn short) has a magenta marker and a `↪` in front.
+    let mark = Style::new()
         .fg(if steer { Color::Magenta } else { Color::Cyan })
+        .bold()
         .bg(USER_BG);
     let body = Style::new().fg(Color::White).bg(USER_BG);
+    let time = at.filter(|_| w >= 66);
+    let reserve = time.as_ref().map_or(0, |t| t.width() + 2);
     let mut rows = vec![];
     wrap(
         &mut rows,
         text,
-        w.saturating_sub(2).max(1),
+        w.saturating_sub(3 + reserve).max(1),
         Style::new(),
         if steer { "↪ " } else { "" },
     );
     let mut chip_rows: Vec<String> = vec![];
     for c in chips {
         match chip_rows.last_mut() {
-            Some(r) if r.width() + 1 + c.width() + 2 <= w => {
+            Some(r) if r.width() + 1 + c.width() + 3 <= w => {
                 r.push(' ');
                 r.push_str(c);
             }
             _ => chip_rows.push(c.clone()),
         }
     }
-    for r in rows {
-        out.push(padded(
-            vec![Span::styled("▌ ", bar), Span::styled(r.to_string(), body)],
-            w,
-            body,
-        ));
+    for (i, r) in rows.into_iter().enumerate() {
+        let lead = if i == 0 { " ❱ " } else { "   " };
+        let mut spans = vec![Span::styled(lead, mark), Span::styled(r.to_string(), body)];
+        if let (0, Some(t)) = (i, &time) {
+            let used: usize = spans.iter().map(Span::width).sum();
+            spans.push(Span::styled(
+                " ".repeat(w.saturating_sub(used + t.width() + 1)),
+                body,
+            ));
+            spans.push(Span::styled(
+                t.clone(),
+                Style::new().fg(Color::DarkGray).bg(USER_BG),
+            ));
+        }
+        out.push(padded(spans, w, body));
     }
     for r in chip_rows {
         let chip = Style::new().fg(Color::Magenta).bg(USER_BG);
         out.push(padded(
             vec![
-                Span::styled("▌ ", bar),
-                Span::styled(clip(&r, w.saturating_sub(2)), chip),
+                Span::styled("   ", mark),
+                Span::styled(clip(&r, w.saturating_sub(3)), chip),
             ],
             w,
             body,
@@ -165,8 +223,12 @@ fn chip_names(attachments: &Value) -> Vec<String> {
 }
 
 /// What the lines of a stretch of events depend on besides the events.
+#[derive(Clone, Copy)]
 struct Ctx<'a> {
     w: usize,
+    /// Every stored event of the thread (a turn's start is looked up in it).
+    all: &'a [Event],
+    thoughts: &'a [(u64, Duration)],
     chosen: Option<u64>,
     /// Tool groups and subagent blocks shown in full (`ctrl+t`).
     open: bool,
@@ -189,6 +251,7 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize, cho
                 &chip_names(&p["attachments"]),
                 w,
                 p["steer"] == true,
+                clock(ev.ts),
             );
         }
         EventKind::AgentText => {
@@ -201,7 +264,7 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize, cho
             let head = 2 + name.width() + 2;
             let arg = brief(&p["input"]).replace('\n', " ");
             out.push(Line::from(vec![
-                Span::styled("⏺ ", Style::new().fg(Color::Yellow).dim()),
+                Span::styled(CALL_MARK, Style::new().fg(Color::Yellow).dim()),
                 Span::styled(format!("{name}  "), Style::new().bold().dim()),
                 Span::styled(clip(&arg, w.saturating_sub(head)), Style::new().dark_gray()),
             ]));
@@ -278,6 +341,15 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize, cho
     }
 }
 
+/// A tool group, tool call or subagent line (not a child of one, nor a message), under the
+/// indent agent work is set in with: the click on it does what ctrl+t does.
+pub(super) fn is_fold_line(l: &Line) -> bool {
+    l.spans
+        .iter()
+        .find(|s| !s.content.trim().is_empty())
+        .is_some_and(|s| matches!(s.content.as_ref(), GROUP_MARK | CALL_MARK | SUB_MARK))
+}
+
 /// `⧉ Count files · running · 5 tools · 32s`, the description cut to what the rest leaves.
 fn sub_line(s: &tools::Sub, w: usize, now: i64) -> Line<'static> {
     let (label, color) = match s.status() {
@@ -300,7 +372,7 @@ fn sub_line(s: &tools::Sub, w: usize, now: i64) -> Line<'static> {
         st
     };
     Line::from(vec![
-        Span::styled("⧉ ", st),
+        Span::styled(SUB_MARK, st),
         Span::styled(desc, Style::new().fg(color).bold()),
         Span::styled(rest, rest_st),
     ])
@@ -369,75 +441,131 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
         return;
     }
     if !names.is_empty() {
-        let mut counts: Vec<(&str, usize)> = vec![];
-        for n in &names {
-            match counts.iter_mut().find(|(k, _)| k == n) {
-                Some((_, v)) => *v += 1,
-                None => counts.push((n, 1)),
-            }
-        }
-        counts.sort_by_key(|(_, v)| std::cmp::Reverse(*v));
-        let n = names.len();
-        let mut spans = vec![
-            Span::styled("⏺ ", Style::new().fg(Color::Yellow).dim()),
-            Span::styled(
-                format!("{n} tool{}", if n == 1 { "" } else { "s" }),
-                Style::new().bold().dim(),
-            ),
-        ];
-        if failed > 0 {
-            spans.push(Span::styled(
-                format!(" · {failed} failed"),
-                Style::new().fg(Color::Red),
-            ));
-        }
-        let detail = match c.live.filter(|_| growing) {
-            Some(now) => format!("now: {}", now.replacen(": ", " ", 1)),
-            None => counts
-                .iter()
-                .map(|(k, v)| {
-                    if *v > 1 {
-                        format!("{k} ×{v}")
-                    } else {
-                        k.to_string()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" · "),
+        // A failure stays in view: the sentence gives way to it.
+        let failure = if failed > 0 {
+            format!(" · {failed} failed")
+        } else {
+            String::new()
         };
-        let used: usize = spans.iter().map(Span::width).sum::<usize>() + 3;
+        let text = clip(&summary(&names), c.w.saturating_sub(2 + failure.width()));
+        let (verb, rest) = text.split_once(' ').unwrap_or((&text, ""));
+        let mut spans = vec![
+            Span::styled(GROUP_MARK, Style::new().fg(Color::Magenta).dim()),
+            Span::styled(verb.to_string(), Style::new().bold()),
+            Span::styled(format!(" {rest}"), Style::new().dark_gray()),
+            Span::styled(failure, Style::new().fg(Color::Red)),
+        ];
+        // The group still being written says what the agent does this moment.
+        let detail = c
+            .live
+            .filter(|_| growing)
+            .map(|now| format!(" · now: {}", now.replacen(": ", " ", 1)));
+        let used: usize = spans.iter().map(Span::width).sum();
         let hint = "   ctrl+t";
         let room = c.w.saturating_sub(used);
-        let (detail, hint) = if detail.width() + hint.width() <= room {
-            (detail, hint)
-        } else {
-            (clip(&detail, room), "")
-        };
-        spans.push(Span::styled(
-            format!(" · {detail}"),
-            Style::new().dark_gray(),
-        ));
-        spans.push(Span::styled(hint, Style::new().dark_gray().dim()));
+        match detail {
+            Some(d) if d.width() + hint.width() <= room => {
+                spans.push(Span::styled(d, Style::new().dark_gray()));
+                spans.push(Span::styled(hint, Style::new().dark_gray().dim()));
+            }
+            Some(d) if room >= 12 => {
+                spans.push(Span::styled(clip(&d, room), Style::new().dark_gray()));
+            }
+            None if hint.width() <= room => {
+                spans.push(Span::styled(hint, Style::new().dark_gray().dim()));
+            }
+            _ => {}
+        }
         out.push(Line::from(spans));
     }
     out.extend(subs.into_iter().map(|s| sub_line(s, c.w, c.now)));
+}
+
+/// Rows of agent work are set in under the message of the user.
+fn indent(out: &mut [Line<'static>], from: usize) {
+    for l in &mut out[from..] {
+        if !l.spans.is_empty() {
+            l.spans.insert(0, Span::raw(" ".repeat(IND)));
+        }
+    }
+}
+
+/// `◆ Thought for 12.3s`.
+fn thought_line(d: Duration) -> Line<'static> {
+    let t = if d.as_secs() < 60 {
+        format!("{:.1}s", d.as_secs_f32())
+    } else {
+        duration(d)
+    };
+    Line::from(vec![
+        Span::styled("◆ ", Style::new().fg(Color::Magenta).dim()),
+        Span::styled("Thought", Style::new().bold()),
+        Span::styled(format!(" for {t}"), Style::new().dark_gray()),
+    ])
+}
+
+/// The thoughts that came before events `first..=end`.
+fn thoughts(out: &mut Vec<Line<'static>>, last: &mut Blk, c: &Ctx, first: u64, end: u64) {
+    for (_, d) in c
+        .thoughts
+        .iter()
+        .filter(|(at, _)| (first..=end).contains(at))
+    {
+        sep(out, last, Blk::Note);
+        let from = out.len();
+        out.push(thought_line(*d));
+        indent(out, from);
+    }
+}
+
+/// `Worked for 36s` after a turn that ended: from the message that started it to the idle state.
+fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
+    if e.kind != EventKind::StateChanged || e.payload["state"] != "idle" || e.ts <= 0 {
+        return;
+    }
+    let start = c.all[..(e.seq as usize - 1).min(c.all.len())]
+        .iter()
+        .rev()
+        .find(|u| u.kind == EventKind::UserMsg && u.payload["steer"] != true);
+    let Some(secs) = start
+        .map(|u| (e.ts - u.ts).max(0) / 1000)
+        .filter(|s| *s >= 1)
+    else {
+        return;
+    };
+    sep(out, last, Blk::Note);
+    let from = out.len();
+    out.push(Line::styled(
+        format!("Worked for {}", duration(Duration::from_secs(secs as u64))),
+        Style::new().dark_gray().dim(),
+    ));
+    indent(out, from);
 }
 
 /// Stored events in order; consecutive `AgentText`s (old threads stored one per chunk) are one
 /// message, and the tool calls between messages are one group. `tail`: the slice ends where the
 /// transcript does, so its last group may still be growing.
 fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tail: bool) {
+    // Everything but the user's own messages, errors and approvals is agent work.
+    let ci = Ctx {
+        w: c.w.saturating_sub(IND),
+        ..*c
+    };
     let mut i = 0;
     while i < evs.len() {
         match evs[i].kind {
             EventKind::AgentText => {
                 let mut text = String::new();
+                let j = i;
                 while i < evs.len() && evs[i].kind == EventKind::AgentText {
                     text.push_str(evs[i].payload["text"].as_str().unwrap_or_default());
                     i += 1;
                 }
+                thoughts(out, last, c, evs[j].seq, evs[i - 1].seq);
                 sep(out, last, Blk::Agent);
-                out.extend(md::render(&text, c.w));
+                let from = out.len();
+                out.extend(md::render(&text, ci.w));
+                indent(out, from);
             }
             EventKind::ToolCall | EventKind::ToolResult | EventKind::Task => {
                 let j = i + evs[i..]
@@ -452,11 +580,30 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                         )
                     })
                     .count();
-                group(out, last, &evs[i..j], c, tail && j == evs.len());
+                thoughts(out, last, c, evs[i].seq, evs[j - 1].seq);
+                let from = out.len();
+                group(out, last, &evs[i..j], &ci, tail && j == evs.len());
+                indent(out, from);
+                for e in &evs[i..j] {
+                    worked(out, last, e, c);
+                }
                 i = j;
             }
-            _ => {
-                event(out, last, &evs[i], c.w, c.chosen);
+            EventKind::StateChanged => {
+                worked(out, last, &evs[i], c);
+                i += 1;
+            }
+            kind => {
+                thoughts(out, last, c, evs[i].seq, evs[i].seq);
+                let from = out.len();
+                let wide = matches!(
+                    kind,
+                    EventKind::UserMsg | EventKind::Error | EventKind::ApprovalRequest
+                );
+                event(out, last, &evs[i], if wide { c.w } else { ci.w }, c.chosen);
+                if !wide {
+                    indent(out, from);
+                }
                 i += 1;
             }
         }
@@ -464,12 +611,32 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
 }
 
 /// `12s`, `2m05s`, `1h02m`.
-pub(super) fn duration(d: Duration) -> String {
+pub(crate) fn duration(d: Duration) -> String {
     let s = d.as_secs();
     match s {
         0..60 => format!("{s}s"),
         60..3600 => format!("{}m{:02}s", s / 60, s % 60),
         _ => format!("{}h{:02}m", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// `Bash: cargo test` as the status line says it: `Running cargo test`.
+fn doing(detail: &str) -> String {
+    let detail = detail.replace('\n', " ");
+    let (tool, arg) = detail.split_once(": ").unwrap_or((&detail, ""));
+    let verb = match tool {
+        "Bash" => "Running",
+        "Read" => "Reading",
+        "Edit" | "MultiEdit" | "Write" => "Editing",
+        "Grep" | "Glob" | "LS" => "Searching",
+        "WebFetch" => "Fetching",
+        "WebSearch" => "Searching the web",
+        t => t,
+    };
+    if arg.is_empty() {
+        verb.into()
+    } else {
+        format!("{verb} {arg}")
     }
 }
 
@@ -500,7 +667,19 @@ impl App {
         }
     }
 
-    /// `⠋ thinking · 12s`, `⠋ Bash: cargo test · 48s`: the row above the prompt while a turn runs.
+    /// What the agent does this moment, in a few words (`Running cargo test`, `Writing`,
+    /// `Thinking`): the status line above the prompt and the Rex status both say this.
+    pub(super) fn doing_now(&self, id: &str) -> String {
+        let act = self.act.get(id);
+        match act.map(|a| (a.status.as_str(), a.detail.as_deref())) {
+            Some(("tool", detail)) => doing(detail.unwrap_or("tool")),
+            Some(("writing", _)) => "Writing".into(),
+            Some(("approval", _)) => "Waiting for approval".into(),
+            _ => "Thinking".into(),
+        }
+    }
+
+    /// `⠸ Thinking… 7.9s` left, `10s [stop]` right: the row above the prompt while a turn runs.
     pub(super) fn activity_line(&self, w: usize) -> Option<Line<'static>> {
         let id = self.current.as_ref()?;
         let waiting = self
@@ -509,7 +688,7 @@ impl App {
             && !self.sent.contains_key(id);
         if waiting {
             return Some(Line::styled(
-                format!(" ◆ {}", clip("waiting for approval", w.saturating_sub(3))),
+                format!("◆ {}", clip("Waiting for approval", w.saturating_sub(2))),
                 Style::new().fg(Color::Yellow),
             ));
         }
@@ -517,24 +696,43 @@ impl App {
             return None;
         }
         let act = self.act.get(id);
-        let label = match act.map(|a| (a.status.as_str(), a.detail.as_deref())) {
-            Some(("tool", detail)) => detail.unwrap_or("tool").replace('\n', " "),
-            Some(("writing", _)) => "writing".into(),
-            Some(("approval", _)) => "waiting for approval".into(),
-            _ => "thinking".into(),
-        };
+        let label = format!("{}…", self.doing_now(id));
         let since = act
             .map(|a| a.start)
             .or_else(|| self.sent.get(id).map(|s| s.at));
-        let time = since.map_or(String::new(), |s| format!(" · {}", duration(s.elapsed())));
-        let room = w.saturating_sub(3 + time.width());
+        // How long this thinking has gone on, when we saw it begin.
+        let phase = self
+            .live
+            .get(id)
+            .and_then(|l| l.since)
+            .filter(|_| label == "Thinking…")
+            .map_or(String::new(), |s| {
+                format!(" {:.1}s", s.elapsed().as_secs_f32())
+            });
+        let right = format!(
+            "{}[stop]",
+            since.map_or(String::new(), |s| format!("{} ", duration(s.elapsed())))
+        );
+        let left_room = w.saturating_sub(2 + right.width() + 1);
+        let label = clip(&label, left_room);
+        let phase = if label.width() + phase.width() <= left_room {
+            phase
+        } else {
+            String::new()
+        };
+        let used = 2 + label.width() + phase.width();
+        let gap = w.saturating_sub(used + right.width());
+        let (time, stop) = right.split_at(right.len() - "[stop]".len());
         Some(Line::from(vec![
             Span::styled(
-                format!(" {} ", self.spinner()),
+                format!("{} ", self.spinner()),
                 Style::new().fg(Color::Cyan).bold(),
             ),
-            Span::styled(clip(&label, room), Style::new().fg(Color::Cyan)),
-            Span::styled(time, Style::new().dark_gray()),
+            Span::styled(label, Style::new().fg(Color::Cyan)),
+            Span::styled(phase, Style::new().dark_gray()),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(time.to_string(), Style::new().dark_gray()),
+            Span::styled(stop.to_string(), Style::new().dark_gray().bold()),
         ]))
     }
 
@@ -545,6 +743,9 @@ impl App {
         };
         let chosen = self.chosen().map(|e| e.seq);
         let evs = self.events.get(&id).map_or(&[][..], Vec::as_slice);
+        // The thinking so far is kept against the event that will come after it (the next `seq`),
+        // so it is still there when that event is stored and ripd's stream is dropped.
+        let thought = self.live.get(&id).and_then(Live::thought);
         // What is drawn afresh each time: the approvals still pending and everything after them,
         // and the last message (more of it may follow in the same run of events).
         let approval = pending_approvals(evs).first().map(|e| e.seq as usize - 1);
@@ -579,14 +780,20 @@ impl App {
             if subs.running > 0 { now / 1000 } else { 0 },
         );
         let cache = self.chat.entry(id.clone()).or_default();
+        if let Some(d) = thought {
+            cache.thoughts.retain(|(at, _)| *at <= evs.len() as u64);
+            cache.thoughts.push((evs.len() as u64 + 1, d));
+        }
         let resized = cache.w != w;
         if resized || cache.n > cut || cache.sig != sig {
             *cache = Cache {
                 w,
                 sig,
+                thoughts: std::mem::take(&mut cache.thoughts),
                 ..Default::default()
             };
         }
+        let marks = cache.thoughts.clone();
         let live = self
             .act
             .get(&id)
@@ -601,6 +808,8 @@ impl App {
             });
         let ctx = Ctx {
             w,
+            all: evs,
+            thoughts: &marks,
             chosen,
             open: self.tools_open,
             subs: &subs,
@@ -624,24 +833,38 @@ impl App {
         run(&mut tail, &mut last, &evs[cut..], &ctx, true);
         if let Some(s) = self.sent.get(&id) {
             sep(&mut tail, &mut last, Blk::User);
-            user_block(&mut tail, &s.text, &s.chips, w, false);
+            user_block(&mut tail, &s.text, &s.chips, w, false, clock(local_ms()));
         }
         if let Some(l) = self.live.get(&id) {
+            let from = tail.len();
+            if let Some(d) = l.thought().filter(|_| l.since.is_none()) {
+                sep(&mut tail, &mut last, Blk::Note);
+                tail.push(thought_line(d));
+            }
             if !l.text.trim().is_empty() {
                 sep(&mut tail, &mut last, Blk::Agent);
-                tail.extend(md::render(&l.text, w));
+                tail.extend(md::render(&l.text, w.saturating_sub(IND)));
             } else if !l.think.trim().is_empty() {
+                // The last words of what it thinks, dim, behind a thin bar.
                 sep(&mut tail, &mut last, Blk::Note);
-                let hint: String = l.think.split_whitespace().collect::<Vec<_>>().join(" ");
-                let keep = w.saturating_sub(12);
-                let skip = hint.chars().count().saturating_sub(keep);
-                let hint: String = hint.chars().skip(skip).collect();
-                let dots = if skip > 0 { "…" } else { "" };
-                tail.push(Line::styled(
-                    clip(&format!("thinking… {dots}{hint}"), w),
-                    Style::new().dark_gray().italic(),
-                ));
+                let words: String = l.think.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut rows = vec![];
+                wrap(
+                    &mut rows,
+                    &words,
+                    w.saturating_sub(IND + 2).max(1),
+                    Style::new(),
+                    "",
+                );
+                let skip = rows.len().saturating_sub(3);
+                for r in rows.into_iter().skip(skip) {
+                    tail.push(Line::from(vec![
+                        Span::styled("│ ", Style::new().fg(Color::Magenta).dim()),
+                        Span::styled(r.to_string(), Style::new().dark_gray().italic()),
+                    ]));
+                }
             }
+            indent(&mut tail, from);
         }
         if cache.lines.is_empty() && tail.is_empty() {
             tail.push(Line::styled(" no messages yet", Style::new().dark_gray()));

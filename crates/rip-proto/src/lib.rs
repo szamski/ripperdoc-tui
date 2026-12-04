@@ -332,6 +332,31 @@ pub struct QueueState {
     pub paused: bool,
 }
 
+/// A slash command (or skill) the agent offers: `/name` in a message runs it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// What the argument looks like (`PATH`, `on|off`), when the agent says.
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// A skill (also invocable as `/name`), as opposed to a built-in or custom command.
+    #[serde(default)]
+    pub skill: bool,
+}
+
+/// What the agent of a thread said it can do: the `commands` notification of `events.subscribe`
+/// (Claude: `system/init` + `system/commands_changed`, ACP: `available_commands_update`). Stored
+/// per thread, so a reopened thread has it before the agent has started again. `mcp` are the
+/// connected MCP servers (Claude only), for `@server:` mentions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentCommands {
+    pub commands: Vec<AgentCommand>,
+    #[serde(default)]
+    pub mcp: Vec<String>,
+}
+
 /// `queue.remove`: one entry by `id`, `all` of them, or (neither) the last one.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct QueueRemoveParams {
@@ -378,6 +403,13 @@ impl Attached {
 pub struct ConfigureParams {
     pub thread: ThreadId,
     pub permission_mode: Option<String>,
+}
+
+/// `config.set`: one key of the daemon's config, which must be in [`CONFIG_KEYS`] with an allowed value.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigSetParams {
+    pub key: String,
+    pub value: String,
 }
 
 /// `daemon.reload`. Building is the client's business; ripd only restarts itself.
@@ -481,6 +513,41 @@ pub fn config_value(home: &Path, key: &str) -> Option<String> {
         .filter_map(|l| l.split_once('='))
         .find(|(k, _)| k.trim() == key)
         .map(|(_, v)| v.trim().to_string())
+}
+
+/// The keys ripd reads from the config and lets a client change (`config.get` / `config.set`):
+/// (key, default, allowed values). Everything else in the file belongs to the TUI.
+pub const CONFIG_KEYS: [(&str, &str, &[&str]); 1] = [("auto_title", "on", &["on", "off"])];
+
+/// Whether `config.set` may store `value` under `key`.
+pub fn config_check(key: &str, value: &str) -> Result<(), String> {
+    match CONFIG_KEYS.iter().find(|(k, ..)| *k == key) {
+        None => Err(format!("unknown config key: {key}")),
+        Some((_, _, ok)) if !ok.contains(&value) => Err(format!(
+            "invalid value for {key}: expected {}",
+            ok.join("|")
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Sets `key` in `$RIPPERDOC_HOME/config`, keeping every other line; the file is replaced whole, so
+/// a reader never sees half of it.
+pub fn write_config(home: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = home.join("config");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key))
+        .map(String::from)
+        .collect();
+    lines.push(format!("{key}={value}"));
+    std::fs::create_dir_all(home)?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, lines.join("\n") + "\n")?;
+    std::fs::rename(tmp, path)
 }
 
 pub fn socket_path() -> PathBuf {

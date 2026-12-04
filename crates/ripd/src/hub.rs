@@ -3,9 +3,9 @@
 use crate::{acp, claude, orch, t3};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{
-    Activity, Attached, Attachment, CreateParams, DaemonState, Decision, Event, EventKind,
-    ImportedFrom, Provider, QueueState, Queued, Role, SendMode, State, T3ImportParams, T3Imported,
-    T3Thread, Thread, Worktree,
+    Activity, AgentCommands, Attached, Attachment, CreateParams, DaemonState, Decision, Event,
+    EventKind, ImportedFrom, Provider, QueueState, Queued, Role, SendMode, State, T3ImportParams,
+    T3Imported, T3Thread, Thread, Worktree,
     orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -80,6 +80,33 @@ pub struct Eph {
     pub thread: String,
     pub method: &'static str,
     pub params: Value,
+}
+
+/// One entry of `AgentCommands`. Descriptions can be a paragraph (skills): the first 160
+/// characters on one line are all a popup shows.
+pub fn command_entry(
+    name: &str,
+    description: Option<&str>,
+    hint: Option<&str>,
+    skill: bool,
+) -> rip_proto::AgentCommand {
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    rip_proto::AgentCommand {
+        name: name.into(),
+        description: description
+            .map(|d| flat(d).chars().take(160).collect::<String>())
+            .filter(|d| !d.is_empty()),
+        hint: hint.map(flat).filter(|h| !h.is_empty()),
+        skill,
+    }
+}
+
+fn commands_eph(id: &str, c: &AgentCommands) -> Eph {
+    Eph {
+        thread: id.into(),
+        method: "commands",
+        params: json!({"thread": id, "commands": c.commands, "mcp": c.mcp}),
+    }
 }
 
 /// What a running thread does; `since` is the start of its turn.
@@ -279,6 +306,17 @@ fn title_of(text: &str) -> Option<String> {
 }
 
 /// What a thread's Rex window is called: the title, else the thread's role, else its folder.
+/// ripd may have been started from a Rex pane, which offers `OSC7577_TOKEN`: whoever has it can
+/// register a command the terminal later runs with the user's rights. Agents and helpers that
+/// write to a terminal of their own must not inherit it (`rip` does the same for its children).
+fn no_resume_token(cmd: &mut tokio::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("OSC7577") {
+            cmd.env_remove(k);
+        }
+    }
+}
+
 fn rx_window(t: &Thread) -> String {
     match (&t.title, &t.role) {
         (Some(title), _) => title.clone(),
@@ -389,7 +427,9 @@ impl Hub {
                  text TEXT NOT NULL, files TEXT NOT NULL
              );
              -- Threads whose queue waits for the user: an interrupt or a failed turn put them here.
-             CREATE TABLE IF NOT EXISTS queue_paused (thread TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS queue_paused (thread TEXT PRIMARY KEY);
+             -- What the thread's agent said it can run (`AgentCommands` as JSON).
+             CREATE TABLE IF NOT EXISTS commands (thread TEXT PRIMARY KEY, data TEXT NOT NULL);",
         )?;
         db.execute_batch(orch::SCHEMA)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
@@ -781,6 +821,39 @@ impl Hub {
         Ok(())
     }
 
+    /// The commands the agent of `id` offers (see `AgentCommands`); stored, and subscribers of the
+    /// thread hear of a change (never of a repeat).
+    pub fn set_commands(&self, id: &str, c: &AgentCommands) -> Result<()> {
+        let data = serde_json::to_string(c)?;
+        let db = self.db.lock().unwrap();
+        let old: Option<String> = db
+            .query_row("SELECT data FROM commands WHERE thread = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        if old.as_deref() == Some(data.as_str()) {
+            return Ok(());
+        }
+        db.execute(
+            "INSERT OR REPLACE INTO commands (thread, data) VALUES (?1, ?2)",
+            params![id, data],
+        )?;
+        let _ = self.eph.send(commands_eph(id, c));
+        Ok(())
+    }
+
+    /// The stored commands as a subscriber that just arrived should see them.
+    pub fn commands_eph(&self, id: &str) -> Option<Eph> {
+        let db = self.db.lock().unwrap();
+        let data: String = db
+            .query_row("SELECT data FROM commands WHERE thread = ?1", [id], |r| {
+                r.get(0)
+            })
+            .optional()
+            .ok()??;
+        Some(commands_eph(id, &serde_json::from_str(&data).ok()?))
+    }
+
     /// An agent process for `t`, started as `program`. Its environment names the thread for `rx`
     /// (`~/.agents/bin/rx`, which the agents use for every shell command): the Rex session is the
     /// folder the thread was started in, the window its title, the icon its agent. `rx` also reads
@@ -810,6 +883,7 @@ impl Hub {
         .env("RIPPERDOC_RX_WINDOW", rx_window(t))
         .env("RIPPERDOC_RX_APP", app)
         .env("RIPPERDOC_RX_WINDOW_FILE", file);
+        no_resume_token(&mut cmd);
         cmd
     }
 
@@ -844,7 +918,9 @@ impl Hub {
         use tokio::io::AsyncWriteExt;
         let dir = self.home.join("title");
         std::fs::create_dir_all(&dir).ok()?;
-        let mut child = tokio::process::Command::new("claude")
+        let mut cmd = tokio::process::Command::new("claude");
+        no_resume_token(&mut cmd);
+        let mut child = cmd
             .args([
                 "-p",
                 "--model",
@@ -1459,6 +1535,25 @@ impl Hub {
                 );
             }
         }
+    }
+
+    /// `config.get`: the keys a client may change, each with its value (the default when unset).
+    pub fn config_get(&self) -> Value {
+        rip_proto::CONFIG_KEYS
+            .iter()
+            .map(|(k, default, ok)| {
+                let v = rip_proto::config_value(&self.home, k).filter(|v| ok.contains(&v.as_str()));
+                (k.to_string(), json!(v.as_deref().unwrap_or(default)))
+            })
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    }
+
+    /// `config.set`: a whitelisted key with an allowed value, nothing else (the file is also read
+    /// by the daemon itself, and remote clients are not trusted to write into it freely).
+    pub fn config_set(&self, key: &str, value: &str) -> Result<()> {
+        rip_proto::config_check(key, value).map_err(|e| anyhow!(e))?;
+        Ok(rip_proto::write_config(&self.home, key, value)?)
     }
 
     /// `thread.configure`: the claude permission mode for the next turn on.

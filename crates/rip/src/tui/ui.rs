@@ -1,27 +1,104 @@
 //! Drawing: one column from 40 columns / 20 rows up. Hints shrink in steps (`fit`) instead of
 //! being cut mid-word.
 
-use super::{App, Import, Item, OrchForm, Overlay, Picker, Screen, logo, tools::short_model};
+use super::{
+    App, Hit, Import, Item, OrchForm, Overlay, Picker, Screen, complete, logo, tools::short_model,
+};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Clear, Paragraph},
+    widgets::{Block, Clear, Paragraph},
 };
 use rip_proto::{Provider, Role, State, Thread};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const COL: u16 = 76;
+/// The widest the home card gets.
+const CARD: u16 = 84;
+
+/// Real things to try, one on the home screen per start.
+pub(super) const TIPS: [&str; 6] = [
+    "ctrl+t opens every tool call and subagent.",
+    "shift+tab walks the permission modes.",
+    "/attach <path> adds a file or an image to your message.",
+    "paste or drag an image path into the prompt to attach it.",
+    "ctrl+s steers a running agent; enter queues your message.",
+    "alt+enter adds a new line to the prompt.",
+];
+
+/// Where the pieces of Home are (see `App::home_geo`).
+pub(super) struct HomeGeo {
+    pub header: Rect,
+    pub card: Rect,
+    pub logo: Rect,
+    pub title: Rect,
+    /// One row per menu item, in the order of `App::items`.
+    pub menu: Vec<Rect>,
+    pub tip: Rect,
+    pub chips: Rect,
+    pub input: Rect,
+    pub foot: Rect,
+    rows: Vec<String>,
+}
+
+/// Where `draw_input` puts `caption`: right-aligned in the bottom border of the box `a`.
+fn caption_rect(a: Rect, caption: &str) -> Rect {
+    let w = (clip(caption, (a.width as usize).saturating_sub(5)).width() + 2) as u16;
+    let w = w.min(a.width.saturating_sub(2));
+    Rect::new(
+        a.right().saturating_sub(2 + w),
+        a.bottom().saturating_sub(1),
+        w,
+        1,
+    )
+}
+
+/// Columns kept free left and right of the content.
+fn margin(w: u16) -> u16 {
+    if w >= 60 { 2 } else { 1 }
+}
 
 impl App {
+    /// The caption of the prompt cycles the permission mode, which only Claude has.
+    fn mode_clickable(&self) -> bool {
+        match self.screen {
+            Screen::Home => self.claude,
+            Screen::Thread => matches!(
+                self.cur().map(|t| &t.provider),
+                Some(Provider::Claude { .. })
+            ),
+        }
+    }
+
+    /// Make `r` clickable for this frame.
+    fn hit(&self, r: Rect, h: Hit) {
+        self.hits.borrow_mut().push((r, h));
+    }
+
     pub(super) fn draw(&mut self, f: &mut Frame) {
+        self.hits.borrow_mut().clear();
+        // Settings is a layer: the screen it was opened from stays visible around it.
+        if let Some(Overlay::Settings(s)) =
+            self.overlay.take_if(|o| matches!(o, Overlay::Settings(_)))
+        {
+            match self.screen {
+                Screen::Home => self.draw_home(f),
+                Screen::Thread => self.draw_thread(f),
+            }
+            self.hits.borrow_mut().clear();
+            self.pop = None;
+            super::settings::draw(f, &s, &self.status, &self.hits);
+            self.overlay = Some(Overlay::Settings(s));
+            return;
+        }
         if self.overlay.is_some() {
             self.view_h = f.area().height.saturating_sub(4) as usize;
             return self.draw_overlay(f);
         }
+        self.pop = self.popup();
         match self.screen {
             Screen::Home => self.draw_home(f),
             Screen::Thread => self.draw_thread(f),
@@ -30,135 +107,242 @@ impl App {
 
     // ---- home --------------------------------------------------------------------------
 
-    fn draw_home(&self, f: &mut Frame) {
-        let area = f.area();
-        let rows = logo::rows(area.width, area.height);
-        let items = self.items();
-        let chips = self.chips_line(column(area, COL).width as usize);
-        let [logo_a, _, menu_a, _, chips_a, input_a, caption_a, bar_a] = Layout::vertical([
-            Constraint::Length(rows.len() as u16),
+    /// Where everything of Home sits in `area`; `menu` has a one-row `Rect` per item, in the order
+    /// of `items()`, for whatever needs to know which row a cell belongs to (mouse clicks).
+    pub(super) fn home_geo(&self, area: Rect) -> HomeGeo {
+        let m = margin(area.width);
+        let inset = Rect::new(
+            area.x + m,
+            area.y,
+            area.width.saturating_sub(2 * m),
+            area.height,
+        );
+        let n = self.items().len() as u16;
+        let chips = self.chips_line(inset.width as usize).is_some();
+        let input_h = self.input_h(inset.width);
+        // Header, tip, chips, prompt and the footer take their rows; the card gets the rest.
+        let fixed = 1 + 1 + u16::from(chips) + input_h + 1;
+        let avail = area.height.saturating_sub(fixed);
+        let cw = area.width.min(CARD);
+        let pad = if cw >= CARD { 3 } else { 1 };
+        let inner_w = cw.saturating_sub(2 + 2 * pad);
+        // The biggest logo that leaves room for the title and the menu (blank rows between them
+        // only when there is room for those too).
+        let mut h = area.height;
+        let (rows, gaps) = loop {
+            let rows = logo::rows(inner_w, h);
+            let need = |g: u16| 2 + rows.len() as u16 + 1 + n + g;
+            if need(2) <= avail || h <= 1 {
+                break (rows, 2);
+            }
+            if need(0) <= avail {
+                break (rows, 0);
+            }
+            h -= 1;
+        };
+        let card_h = (2 + rows.len() as u16 + 1 + n + gaps).min(avail);
+        let [header, _, card, _, tip, chips_a, input, foot] = Layout::vertical([
             Constraint::Length(1),
-            Constraint::Length(items.len() as u16),
             Constraint::Fill(1),
-            Constraint::Length(u16::from(chips.is_some())),
-            Constraint::Length(self.input_h(column(area, COL).width)),
+            Constraint::Length(card_h),
+            Constraint::Fill(1),
             Constraint::Length(1),
+            Constraint::Length(u16::from(chips)),
+            Constraint::Length(input_h),
             Constraint::Length(1),
         ])
         .areas(area);
+        let card = column(card, CARD);
+        let content = Rect::new(
+            card.x + 1 + pad,
+            card.y + 1,
+            card.width.saturating_sub(2 + 2 * pad),
+            card.height.saturating_sub(2),
+        );
+        let mut y = content.y;
+        let logo = Rect::new(content.x, y, content.width, rows.len() as u16);
+        y += logo.height + gaps / 2;
+        let title = Rect::new(content.x, y, content.width, 1);
+        y += 1 + gaps / 2;
+        let menu = (0..n)
+            .map(|i| Rect::new(content.x, y + i, content.width, 1))
+            .collect();
+        HomeGeo {
+            header: Rect::new(inset.x, header.y, inset.width, 1),
+            card,
+            logo,
+            title,
+            menu,
+            tip: Rect::new(inset.x, tip.y, inset.width, 1),
+            chips: Rect::new(inset.x, chips_a.y, inset.width, chips_a.height),
+            input: Rect::new(inset.x, input.y, inset.width, input.height),
+            foot: Rect::new(inset.x, foot.y, inset.width, 1),
+            rows,
+        }
+    }
+
+    fn draw_home(&self, f: &mut Frame) {
+        let g = self.home_geo(f.area());
+        let items = self.items();
+        let running = self
+            .threads
+            .iter()
+            .filter(|t| t.state == State::Running)
+            .count();
+        let busy = if running > 0 {
+            format!("{} {running} running", self.spinner())
+        } else {
+            String::new()
+        };
+        f.render_widget(
+            self.where_line(
+                g.header.width as usize,
+                &self.cwd,
+                self.branch.as_deref(),
+                Span::styled(busy, Style::new().fg(Color::Yellow)),
+            ),
+            g.header,
+        );
+
+        f.render_widget(
+            Block::bordered().border_style(Style::new().fg(Color::Magenta).dim()),
+            g.card,
+        );
         f.render_widget(
             Paragraph::new(logo::lines(
-                &rows,
-                area.width,
+                &g.rows,
+                g.logo.width,
                 self.t,
                 self.anim,
                 self.truecolor,
             )),
-            logo_a,
+            g.logo,
         );
-
-        let menu_a = column(menu_a, 60);
+        let name = "ripperdoc";
+        let version = env!("CARGO_PKG_VERSION");
+        let used = name.width() + 1 + version.width();
+        f.render_widget(
+            Line::from(vec![
+                Span::raw(" ".repeat((g.title.width as usize).saturating_sub(used) / 2)),
+                Span::styled(name, Style::new().bold()),
+                Span::styled(format!(" {version}"), Style::new().dark_gray()),
+            ]),
+            g.title,
+        );
+        for (i, r) in g.menu.iter().enumerate() {
+            self.hit(*r, Hit::Menu(i));
+        }
         let on = self.menu.min(items.len() - 1);
-        let lines: Vec<Line> = items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| {
-                let (label, key) = item_text(*it);
-                let used = 2 + label.chars().count() + key.chars().count();
-                let st = if i == on {
-                    Style::new().fg(Color::Cyan).bold()
-                } else {
-                    Style::new()
-                };
+        for (i, (it, r)) in items.iter().zip(&g.menu).enumerate() {
+            let (label, key) = item_text(*it);
+            let used = 2 + label.chars().count() + key.chars().count();
+            let st = if i == on {
+                Style::new().fg(Color::Cyan).bold()
+            } else {
+                Style::new()
+            };
+            f.render_widget(
                 Line::from(vec![
                     Span::styled(format!("{}{label}", if i == on { "▸ " } else { "  " }), st),
-                    Span::raw(" ".repeat((menu_a.width as usize).saturating_sub(used).max(1))),
+                    Span::raw(" ".repeat((r.width as usize).saturating_sub(used).max(1))),
                     Span::styled(key, Style::new().dark_gray()),
-                ])
-            })
-            .collect();
-        f.render_widget(Paragraph::new(lines), menu_a);
-
-        if let Some(c) = chips {
-            f.render_widget(c, column(chips_a, COL));
+                ]),
+                *r,
+            );
         }
-        self.draw_input(f, column(input_a, COL), "Ask anything…");
 
-        let w = column(caption_a, COL);
-        let left = format!(
-            " {}",
-            if self.claude {
-                let model = self
-                    .default_model
-                    .as_deref()
-                    .map_or("default".into(), short_model);
-                format!("claude · {model} · {}", self.mode)
-            } else {
-                "grok · acp".into()
-            }
-        );
-        let room = (w.width as usize).saturating_sub(left.chars().count() + 1);
-        let right = fit(
-            &[
-                "shift+tab mode · ctrl+p provider ",
-                "shift+tab mode ",
-                "ctrl+p provider ",
-                "",
-            ],
-            room,
-        );
+        let tip = TIPS[std::process::id() as usize % TIPS.len()];
         f.render_widget(
-            spread(
-                vec![Span::styled(left, Style::new().fg(Color::Cyan))],
-                vec![Span::styled(right, Style::new().dark_gray())],
-                w.width as usize,
-            ),
-            w,
+            Line::from(vec![
+                Span::styled("Tip: ", Style::new().bold().dark_gray()),
+                Span::styled(
+                    clip(tip, (g.tip.width as usize).saturating_sub(5)),
+                    Style::new().dark_gray(),
+                ),
+            ]),
+            g.tip,
         );
+        if let Some(c) = self.chips_line(g.chips.width as usize) {
+            f.render_widget(c, g.chips);
+        }
+        let caption = if self.claude {
+            let model = self
+                .default_model
+                .as_deref()
+                .map_or("default".into(), short_model);
+            format!("claude · {model} · {}", self.mode)
+        } else {
+            "grok · acp".into()
+        };
+        self.draw_input(f, g.input, "Ask anything…", &caption);
+        self.hit(g.input, Hit::Input);
+        if self.mode_clickable() {
+            self.hit(caption_rect(g.input, &caption), Hit::Mode);
+        }
+        complete::draw(f, g.input, self.pop.as_ref());
 
-        let w = column(bar_a, COL);
+        let w = g.foot.width as usize;
         let right = if !self.connected {
             Some(Span::styled("● disconnected", Style::new().red().bold()))
-        } else if w.width >= 60 {
+        } else if w >= 60 {
             Some(Span::styled("● connected", Style::new().green().dim()))
         } else {
             None
         };
-        let room = (w.width as usize).saturating_sub(right.as_ref().map_or(0, Span::width) + 1);
+        let room = w.saturating_sub(right.as_ref().map_or(0, Span::width) + 1);
         let left = if !self.status.is_empty() {
-            vec![Span::styled(clip(&self.status, room), Style::new().red())]
+            Line::styled(clip(&self.status, room), Style::new().red())
         } else if let Some(n) = self.drain {
-            vec![Span::styled(
-                clip(&reloading(n), room),
-                Style::new().yellow(),
-            )]
+            Line::styled(clip(&reloading(n), room), Style::new().yellow())
+        } else if self.claude {
+            hints(
+                &[
+                    ("Shift+Tab", "mode"),
+                    ("Ctrl+p", "provider"),
+                    ("Ctrl+q", "quit"),
+                ],
+                room,
+            )
         } else {
-            let running = self
-                .threads
-                .iter()
-                .filter(|t| t.state == State::Running)
-                .count();
-            let busy = if running > 0 {
-                format!("{} {running} running ", self.spinner())
-            } else {
-                String::new()
-            };
-            let room = room.saturating_sub(busy.chars().count());
-            let branch = self
-                .branch
-                .as_ref()
-                .map_or(String::new(), |b| format!("{b} "));
-            let path = short_path(&self.cwd, room.saturating_sub(branch.chars().count()));
-            vec![
-                Span::styled(busy, Style::new().fg(Color::Yellow)),
-                Span::styled(branch, Style::new().fg(Color::Magenta).bold()),
-                Span::styled(path, Style::new().dark_gray()),
-            ]
+            hints(&[("Ctrl+p", "provider"), ("Ctrl+q", "quit")], room)
         };
-        f.render_widget(
-            spread(left, right.into_iter().collect(), w.width as usize),
-            w,
-        );
+        f.render_widget(spread(left.spans, right.into_iter().collect(), w), g.foot);
+    }
+
+    /// `⎇ main ~/.t/projects/ripperdoc-tui` with `right` flush against the right edge.
+    fn where_line(
+        &self,
+        w: usize,
+        cwd: &str,
+        branch: Option<&str>,
+        right: Span<'static>,
+    ) -> Line<'static> {
+        // The branch is kept (cut when very long), then the folder gets what the right side leaves
+        // it; a folder that would shrink to nothing gives way to the right side, and that to it.
+        let branch = branch.map_or(String::new(), |b| format!("{} ", clip(b, w / 2)));
+        let head = if branch.is_empty() {
+            0
+        } else {
+            2 + branch.width()
+        };
+        let mut right = right;
+        let mut room = w.saturating_sub(head + right.width() + 1);
+        if room < 10 {
+            right = Span::raw("");
+            room = w.saturating_sub(head);
+        }
+        let path = if room < 10 {
+            String::new()
+        } else {
+            short_path(cwd, room)
+        };
+        let mut left = vec![];
+        if !branch.is_empty() {
+            left.push(Span::styled("⎇ ", Style::new().fg(Color::Magenta)));
+            left.push(Span::styled(branch, Style::new().fg(Color::Magenta).bold()));
+        }
+        left.push(Span::styled(path, Style::new().dark_gray()));
+        spread(left, vec![right], w)
     }
 
     /// Rows of the prompt text at a box `box_w` wide (border and `❯ ` taken off), newlines kept.
@@ -167,7 +351,7 @@ impl App {
         wrap(
             &mut lines,
             &self.input,
-            (box_w as usize).saturating_sub(4).max(1),
+            (box_w as usize).saturating_sub(5).max(1),
             Style::new(),
             "",
         );
@@ -214,17 +398,18 @@ impl App {
         ]))
     }
 
-    /// The prompt box; a long text wraps and its tail stays in view, where typing happens.
-    fn draw_input(&self, f: &mut Frame, a: Rect, placeholder: &str) {
-        let room = (a.width as usize).saturating_sub(4);
+    /// The prompt box, its caption in the bottom border; a long text wraps and its tail stays in
+    /// view, where typing happens.
+    fn draw_input(&self, f: &mut Frame, a: Rect, placeholder: &str, caption: &str) {
+        let room = (a.width as usize).saturating_sub(5);
         let rows = self.input_rows(a.width);
         let inner = (a.height as usize).saturating_sub(2).max(1);
         let hidden = rows.len().saturating_sub(inner);
         let prompt = |i: usize| {
             if i == 0 {
-                Span::styled("❯ ", Style::new().fg(Color::Cyan).bold())
+                Span::styled(" ❱ ", Style::new().fg(Color::Cyan).bold())
             } else {
-                Span::raw("  ")
+                Span::raw("   ")
             }
         };
         let lines: Vec<Line> = if rows.is_empty() {
@@ -243,14 +428,21 @@ impl App {
             rows.last().map_or(0, |r| r.chars().count()),
             lines.len().saturating_sub(1),
         );
-        f.render_widget(
-            Paragraph::new(lines).block(
-                ratatui::widgets::Block::bordered().border_style(Style::new().fg(Color::Cyan)),
+        let edge = Style::new().fg(Color::Cyan);
+        let caption = Line::from(vec![
+            Span::styled(
+                format!(" {} ", clip(caption, (a.width as usize).saturating_sub(5))),
+                Style::new().dark_gray(),
             ),
+            Span::styled("─", edge),
+        ])
+        .right_aligned();
+        f.render_widget(
+            Paragraph::new(lines).block(Block::bordered().border_style(edge).title_bottom(caption)),
             a,
         );
         f.set_cursor_position((
-            a.x + 3 + last.min(room.saturating_sub(1)) as u16,
+            a.x + 4 + last.min(room.saturating_sub(1)) as u16,
             a.y + 1 + row as u16,
         ));
     }
@@ -289,7 +481,14 @@ impl App {
     // ---- thread view -------------------------------------------------------------------
 
     fn draw_thread(&mut self, f: &mut Frame) {
-        let area = f.area();
+        let full = f.area();
+        let m = margin(full.width);
+        let area = Rect::new(
+            full.x + m,
+            full.y,
+            full.width.saturating_sub(2 * m),
+            full.height,
+        );
         let pend: Vec<String> = self
             .pending()
             .iter()
@@ -304,8 +503,10 @@ impl App {
         // The row is there while the view is off the bottom (decided before the lines are laid out,
         // so it is blank for the moment a short transcript clamps the offset back to 0).
         let off_bottom = self.scroll > 0;
+        // Room to breathe under the header, when the screen has some.
         let [
             head,
+            _,
             chat,
             pos,
             agents_a,
@@ -314,10 +515,10 @@ impl App {
             queue_a,
             chips_a,
             input,
-            caption,
             foot,
         ] = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(u16::from(area.height >= 24)),
             Constraint::Fill(1),
             Constraint::Length(u16::from(off_bottom)),
             Constraint::Length(u16::from(agents > 0)),
@@ -327,13 +528,22 @@ impl App {
             Constraint::Length(u16::from(chips.is_some())),
             Constraint::Length(self.input_h(area.width)),
             Constraint::Length(1),
-            Constraint::Length(1),
         ])
         .areas(area);
 
         f.render_widget(self.header(area.width as usize), head);
 
         let lines = self.chat_lines(chat.width as usize, chat.height as usize);
+        // A tool group or subagent line (not one of its children, which are indented) folds or
+        // opens all of them, like ctrl+t.
+        for (i, l) in lines.iter().enumerate() {
+            if super::chat::is_fold_line(l) {
+                self.hit(
+                    Rect::new(chat.x, chat.y + i as u16, chat.width, 1),
+                    Hit::Tools,
+                );
+            }
+        }
         f.render_widget(Paragraph::new(lines), chat);
         if off_bottom && self.scroll > 0 {
             let new = self.anchor.1.saturating_sub(self.bottom);
@@ -352,7 +562,7 @@ impl App {
         }
         if agents > 0 {
             let text = format!(
-                " ⧉ {agents} agent{} running",
+                "⧉ {agents} agent{} running",
                 if agents == 1 { "" } else { "s" }
             );
             f.render_widget(
@@ -373,16 +583,56 @@ impl App {
         if !pend.is_empty() {
             let w = waiting.width as usize;
             let title = format!(" approvals {}/{} ", sel + 1, pend.len());
-            let keys = fit(
-                &["a allow · d deny · [ ] pick", "a/d · [ ]", ""],
-                w.saturating_sub(title.chars().count()),
+            let room = w.saturating_sub(title.width() + 1);
+            let (allow, deny) = if " ✓ allow a ".width() + 1 + " ✕ deny d ".width() <= room {
+                (" ✓ allow a ", " ✕ deny d ")
+            } else {
+                (" ✓ a ", " ✕ d ")
+            };
+            let rest = room.saturating_sub(allow.width() + deny.width());
+            let pick = if pend.len() > 1 {
+                fit(&[" · [ ] pick", " [ ]", ""], rest)
+            } else {
+                String::new()
+            };
+            let bar = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
+            let button = |c| Style::new().fg(Color::Black).bg(c).bold();
+            let x = waiting.x + title.width() as u16;
+            self.hit(Rect::new(x, waiting.y, allow.width() as u16, 1), Hit::Allow);
+            self.hit(
+                Rect::new(
+                    x + allow.width() as u16 + 1,
+                    waiting.y,
+                    deny.width() as u16,
+                    1,
+                ),
+                Hit::Deny,
             );
-            let mut lines = vec![Line::styled(
-                format!("{title}{keys}"),
-                Style::new().fg(Color::Black).bg(Color::Yellow).bold(),
-            )];
+            let mut lines = vec![
+                Line::from(vec![
+                    Span::raw(title),
+                    Span::styled(allow, button(Color::Green)),
+                    Span::raw(" "),
+                    Span::styled(deny, button(Color::Red)),
+                    Span::raw(pick.clone()),
+                    // The bar runs the width of the transcript, like the rest of the layer.
+                    Span::raw(" ".repeat(rest.saturating_sub(pick.width()))),
+                ])
+                .style(bar),
+            ];
             // The window that keeps the picked request in view.
             let first = (sel + 1).saturating_sub(shown);
+            for i in first..(first + shown).min(pend.len()) {
+                self.hit(
+                    Rect::new(
+                        waiting.x,
+                        waiting.y + 1 + (i - first) as u16,
+                        waiting.width,
+                        1,
+                    ),
+                    Hit::Approval(i),
+                );
+            }
             lines.extend(
                 pend.iter()
                     .enumerate()
@@ -406,6 +656,7 @@ impl App {
         if let Some(c) = chips {
             f.render_widget(c, chips_a);
         }
+        let caption = self.thread_mode();
         self.draw_input(
             f,
             input,
@@ -414,99 +665,67 @@ impl App {
             } else {
                 "a allow · d deny"
             },
+            &caption,
         );
-
-        let left = format!(" {}", self.thread_mode());
-        let room = (area.width as usize).saturating_sub(left.chars().count() + 1);
-        let keys: &[&str] = if matches!(
-            self.cur().map(|t| &t.provider),
-            Some(Provider::Claude { .. })
-        ) {
-            &[
-                "shift+tab mode · alt+enter newline ",
-                "shift+tab mode ",
-                "alt+enter newline ",
-                "",
-            ]
-        } else {
-            &["alt+enter newline ", ""]
-        };
-        f.render_widget(
-            spread(
-                vec![Span::styled(left, Style::new().fg(Color::Cyan))],
-                vec![Span::styled(fit(keys, room), Style::new().dark_gray())],
-                area.width as usize,
-            ),
-            caption,
-        );
+        self.hit(input, Hit::Input);
+        if self.mode_clickable() {
+            self.hit(caption_rect(input, &caption), Hit::Mode);
+        }
+        complete::draw(f, input, self.pop.as_ref());
 
         let w = area.width as usize;
         let line = if !self.connected {
             Line::styled(
-                format!(
-                    " {}",
-                    fit(
-                        &["disconnected: reconnecting to ripd…", "disconnected"],
-                        w - 1
-                    )
-                ),
+                fit(&["disconnected: reconnecting to ripd…", "disconnected"], w),
                 Style::new().red().bold(),
             )
         } else if !self.status.is_empty() {
-            Line::styled(
-                format!(" {}", clip(&self.status, w - 1)),
-                Style::new().red(),
-            )
+            Line::styled(clip(&self.status, w), Style::new().red())
         } else if let Some(n) = self.drain {
-            Line::styled(
-                format!(" {}", clip(&reloading(n), w - 1)),
-                Style::new().yellow(),
-            )
+            Line::styled(clip(&reloading(n), w), Style::new().yellow())
         } else if self.armed {
             Line::styled(
-                format!(
-                    " {}",
-                    fit(&["esc again to stop the agent", "esc again to stop"], w - 1)
-                ),
+                fit(&["esc again to stop the agent", "esc again to stop"], w),
                 Style::new().yellow().bold(),
             )
         } else {
-            let mouse = if self.mouse { "on" } else { "off" };
+            let mouse = if self.mouse { "mouse:on" } else { "mouse:off" };
             let busy = self.current.as_deref().is_some_and(|id| self.busy(id));
-            let hints: Vec<String> = if pend.is_empty() && busy {
-                [
-                    "ctrl+s steer · esc esc stop · enter queue · ctrl+q quit",
-                    "ctrl+s steer · esc esc stop · enter queue",
-                    "ctrl+s steer · esc esc stop",
-                    "ctrl+s steer",
-                ]
-                .map(String::from)
-                .to_vec()
-            } else if pend.is_empty() {
+            let claude = matches!(
+                self.cur().map(|t| &t.provider),
+                Some(Provider::Claude { .. })
+            );
+            let mut items: Vec<(&str, &str)> = if !pend.is_empty() {
                 vec![
-                    format!(
-                        "esc home · ctrl+r threads · ctrl+t tools · ↑↓ scroll · ctrl+g mouse:{mouse} · ctrl+q quit"
-                    ),
-                    format!(
-                        "esc home · ctrl+r threads · ctrl+t tools · ↑↓ scroll · ctrl+g mouse:{mouse}"
-                    ),
-                    format!("esc home · ctrl+t tools · ↑↓ scroll · ctrl+g mouse:{mouse}"),
-                    format!("esc home · ctrl+t tools · ctrl+g mouse:{mouse}"),
-                    format!("esc home · ↑↓ scroll · ctrl+g mouse:{mouse}"),
-                    "esc home · ctrl+r threads".into(),
-                    "esc home".into(),
+                    ("a", "allow"),
+                    ("d", "deny"),
+                    ("[ ]", "pick"),
+                    ("Esc", "home"),
+                ]
+            } else if busy {
+                vec![
+                    ("Ctrl+c", "stop"),
+                    ("Ctrl+s", "steer"),
+                    ("Enter", self.enter_mode()),
                 ]
             } else {
-                [
-                    "a allow · d deny · [ ] pick · esc home · ctrl+q quit",
-                    "a allow · d deny · [ ] pick · esc home",
-                    "a/d · [ ] · esc home",
-                    "esc home",
-                ]
-                .map(String::from)
-                .to_vec()
+                vec![("Esc", "home")]
             };
-            Line::styled(format!(" {}", fit(&hints, w - 1)), Style::new().dark_gray())
+            if pend.is_empty() {
+                items.push(("Ctrl+t", "tools"));
+                // The mouse switch matters most on a phone, where touch scrolling needs it.
+                if !busy {
+                    items.push(("Ctrl+g", mouse));
+                }
+                if claude {
+                    items.push(("Shift+Tab", "mode"));
+                }
+                if !busy {
+                    items.extend([("Ctrl+r", "threads"), ("↑↓", "scroll")]);
+                }
+            }
+            items.push(("Ctrl+q", "quit"));
+            hints(&items, w)
         };
         f.render_widget(line, foot);
     }
@@ -518,13 +737,13 @@ impl App {
         let n = q.items.len();
         let one = first.text.split_whitespace().collect::<Vec<_>>().join(" ");
         if q.paused {
-            let head = format!(" ⏸ queue paused ({n}) — Enter to resume");
+            let head = format!("⏸ queue paused ({n}) — Enter to resume");
             return Some(Line::styled(
                 clip(&head, w),
                 Style::new().fg(Color::Yellow).bold(),
             ));
         }
-        let head = format!(" ⏳ queued ({n}): ");
+        let head = format!("⏳ queued ({n}): ");
         let hint = " · ctrl+x";
         let room = w.saturating_sub(head.width());
         let (text, hint) = if one.width() + hint.width() <= room {
@@ -539,58 +758,36 @@ impl App {
         ]))
     }
 
-    /// `claude · 1a2b3c4d · running · title · worktree rip/x · C`, the tail dropped when it does not fit.
+    /// `⎇ main ~/.t/projects/rip` left, the thread's title right (there is no context usage to
+    /// show: ripd does not report any).
     fn header(&self, w: usize) -> Line<'static> {
         let Some(id) = &self.current else {
             return Line::default();
         };
         let Some(t) = self.cur() else {
             return Line::styled(
-                format!(" {} …", &id[..8.min(id.len())]),
+                format!("{} …", &id[..8.min(id.len())]),
                 Style::new().dark_gray(),
             );
         };
-        let sep = if w < 56 { " " } else { " · " };
-        let (state, _, color) = state_style(t.state);
-        let head = format!(" {}{sep}{}{sep}", provider_name(&t.provider), &t.id[..8]);
-        let used = head.chars().count() + state.len() + sep.len();
         let role = match t.role {
             Role::Plain => "",
-            Role::Coordinator { .. } => "C",
-            Role::Worker { .. } => "W",
+            Role::Coordinator { .. } => "C · ",
+            Role::Worker { .. } => "W · ",
         };
-        let worktree = t
+        let branch = t
             .worktree
             .as_ref()
-            .map(|x| format!("worktree {}", x.branch));
-        let tails = [
-            [
-                worktree.clone(),
-                (!role.is_empty()).then(|| role.to_string()),
-            ],
-            [None, (!role.is_empty()).then(|| role.to_string())],
-            [None, None],
-        ]
-        .map(|p| {
-            p.into_iter()
-                .flatten()
-                .map(|s| format!("{sep}{s}"))
-                .collect::<String>()
-        });
+            .map(|x| x.branch.clone())
+            .or_else(|| self.branch.clone().filter(|_| t.cwd == self.cwd));
         let label = self.label(t);
-        // Take the fullest tail that still leaves 8 columns for the title.
-        let tail = tails
-            .iter()
-            .find(|x| used + x.chars().count() + 8 <= w)
-            .unwrap_or(&tails[2]);
-        let room = w.saturating_sub(used + tail.chars().count());
-        Line::from(vec![
-            Span::styled(head, Style::new().dark_gray()),
-            Span::styled(state, Style::new().fg(color).bold()),
-            Span::styled(sep, Style::new().dark_gray()),
-            Span::styled(clip(&label, room), Style::new().bold()),
-            Span::styled(tail.clone(), Style::new().dark_gray()),
-        ])
+        let title = clip(&format!("{role}{label}"), (w / 3).max(8));
+        self.where_line(
+            w,
+            &t.cwd,
+            branch.as_deref(),
+            Span::styled(title, Style::new().dark_gray()),
+        )
     }
 
     // ---- overlays ----------------------------------------------------------------------
@@ -629,7 +826,7 @@ impl App {
                     "tab · enter start · esc",
                 ]
             }
-            None => &[],
+            Some(Overlay::Settings(_)) | None => &[],
         };
         let line = if self.status.is_empty() {
             Line::styled(format!(" {}", fit(hints, w - 1)), Style::new().dark_gray())
@@ -678,7 +875,11 @@ impl App {
             .enumerate()
             .skip(first)
             .take(h)
-            .map(|(i, t)| self.picker_row(t, i == sel, w))
+            .map(|(i, t)| {
+                let at = list_a.y + (i - first) as u16;
+                self.hit(Rect::new(list_a.x, at, list_a.width, 1), Hit::Pick(i));
+                self.picker_row(t, i == sel, w)
+            })
             .collect();
         f.render_widget(Paragraph::new(lines), list_a);
     }
@@ -747,6 +948,8 @@ impl App {
         let first = (sel + 1).saturating_sub(per);
         let mut lines: Vec<Line> = vec![];
         for (i, t) in self.t3.iter().enumerate().skip(first).take(per) {
+            let at = body.y + 2 * (i - first) as u16;
+            self.hit(Rect::new(body.x, at, body.width, 2), Hit::Import(i));
             let done = t.imported_thread.is_some();
             let mark = if done {
                 "[✓]"
@@ -881,6 +1084,26 @@ pub(super) fn fit<S: AsRef<str>>(opts: &[S], w: usize) -> String {
             || clip(opts.last().map_or("", AsRef::as_ref), w),
             String::from,
         )
+}
+
+/// `Esc:home │ Ctrl+t:tools`: bold key, dim description, as many leading items as fit in `w`.
+pub(super) fn hints(items: &[(&str, &str)], w: usize) -> Line<'static> {
+    let mut spans = vec![];
+    let mut used = 0;
+    for (i, (k, d)) in items.iter().enumerate() {
+        let sep = if i > 0 { " │ " } else { "" };
+        let need = sep.width() + k.width() + 1 + d.width();
+        if used + need > w {
+            break;
+        }
+        if i > 0 {
+            spans.push(Span::styled(sep, Style::new().dark_gray().dim()));
+        }
+        spans.push(Span::styled(k.to_string(), Style::new().bold()));
+        spans.push(Span::styled(format!(":{d}"), Style::new().dark_gray()));
+        used += need;
+    }
+    Line::from(spans)
 }
 
 /// `left`, then `right` flush against the right edge.
@@ -1029,7 +1252,7 @@ fn fold(para: &str, room: usize) -> Vec<String> {
     rows
 }
 
-pub(super) fn clip(s: &str, w: usize) -> String {
+pub(crate) fn clip(s: &str, w: usize) -> String {
     if s.width() <= w {
         return s.to_string();
     }

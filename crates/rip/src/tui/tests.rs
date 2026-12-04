@@ -180,23 +180,20 @@ fn thread_view_renders_at_all_sizes() {
         let text = render(&mut a, w, h);
         for want in [
             "claude",
-            "1a2b3c4d",
-            "approval",
-            "▌ hello there",
+            "⎇ rip/x",
+            "approvals 1/1",
+            "❱ hello there",
             "reply text",
             "⏺ Bash  ls -la",
             "↳ total 0",
             "APPROVAL NEEDED",
             "approvals 1/1",
-            "esc home",
+            "Esc:home",
         ] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
         assert!(text.contains('┌'), "{w}x{h}: no input box\n{text}");
     }
-    // Wide enough for the worktree, too narrow for it at 40 columns.
-    assert!(render(&mut a, 160, 40).contains("worktree rip/x"));
-    assert!(!render(&mut a, 40, 20).contains("worktree"));
 }
 
 #[test]
@@ -462,8 +459,8 @@ fn wrap_breaks_at_words_and_splits_long_ones() {
     assert_eq!(rows("aaa bbb ccc", 7, ""), ["aaa bbb", "ccc"]);
     assert_eq!(rows("abcdefghij", 4, ""), ["abcd", "efgh", "ij"]);
     assert_eq!(
-        rows("one two\n\n    code here", 9, "❯ "),
-        ["❯ one two", "  ", "     code", "     here"]
+        rows("one two\n\n    code here", 9, "❱ "),
+        ["❱ one two", "  ", "     code", "     here"]
     );
 }
 
@@ -514,7 +511,7 @@ fn the_prompt_grows_with_its_text_up_to_six_rows() {
     let (mut a, _l) = app();
     a.input = "one\ntwo\nthree".into();
     let text = render(&mut a, 40, 24);
-    for want in ["❯ one", "  two", "  three"] {
+    for want in ["❱ one", "  two", "  three"] {
         assert!(text.contains(want), "{text}");
     }
     let boxed = |t: &str| {
@@ -522,7 +519,8 @@ fn the_prompt_grows_with_its_text_up_to_six_rows() {
             .filter(|l| l.contains('┌') || l.contains('└'))
             .count()
     };
-    assert_eq!(boxed(&text), 2);
+    // The card of the logo and the prompt.
+    assert_eq!(boxed(&text), 4);
     // Ten rows: the box stops at six and shows the last ones.
     a.input = (1..=10)
         .map(|n| format!("row{n}"))
@@ -632,8 +630,7 @@ fn shift_tab_walks_the_modes_and_the_caption_shows_them() {
     for size in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, size.0, size.1);
         assert!(text.contains("claude · default · acceptEdits"), "{text}");
-        // The model name takes the room the key hint had on a narrow panel.
-        assert_eq!(text.contains("shift+tab"), size.0 >= 80, "{text}");
+        assert!(text.contains("Shift+Tab:mode"), "{text}");
     }
     // The choice outlives the TUI, in the config file next to the other lines.
     std::fs::create_dir_all(&a.home).unwrap();
@@ -686,7 +683,7 @@ fn a_thread_shows_its_mode_and_attachments_in_the_transcript() {
     for (w, h) in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, w, h);
         for want in [
-            "▌ what is this?",
+            "❱ what is this?",
             "[img: red.png]",
             "[file: x.bin]",
             "claude · default · plan",
@@ -775,6 +772,33 @@ fn a_view_comes_back_after_an_exec() {
     assert!(a.sub.is_some(), "the transcript is followed again");
 }
 
+/// What Rex runs after a restart is `rip tui --thread <id>`: it lands in that thread.
+#[test]
+fn the_thread_flag_reopens_that_thread() {
+    use clap::Parser;
+    let args = crate::Args::try_parse_from(["rip", "tui", "--thread", "t-12"]).unwrap();
+    let Some(crate::Cli::Tui {
+        thread: Some(prefix),
+    }) = args.cmd
+    else {
+        panic!("--thread is not parsed");
+    };
+    let (mut a, l) = app();
+    let list = json!([thread("t-1234", State::Idle), thread("u-9", State::Idle)]);
+    let calls = answering(l, list);
+    a.open_flag(&prefix);
+    assert_eq!(calls.recv().unwrap().0, "thread.list");
+    assert_eq!(a.screen, Screen::Thread);
+    assert_eq!(a.current.as_deref(), Some("t-1234"));
+
+    // A thread that is gone leaves the home screen, with the reason.
+    let (mut a, l) = app();
+    let _calls = answering(l, json!([thread("u-9", State::Idle)]));
+    a.open_flag("t-12");
+    assert_eq!((a.screen, a.current.as_deref()), (Screen::Home, None));
+    assert!(a.status.contains("no thread matches"), "{}", a.status);
+}
+
 #[test]
 fn a_replaced_binary_is_noticed_and_a_missing_one_is_not() {
     let d = files(&["bin"]);
@@ -833,9 +857,9 @@ fn the_work_indicator_sits_right_above_the_prompt() {
     for w in [40, 45, 100] {
         let text = render(&mut a, w, 20);
         let rows = rows_of(&text);
-        let at = rows
-            .iter()
-            .position(|r| r.starts_with(" ⠋ Bash: cargo test · 48s"));
+        let at = rows.iter().position(|r| {
+            r.trim_start().starts_with("⠋ Running cargo test…") && r.ends_with("48s [stop]")
+        });
         let at = at.unwrap_or_else(|| panic!("{w}: no indicator\n{text}"));
         assert!(
             rows[at + 1].contains('┌'),
@@ -844,30 +868,41 @@ fn the_work_indicator_sits_right_above_the_prompt() {
     }
     // The spinner turns with the tick; the label follows what ripd says.
     a.tick = 1;
-    assert!(render(&mut a, 45, 20).contains(" ⠙ Bash: cargo test · 48s"));
+    assert!(render(&mut a, 45, 20).contains(" ⠙ Running cargo test…"));
     a.tick = 12;
     a.act.insert(id.into(), working("thinking", None, 125));
-    assert!(render(&mut a, 45, 20).contains(" ⠹ thinking · 2m05s"));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("⠹ Thinking…") && text.contains("2m05s [stop]"),
+        "{text}"
+    );
     a.act.insert(id.into(), working("writing", None, 3));
-    assert!(render(&mut a, 45, 20).contains("writing · 3s"));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("Writing…") && text.contains("3s [stop]"),
+        "{text}"
+    );
     // A long command gives way to the time, which stays.
     a.act.insert(
         id.into(),
         working("tool", Some(&format!("Bash: {}", "x".repeat(80))), 7),
     );
     let text = render(&mut a, 40, 20);
-    assert!(text.contains("xxx… · 7s"), "{text}");
+    assert!(
+        text.contains("xxx…") && text.contains("7s [stop]"),
+        "{text}"
+    );
     // Waiting for an approval does not spin; an idle thread shows nothing.
     a.upsert(thread(id, State::AwaitingApproval));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains(" ◆ waiting for approval") && !text.contains('⠹'),
+        text.contains("◆ Waiting for approval") && !text.contains('⠹'),
         "{text}"
     );
     a.upsert(thread(id, State::Idle));
     let text = render(&mut a, 45, 20);
     assert!(
-        !text.contains("thinking") && !text.contains("approval") && !text.contains("⠹"),
+        !text.contains("Thinking") && !text.contains("pproval") && !text.contains("⠹"),
         "{text}"
     );
 }
@@ -890,15 +925,22 @@ fn activity_notifications_set_and_clear_the_status() {
     };
     a.net(activity("tool", Some("Read: src/main.rs")));
     let text = render(&mut a, 45, 20);
-    assert!(text.contains("Read: src/main.rs · 48s"), "{text}");
+    assert!(
+        text.contains("Reading src/main.rs…") && text.contains("48s [stop]"),
+        "{text}"
+    );
     // ripd's clock is not ours: only the difference counts.
     a.net(activity("approval", None));
     a.upsert(thread(id, State::Running));
-    assert!(render(&mut a, 45, 20).contains("waiting for approval · 48s"));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("Waiting for approval…") && text.contains("48s [stop]"),
+        "{text}"
+    );
     a.net(Msg::Activity(id.into(), None));
     assert!(a.act.is_empty());
     assert!(
-        render(&mut a, 45, 20).contains("thinking"),
+        render(&mut a, 45, 20).contains("Thinking…"),
         "still running, nothing said yet"
     );
     // A finished turn drops a stale activity, and a reconnect forgets all of them.
@@ -921,8 +963,11 @@ fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
     assert!(a.job.is_some() && a.input.is_empty());
     for w in [40, 45, 100] {
         let text = render(&mut a, w, 20);
-        assert!(text.contains("▌ hello there"), "{w}\n{text}");
-        assert!(text.contains(" ⠋ thinking · 0s"), "{w}\n{text}");
+        assert!(text.contains("❱ hello there"), "{w}\n{text}");
+        assert!(
+            text.contains("⠋ Thinking…") && text.contains("0s [stop]"),
+            "{w}\n{text}"
+        );
     }
     assert!(a.spinning(), "the clock runs from the first frame");
     // ripd stores the message: its copy replaces ours, once.
@@ -932,7 +977,7 @@ fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
         ev(id, 1, EventKind::UserMsg, json!({"text": "hello there"})),
     ));
     let text = render(&mut a, 45, 20);
-    assert_eq!(text.matches("▌ hello there").count(), 1, "{text}");
+    assert_eq!(text.matches("❱ hello there").count(), 1, "{text}");
     // A send that fails gives the text back and no spinner is left.
     a.sent.insert(
         id.into(),
@@ -959,7 +1004,8 @@ fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
         !text.contains('⠋') && text.contains("thread is busy"),
         "{text}"
     );
-    assert!(!text.contains("▌ again"), "{text}");
+    // Only the prompt has it again, the transcript does not.
+    assert_eq!(text.matches("again").count(), 1, "{text}");
 }
 
 #[test]
@@ -1029,23 +1075,24 @@ fn thinking_is_one_dim_line_with_the_last_words() {
     a.net(think(&"filler words ".repeat(40)));
     a.net(think("and the final conclusion"));
     let text = render(&mut a, 45, 20);
-    let row = rows_of(&text)
-        .into_iter()
-        .find(|r| r.starts_with("thinking… "))
+    let rows = rows_of(&text);
+    // A thin bar in front of the last words, at most three rows of them.
+    let row = rows
+        .iter()
+        .find(|r| r.starts_with("   │ ") && r.ends_with("and the final conclusion"))
         .unwrap_or_else(|| panic!("no thinking line\n{text}"));
-    assert!(
-        row.ends_with("and the final conclusion") && row.chars().count() <= 45,
-        "{row}"
-    );
+    assert!(row.chars().count() <= 45, "{row}");
+    assert!(rows.iter().filter(|r| r.starts_with("   │ ")).count() <= 3);
     assert!(!text.contains("very first idea"), "{text}");
-    assert_eq!(text.matches("thinking…").count(), 1);
-    // The text starts: the thinking line is gone.
+    assert_eq!(text.matches("Thinking…").count(), 1, "{text}");
+    // The text starts: the bar is gone and the thought is one line with its time.
     a.net(Msg::Delta(epoch, id.into(), "text".into(), "Answer".into()));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("Answer") && !text.contains("thinking…"),
+        text.contains("Answer") && !rows_of(&text).iter().any(|r| r.starts_with("   │ ")),
         "{text}"
     );
+    assert!(text.contains("◆ Thought for 0."), "{text}");
     // Only the tail of a long thought is kept.
     let mut l = chat::Live::default();
     l.push("thinking", &"é".repeat(1000));
@@ -1121,7 +1168,7 @@ fn the_transcript_is_formatted_markdown_at_45_and_100_columns() {
     let wide = render(&mut a, 100, 40);
     let rows = rows_of(&wide);
     for want in [
-        "▌ explain",
+        "❱ explain",
         "⏺ Bash  ls -la",
         "  ↳ total 8 (+3 lines)",
         "Result",
@@ -1158,7 +1205,10 @@ fn the_transcript_is_formatted_markdown_at_45_and_100_columns() {
     }
     // The cache holds what was drawn, and another width starts over.
     assert_eq!(a.chat[id].n, 6);
-    assert_eq!(a.chat[id].w, 45);
+    assert_eq!(
+        a.chat[id].w, 43,
+        "the width of the transcript, a column free on each side"
+    );
 }
 
 #[test]
@@ -1360,7 +1410,10 @@ fn enter_queues_in_a_turn_ctrl_s_steers_and_an_idle_thread_just_sends() {
     a.key(ctrl('s'));
     assert_eq!(a.job.take().unwrap().mode, "steer");
     let text = render(&mut a, 45, 20);
-    assert!(text.contains("ctrl+s steer · esc esc stop"), "{text}");
+    assert!(
+        text.contains("Ctrl+c:stop │ Ctrl+s:steer │ Enter:queue"),
+        "{text}"
+    );
 
     open(&mut a, "6600ff66-2", State::Idle);
     a.input = "hello".into();
@@ -1389,7 +1442,7 @@ fn a_steering_message_is_marked_in_the_transcript() {
     ));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("▌ go left") && text.contains("▌ ↪ go right"),
+        text.contains("❱ go left") && text.contains("❱ ↪ go right"),
         "{text}"
     );
 }
@@ -1423,7 +1476,7 @@ fn the_queue_shows_above_the_prompt_and_a_held_one_says_how_to_go_on() {
     ));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("queued (1): a very long message that can…"),
+        text.contains("queued (1): a very long message that ca…"),
         "{text}"
     );
     a.net(Msg::Queue(epoch, id.into(), queued(&["x", "y"], true)));
@@ -1509,11 +1562,11 @@ fn ctrl_g_switches_the_mouse_and_keeps_the_choice_in_the_config() {
     a.home = files(&[]);
     open(&mut a, "7711aa77-1", State::Idle);
     assert!(a.mouse && state::read_mouse(&a.home));
-    assert!(render(&mut a, 45, 20).contains("ctrl+g mouse:on"));
+    assert!(render(&mut a, 45, 20).contains("Ctrl+g:mouse:on"));
     a.key(ctrl('g'));
     assert!(!a.mouse && a.mouse_sync);
     assert!(!state::read_mouse(&a.home));
-    assert!(render(&mut a, 45, 20).contains("ctrl+g mouse:off"));
+    assert!(render(&mut a, 45, 20).contains("Ctrl+g:mouse:off"));
     assert!(
         std::fs::read_to_string(a.home.join("config"))
             .unwrap()
@@ -1609,27 +1662,29 @@ fn tool_calls_between_messages_are_one_line_and_ctrl_t_opens_them() {
     a.events.insert(id.into(), tool_run(id));
     let text = render(&mut a, 80, 24);
     let rows = rows_of(&text);
-    let sum = "⏺ 6 tools · 1 failed · Bash ×3 · Edit ×2 · Write   ctrl+t";
+    let sum = "◈ Ran 3 commands, edited 2 files, wrote 1 file · 1 failed   ctrl+t";
     assert_eq!(rows.iter().filter(|r| r.trim() == sum).count(), 1, "{text}");
     assert!(!text.contains("⏺ Bash"), "{text}");
+    // Worked together as one tool group indented under the message.
+    assert!(rows.iter().any(|r| r.starts_with("    ◈ Ran")), "{text}");
     assert!(
-        text.contains("all done") && text.contains("▌ fix it"),
+        text.contains("all done") && text.contains("❱ fix it"),
         "{text}"
     );
-    // At 45 columns the failure still shows; the names are cut.
+    // At 45 columns the failure still shows; the sentence is cut.
     let narrow = render(&mut a, 45, 24);
     assert!(
-        narrow.contains("⏺ 6 tools · 1 failed · Bash ×3"),
+        narrow.contains("◈ Ran 3 commands, edited 2 fi… · 1 failed"),
         "{narrow}"
     );
-    assert!(narrow.contains("ctrl+t tools"), "footer: {narrow}");
+    assert!(narrow.contains("Ctrl+t:tools"), "footer: {narrow}");
     // ctrl+t opens every group (and keeps the choice), ctrl+t again folds them.
     a.key(ctrl('t'));
     assert!(a.tools_open && state::read_tools(&a.home));
     let open_text = render(&mut a, 80, 30);
     assert_eq!(open_text.matches("⏺ Bash  cmd").count(), 3, "{open_text}");
     assert!(open_text.contains("  ✕ boom"), "{open_text}");
-    assert!(!open_text.contains("6 tools"), "{open_text}");
+    assert!(!open_text.contains("◈ Ran"), "{open_text}");
     a.key(ctrl('t'));
     assert!(!a.tools_open && !state::read_tools(&a.home));
     assert!(render(&mut a, 80, 24).contains(sum));
@@ -1661,7 +1716,7 @@ fn ctrl_t_still_imports_on_home_and_an_approval_is_never_folded() {
     ));
     a.events.insert(id.into(), evs);
     let text = render(&mut a, 45, 24);
-    assert!(text.contains("⏺ 6 tools"), "{text}");
+    assert!(text.contains("◈ Ran 3 commands"), "{text}");
     assert!(text.contains("APPROVAL NEEDED: Bash rm x"), "{text}");
 }
 
@@ -1683,12 +1738,19 @@ fn the_group_being_written_shows_the_tool_in_use() {
     );
     a.act
         .insert(id.into(), working("tool", Some("Bash: cargo test"), 5));
-    let text = render(&mut a, 60, 20);
-    assert!(text.contains("⏺ 4 tools · now: Bash cargo test"), "{text}");
+    let text = render(&mut a, 100, 20);
+    assert!(
+        text.contains("◈ Explored 1 file, ran 2 commands, edited 1 file · now: Bash cargo test"),
+        "{text}"
+    );
     // The turn is over: names again.
     a.act.remove(id);
     a.upsert(thread(id, State::Idle));
-    assert!(render(&mut a, 60, 20).contains("⏺ 4 tools · Bash ×2 · Read · Edit"));
+    let text = render(&mut a, 100, 20);
+    assert!(
+        text.contains("◈ Explored 1 file, ran 2 commands, edited 1 file") && !text.contains("now:"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -1793,11 +1855,12 @@ fn a_subagent_is_one_line_with_its_tools_and_time_and_a_counter_above_the_prompt
     let rows = rows_of(&text);
     assert!(
         rows.iter()
-            .any(|r| r.starts_with("⧉ Count files") && r.ends_with("running · 2 tools · 32s")),
+            .any(|r| r.trim_start().starts_with("⧉ Count files")
+                && r.ends_with("running · 2 tools · 32s")),
         "{text}"
     );
     assert!(
-        text.contains("⏺ 1 tool"),
+        text.contains("◈ Ran 1 command"),
         "its own tools are not the subagent's: {text}"
     );
     assert!(
@@ -1816,8 +1879,9 @@ fn a_subagent_is_one_line_with_its_tools_and_time_and_a_counter_above_the_prompt
     a.events.insert(id.into(), subagent_run(id, true));
     let text = render(&mut a, 45, 24);
     assert!(
-        text.lines()
-            .any(|r| r.starts_with("⧉ ") && r.ends_with("done · 2 tools · 8s")),
+        rows_of(&text)
+            .iter()
+            .any(|r| r.trim_start().starts_with("⧉ ") && r.ends_with("done · 2 tools · 8s")),
         "{text}"
     );
     assert!(!text.contains("agent running"), "{text}");
@@ -1873,11 +1937,11 @@ fn a_subagent_that_acp_announces_has_a_block_without_an_agent_call() {
 }
 
 #[test]
-fn the_terminal_gets_the_thread_title_and_agent_icon() {
+fn the_terminal_gets_the_thread_title_agent_icon_and_what_it_does() {
     let (mut a, _l) = app();
     assert_eq!(
         a.osc(),
-        "\x1b]2;ripperdoc\x07\x1b]7501;state=idle:app=\x1b\\"
+        "\x1b]2;ripperdoc\x07\x1b]7501;state=idle:title=cmlwcGVyZG9j\x1b\\"
     );
     let id = "7008aa11-1";
     let mut t = thread(id, State::Running);
@@ -1887,12 +1951,504 @@ fn the_terminal_gets_the_thread_title_and_agent_icon() {
     a.current = Some(id.into());
     assert_eq!(
         a.osc(),
-        "\x1b]2;fix the flaky test\x07\x1b]7501;state=working:app=claude-code\x1b\\"
+        "\x1b]2;fix the flaky test\x07\x1b]7501;state=working:app=claude-code:title=Zml4IHRoZSBmbGFreSB0ZXN0:msg=VGhpbmtpbmc=\x1b\\"
     );
     let mut g = thread("7009aa11-1", State::Idle);
     g.provider = crate::conn::grok();
     g.title = Some("grok job".into());
     a.upsert(g);
     a.current = Some("7009aa11-1".into());
-    assert!(a.osc().ends_with("state=idle:app=grok\x1b\\"));
+    a.phase = activity::Phase::Idle;
+    assert!(
+        a.osc()
+            .ends_with("state=idle:app=grok:title=Z3JvayBqb2I=\x1b\\")
+    );
+}
+
+#[test]
+fn rex_status_follows_the_turn_approval_error_and_idle() {
+    let (mut a, _l) = app();
+    let id = "7010aa11-1";
+    let state_of = |a: &mut App| {
+        let o = a.osc();
+        let s = o.split("state=").nth(1).unwrap();
+        s.split([':', '\x1b']).next().unwrap().to_string()
+    };
+    open(&mut a, id, State::Running);
+    assert_eq!(state_of(&mut a), "working");
+    // A tool in use is the message.
+    a.act
+        .insert(id.into(), working("tool", Some("Bash: cargo test"), 3));
+    assert!(a.osc().contains("msg=UnVubmluZyBjYXJnbyB0ZXN0"));
+    // An approval blocks, with the request as the message.
+    a.upsert(thread(id, State::AwaitingApproval));
+    a.events.insert(
+        id.into(),
+        vec![ev(
+            id,
+            1,
+            EventKind::ApprovalRequest,
+            json!({"request_id": "r1", "tool_call": {"title": "Bash", "rawInput": {"command": "first-cmd"}}}),
+        )],
+    );
+    let o = a.osc();
+    assert!(o.contains("state=blocked:kind=permission:"), "{o}");
+    assert!(
+        o.contains("msg=V2FpdGluZyBmb3IgYXBwcm92YWw6IEJhc2ggZmlyc3QtY21k"),
+        "{o}"
+    );
+    // The turn ends: done, and it stays done until the user does something.
+    a.events.clear();
+    a.upsert(thread(id, State::Idle));
+    assert_eq!(state_of(&mut a), "done");
+    assert!(a.osc().contains("msg=ZmluaXNoZWQ="));
+    assert_eq!(state_of(&mut a), "done");
+    a.key(key(KeyCode::Char('x')));
+    assert_eq!(state_of(&mut a), "idle");
+    // A failed turn is an error with ripd's message; the next turn is working again.
+    a.upsert(thread(id, State::Running));
+    assert_eq!(state_of(&mut a), "working");
+    a.events.insert(
+        id.into(),
+        vec![ev(id, 1, EventKind::Error, json!({"message": "boom"}))],
+    );
+    a.upsert(thread(id, State::Failed));
+    let o = a.osc();
+    assert!(
+        o.contains("state=error:") && o.contains("msg=Ym9vbQ=="),
+        "{o}"
+    );
+    a.upsert(thread(id, State::Running));
+    assert_eq!(state_of(&mut a), "working");
+    // A turn the user stopped ends idle, not done.
+    a.interrupted = true;
+    a.upsert(thread(id, State::Idle));
+    assert_eq!(state_of(&mut a), "idle");
+    // Leaving the thread mid-turn is idle on Home, not done.
+    a.upsert(thread(id, State::Running));
+    assert_eq!(state_of(&mut a), "working");
+    a.go_home();
+    assert_eq!(state_of(&mut a), "idle");
+}
+
+// ---- mouse clicks ------------------------------------------------------------------------
+
+fn click_at(a: &mut App, col: u16, row: u16) {
+    a.mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    });
+}
+
+/// Click on the first cell of `needle` in a rendered screen (its lowest line, as the prompt and
+/// what sits above it come last).
+fn click_on(a: &mut App, text: &str, needle: &str) {
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| l.contains(needle))
+        .last()
+        .unwrap_or_else(|| panic!("no {needle:?} on\n{text}"));
+    let col = line[..line.find(needle).unwrap()].chars().count();
+    click_at(a, col as u16, row as u16);
+}
+
+/// A transcript subscription that needs no network, so that opening a thread stays offline.
+fn offline(a: &mut App, id: &str) {
+    a.sub = Some(Sub {
+        thread: id.into(),
+        epoch: 1,
+        stream: Stream {
+            stop: Arc::default(),
+            open: Arc::default(),
+        },
+    });
+}
+
+#[test]
+fn clicking_home_menu_items_does_what_enter_does() {
+    let (mut a, _l) = app();
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "Resume");
+    assert!(matches!(a.overlay, Some(Overlay::Picker(_))));
+    a.overlay = None;
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "Orchestrate");
+    assert!(matches!(a.overlay, Some(Overlay::Orch(_))));
+    a.overlay = None;
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "Quit");
+    assert!(a.quit);
+    // Misses, other buttons and the wheel do not.
+    a.quit = false;
+    click_at(&mut a, 0, 0);
+    a.mouse_event(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: 10,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert!(!a.quit && a.overlay.is_none());
+}
+
+#[test]
+fn clicking_a_picker_row_opens_that_thread() {
+    let (mut a, _l) = app();
+    for (id, title) in [("aaaa0001-1", "first job"), ("aaaa0002-1", "second job")] {
+        let mut t = thread(id, State::Idle);
+        t.title = Some(title.into());
+        a.upsert(t);
+    }
+    offline(&mut a, "aaaa0002-1");
+    a.key(ctrl('r'));
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "second job");
+    assert!(a.overlay.is_none());
+    assert_eq!(a.current.as_deref(), Some("aaaa0002-1"));
+    assert_eq!(a.screen, Screen::Thread);
+}
+
+#[test]
+fn clicking_an_import_row_marks_it_and_one_already_imported_opens() {
+    let (mut a, _l) = app();
+    a.t3 = vec![t3("a", None, true), t3("b", Some("bbbb0001-1"), true)];
+    a.overlay = Some(Overlay::Import(Import::default()));
+    offline(&mut a, "bbbb0001-1");
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "T3 conversation about a");
+    let Some(Overlay::Import(m)) = &a.overlay else {
+        panic!("closed")
+    };
+    assert!(m.marked.contains("a") && m.sel == 0);
+    // The second line of a row belongs to it too.
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "[x] T3 conversation about a");
+    let Some(Overlay::Import(m)) = &a.overlay else {
+        panic!("closed")
+    };
+    assert!(m.marked.is_empty());
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "T3 conversation about b");
+    assert!(a.overlay.is_none());
+    assert_eq!(a.current.as_deref(), Some("bbbb0001-1"));
+}
+
+#[test]
+fn clicking_a_tool_group_folds_and_opens_like_ctrl_t() {
+    let (mut a, _l) = app();
+    let id = "7020aa11-1";
+    open(&mut a, id, State::Idle);
+    a.events.insert(id.into(), tool_run(id));
+    let text = render(&mut a, 80, 24);
+    click_on(&mut a, &text, "◈ Ran 3 commands");
+    assert!(a.tools_open);
+    let text = render(&mut a, 80, 30);
+    assert_eq!(text.matches("⏺ Bash  cmd").count(), 3, "{text}");
+    click_on(&mut a, &text, "⏺ Bash  cmd");
+    assert!(!a.tools_open);
+    // Elsewhere in the transcript nothing happens.
+    let text = render(&mut a, 80, 24);
+    click_on(&mut a, &text, "all done");
+    assert!(!a.tools_open);
+}
+
+#[test]
+fn clicking_a_subagent_line_toggles_the_blocks_too() {
+    let (mut a, _l) = app();
+    let id = "7021aa11-1";
+    open(&mut a, id, State::Idle);
+    a.events.insert(id.into(), subagent_run(id, true));
+    let text = render(&mut a, 80, 24);
+    click_on(&mut a, &text, "⧉ ");
+    assert!(a.tools_open);
+}
+
+#[test]
+fn clicking_the_caption_cycles_the_permission_mode() {
+    let (mut a, _l) = app();
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "claude · default");
+    assert_eq!(a.mode, "acceptEdits");
+    // The key hint on the right is not a button; grok has no modes.
+    let text = render(&mut a, 80, 24);
+    click_on(&mut a, &text, "Shift+Tab");
+    assert_eq!(a.mode, "acceptEdits");
+    a.claude = false;
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "grok · acp");
+    assert_eq!(a.mode, "acceptEdits");
+    // In a thread it is a call to ripd.
+    let (mut a, l) = app();
+    let rx = answering(l, json!({}));
+    let id = "7022aa11-1";
+    open(&mut a, id, State::Idle);
+    let text = render(&mut a, 45, 24);
+    click_on(&mut a, &text, "claude · default");
+    let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(method, "thread.configure");
+    assert_eq!(params["permission_mode"], "acceptEdits");
+}
+
+#[test]
+fn clicking_the_prompt_goes_to_the_tail_of_a_thread() {
+    let (mut a, _l) = app();
+    let id = "7023aa11-1";
+    open(&mut a, id, State::Idle);
+    a.events.insert(id.into(), history(id, 30));
+    render(&mut a, 40, 20);
+    a.scroll = 12;
+    a.armed = true;
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "message");
+    assert_eq!(a.scroll, 0);
+    assert!(!a.armed);
+    // On Home the prompt already has the keyboard: nothing to do.
+    a.go_home();
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "Ask anything");
+    assert!(a.overlay.is_none() && !a.quit);
+}
+
+#[test]
+fn approval_buttons_answer_and_a_row_picks_the_request() {
+    let (mut a, l) = app();
+    let rx = answering(l, json!({}));
+    let id = "7024aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    let req = |seq, rid: &str, cmd: &str| {
+        ev(
+            id,
+            seq,
+            EventKind::ApprovalRequest,
+            json!({"request_id": rid, "tool_call": {"title": "Bash", "rawInput": {"command": cmd}}}),
+        )
+    };
+    a.events.insert(
+        id.into(),
+        vec![req(1, "r1", "first-cmd"), req(2, "r2", "second-cmd")],
+    );
+    for (w, h) in [(40, 20), (45, 24), (80, 24)] {
+        let text = render(&mut a, w, h);
+        assert!(
+            text.contains("✓ ") && text.contains("✕ ") && text.contains("approvals 1/2"),
+            "{w}x{h}\n{text}"
+        );
+    }
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "second-cmd");
+    assert_eq!(a.chosen().unwrap().seq, 2);
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "✓");
+    let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(method, "approval.respond");
+    assert_eq!(params["request_id"], "r2");
+    assert_eq!(params["decision"], "allow");
+    // The answered one is gone from the list; the other is denied with the red button.
+    let text = render(&mut a, 40, 20);
+    click_on(&mut a, &text, "✕");
+    let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(params["request_id"], "r1");
+    assert_eq!(params["decision"], "deny");
+}
+
+/// A turn of a user message, thinking, three tools, an answer and its end, 36 s after the start.
+fn turn(id: &str) -> Vec<Event> {
+    let t0 = 1_780_000_000_000;
+    vec![
+        evt(id, 1, t0, EventKind::UserMsg, json!({"text": "fix it"})),
+        call(id, 2, "Read", "a"),
+        result(id, 3, 2, "x", false),
+        call(id, 4, "Bash", "cargo test"),
+        result(id, 5, 4, "ok", false),
+        call(id, 6, "Bash", "git diff"),
+        result(id, 7, 6, "ok", false),
+        ev(id, 8, EventKind::AgentText, json!({"text": "all done"})),
+        evt(
+            id,
+            9,
+            t0 + 36_000,
+            EventKind::StateChanged,
+            json!({"state": "idle"}),
+        ),
+    ]
+}
+
+#[test]
+fn a_finished_turn_is_a_band_a_thought_a_sentence_and_worked_for() {
+    let (mut a, _l) = app();
+    let id = "1200aa11-1";
+    open(&mut a, id, State::Idle);
+    // The thinking is seen while it streams, before the rest of the turn is stored.
+    a.events.insert(id.into(), turn(id)[..1].to_vec());
+    a.live.entry(id.into()).or_default().push("thinking", "hmm");
+    a.live.entry(id.into()).or_default().push("text", "all");
+    render(&mut a, 100, 24);
+    a.live.remove(id);
+    a.events.insert(id.into(), turn(id));
+    let text = render(&mut a, 100, 24);
+    let rows = rows_of(&text);
+    let at = |s: &str| {
+        rows.iter()
+            .position(|r| r.contains(s))
+            .unwrap_or_else(|| panic!("{s}\n{text}"))
+    };
+    // The band: padded to the width inside the margins, the time at its right end.
+    let band = rows[at("❱ fix it")];
+    assert!(band.starts_with("   ❱ fix it"), "{band:?}");
+    let time = &band[band.len() - 5..];
+    assert!(
+        time.as_bytes()[2] == b':' && time.chars().filter(char::is_ascii_digit).count() == 4,
+        "{band:?}"
+    );
+    // Agent work is set in two columns further, one blank row between the blocks.
+    let (th, tools, done, worked) = (
+        at("◆ Thought for 0.0s"),
+        at("◈ Explored 1 file, ran 2 commands"),
+        at("all done"),
+        at("Worked for 36s"),
+    );
+    assert!(
+        at("❱ fix it") < th && th < tools && tools < done && done < worked,
+        "{text}"
+    );
+    assert_eq!(rows[th], "    ◆ Thought for 0.0s");
+    assert_eq!(
+        rows[tools],
+        "    ◈ Explored 1 file, ran 2 commands   ctrl+t"
+    );
+    assert_eq!(rows[worked], "    Worked for 36s");
+    assert!(rows[th + 1].is_empty() && rows[tools + 1].is_empty() && rows[done + 1].is_empty());
+    // No room for the time on a phone, and the band keeps its marker.
+    let text = render(&mut a, 45, 24);
+    let band = rows_of(&text)
+        .into_iter()
+        .find(|r| r.contains("❱ fix it"))
+        .unwrap();
+    assert_eq!(band, "  ❱ fix it", "{text}");
+    assert!(text.contains("Worked for 36s"), "{text}");
+    assert!(text.contains("◈ Explored 1 file, ran 2 commands"), "{text}");
+}
+
+#[test]
+fn the_prompt_box_carries_its_caption_and_the_footer_drops_hints_that_do_not_fit() {
+    let (mut a, _l) = app();
+    open(&mut a, "1201aa11-1", State::Idle);
+    let text = render(&mut a, 120, 24);
+    assert!(text.contains("─ claude · default · default ─┘"), "{text}");
+    assert!(
+        text.contains(
+            "Esc:home │ Ctrl+t:tools │ Ctrl+g:mouse:on │ Shift+Tab:mode │ Ctrl+r:threads │ ↑↓:scroll │ Ctrl+q:quit"
+        ),
+        "{text}"
+    );
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains("─ claude · default · default ─┘"), "{text}");
+    let foot = rows_of(&text).pop().unwrap();
+    assert_eq!(foot, " Esc:home │ Ctrl+t:tools │ Ctrl+g:mouse:on", "{text}");
+    // A running turn: stopping and steering come first.
+    a.upsert(thread("1201aa11-1", State::Running));
+    let text = render(&mut a, 120, 24);
+    let foot = rows_of(&text).pop().unwrap();
+    assert!(
+        foot.trim().starts_with(
+            "Ctrl+c:stop │ Ctrl+s:steer │ Enter:queue │ Ctrl+t:tools │ Shift+Tab:mode"
+        ),
+        "{foot:?}"
+    );
+}
+
+#[test]
+fn the_header_names_the_branch_and_the_folder() {
+    let (mut a, _l) = app();
+    let id = "1202aa11-1";
+    let mut t = thread(id, State::Idle);
+    t.cwd = a.cwd.clone();
+    t.title = Some("Fix the tests".into());
+    a.upsert(t);
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    let text = render(&mut a, 80, 24);
+    let head = rows_of(&text)[0];
+    assert!(
+        head.starts_with("  ⎇ main /usr/local/src/ripperdoc-tui"),
+        "{head:?}"
+    );
+    assert!(head.ends_with("Fix the tests"), "{head:?}");
+    // The folder shrinks to fit a phone, the branch stays.
+    let text = render(&mut a, 45, 24);
+    assert!(
+        rows_of(&text)[0].starts_with(" ⎇ main /u/l/src/ripperdoc-tui"),
+        "{text}"
+    );
+}
+
+#[test]
+fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_they_are() {
+    let (mut a, _l) = app();
+    a.t3 = vec![t3("a", None, true)];
+    for (w, h) in [(45, 30), (80, 24), (120, 40)] {
+        let text = render(&mut a, w, h);
+        let rows = rows_of(&text);
+        assert!(
+            rows[0].starts_with(if w >= 60 { "  ⎇ main " } else { " ⎇ main " }),
+            "{w}x{h}\n{text}"
+        );
+        assert!(
+            text.contains(&format!("ripperdoc {}", env!("CARGO_PKG_VERSION"))),
+            "{w}x{h}\n{text}"
+        );
+        assert!(text.contains("Tip: "), "{w}x{h}\n{text}");
+        assert!(
+            text.contains("─ claude · default · default ─┘"),
+            "{w}x{h}\n{text}"
+        );
+        // The card: two boxes on screen, it and the prompt.
+        assert_eq!(
+            rows.iter().filter(|r| r.contains('┌')).count(),
+            2,
+            "{w}x{h}\n{text}"
+        );
+        // Every menu item has a row of its own with the shortcut at the right end of it.
+        let geo = a.home_geo(ratatui::layout::Rect::new(0, 0, w, h));
+        assert_eq!(geo.menu.len(), 5);
+        for (r, (label, key)) in geo.menu.iter().zip([
+            ("New thread", "ctrl+n"),
+            ("Resume", "ctrl+r"),
+            ("Orchestrate", "ctrl+o"),
+            ("Import from T3 Code (1)", "ctrl+t"),
+            ("Quit", "ctrl+q"),
+        ]) {
+            let row: String = rows[r.y as usize]
+                .chars()
+                .skip(r.x as usize)
+                .take(r.width as usize)
+                .collect();
+            assert!(
+                row.contains(label) && row.ends_with(key),
+                "{w}x{h}: {row:?}\n{text}"
+            );
+        }
+        assert!(geo.card.x + geo.card.width <= w && geo.card.width <= 84);
+    }
+    // Wide screens and tall ones get the whole logo in the card.
+    assert!(render(&mut a, 120, 40).contains("██▀███   ██▓ ██▓███   ██▓███"));
+    assert!(render(&mut a, 80, 30).contains("██▀███   ██▓ ██▓███   ██▓███"));
+}
+
+#[test]
+fn fold_lines_are_found_under_the_indent_and_children_are_not() {
+    use ratatui::text::{Line, Span};
+    let line = |spans: &[&'static str]| {
+        Line::from(spans.iter().map(|s| Span::raw(*s)).collect::<Vec<_>>())
+    };
+    assert!(chat::is_fold_line(&line(&["◈ ", "Ran", " 3 commands"])));
+    assert!(chat::is_fold_line(&line(&["  ", "⧉ ", "list files"])));
+    assert!(chat::is_fold_line(&line(&["⏺ ", "Bash  ", "cmd"])));
+    // A child of a subagent, a thought and a sentence that merely starts like one.
+    assert!(!chat::is_fold_line(&line(&["  ⏺ ", "Read src/lib.rs"])));
+    assert!(!chat::is_fold_line(&line(&["◆ ", "Thought"])));
+    assert!(!chat::is_fold_line(&line(&["◈ is a diamond"])));
+    assert!(!chat::is_fold_line(&line(&[])));
 }

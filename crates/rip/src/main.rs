@@ -3,6 +3,8 @@ mod gt;
 mod mcp;
 mod orch;
 mod reload;
+mod resume;
+mod rxhome;
 mod tui;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -30,7 +32,11 @@ struct Args {
 #[derive(Subcommand)]
 enum Cli {
     /// Interactive terminal UI (the default).
-    Tui,
+    Tui {
+        /// Open this thread (an id or a unique prefix) instead of the home screen.
+        #[arg(long)]
+        thread: Option<String>,
+    },
     /// Run the daemon in the foreground (same as the `ripd` binary); arguments go to ripd,
     /// e.g. `rip daemon --ws 127.0.0.1:7878`.
     Daemon {
@@ -95,6 +101,15 @@ enum Cli {
         /// Serve only `reload` (what plain threads get).
         #[arg(long)]
         reload_only: bool,
+    },
+    /// Status pane of the `rx` shell wrapper: the window's commands, live (`rx --home` in Rust).
+    RxHome {
+        app: String,
+        window: String,
+        /// Pid whose exit closes the pane, or `none`.
+        owner: String,
+        /// Append-only `S`/`E` command log written by `rx`.
+        log: PathBuf,
     },
     /// Answer a pending approval request.
     Approve {
@@ -178,6 +193,7 @@ fn subcommand() -> Option<String> {
 }
 
 fn main() -> Result<()> {
+    resume::init();
     // orch exits 1 on a usage error (clap says 2, which orch reserves for "not found").
     let args = Args::try_parse().unwrap_or_else(|e| {
         if e.use_stderr() && subcommand().as_deref() == Some("orch") {
@@ -186,6 +202,15 @@ fn main() -> Result<()> {
         }
         e.exit()
     });
+    if let Some(Cli::RxHome {
+        app,
+        window,
+        owner,
+        log,
+    }) = &args.cmd
+    {
+        return rxhome::run(app, window, owner, log); // local pane: ignores --remote
+    }
     let local_only = matches!(args.cmd, Some(Cli::Token | Cli::Daemon { .. }));
     if let Some(url) = &args.remote {
         if local_only {
@@ -196,7 +221,7 @@ fn main() -> Result<()> {
         })?;
         conn::set_remote(url, token)?;
     }
-    match args.cmd.unwrap_or(Cli::Tui) {
+    match args.cmd.unwrap_or(Cli::Tui { thread: None }) {
         Cli::Token => {
             let path = rip_proto::token_path();
             let t = std::fs::read_to_string(&path).with_context(|| {
@@ -238,7 +263,8 @@ fn main() -> Result<()> {
             timeout,
             force,
         ),
-        Cli::Tui => tui::run(),
+        Cli::Tui { thread } => tui::run(thread),
+        Cli::RxHome { .. } => unreachable!("handled above"),
         Cli::Daemon { args } => {
             let ripd = std::env::current_exe()?.with_file_name("ripd");
             Err(anyhow!(std::process::Command::new(&ripd).args(args).exec()))

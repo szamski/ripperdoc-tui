@@ -4,19 +4,25 @@
 //! transcript of the open thread from one `events.subscribe` stream replayed from the last cached
 //! `seq`. Both streams reconnect on their own, so a ripd restart only shows as "disconnected".
 
+mod activity;
 mod attach;
-mod chat;
-mod logo;
+pub(crate) mod chat;
+mod complete;
+pub(crate) mod logo;
 mod md;
+mod settings;
 mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_complete;
+#[cfg(test)]
 mod tests_md;
 mod tools;
-mod ui;
+pub(crate) mod ui;
 
 use crate::conn::{Closer, Conn, grok};
+use crate::resume;
 use anyhow::Result;
 use ratatui::{
     DefaultTerminal,
@@ -24,19 +30,23 @@ use ratatui::{
         event::{
             self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
             EnableMouseCapture, Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-            MouseEvent, MouseEventKind,
+            KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute,
+        terminal::supports_keyboard_enhancement,
     },
+    layout::{Position, Rect},
 };
 use rip_proto::{
-    Activity, DaemonState, Decision, Event, EventKind, Provider, QueueState, Role, State,
-    T3Imported, T3Thread, Thread,
+    Activity, AgentCommands, DaemonState, Decision, Event, EventKind, Provider, QueueState, Role,
+    State, T3Imported, T3Thread, Thread,
     orch::{CoordinatorParams, ProviderChoice},
     pending_approvals,
 };
 use serde_json::{Value, json};
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
@@ -47,24 +57,34 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn run() -> Result<()> {
+pub fn run(thread: Option<String>) -> Result<()> {
     let mut app = App::new(Conn::open()?);
     app.mode = state::read_mode(&app.home).unwrap_or_else(|| "default".into());
     app.exe = state::Stamp::now();
-    app.restore_view(state::take_view());
+    // The view saved before a hot-reload exec wins: it is the more recent state.
+    match (state::take_view(), thread) {
+        (None, Some(t)) => app.open_flag(&t),
+        (view, _) => app.restore_view(view),
+    }
     app.mouse = state::read_mouse(&app.home);
     app.tools_open = state::read_tools(&app.home);
+    app.load_settings();
     app.default_model = state::claude_default_model();
     let mut term = init(app.mouse);
     let res = app.run(&mut term);
     restore();
+    // Only a user's quit: a lost terminal (an error here) or SIGHUP/SIGTERM must keep the record.
+    if res.is_ok() {
+        resume::clear();
+    }
     res
 }
 
 /// Bracketed paste makes a pasted brief arrive as one event, newlines and all, instead of as keys
 /// (where every newline would send it). Mouse capture turns the wheel (and a finger drag, where
 /// the terminal maps it to the wheel) into scroll events; the price is that selecting text needs
-/// shift or option, hence the `ctrl+g` switch.
+/// shift or option, hence the `ctrl+g` switch. Keyboard enhancement (kitty protocol, level 1) is
+/// what lets shift+enter differ from enter; terminals without it keep alt+enter and ctrl+j.
 fn init(mouse: bool) -> DefaultTerminal {
     let term = ratatui::init();
     // Keep the title the terminal had (pushed on its title stack) to put it back at the end.
@@ -73,16 +93,42 @@ fn init(mouse: bool) -> DefaultTerminal {
     if mouse {
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
     }
+    if supports_keyboard_enhancement().unwrap_or(false) {
+        let _ = execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+        ENHANCED.store(true, Ordering::Relaxed);
+    }
+    // ratatui's panic hook leaves the alternate screen; the pushed flags would stay otherwise.
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            pop_enhancement();
+            prev(info)
+        }));
+    });
     term
 }
 
+/// The keyboard flags `init` pushed are still on the terminal's stack.
+static ENHANCED: AtomicBool = AtomicBool::new(false);
+
+fn pop_enhancement() {
+    if ENHANCED.swap(false, Ordering::Relaxed) {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+}
+
 fn restore() {
+    pop_enhancement();
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
         DisableBracketedPaste
     );
-    print_now("\x1b[23;0t\x1b]7501;state=idle:app=\x1b\\");
+    print_now("\x1b[23;0t\x1b]7501;state=clear\x1b\\");
     ratatui::restore();
 }
 
@@ -91,6 +137,11 @@ fn print_now(s: &str) {
     let mut out = std::io::stdout();
     let _ = out.write_all(s.as_bytes());
     let _ = out.flush();
+}
+
+/// `RIPPERDOC_NO_ANIM=1` turns the logo animation off whatever the settings say.
+fn no_anim() -> bool {
+    std::env::var_os("RIPPERDOC_NO_ANIM").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 fn local_ms() -> i64 {
@@ -113,6 +164,7 @@ enum Overlay {
     Picker(Picker),
     Import(Import),
     Orch(OrchForm),
+    Settings(settings::Settings),
 }
 
 #[derive(Default)]
@@ -145,6 +197,30 @@ enum Item {
     Quit,
 }
 
+/// What a click on a recorded area does (see `App::click`).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Hit {
+    /// A row of the home menu.
+    Menu(usize),
+    /// A row of the resume picker (index in the filtered list).
+    Pick(usize),
+    /// A row of the import list (index in `App::t3`).
+    Import(usize),
+    /// A tool group or subagent line of the transcript.
+    Tools,
+    /// The agent / model / permission mode caption.
+    Mode,
+    Input,
+    Allow,
+    Deny,
+    /// The `[×]` of the settings layer.
+    SettingsClose,
+    /// A row of the settings layer (position among the visible ones).
+    SettingsRow(usize),
+    /// One of the pending approvals listed above the prompt.
+    Approval(usize),
+}
+
 /// Net -> UI messages; `epoch` tells a stale transcript stream from the current one.
 enum Msg {
     /// The whole thread list, on every (re)connect.
@@ -160,6 +236,8 @@ enum Msg {
     Activity(String, Option<Box<Activity>>),
     /// The queue of a thread, whole, whenever it changes.
     Queue(u64, String, QueueState),
+    /// The slash commands, skills and MCP servers of a thread's agent, whole, when they change.
+    Commands(u64, String, AgentCommands),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -241,6 +319,12 @@ fn queue(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
     Some(Msg::Queue(epoch, p["thread"].as_str()?.into(), q))
 }
 
+fn commands(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
+    let p = m.params?;
+    let c = serde_json::from_value(p.clone()).ok()?;
+    Some(Msg::Commands(epoch, p["thread"].as_str()?.into(), c))
+}
+
 fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
     let down = tx.clone();
     Stream::spawn(
@@ -289,6 +373,7 @@ fn events_stream(tx: mpsc::Sender<Msg>, epoch: u64, thread: String, mut next: u6
                 let msg = match m.method.as_deref() {
                     Some("delta") => delta(epoch, m),
                     Some("queue") => queue(epoch, m),
+                    Some("commands") => commands(epoch, m),
                     _ => decode::<Event>(m, "event").map(|ev| {
                         next = ev.seq + 1;
                         Msg::Event(epoch, ev)
@@ -379,6 +464,11 @@ struct App {
     bottom: usize,
     /// Queued messages per thread, as ripd last said (only the open thread's stream tells).
     queue: HashMap<String, QueueState>,
+    /// What each thread's agent offers (`/` and `$` completion), as ripd last said.
+    agent_cmds: HashMap<String, AgentCommands>,
+    /// Prompt completion: selection and listings, and the popup of the frame being drawn.
+    comp: complete::State,
+    pop: Option<complete::Popup>,
     /// Esc was pressed once on a working thread; the next one stops the agent.
     armed: bool,
     /// Tool groups and subagent blocks are shown in full; `ctrl+t` in a thread, kept in the config.
@@ -389,8 +479,18 @@ struct App {
     now_ms: Option<i64>,
     /// The model of the user's own claude settings: what a new Claude thread starts with.
     default_model: Option<String>,
-    /// The last title / icon sequence written to the terminal.
+    /// The last title / status sequence written to the terminal.
     osc: String,
+    /// The status last told to Rex; `Done` stays until the user does something.
+    phase: activity::Phase,
+    /// The user stopped the turn: it ends as `idle`, not `done`.
+    interrupted: bool,
+    /// Clickable areas of the last frame, topmost last.
+    hits: RefCell<Vec<(Rect, Hit)>>,
+    /// Lines per wheel notch and arrow press in a thread (Settings).
+    scroll_lines: usize,
+    /// Enter on a working thread steers instead of queueing (Settings).
+    steer: bool,
     /// Wheel and touch scrolling (mouse capture); `ctrl+g` switches it and the config keeps it.
     mouse: bool,
     /// The terminal still has to be told about a change of `mouse`.
@@ -446,12 +546,20 @@ impl App {
             anchor: Default::default(),
             bottom: 0,
             queue: Default::default(),
+            agent_cmds: Default::default(),
+            comp: Default::default(),
+            pop: None,
             armed: false,
             tools_open: false,
             skew: 0,
             now_ms: None,
             default_model: None,
             osc: String::new(),
+            phase: activity::Phase::Idle,
+            interrupted: false,
+            hits: RefCell::default(),
+            scroll_lines: STEP,
+            steer: false,
             mouse: true,
             mouse_sync: false,
             status: String::new(),
@@ -460,7 +568,7 @@ impl App {
                 .unwrap_or_default(),
             branch: None,
             t3: vec![],
-            anim: !std::env::var_os("RIPPERDOC_NO_ANIM").is_some_and(|v| !v.is_empty() && v != "0"),
+            anim: !no_anim(),
             truecolor: logo::truecolor(),
             t: 0.0,
             dirty: true,
@@ -480,6 +588,7 @@ impl App {
         let start = Instant::now();
         let mut checked = Instant::now();
         while !self.quit {
+            self.report_resume();
             while let Ok(m) = self.rx.try_recv() {
                 self.net(m);
                 self.dirty = true;
@@ -533,6 +642,9 @@ impl App {
                         self.key(k);
                         self.dirty = true;
                     }
+                    // Motion reports (mouse capture sends them all) change nothing.
+                    Term::Mouse(m)
+                        if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) => {}
                     Term::Mouse(m) => {
                         self.mouse_event(m);
                         self.dirty = true;
@@ -547,6 +659,22 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// `--thread`: open that thread, or say why not and stay home.
+    fn open_flag(&mut self, prefix: &str) {
+        match self.conn.resolve(prefix) {
+            Ok(id) => self.open_thread(id),
+            Err(e) => self.status = e.to_string(),
+        }
+    }
+
+    /// Tells Rex how to reopen what is on screen (a no-op outside Rex, or when unchanged).
+    fn report_resume(&self) {
+        let open = (self.screen == Screen::Thread)
+            .then_some(self.current.as_deref())
+            .flatten();
+        resume::sync(open.map(|id| (id, self.cur().map_or("", |t| t.cwd.as_str()))));
     }
 
     /// Back from an exec: the view the previous image saved.
@@ -617,21 +745,66 @@ impl App {
         }
     }
 
-    /// Title and icon of the terminal: the open thread's title and agent, `ripperdoc` on Home.
-    fn osc(&self) -> String {
-        let (title, app, state) = match (self.screen, self.cur()) {
-            (Screen::Thread, Some(t)) => (
-                self.label(t),
-                match &t.provider {
+    /// Title and Rex status of the terminal: the open thread's title and agent with what it is
+    /// doing (`working`, `blocked` on an approval, `done` when a turn ended, `error`), `ripperdoc`
+    /// and `idle` on Home. `done` stays until the user presses a key or clicks.
+    fn osc(&mut self) -> String {
+        use activity::Phase;
+        let (title, app, raw, msg) = match (self.screen, self.cur()) {
+            (Screen::Thread, Some(t)) => {
+                let pending = self.pending();
+                let (raw, msg) = if t.state == State::AwaitingApproval || !pending.is_empty() {
+                    let what = pending.first().map(|e| ui::approval_what(&e.payload));
+                    (
+                        Phase::Blocked,
+                        what.map_or("Waiting for approval".into(), |w| {
+                            format!("Waiting for approval: {w}")
+                        }),
+                    )
+                } else if self.busy(&t.id) {
+                    (Phase::Working, self.doing_now(&t.id))
+                } else if t.state == State::Failed {
+                    let err = self
+                        .events
+                        .get(&t.id)
+                        .and_then(|e| e.iter().rev().find(|e| e.kind == EventKind::Error));
+                    let msg = err.map_or("failed".into(), |e| ui::flat(&e.payload["message"]));
+                    (Phase::Error, msg)
+                } else {
+                    (Phase::Idle, String::new())
+                };
+                let app = match &t.provider {
                     Provider::Claude { .. } => "claude-code".to_string(),
                     p => ui::provider_name(p),
-                },
-                if self.busy(&t.id) { "working" } else { "idle" },
+                };
+                (self.label(t), app, raw, msg)
+            }
+            _ => (
+                "ripperdoc".into(),
+                String::new(),
+                Phase::Idle,
+                String::new(),
             ),
-            _ => ("ripperdoc".into(), String::new(), "idle"),
         };
-        let title: String = title.chars().filter(|c| !c.is_control()).collect();
-        format!("\x1b]2;{title}\x07\x1b]7501;state={state}:app={app}\x1b\\")
+        let (phase, msg) = match (raw, self.phase) {
+            (Phase::Idle, Phase::Working | Phase::Blocked) if !self.interrupted => {
+                (Phase::Done, "finished".into())
+            }
+            (Phase::Idle, Phase::Done) => (Phase::Done, "finished".into()),
+            _ => (raw, msg),
+        };
+        if !matches!(phase, Phase::Working | Phase::Blocked) {
+            self.interrupted = false;
+        }
+        self.phase = phase;
+        activity::osc(phase, &app, &title, &msg)
+    }
+
+    /// The user acted: a finished turn counts as seen.
+    fn seen(&mut self) {
+        if self.phase == activity::Phase::Done {
+            self.phase = activity::Phase::Idle;
+        }
     }
 
     fn moving(&self) -> bool {
@@ -723,6 +896,7 @@ impl App {
         self.input.clear();
         self.scroll = 0;
         self.req = 0;
+        self.phase = activity::Phase::Idle;
         self.status.clear();
         self.subscribe();
     }
@@ -731,6 +905,7 @@ impl App {
         self.screen = Screen::Home;
         self.current = None;
         self.scroll = 0;
+        self.phase = activity::Phase::Idle;
         self.subscribe();
     }
 
@@ -784,6 +959,10 @@ impl App {
                 self.queue.insert(thread, q);
             }
             Msg::Queue(..) => {}
+            Msg::Commands(g, thread, c) if self.sub.as_ref().is_some_and(|s| s.epoch == g) => {
+                self.agent_cmds.insert(thread, c);
+            }
+            Msg::Commands(..) => {}
             Msg::Daemon(d) => {
                 self.drain = d.draining.then_some(d.active_turns);
                 if let Some(e) = d.error.filter(|_| !d.draining) {
@@ -885,6 +1064,7 @@ impl App {
     }
 
     fn key(&mut self, k: KeyEvent) {
+        self.seen();
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let armed = std::mem::take(&mut self.armed);
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'q')) {
@@ -900,6 +1080,14 @@ impl App {
         }
         if self.overlay.is_some() {
             return self.overlay_key(k);
+        }
+        if k.code == KeyCode::F(2) {
+            return self.open_settings();
+        }
+        // The popup comes before everything below: Esc closes it (and is not the first half of
+        // esc esc), ctrl+p / ctrl+n move in it.
+        if self.complete_key(k) {
+            return;
         }
         if k.code == KeyCode::Esc && armed && self.stoppable() {
             return self.interrupt();
@@ -948,6 +1136,36 @@ impl App {
         match self.screen {
             Screen::Home => self.home_key(k),
             Screen::Thread => self.thread_key(k),
+        }
+    }
+
+    /// What the prompt's last word asks to complete, for the open thread (or Home).
+    fn popup(&mut self) -> Option<complete::Popup> {
+        let thread = self
+            .current
+            .as_ref()
+            .and_then(|id| self.threads.iter().find(|t| &t.id == id));
+        let src = complete::Sources {
+            agent: self.current.as_ref().and_then(|id| self.agent_cmds.get(id)),
+            claude: thread.map_or(self.claude, |t| {
+                matches!(t.provider, Provider::Claude { .. })
+            }),
+            thread: thread.is_some(),
+            cwd: thread.map_or(self.cwd.as_str(), |t| t.cwd.as_str()),
+        };
+        self.comp.popup(&self.input, &src)
+    }
+
+    /// A key while the completion popup is open; `false` leaves it to the prompt.
+    fn complete_key(&mut self, k: KeyEvent) -> bool {
+        let Some(p) = self.popup() else { return false };
+        match self.comp.key(&p, &self.input, k) {
+            complete::Act::Pass => false,
+            complete::Act::Eat => true,
+            complete::Act::Accept => {
+                self.input = p.accepted(&self.input);
+                true
+            }
         }
     }
 
@@ -1028,6 +1246,11 @@ impl App {
     /// `/attach <path>...`: images become chips, any other file puts its path in the text, where
     /// the agent reads it from.
     fn slash(&mut self) -> bool {
+        if self.input.trim() == "/settings" {
+            self.input.clear();
+            self.open_settings();
+            return true;
+        }
         if self.screen == Screen::Thread && self.input.trim() == "/queue clear" {
             self.input.clear();
             self.unqueue(true);
@@ -1150,6 +1373,7 @@ impl App {
     fn interrupt(&mut self) {
         if let Some(id) = self.current.clone() {
             self.status.clear();
+            self.interrupted = true;
             self.call("thread.interrupt", json!({"thread": id}));
         }
     }
@@ -1163,11 +1387,15 @@ impl App {
         }
     }
 
-    /// The wheel scrolls the transcript, or the list of an overlay.
+    /// A left click does what was drawn under it (`hits`, recorded by the last frame); the wheel
+    /// scrolls the transcript, or the list of an overlay.
     fn mouse_event(&mut self, m: MouseEvent) {
         let up = match m.kind {
             MouseEventKind::ScrollUp => true,
             MouseEventKind::ScrollDown => false,
+            MouseEventKind::Down(MouseButton::Left) => {
+                return self.click(Position::new(m.column, m.row));
+            }
             _ => return,
         };
         match self.overlay.take() {
@@ -1198,11 +1426,71 @@ impl App {
         }
     }
 
+    fn click(&mut self, at: Position) {
+        self.seen();
+        let hit = {
+            let hits = self.hits.borrow();
+            hits.iter()
+                .rev()
+                .find(|(r, _)| r.contains(at))
+                .map(|(_, h)| *h)
+        };
+        match hit {
+            None => {}
+            Some(Hit::Menu(i)) => {
+                self.menu = i;
+                if let Some(item) = self.items().get(i).copied() {
+                    self.activate(item);
+                }
+            }
+            Some(Hit::Pick(i)) => {
+                let id = match &self.overlay {
+                    Some(Overlay::Picker(p)) => self.picked(&p.filter).get(i).map(|t| t.id.clone()),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    self.open_thread(id);
+                }
+            }
+            // Like space on the row (Enter on one already imported, which opens it).
+            Some(Hit::Import(i)) => {
+                if let Some(Overlay::Import(mut m)) = self.overlay.take() {
+                    m.sel = i;
+                    let done = self.t3.get(i).is_some_and(|t| t.imported_thread.is_some());
+                    let k = key_of(if done {
+                        KeyCode::Enter
+                    } else {
+                        KeyCode::Char(' ')
+                    });
+                    self.overlay = self.import_key(m, k).map(Overlay::Import);
+                }
+            }
+            Some(Hit::Tools) => self.toggle_tools(),
+            Some(Hit::Mode) => self.cycle_mode(),
+            // The prompt always has the keyboard; in a thread a click on it also goes to the tail.
+            Some(Hit::Input) => {
+                self.armed = false;
+                if self.screen == Screen::Thread {
+                    self.scroll = 0;
+                }
+            }
+            Some(Hit::Allow) => self.answer(Decision::Allow),
+            Some(Hit::Deny) => self.answer(Decision::Deny),
+            Some(Hit::Approval(i)) => self.req = i,
+            Some(Hit::SettingsClose) => self.overlay = None,
+            Some(Hit::SettingsRow(i)) => {
+                if let Some(Overlay::Settings(s)) = &mut self.overlay {
+                    (s.sel, s.typing) = (i, false);
+                }
+            }
+        }
+    }
+
     fn scroll_by(&mut self, up: bool) {
         self.scroll = if up {
-            self.scroll + STEP
+            self.scroll + self.scroll_lines
         } else {
-            self.scroll.saturating_sub(STEP)
+            self.scroll.saturating_sub(self.scroll_lines)
         };
     }
 
@@ -1388,10 +1676,15 @@ impl App {
             chips,
             mode: match (steer, busy) {
                 (true, _) => "steer",
-                (false, true) => "queue",
+                (false, true) => self.enter_mode(),
                 (false, false) => "auto",
             },
         });
+    }
+
+    /// What Enter does with a message for a thread in a turn.
+    fn enter_mode(&self) -> &'static str {
+        if self.steer { "steer" } else { "queue" }
     }
 
     /// The send the last frame showed. A failure takes the message off the screen again and puts
@@ -1467,7 +1760,83 @@ impl App {
             Overlay::Picker(p) => self.picker_key(p, k).map(Overlay::Picker),
             Overlay::Import(i) => self.import_key(i, k).map(Overlay::Import),
             Overlay::Orch(f) => self.orch_key(f, k).map(Overlay::Orch),
+            Overlay::Settings(s) => self.settings_key(s, k).map(Overlay::Settings),
         };
+    }
+
+    // ---- settings ----------------------------------------------------------------------
+
+    fn open_settings(&mut self) {
+        self.status.clear();
+        let daemon = self.call("config.get", Value::Null);
+        let values = settings::ROWS
+            .iter()
+            .map(|r| match &daemon {
+                Some(d) if settings::remote(r.key) => d[r.key]
+                    .as_str()
+                    .filter(|v| r.valid(v))
+                    .unwrap_or(r.default)
+                    .into(),
+                _ => settings::read(&self.home, r),
+            })
+            .collect();
+        self.overlay = Some(Overlay::Settings(settings::Settings::new(values)));
+    }
+
+    fn settings_key(
+        &mut self,
+        mut s: settings::Settings,
+        k: KeyEvent,
+    ) -> Option<settings::Settings> {
+        match s.key(k) {
+            settings::Outcome::Close => return None,
+            settings::Outcome::Set(key, value) => self.apply_setting(key, &value),
+            settings::Outcome::Stay => {}
+        }
+        Some(s)
+    }
+
+    /// A setting changed in the overlay: it takes effect now and is saved, in ripd's config when
+    /// ripd reads it, else in ours.
+    fn apply_setting(&mut self, key: &str, value: &str) {
+        self.status.clear();
+        self.set_field(key, value);
+        if settings::remote(key) {
+            self.call("config.set", json!({"key": key, "value": value}));
+        } else if let Err(e) = state::write_key(&self.home, key, value) {
+            self.status = format!("cannot save the setting: {e}");
+        }
+    }
+
+    /// What a value does to the running TUI (ripd's own keys do nothing here).
+    fn set_field(&mut self, key: &str, v: &str) {
+        match key {
+            "tools" => self.tools_open = v == "open",
+            "anim" => self.anim = v == "on" && !no_anim(),
+            "color" => {
+                self.truecolor = match v {
+                    "truecolor" => true,
+                    "256" => false,
+                    _ => logo::truecolor(),
+                }
+            }
+            "mouse" => {
+                self.mouse_sync |= self.mouse != (v == "on");
+                self.mouse = v == "on";
+            }
+            "scroll_lines" => self.scroll_lines = v.parse().unwrap_or(STEP),
+            "follow_up" => self.steer = v == "steer",
+            "permission_mode" => self.mode = v.into(),
+            "agent" => self.claude = v != "grok",
+            _ => {}
+        }
+    }
+
+    /// At start: every setting of this machine's config takes effect.
+    fn load_settings(&mut self) {
+        for r in settings::ROWS.iter().filter(|r| !settings::remote(r.key)) {
+            self.set_field(r.key, &settings::read(&self.home, r));
+        }
     }
 
     /// Threads whose label, provider, state, id or directory contain every word of `filter`.
@@ -1643,6 +2012,10 @@ impl App {
         }
         Some(f)
     }
+}
+
+fn key_of(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
 }
 
 /// `[img: name]` for each image going with a message.

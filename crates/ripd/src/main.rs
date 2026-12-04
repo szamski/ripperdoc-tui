@@ -8,8 +8,9 @@ mod ws;
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, ConfigureParams, CreateParams, DaemonState, QueueRemoveParams, ReloadParams,
-    Rpc, SendParams, SubscribeParams, T3ImportParams, T3ListParams, Thread, ThreadParams, home_dir,
+    ApprovalParams, ConfigSetParams, ConfigureParams, CreateParams, DaemonState, QueueRemoveParams,
+    ReloadParams, Rpc, SendParams, SubscribeParams, T3ImportParams, T3ListParams, Thread,
+    ThreadParams, home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
     socket_path,
 };
@@ -233,6 +234,12 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             let p: ConfigureParams = parse(params)?;
             serde_json::to_value(hub.configure(&p.thread, p.permission_mode)?)?
         }
+        "config.get" => hub.config_get(),
+        "config.set" => {
+            let p: ConfigSetParams = parse(params)?;
+            hub.config_set(&p.key, &p.value)?;
+            json!({})
+        }
         "daemon.reload" => {
             let p: ReloadParams = parse_or_default(params)?;
             let st = hub.reload(p.timeout_secs.map(Duration::from_secs), p.force)?;
@@ -343,6 +350,7 @@ async fn forward(hub: Arc<Hub>, out: mpsc::Sender<Rpc>, p: SubscribeParams) {
         .into_iter()
         .filter(|a| a.thread == p.thread)
         .chain(hub.queue_eph(&p.thread))
+        .chain(hub.commands_eph(&p.thread))
     {
         if out
             .send(Rpc::notification(a.method, a.params))

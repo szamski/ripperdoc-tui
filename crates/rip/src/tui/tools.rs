@@ -171,6 +171,56 @@ pub(super) fn subs(evs: &[Event]) -> Subs {
     out
 }
 
+/// `1 file`, `3 commands`.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// A run of tool calls as a sentence: `Explored 2 files, ran 3 commands, edited 1 file`. Tools it
+/// does not know by name are `used N tools`.
+pub(super) fn summary(names: &[String]) -> String {
+    let mut n = [0usize; 7];
+    for name in names {
+        let i = match name.as_str() {
+            "Read" | "NotebookRead" => 0,
+            "Glob" | "Grep" | "LS" | "WebSearch" => 1,
+            "WebFetch" => 2,
+            "Bash" | "BashOutput" | "KillShell" => 3,
+            "Edit" | "MultiEdit" | "NotebookEdit" => 4,
+            "Write" => 5,
+            _ => 6,
+        };
+        n[i] += 1;
+    }
+    let explored: Vec<String> = [
+        (n[0], "file", "files"),
+        (n[1], "search", "searches"),
+        (n[2], "fetch", "fetches"),
+    ]
+    .iter()
+    .filter(|(c, ..)| *c > 0)
+    .map(|(c, one, many)| count(*c, one, many))
+    .collect();
+    let mut parts = vec![];
+    if !explored.is_empty() {
+        parts.push(format!("explored {}", explored.join(", ")));
+    }
+    for (c, verb, one, many) in [
+        (n[3], "ran", "command", "commands"),
+        (n[4], "edited", "file", "files"),
+        (n[5], "wrote", "file", "files"),
+        (n[6], "used", "tool", "tools"),
+    ] {
+        if c > 0 {
+            parts.push(format!("{verb} {}", count(c, one, many)));
+        }
+    }
+    let s = parts.join(", ");
+    let mut cs = s.chars();
+    cs.next()
+        .map_or(s.clone(), |f| f.to_uppercase().chain(cs).collect())
+}
+
 /// `claude-opus-4-7` -> `opus-4.7`: no vendor prefix, no date or `[1m]` suffix, a version written
 /// with a dash written with a dot. Anything else (an alias, a name this does not know) as it is.
 pub(super) fn short_model(model: &str) -> String {
@@ -200,6 +250,19 @@ pub(super) fn short_model(model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tools_are_told_as_a_sentence() {
+        let v = |n: &[&str]| summary(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            v(&["Read", "Grep", "Bash", "Bash", "Bash", "Edit"]),
+            "Explored 1 file, 1 search, ran 3 commands, edited 1 file"
+        );
+        assert_eq!(v(&["Write", "Write"]), "Wrote 2 files");
+        assert_eq!(v(&["WebFetch", "WebSearch"]), "Explored 1 search, 1 fetch");
+        assert_eq!(v(&["mcp__x__y", "TodoWrite"]), "Used 2 tools");
+        assert_eq!(v(&["Bash"]), "Ran 1 command");
+    }
 
     #[test]
     fn model_names_get_short() {

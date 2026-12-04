@@ -33,6 +33,11 @@ pub fn set_remote(url: &str, token: &str) -> Result<()> {
     Ok(())
 }
 
+/// The `--remote` of this process, as `set_remote` parsed it.
+pub fn remote_url() -> Option<String> {
+    REMOTE.get().map(|(uri, _)| uri.to_string())
+}
+
 /// An error answer from ripd; the code tells `rip orch` which exit code it maps to.
 #[derive(Debug)]
 pub struct RpcFail {

@@ -1420,6 +1420,7 @@ name = "rip"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "libc",
  "pulldown-cmark",
@@ -1429,6 +1430,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tungstenite",
  "unicode-width",
 ]

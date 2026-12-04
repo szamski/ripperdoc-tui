@@ -1,0 +1,457 @@
+//! The Settings layer (`/settings` or F2): a bordered panel over the screen below it, with rows
+//! grouped in sections. This file holds the model (rows, values, keys) and the drawing; what a
+//! value does to the running TUI is `App::set_field`, where it is saved is `App::apply_setting`.
+//!
+//! Each row is one key of `$RIPPERDOC_HOME/config`; a value is always its stored string.
+
+use super::{
+    Hit,
+    ui::{clip, hints, wrap},
+};
+use ratatui::{
+    Frame,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Clear, Paragraph},
+};
+use std::{cell::RefCell, path::Path};
+
+#[derive(Clone, Copy)]
+pub enum Kind {
+    /// One of these, in this order (`on`/`off` is the toggle).
+    Choice(&'static [&'static str]),
+    /// A whole number from..=to.
+    Num(i32, i32),
+}
+
+pub struct Row {
+    pub section: &'static str,
+    /// The key in the config file.
+    pub key: &'static str,
+    pub name: &'static str,
+    pub kind: Kind,
+    pub default: &'static str,
+    pub tip: &'static str,
+}
+
+impl Row {
+    pub fn valid(&self, v: &str) -> bool {
+        match self.kind {
+            Kind::Choice(o) => o.contains(&v),
+            Kind::Num(lo, hi) => v.parse::<i32>().is_ok_and(|n| (lo..=hi).contains(&n)),
+        }
+    }
+}
+
+const ON_OFF: &[&str] = &["on", "off"];
+
+pub const ROWS: [Row; 9] = [
+    Row {
+        section: "Appearance",
+        key: "tools",
+        name: "Tool call density",
+        kind: Kind::Choice(&["collapsed", "open"]),
+        default: "collapsed",
+        tip: "Tool calls and subagents: one line each, or in full. Also ctrl+t in a thread.",
+    },
+    Row {
+        section: "Appearance",
+        key: "anim",
+        name: "Animated logo",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "Moving gradient and glitch of the Home logo. RIPPERDOC_NO_ANIM=1 overrides.",
+    },
+    Row {
+        section: "Appearance",
+        key: "color",
+        name: "Color mode",
+        kind: Kind::Choice(&["auto", "truecolor", "256"]),
+        default: "auto",
+        tip: "auto reads COLORTERM; pick 256 if the logo gradient looks off.",
+    },
+    Row {
+        section: "Mouse",
+        key: "mouse",
+        name: "Capture mouse",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "Wheel scrolls the transcript. Off lets you select text freely. Also ctrl+g.",
+    },
+    Row {
+        section: "Mouse",
+        key: "scroll_lines",
+        name: "Scroll lines",
+        kind: Kind::Num(1, 10),
+        default: "3",
+        tip: "Lines per wheel notch and per arrow press in a thread.",
+    },
+    Row {
+        section: "Editor & Input",
+        key: "follow_up",
+        name: "Follow-up while working",
+        kind: Kind::Choice(&["queue", "steer"]),
+        default: "queue",
+        tip: "Enter while working: queue, or steer (cut the turn short). ctrl+s always steers.",
+    },
+    Row {
+        section: "Editor & Input",
+        key: "permission_mode",
+        name: "Permission mode (new)",
+        kind: Kind::Choice(&["default", "acceptEdits", "auto", "plan"]),
+        default: "default",
+        tip: "Claude permission mode of new threads. shift+tab on Home changes it too.",
+    },
+    Row {
+        section: "Editor & Input",
+        key: "agent",
+        name: "Agent (new threads)",
+        kind: Kind::Choice(&["claude", "grok"]),
+        default: "claude",
+        tip: "Who answers in a new thread. ctrl+p on Home picks one for this session only.",
+    },
+    Row {
+        section: "Threads",
+        key: "auto_title",
+        name: "Auto title",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "ripd titles a new thread from its first message (a short claude call).",
+    },
+];
+
+/// The key lives in ripd's config (`config.get` / `config.set`), not in this machine's file.
+pub fn remote(key: &str) -> bool {
+    rip_proto::CONFIG_KEYS.iter().any(|(k, ..)| *k == key)
+}
+
+/// What the local config file says for `row`; the default when it is unset or invalid.
+pub fn read(home: &Path, row: &Row) -> String {
+    rip_proto::config_value(home, row.key)
+        .filter(|v| row.valid(v))
+        .unwrap_or_else(|| row.default.into())
+}
+
+pub enum Outcome {
+    Stay,
+    Close,
+    /// This row now has this value: apply and save it.
+    Set(&'static str, String),
+}
+
+pub struct Settings {
+    pub filter: String,
+    /// Keys go into `filter` (after `/`).
+    pub typing: bool,
+    /// Position among the visible rows.
+    pub sel: usize,
+    /// Current value of each of `ROWS`.
+    pub values: Vec<String>,
+}
+
+impl Settings {
+    pub fn new(values: Vec<String>) -> Self {
+        Self {
+            filter: String::new(),
+            typing: false,
+            sel: 0,
+            values,
+        }
+    }
+
+    /// Rows (indexes into `ROWS`) whose section or name contain every word of the filter.
+    pub fn visible(&self) -> Vec<usize> {
+        let words: Vec<String> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        (0..ROWS.len())
+            .filter(|&i| {
+                let hay = format!("{} {}", ROWS[i].section, ROWS[i].name).to_lowercase();
+                words.iter().all(|w| hay.contains(w))
+            })
+            .collect()
+    }
+
+    /// The selected row.
+    fn at(&self) -> Option<usize> {
+        let v = self.visible();
+        v.get(self.sel.min(v.len().saturating_sub(1))).copied()
+    }
+
+    fn set(&mut self, i: usize, new: String) -> Outcome {
+        if self.values[i] == new {
+            return Outcome::Stay;
+        }
+        self.values[i].clone_from(&new);
+        Outcome::Set(ROWS[i].key, new)
+    }
+
+    /// One step forward (`dir` 1) or back (-1): a choice wraps around, a number stops at its ends.
+    fn step(&mut self, i: usize, dir: i32) -> Outcome {
+        let new = match ROWS[i].kind {
+            Kind::Choice(o) => {
+                let at = o.iter().position(|v| *v == self.values[i]).unwrap_or(0) as i32;
+                o[(at + dir).rem_euclid(o.len() as i32) as usize].to_string()
+            }
+            Kind::Num(lo, hi) => (self.values[i].parse::<i32>().unwrap_or(lo) + dir)
+                .clamp(lo, hi)
+                .to_string(),
+        };
+        self.set(i, new)
+    }
+
+    pub fn key(&mut self, k: KeyEvent) -> Outcome {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if self.typing {
+            match k.code {
+                KeyCode::Esc => {
+                    self.typing = false;
+                    self.filter.clear();
+                }
+                KeyCode::Enter | KeyCode::Up | KeyCode::Down => self.typing = false,
+                KeyCode::Backspace => {
+                    self.filter.pop();
+                }
+                KeyCode::Char('u') if ctrl => self.filter.clear(),
+                KeyCode::Char(c) if !ctrl => self.filter.push(c),
+                _ => {}
+            }
+            self.sel = 0;
+            return Outcome::Stay;
+        }
+        let n = self.visible().len();
+        let row = self.at();
+        match k.code {
+            KeyCode::Esc => return Outcome::Close,
+            KeyCode::Char('/') => self.typing = true,
+            KeyCode::Up | KeyCode::Char('k') => self.sel = self.sel.min(n).saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.sel = (self.sel + 1).min(n.saturating_sub(1))
+            }
+            KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => {
+                return row.map_or(Outcome::Stay, |i| self.step(i, 1));
+            }
+            KeyCode::Left => return row.map_or(Outcome::Stay, |i| self.step(i, -1)),
+            KeyCode::Char('d') => {
+                return row.map_or(Outcome::Stay, |i| self.set(i, ROWS[i].default.into()));
+            }
+            _ => {}
+        }
+        Outcome::Stay
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+const NEON: Color = Color::Cyan;
+
+/// The widest the layer gets; on a narrower terminal it takes the whole width.
+const WIDE: u16 = 76;
+
+fn value_color(v: &str) -> Color {
+    match v {
+        "on" => Color::Green,
+        "off" => Color::DarkGray,
+        _ => NEON,
+    }
+}
+
+/// ` ‣ Name ·········· value › ` in `w` columns; the name gives way when the line is too short.
+/// The picked row is lifted off the list by a dark background and cyan, bold text.
+fn row_line(r: &Row, value: &str, on: bool, w: usize) -> Line<'static> {
+    let tail = value.chars().count() + 3;
+    let name = clip(r.name, w.saturating_sub(3 + tail + 3).max(1));
+    let gap = w.saturating_sub(3 + name.chars().count() + tail);
+    let dots = format!(" {} ", "·".repeat(gap.saturating_sub(2)));
+    let neon = Style::new().fg(NEON);
+    let line = Line::from(vec![
+        Span::styled(" ‣ ", neon),
+        Span::styled(name, if on { neon.bold() } else { Style::new() }),
+        Span::styled(dots, Style::new().dark_gray()),
+        Span::styled(
+            value.to_string(),
+            Style::new().fg(value_color(value)).add_modifier(if on {
+                Modifier::BOLD
+            } else {
+                Modifier::empty()
+            }),
+        ),
+        Span::styled(" › ", Style::new().dark_gray()),
+    ]);
+    if on {
+        line.style(Style::new().bg(Color::Indexed(236)))
+    } else {
+        line
+    }
+}
+
+fn heading(name: &str, w: usize) -> Line<'static> {
+    let rule = w.saturating_sub(name.chars().count() + 6);
+    Line::from(vec![
+        Span::styled(" ── ", Style::new().dark_gray()),
+        Span::styled(name.to_string(), Style::new().fg(Color::Magenta).bold()),
+        Span::styled(format!(" {}", "─".repeat(rule)), Style::new().dark_gray()),
+    ])
+}
+
+/// Draws the layer over what the frame already shows (dimmed). Tall enough for every row, so it
+/// does not jump while filtering; on a short terminal the list scrolls.
+pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect, Hit)>>) {
+    let screen = f.area();
+    f.buffer_mut()
+        .set_style(screen, Style::new().add_modifier(Modifier::DIM));
+    let sections = ROWS.iter().fold((0, ""), |(n, last), r| {
+        (n + usize::from(r.section != last), r.section)
+    });
+    // Border, search, a gap and the tip (3), hint, and a row for each setting and each heading.
+    let want = (2 + 1 + 3 + 1 + ROWS.len() + sections.0) as u16;
+    let (w, h) = (screen.width.min(WIDE), screen.height.min(want));
+    let layer = Rect::new(
+        screen.x + (screen.width - w) / 2,
+        screen.y + (screen.height - h) / 2,
+        w,
+        h,
+    );
+    f.render_widget(Clear, layer);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(NEON))
+        .title(Line::styled(
+            " Settings ",
+            Style::new().fg(Color::Magenta).bold(),
+        ))
+        .title(Line::styled(" [×] ", Style::new().dark_gray()).right_aligned());
+    let inner = block.inner(layer);
+    f.render_widget(block, layer);
+    // The ` [×] ` in the top border (right-aligned inside the corner).
+    let mut hit = hits.borrow_mut();
+    hit.push((
+        Rect::new(layer.right().saturating_sub(6), layer.y, 5, 1),
+        Hit::SettingsClose,
+    ));
+    let iw = inner.width as usize;
+    let [search_a, list_a, tip_a, hint_a] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
+
+    let vis = s.visible();
+    let sel = s.sel.min(vis.len().saturating_sub(1));
+    // Search line: the hint to type, or the filter and how far down the list the row is.
+    let count = if vis.is_empty() {
+        String::new()
+    } else {
+        format!("{}/{} ", sel + 1, vis.len())
+    };
+    let room = iw.saturating_sub(3 + count.chars().count());
+    let n = s.filter.chars().count();
+    let shown: String = s.filter.chars().skip(n.saturating_sub(room)).collect();
+    let field = if s.filter.is_empty() && !s.typing {
+        Span::styled(" to search", Style::new().dark_gray())
+    } else {
+        Span::raw(format!(" {shown}"))
+    };
+    let used = 2 + field.width();
+    f.render_widget(
+        Line::from(vec![
+            Span::styled(" /", Style::new().fg(NEON).bold()),
+            field,
+            Span::raw(" ".repeat(iw.saturating_sub(used + count.chars().count()))),
+            Span::styled(count, Style::new().dark_gray()),
+        ]),
+        search_a,
+    );
+    if s.typing {
+        f.set_cursor_position((search_a.x + 3 + shown.chars().count() as u16, search_a.y));
+    }
+
+    // The list: a heading before the first row of each section.
+    let (mut lines, mut at, mut head_before, mut last) = (vec![], 0, false, "");
+    let mut row_at = vec![];
+    for (pos, &i) in vis.iter().enumerate() {
+        let r = &ROWS[i];
+        let new = r.section != last;
+        if new {
+            lines.push(heading(r.section, iw));
+            last = r.section;
+        }
+        if pos == sel {
+            (at, head_before) = (lines.len(), new);
+        }
+        row_at.push(lines.len());
+        lines.push(row_line(r, &s.values[i], pos == sel, iw));
+    }
+    if lines.is_empty() {
+        lines.push(Line::styled(
+            " no matching settings",
+            Style::new().dark_gray(),
+        ));
+    }
+    let rows = list_a.height as usize;
+    let mut first = (at + 1).saturating_sub(rows);
+    if head_before && first == at && first > 0 && rows > 1 {
+        first -= 1;
+    }
+    f.render_widget(
+        Paragraph::new(lines.into_iter().skip(first).take(rows).collect::<Vec<_>>()),
+        list_a,
+    );
+    for (pos, &line) in row_at.iter().enumerate() {
+        if (first..first + rows).contains(&line) {
+            let y = list_a.y + (line - first) as u16;
+            hit.push((
+                Rect::new(list_a.x, y, list_a.width, 1),
+                Hit::SettingsRow(pos),
+            ));
+        }
+    }
+    drop(hit);
+
+    if let Some(&i) = vis.get(sel) {
+        let mut tip = vec![];
+        let style = Style::new().dark_gray().add_modifier(Modifier::ITALIC);
+        wrap(&mut tip, ROWS[i].tip, iw - 1, style, " ");
+        tip.truncate(2);
+        f.render_widget(
+            Paragraph::new(tip),
+            Rect {
+                y: tip_a.y + 1,
+                height: tip_a.height - 1,
+                ..tip_a
+            },
+        );
+    }
+    let keys: &[(&str, &str)] = if s.typing {
+        &[("type", "filter"), ("Enter", "done"), ("Esc", "clear")]
+    } else {
+        &[
+            ("↑↓", "nav"),
+            ("Esc", "close"),
+            ("Space", "toggle"),
+            ("Enter", "edit"),
+            ("/", "search"),
+            ("d", "reset"),
+        ]
+    };
+    f.render_widget(
+        if status.is_empty() {
+            Line::from(
+                [Span::raw(" ")]
+                    .into_iter()
+                    .chain(hints(keys, iw - 1).spans)
+                    .collect::<Vec<_>>(),
+            )
+        } else {
+            Line::styled(format!(" {}", clip(status, iw - 1)), Style::new().red())
+        },
+        hint_a,
+    );
+}

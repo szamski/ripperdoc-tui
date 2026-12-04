@@ -2,9 +2,9 @@
 //! Approvals use the SDK's stdio control protocol (`--permission-prompt-tool stdio`): the CLI sends
 //! `control_request` / `can_use_tool` on stdout and waits for a `control_response` on stdin.
 
-use crate::hub::{Cmd, Hub, Msg, image_data, tool_label};
+use crate::hub::{Cmd, Hub, Msg, command_entry, image_data, tool_label};
 use anyhow::{Context, Result, anyhow};
-use rip_proto::{Decision, EventKind, Provider, State, Thread};
+use rip_proto::{AgentCommand, AgentCommands, Decision, EventKind, Provider, State, Thread};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -113,6 +113,8 @@ async fn session(
     // task_ids of the subagents started and not yet reported finished. A background one outlives
     // the turn that launched it, so the process must not be retired while any is running.
     let mut subagents: HashSet<String> = HashSet::new();
+    // Slash commands, skills and MCP servers the CLI reports (for the prompt's completion).
+    let mut cmds = Cmds::default();
 
     // The message that replaces the turn being interrupted; it goes out when that turn's `result`
     // arrives. (A message written to stdin mid-turn is not taken into the turn: the CLI keeps it
@@ -228,6 +230,12 @@ async fn session(
                             if let Some(model) = v["model"].as_str() {
                                 hub.set_model(&t.id, model)?;
                             }
+                            cmds.init(&v);
+                            cmds.publish(hub, &t.id)?;
+                        }
+                        Some("commands_changed") => {
+                            cmds.changed(&v);
+                            cmds.publish(hub, &t.id)?;
                         }
                         Some("task_started" | "task_notification") => {
                             if let Some(p) = task_event(&v, &mut subagents) {
@@ -296,6 +304,79 @@ async fn session(
 
 /// A plain string for a text message; with images, content blocks (`image` with a base64
 /// `source`, then the text). Files that are not images, or cannot be read, go in as paths.
+/// What the CLI says it can run. `system/init` has the names (`slash_commands`, of which `skills`
+/// are the skills) and the MCP servers; `system/commands_changed` follows with the same commands
+/// and their descriptions (`argumentHint`, and a `descriptionEnding` such as ` (user)` that is
+/// part of the description). Init comes with every turn, the descriptions once.
+#[derive(Default)]
+struct Cmds {
+    names: Vec<String>,
+    skills: HashSet<String>,
+    mcp: Vec<String>,
+    described: Vec<AgentCommand>,
+}
+
+impl Cmds {
+    fn init(&mut self, v: &Value) {
+        let strs = |k: &str| -> Vec<String> {
+            v[k].as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|s| s.as_str().map(String::from))
+                .collect()
+        };
+        self.names = strs("slash_commands");
+        self.skills = strs("skills").into_iter().collect();
+        self.mcp = v["mcp_servers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| s["status"] == "connected")
+            .filter_map(|s| s["name"].as_str().map(String::from))
+            .collect();
+    }
+
+    fn changed(&mut self, v: &Value) {
+        self.described = v["commands"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|c| {
+                let d = c["description"].as_str().unwrap_or_default();
+                let d = d
+                    .strip_suffix(c["descriptionEnding"].as_str().unwrap_or("\0"))
+                    .unwrap_or(d);
+                let hint = c["argumentHint"].as_str().filter(|h| !h.is_empty());
+                Some(command_entry(c["name"].as_str()?, Some(d), hint, false))
+            })
+            .collect();
+    }
+
+    fn publish(&self, hub: &Hub, thread: &str) -> Result<()> {
+        let mut commands = if self.described.is_empty() {
+            self.names
+                .iter()
+                .map(|n| command_entry(n, None, None, false))
+                .collect()
+        } else {
+            self.described.clone()
+        };
+        for c in &mut commands {
+            c.skill = self.skills.contains(&c.name);
+        }
+        if commands.is_empty() && self.mcp.is_empty() {
+            return Ok(());
+        }
+        hub.set_commands(
+            thread,
+            &AgentCommands {
+                commands,
+                mcp: self.mcp.clone(),
+            },
+        )
+    }
+}
+
 async fn user_msg(hub: &Hub, thread: &str, m: &Msg) -> Value {
     if m.files.is_empty() {
         return json!({"type": "user", "message": {"role": "user", "content": m.text}});

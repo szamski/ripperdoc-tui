@@ -19,15 +19,17 @@ program's standing orders); a Failed coordinator is woken by new inbox entries l
 `rip` without arguments opens a one-column TUI that works from 40 columns x 20 rows (phone terminals): **Home** (animated
 logo, menu, prompt), a full-screen **thread view** and full-screen overlays. A prompt typed on Home + Enter starts a thread
 in the current directory with the current provider (`ctrl+p` switches claude/grok) and opens it. The prompt takes several
-lines (`alt+enter`, `shift+enter` or `ctrl+j` for a newline, Enter sends; it grows to 6 rows) and bracketed paste, so a
+lines (`shift+enter` where the terminal supports the kitty keyboard protocol, which the TUI switches on, else `alt+enter`;
+`ctrl+j` always; Enter sends; it grows to 6 rows) and bracketed paste, so a
 pasted block stays one message. The picker (`ctrl+r`) shows every thread with its title (the first prompt, or the T3 title of
 an import) and how long ago it last did anything.
 
 | Where | Keys |
 | --- | --- |
-| everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code (in a thread: tools open/collapsed, see below), `ctrl+q` quit (agents keep running; `ctrl+c` quits too, except while the agent works, see below), `ctrl+g` mouse capture on/off |
+| everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code (in a thread: tools open/collapsed, see below), `ctrl+q` quit (agents keep running; `ctrl+c` quits too, except while the agent works, see below), `ctrl+g` mouse capture on/off, `F2` (or `/settings` + Enter in the prompt) Settings |
 | Home | arrows + Enter pick a menu entry, `ctrl+p` provider, `shift+tab` permission mode, `esc` clears the prompt and chips |
 | prompt | `shift+tab` permission mode, `/attach PATH`, `ctrl+v` paste a clipboard image (macOS), `ctrl+x` remove the last chip |
+| prompt, completion popup | `/` command, `$` skill, `@` file: `↑↓` or `ctrl+p`/`ctrl+n` move (the popup owns them while it is open), Tab or Enter accepts, `esc` closes it (and is not the first half of `esc` `esc`) |
 | thread | `esc` Home, `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
 | thread, scroll | arrows scroll 3 lines while the prompt is empty (`alt+↑/↓` always), PgUp/PgDn a page, `ctrl+u`/`ctrl+d` half a page, `End` or `ctrl+e` back to the tail; the wheel (and a finger drag, where the terminal turns it into the wheel) scrolls 3 lines per notch, in the overlays too |
 | thread, agent working | Enter queues the message, `ctrl+s` steers, `esc` `esc` or `ctrl+c` stops the turn, `ctrl+x` on an empty prompt takes the last queued message back, `/queue clear` all of them |
@@ -37,6 +39,12 @@ an import) and how long ago it last did anything.
 The logo is one data table (`GLYPHS` in `crates/rip/src/tui/logo.rs`, a 4-row face with cut corners and a circuit trace under
 it) in four sizes: `RIPPERDOC` on one line (76 columns, 18 rows or more), `RIPPER` over `DOC` (39 columns, 22 rows), a spaced one-line
 title (23 columns) and plain text. Swapping the font means replacing the table.
+
+Clicks (with mouse capture on): a home menu row, a row of the picker or the import list (import: marks it, or opens one
+already imported), a tool-group (`◈`), opened tool-call (`⏺`) or subagent (`⧉`) line (folds or opens all of them, like `ctrl+t`),
+the `claude · model · mode` caption in the prompt's border (next permission mode), the `✓ allow` / `✕ deny` buttons and a row of
+the approval list, the prompt (in a thread: back to the tail), and in Settings the `[×]` (closes) and a row (selects it). The areas
+are recorded while drawing (`App::hits`), so a click always means what the last frame showed.
 
 Scrolling: the view stays where it is while news arrives (the offset follows the tail), and a row above the prompt says how
 much came in: `↓ 12 new · ctrl+e`. Mouse capture is on by default; the price is that selecting text needs shift (option on macOS),
@@ -49,8 +57,9 @@ prompt has no cursor, so with text in it plain arrows do nothing; `alt+↑/↓` 
 
 ### Live activity and markdown
 
-Enter shows the message and a `⠋ thinking · 12s` line above the prompt at once, before the call is made; the line follows
-what ripd reports (`thinking`, `writing`, `Bash: cargo test`, `waiting for approval`). Streamed text is drawn at the bottom
+Enter shows the message and a `⠋ Thinking… 12s   [stop]` line above the prompt at once, before the call is made; the line follows
+what ripd reports (`Thinking…`, `Writing…`, `Running cargo test…`, `Waiting for approval…`); the Rex status `msg` (below) says the same
+words (`App::doing_now`). Streamed text is drawn at the bottom
 of the transcript and replaced by the stored message when it arrives. Agent text is rendered as markdown (headings,
 emphasis, code, highlighted fenced code with a `↩` wrap marker, nested lists, quotes, links, tables as aligned columns or
 `header: value` records when they do not fit); user messages sit behind a `▌` bar, tool calls are one dim line with the
@@ -82,7 +91,7 @@ is `session/cancel` and a new `session/prompt`.
 
 ## Permission mode (Claude)
 
-`shift+tab` walks `default` -> `acceptEdits` -> `auto` -> `plan`; the caption under the prompt shows the agent, the model and the mode (`claude · opus-4.7 · plan`; the model is the one the
+`shift+tab` walks `default` -> `acceptEdits` -> `auto` -> `plan`; the caption in the bottom border of the prompt box shows the agent, the model and the mode (`claude · opus-4.7 · plan`; the model is the one the
 agent reported, on Home the `model` of `~/.claude/settings.json`, read only; there is no model switching).
 On Home it is the mode of the next new thread and is remembered in `$RIPPERDOC_HOME/config` (`permission_mode=...`); in a thread
 it is sent with `thread.configure {thread, permission_mode}` and takes effect from the next turn: ripd restarts the claude
@@ -91,7 +100,8 @@ no such modes and `thread.configure` answers with an error.
 
 ## Tools, subagents and titles
 
-Between two messages of the agent, tool calls and results collapse to one line: `⏺ 6 tools · Bash ×3 · Edit ×2 · Write   ctrl+t`,
+Between two messages of the agent, tool calls and results collapse to one sentence: `◈ Ran 3 commands, edited 2 files, wrote 1 file   ctrl+t` (`◆ Thought for 12s` is
+its own line),
 with `· 1 failed` in red when a tool failed and `now: Bash cargo test` while the group is still being written. `ctrl+t` in a
 thread opens or collapses all of them; the choice is kept as `tools=open|collapsed` in `$RIPPERDOC_HOME/config`. Approvals are
 never collapsed.
@@ -107,7 +117,46 @@ After the first message ripd asks `claude -p --model haiku --no-session-persiste
 words (background, from `$RIPPERDOC_HOME/title`, the message on stdin) and keeps the prompt-derived one on any failure;
 `auto_title=off` in the config disables it. The agent process gets `RIPPERDOC_RX_SESSION` (folder), `RIPPERDOC_RX_WINDOW` (title),
 `RIPPERDOC_RX_APP`, `RIPPERDOC_RX_WINDOW_FILE` (`$RIPPERDOC_HOME/rx/<thread>`, kept current) and `RX_OWNER` (its pid). While a thread
-is open the TUI sets the terminal title (OSC 2) and the Rex status icon (OSC 7501 `app=`); Home is `ripperdoc`; both are restored on exit.
+is open the TUI sets the terminal title (OSC 2) and reports its Rex program status (OSC 7501, `app=` the agent, `title=` the thread
+title, `msg=` what it does): `working` while the turn runs, `blocked` (`kind=permission`) on a pending approval, `done` when a turn
+ended (until the next key or click), `error` for a failed thread, `idle` otherwise and on Home (`ripperdoc`); a turn the user
+stopped ends `idle`. Exit sends `state=clear`.
+
+In a Rex pane (the terminal offers `OSC7577_TOKEN`) the TUI also reports how to bring it back after Rex restarts (OSC 7577, program
+resume): `rip [--remote URL] tui --thread ID` with the open thread's directory, re-sent when the thread changes and cleared when the
+user quits (not on SIGHUP/SIGTERM or a lost terminal, which is when the record is needed). `rip tui --thread ID` opens that thread
+(an id or a unique prefix; an unknown one stays on Home with the error in the status line). The token is taken out of the environment at start, so no child of `rip` inherits it;
+only the exec of a hot reload passes it on, and ripd strips every `OSC7577*` variable from the agents and the title helper it
+starts (ripd may have been started from a Rex pane). A hot reload pops the keyboard flags before it execs, like a quit does.
+
+`rip rx-home APP WINDOW OWNER LOG` is the status pane of the `rx` wrapper (the home pane of a Rex window): it lists the last
+commands from the append-only `S`/`E` log, running ones with a spinner and live time, finished ones with a tick or cross and the
+duration, and exits when the OWNER pid is gone (or on `q`).
+
+Settings (`F2` or `/settings`) is a layer over the current screen with the keys of `$RIPPERDOC_HOME/config` that the TUI acts on:
+`tools` (collapsed|open), `anim` (on|off; `RIPPERDOC_NO_ANIM` still wins), `color` (auto|truecolor|256), `mouse` (on|off),
+`scroll_lines` (1-10, default 3), `follow_up` (queue|steer: what Enter does while the agent works), `permission_mode` and `agent`
+(claude|grok) for new threads, and `auto_title` (on|off). `↑↓`/`jk` move, `Space`/`Enter`/`→` change a row (`←` back), `d` resets it,
+`/` filters, `Esc` closes. A change takes effect at once and is saved; an invalid value in the file counts as the default. Only
+`auto_title` is read by ripd, so it goes through `config.get` (all keys of ripd's whitelist with their values) and
+`config.set {key, value}` (refused unless the key is whitelisted and the value allowed), also for a `--remote` client; the other
+keys stay in the config of the machine the TUI runs on.
+
+## Completion
+
+The last word of the prompt opens a popup above it (at most 8 rows, fuzzy match, works at 45 columns). `/` lists commands:
+the TUI's own (`/attach`, `/settings`, `/queue`) and the agent's. `$` lists the agent's skills and replaces the `$word` with `/name `, the
+slash form both Claude and Grok take for a skill. `@` (at the start or after whitespace) is a fuzzy file picker over the thread's cwd
+(`git ls-files`, a directory walk outside git, 5000 entries, cached 30 s) plus the agent's MCP servers; a path with spaces
+is quoted. Esc closes the popup until the text changes.
+
+The agent's list reaches the TUI as the notification `commands {thread, commands: [{name, description?, hint?, skill}], mcp: [..]}`.
+ripd keeps the last one per thread in the `commands` table and replays it on `events.subscribe`, like the queue.
+Claude's comes from the stream-json `system/init` (`slash_commands`, `skills`, connected `mcp_servers`) and `commands_changed`
+when Claude sends it; it is not always sent, so a command without a description gets one from the skill/command files under
+`.claude` on the TUI's machine. Grok's comes from the ACP `available_commands_update` (sent before the `session/new` answer);
+skills are the entries whose `_meta.path` ends in `SKILL.md`. For an ACP agent each `@path` in the text that is a file inside the
+cwd also goes to the agent as a `resource_link` block; Claude reads `@path` from the text itself.
 
 ## Attachments
 

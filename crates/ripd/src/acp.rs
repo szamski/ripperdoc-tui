@@ -1,9 +1,9 @@
 //! Agent Client Protocol adapter (https://agentclientprotocol.com): JSON-RPC over the agent's stdio.
 //! Vendor extension methods (e.g. Grok's `_x.ai/*`) are ignored.
 
-use crate::hub::{Cmd, Hub, Msg, image_data, tool_label};
+use crate::hub::{Cmd, Hub, Msg, command_entry, image_data, tool_label};
 use anyhow::{Context, Result, anyhow, bail};
-use rip_proto::{Decision, EventKind, Provider, Rpc, State, Thread};
+use rip_proto::{AgentCommands, Decision, EventKind, Provider, Rpc, State, Thread};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -37,8 +37,11 @@ async fn read(lines: &mut Lines<BufReader<ChildStdout>>) -> Result<Rpc> {
 }
 
 /// Send a request and wait for its response; anything else the agent says meanwhile (including a
-/// `session/load` history replay) is dropped. The inner `Err` is the agent rejecting the request.
+/// `session/load` history replay) is dropped, except the list of commands the agent offers: grok
+/// sends it before it answers `session/new`. The inner `Err` is the agent rejecting the request.
 async fn call(
+    hub: &Hub,
+    thread: &str,
     stdin: &mut ChildStdin,
     lines: &mut Lines<BufReader<ChildStdout>>,
     id: i64,
@@ -48,6 +51,10 @@ async fn call(
     write(stdin, &Rpc::request(id, method, params)).await?;
     loop {
         let m = read(lines).await?;
+        if m.method.as_deref() == Some("session/update") {
+            commands_update(hub, thread, &m.params.unwrap_or_default()["update"])?;
+            continue;
+        }
         if m.method.is_none() && m.id == Some(json!(id)) {
             return Ok(match m.error {
                 Some(e) => Err(format!("{method} failed: {}", e.message)),
@@ -77,7 +84,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     // fs/terminal are declared unsupported, so the agent must use its own tools.
     let caps = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
     let handshake = Duration::from_secs(60);
-    let init = tokio::time::timeout(handshake, call(&mut stdin, &mut lines, 1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")}})))
+    let init = tokio::time::timeout(handshake, call(hub, &t.id, &mut stdin, &mut lines, 1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")}})))
         .await
         .context("ACP handshake timed out")??
         .map_err(|e| anyhow!(e))?;
@@ -96,7 +103,15 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
             let params = json!({"sessionId": prev, "cwd": t.cwd, "mcpServers": mcp});
             let load = tokio::time::timeout(
                 handshake,
-                call(&mut stdin, &mut lines, next_id, "session/load", params),
+                call(
+                    hub,
+                    &t.id,
+                    &mut stdin,
+                    &mut lines,
+                    next_id,
+                    "session/load",
+                    params,
+                ),
             )
             .await;
             next_id += 1;
@@ -140,6 +155,8 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
             let s = tokio::time::timeout(
                 handshake,
                 call(
+                    hub,
+                    &t.id,
                     &mut stdin,
                     &mut lines,
                     id,
@@ -178,13 +195,13 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(Cmd::Send(m)) => {
-                    prompt(hub, &t.id, &mut stdin, &m, images, &session_id, &mut next_id, &mut prompt_id).await?;
+                    prompt(hub, &t.id, &mut stdin, &m, images, &t.cwd, &session_id, &mut next_id, &mut prompt_id).await?;
                     deadline = Instant::now() + hub.idle;
                 }
                 Some(Cmd::Steer(m)) if prompt_id.is_none() => {
                     // The turn ended while the request was on its way: just start the next one.
                     hub.set_state(&t.id, State::Running)?;
-                    prompt(hub, &t.id, &mut stdin, &m, images, &session_id, &mut next_id, &mut prompt_id).await?;
+                    prompt(hub, &t.id, &mut stdin, &m, images, &t.cwd, &session_id, &mut next_id, &mut prompt_id).await?;
                     deadline = Instant::now() + hub.idle;
                 }
                 Some(Cmd::Interrupt) if prompt_id.is_none() => {}
@@ -265,6 +282,9 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                             }
                             continue;
                         }
+                        if commands_update(hub, &t.id, u)? {
+                            continue;
+                        }
                         if is_spawn(u) {
                             spawn_calls.insert(call.into());
                         }
@@ -304,7 +324,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                             // The thread stays Running: the steering message is the next turn.
                             cancelling = false;
                             hub.set_activity(&t.id, "thinking", None);
-                            prompt(hub, &t.id, &mut stdin, &next, images, &session_id, &mut next_id, &mut prompt_id).await?;
+                            prompt(hub, &t.id, &mut stdin, &next, images, &t.cwd, &session_id, &mut next_id, &mut prompt_id).await?;
                         } else if std::mem::take(&mut cancelling) || stopped {
                             // Some agents answer a cancelled prompt with an error: the user's doing.
                             hub.emit(&t.id, EventKind::Info, json!({"message": "interrupted"}))?;
@@ -335,12 +355,14 @@ async fn prompt(
     stdin: &mut ChildStdin,
     m: &Msg,
     images: bool,
+    cwd: &str,
     session_id: &str,
     next_id: &mut i64,
     prompt_id: &mut Option<i64>,
 ) -> Result<()> {
     let text = m.with_paths(&hub.seeded(thread, m.text.clone())?, images);
     let mut blocks = vec![json!({"type": "text", "text": text})];
+    blocks.extend(mentions(&m.text, cwd));
     if images {
         for f in m.files.iter().filter(|f| f.is_image()) {
             match image_data(f).await {
@@ -362,6 +384,48 @@ async fn prompt(
     write(stdin, &Rpc::request(*next_id, "session/prompt", p)).await?;
     *next_id += 1;
     Ok(())
+}
+
+/// The `@path` words of a message (after whitespace, `@"with spaces"` too) that name a file inside
+/// the thread's directory, as `resource_link` blocks (every ACP agent takes those); the text keeps
+/// the mention. A path that leaves the directory, or names no regular file, stays plain text.
+fn mentions(text: &str, cwd: &str) -> Vec<Value> {
+    let Ok(root) = std::path::Path::new(cwd).canonicalize() else {
+        return vec![];
+    };
+    let mut seen = HashSet::new();
+    let mut out = vec![];
+    for (i, _) in text.match_indices('@') {
+        if !text[..i].is_empty() && !text[..i].ends_with(char::is_whitespace) {
+            continue;
+        }
+        let r = &text[i + 1..];
+        let word = match r.strip_prefix('"') {
+            Some(q) => q.split('"').next().unwrap_or_default(),
+            None => r.split(char::is_whitespace).next().unwrap_or_default(),
+        };
+        // `see @a.rs.` : the sentence's punctuation is not part of the name.
+        let found = [
+            word,
+            word.trim_end_matches([',', '.', ';', ':', '!', '?', ')']),
+        ]
+        .into_iter()
+        .filter(|w| !w.is_empty())
+        .find_map(|w| Some((w, root.join(w).canonicalize().ok()?)))
+        .filter(|(_, p)| p.starts_with(&root) && p.is_file());
+        if let Some((w, p)) = found
+            && seen.insert(p.clone())
+            && out.len() < 20
+        {
+            let uri = p
+                .display()
+                .to_string()
+                .replace('%', "%25")
+                .replace(' ', "%20");
+            out.push(json!({"type": "resource_link", "uri": format!("file://{uri}"), "name": w}));
+        }
+    }
+    out
 }
 
 /// Store the message the chunks added up to (if it says anything).
@@ -419,6 +483,38 @@ fn subagent_event(u: &Value, children: &mut HashSet<String>) -> Option<Value> {
 
 fn is_spawn(u: &Value) -> bool {
     u["_meta"]["x.ai/tool"]["kind"] == "task"
+}
+
+/// An `available_commands_update` (slash commands and skills; the agent sends it again when they
+/// change): stored for the prompt's completion. `true` when `u` was one.
+fn commands_update(hub: &Hub, thread: &str, u: &Value) -> Result<bool> {
+    if u["sessionUpdate"] != "available_commands_update" {
+        return Ok(false);
+    }
+    let commands = u["availableCommands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let skill = c["_meta"]["path"]
+                .as_str()
+                .is_some_and(|p| p.ends_with("SKILL.md"));
+            Some(command_entry(
+                c["name"].as_str()?,
+                c["description"].as_str(),
+                c["input"]["hint"].as_str(),
+                skill,
+            ))
+        })
+        .collect();
+    hub.set_commands(
+        thread,
+        &AgentCommands {
+            commands,
+            mcp: vec![],
+        },
+    )?;
+    Ok(true)
 }
 
 /// The model of a `session/new` or `session/load` answer (`models.currentModelId`), when given.

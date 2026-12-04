@@ -14,6 +14,7 @@ fn concurrent_autostarts_leave_one_daemon() {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rip"));
         c.arg("ls")
             .env("RIPPERDOC_HOME", &home)
+            .env("OSC7577_TOKEN", "tokentokentokentokentoken")
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
         c
@@ -36,6 +37,16 @@ fn concurrent_autostarts_leave_one_daemon() {
     assert_eq!(log.matches("ripd listening").count(), 1, "{log}");
 
     let pid = std::fs::read_to_string(home.join("ripd.lock")).unwrap();
+    // The clients had the terminal's Rex resume token; the daemon (and so the agents it starts)
+    // must not have got it. `ps eww` shows the environment where the OS allows it.
+    let env = Command::new("ps")
+        .args(["eww", "-p", pid.trim()])
+        .output()
+        .unwrap();
+    let env = String::from_utf8_lossy(&env.stdout);
+    if env.contains("RIPPERDOC_HOME=") {
+        assert!(!env.contains("OSC7577_TOKEN"), "{env}");
+    }
     let _ = Command::new("kill").arg(pid.trim()).status();
     std::thread::sleep(Duration::from_millis(300));
     let _ = std::fs::remove_dir_all(&home);
