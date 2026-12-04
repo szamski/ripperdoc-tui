@@ -9,6 +9,7 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -24,6 +25,8 @@ pub struct Hub {
     db: Mutex<Connection>,
     live: Mutex<HashMap<String, broadcast::Sender<Event>>>,
     agents: Mutex<HashMap<String, mpsc::Sender<Cmd>>>,
+    /// How long an agent process may sit without a turn before `retire` lets it go.
+    pub idle: Duration,
 }
 
 fn now_ms() -> i64 {
@@ -61,6 +64,12 @@ impl Hub {
             db: Mutex::new(db),
             live: Default::default(),
             agents: Default::default(),
+            idle: Duration::from_secs(
+                std::env::var("RIPPERDOC_IDLE_SECS")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(600),
+            ),
         });
         // No agent process survives a restart, so a turn that was in flight can never finish.
         for t in hub.threads()? {
@@ -181,6 +190,13 @@ impl Hub {
         save(&db, &t)
     }
 
+    pub fn clear_session(&self, id: &str) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut t = load(&db, id)?;
+        t.provider_session = None;
+        save(&db, &t)
+    }
+
     /// Check-and-set under one lock, so two concurrent sends cannot both start a turn.
     fn begin_turn(&self, id: &str, text: &str) -> Result<Thread> {
         let db = self.db.lock().unwrap();
@@ -216,19 +232,34 @@ impl Hub {
     }
 
     pub async fn send(self: &Arc<Self>, id: &str, text: String) -> Result<()> {
-        let t = self.begin_turn(id, &text)?;
-        let tx = self
-            .agents
-            .lock()
-            .unwrap()
-            .entry(id.into())
-            .or_insert_with(|| self.spawn(t))
-            .clone();
+        // `agents` is held across begin_turn so `retire` cannot slip between "turn started" and
+        // "agent found": it either sees Running and keeps the agent, or removes it before we look.
+        let tx = {
+            let mut agents = self.agents.lock().unwrap();
+            let t = self.begin_turn(id, &text)?;
+            agents
+                .entry(id.into())
+                .or_insert_with(|| self.spawn(t))
+                .clone()
+        };
         if tx.send(Cmd::Send(text)).await.is_err() {
             self.set_state(id, State::Failed)?;
             bail!("agent process just exited, send again");
         }
         Ok(())
+    }
+
+    /// Called by an agent that has been quiet for `idle`: true means it was unregistered and must
+    /// exit now. A Failed thread whose process is still alive is reaped too; the next send resumes.
+    pub fn retire(&self, id: &str) -> bool {
+        let mut agents = self.agents.lock().unwrap();
+        let quiet = self
+            .thread(id)
+            .is_ok_and(|t| matches!(t.state, State::Idle | State::Failed));
+        if quiet {
+            agents.remove(id);
+        }
+        quiet
     }
 
     pub async fn approve(&self, id: &str, request_id: String, decision: Decision) -> Result<()> {
@@ -252,6 +283,7 @@ impl Hub {
 
     fn spawn(self: &Arc<Self>, t: Thread) -> mpsc::Sender<Cmd> {
         let (tx, rx) = mpsc::channel(8);
+        let mine = tx.clone();
         let hub = self.clone();
         tokio::spawn(async move {
             let id = t.id.clone();
@@ -259,9 +291,18 @@ impl Hub {
                 Provider::Claude { .. } => claude::run(&hub, t, rx).await,
                 Provider::Acp { .. } => acp::run(&hub, t, rx).await,
             };
-            hub.agents.lock().unwrap().remove(&id);
+            // A retired agent is already unregistered (and maybe replaced): nothing left to report.
+            let current = {
+                let mut agents = hub.agents.lock().unwrap();
+                let ours = agents.get(&id).is_some_and(|c| c.same_channel(&mine));
+                if ours {
+                    agents.remove(&id);
+                }
+                ours
+            };
             // An exit while idle is not worth an event; one mid-turn is a failure.
-            if let Ok(t) = hub.thread(&id)
+            if current
+                && let Ok(t) = hub.thread(&id)
                 && t.state != State::Idle
             {
                 let message = res

@@ -51,6 +51,8 @@ pub enum EventKind {
     ApprovalRequest,
     StateChanged,
     Error,
+    /// Neutral notice from ripd itself, e.g. an agent that cannot resume its session.
+    Info,
 }
 
 /// Append-only; `seq` starts at 1 and is gap-free per thread.

@@ -10,6 +10,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
     process::{ChildStdin, ChildStdout, Command},
     sync::mpsc,
+    time::Instant,
 };
 
 async fn write(stdin: &mut ChildStdin, m: &Rpc) -> Result<()> {
@@ -31,22 +32,23 @@ async fn read(lines: &mut Lines<BufReader<ChildStdout>>) -> Result<Rpc> {
     }
 }
 
-/// Send a request and wait for its response; anything else the agent says meanwhile is dropped.
+/// Send a request and wait for its response; anything else the agent says meanwhile (including a
+/// `session/load` history replay) is dropped. The inner `Err` is the agent rejecting the request.
 async fn call(
     stdin: &mut ChildStdin,
     lines: &mut Lines<BufReader<ChildStdout>>,
     id: i64,
     method: &str,
     params: Value,
-) -> Result<Value> {
+) -> Result<Result<Value, String>> {
     write(stdin, &Rpc::request(id, method, params)).await?;
     loop {
         let m = read(lines).await?;
         if m.method.is_none() && m.id == Some(json!(id)) {
-            return match m.error {
-                Some(e) => bail!("{method} failed: {}", e.message),
+            return Ok(match m.error {
+                Some(e) => Err(format!("{method} failed: {}", e.message)),
                 None => Ok(m.result.unwrap_or(Value::Null)),
-            };
+            });
         }
     }
 }
@@ -69,25 +71,86 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
 
     // fs/terminal are declared unsupported, so the agent must use its own tools.
     let caps = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
-    let session_id = tokio::time::timeout(Duration::from_secs(60), async {
-        call(&mut stdin, &mut lines, 1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")}})).await?;
-        let s = call(&mut stdin, &mut lines, 2, "session/new", json!({"cwd": t.cwd, "mcpServers": []})).await?;
-        s["sessionId"].as_str().map(String::from).ok_or_else(|| anyhow!("session/new returned no sessionId"))
-    })
-    .await
-    .context("ACP handshake timed out")??;
-    // Informational: a restarted ripd opens a fresh ACP session (no session/load, which would replay history as events).
+    let handshake = Duration::from_secs(60);
+    let init = tokio::time::timeout(handshake, call(&mut stdin, &mut lines, 1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")}})))
+        .await
+        .context("ACP handshake timed out")??
+        .map_err(|e| anyhow!(e))?;
+    let mut next_id = 2;
+    let mut session_id = None;
+    if let Some(prev) = &t.provider_session {
+        if init["agentCapabilities"]["loadSession"] == true {
+            let params = json!({"sessionId": prev, "cwd": t.cwd, "mcpServers": []});
+            let load = tokio::time::timeout(
+                handshake,
+                call(&mut stdin, &mut lines, next_id, "session/load", params),
+            )
+            .await;
+            next_id += 1;
+            match load {
+                Ok(Ok(Ok(_))) => session_id = Some(prev.clone()),
+                Ok(Ok(Err(e))) => {
+                    hub.emit(
+                        &t.id,
+                        EventKind::Error,
+                        json!({"message": format!("{e}; started a new session")}),
+                    )?;
+                }
+                // The agent died or hung inside load; forget the session so the next send is not stuck on it.
+                Ok(Err(e)) => {
+                    hub.clear_session(&t.id)?;
+                    return Err(e.context("session/load"));
+                }
+                Err(_) => {
+                    hub.clear_session(&t.id)?;
+                    bail!("session/load timed out");
+                }
+            }
+        } else {
+            hub.emit(
+                &t.id,
+                EventKind::Info,
+                json!({"message": "agent cannot load sessions; started a new session"}),
+            )?;
+        }
+    }
+    let session_id = match session_id {
+        Some(s) => s,
+        None => {
+            let id = next_id;
+            next_id += 1;
+            let s = tokio::time::timeout(
+                handshake,
+                call(
+                    &mut stdin,
+                    &mut lines,
+                    id,
+                    "session/new",
+                    json!({"cwd": t.cwd, "mcpServers": []}),
+                ),
+            )
+            .await
+            .context("ACP handshake timed out")??
+            .map_err(|e| anyhow!(e))?;
+            s["sessionId"]
+                .as_str()
+                .map(String::from)
+                .ok_or_else(|| anyhow!("session/new returned no sessionId"))?
+        }
+    };
     hub.set_session(&t.id, &session_id)?;
 
-    let mut next_id = 3;
     let mut prompt_id = None;
     // approval request_id -> (agent's JSON-RPC id, permission options)
     let mut pending: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
 
+    // Armed from the end of the last turn, not from the last byte: agents emit unrelated chatter.
+    let mut deadline = Instant::now() + hub.idle;
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(Cmd::Send(text)) => {
+                    deadline = Instant::now() + hub.idle;
                     prompt_id = Some(next_id);
                     let p = json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]});
                     write(&mut stdin, &Rpc::request(next_id, "session/prompt", p)).await?;
@@ -104,6 +167,12 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                 },
                 None => return Ok(()),
             },
+            _ = tokio::time::sleep_until(deadline) => {
+                if hub.retire(&t.id) {
+                    return Ok(());
+                }
+                deadline = Instant::now() + hub.idle;
+            }
             m = read(&mut lines) => {
                 let m = m?;
                 match (m.method.as_deref(), m.id) {
@@ -125,6 +194,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     }
                     (None, Some(id)) if prompt_id.is_some_and(|p| id == json!(p)) => {
                         prompt_id = None;
+                        deadline = Instant::now() + hub.idle;
                         match m.error {
                             Some(e) => {
                                 hub.emit(&t.id, EventKind::Error, json!({"message": e.message}))?;

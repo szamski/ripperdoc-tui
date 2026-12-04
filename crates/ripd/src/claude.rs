@@ -1,17 +1,59 @@
 //! Claude Code adapter: one long-lived `claude -p` process per thread, stream-json on both ends.
+//! Approvals use the SDK's stdio control protocol (`--permission-prompt-tool stdio`): the CLI sends
+//! `control_request` / `can_use_tool` on stdout and waits for a `control_response` on stdin.
 
 use crate::hub::{Cmd, Hub};
 use anyhow::{Context, Result, anyhow};
-use rip_proto::{EventKind, Provider, State, Thread};
+use rip_proto::{Decision, EventKind, Provider, State, Thread};
 use serde_json::{Value, json};
-use std::process::Stdio;
+use std::{
+    collections::{HashMap, HashSet},
+    process::Stdio,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
     sync::mpsc,
+    time::Instant,
 };
 
+enum Exit {
+    /// Retired for idleness, or the hub dropped us.
+    Done,
+    /// `--resume` was rejected; `text` is the message that was in flight, if it had been read.
+    ResumeFailed {
+        reason: String,
+        text: Option<String>,
+    },
+}
+
 pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()> {
+    // A stored session id means an earlier process (maybe before a ripd restart) owned this thread.
+    let mut resume = t.provider_session.clone();
+    let mut carry = None;
+    loop {
+        match session(hub, &t, &mut rx, resume.take(), carry.take()).await? {
+            Exit::Done => return Ok(()),
+            Exit::ResumeFailed { reason, text } => {
+                hub.emit(
+                    &t.id,
+                    EventKind::Error,
+                    json!({"message": format!("could not resume session ({reason}); started a new one")}),
+                )?;
+                hub.clear_session(&t.id)?;
+                carry = text;
+            }
+        }
+    }
+}
+
+async fn session(
+    hub: &Hub,
+    t: &Thread,
+    rx: &mut mpsc::Receiver<Cmd>,
+    resume: Option<String>,
+    carry: Option<String>,
+) -> Result<Exit> {
     let Provider::Claude { permission_mode } = &t.provider else {
         unreachable!()
     };
@@ -24,12 +66,13 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
         "--output-format",
         "stream-json",
         "--verbose",
+        "--permission-prompt-tool",
+        "stdio",
     ]);
     if let Some(mode) = permission_mode {
         cmd.args(["--permission-mode", mode]);
     }
-    // A stored session id means an earlier process (maybe before a ripd restart) owned this thread.
-    if let Some(sid) = &t.provider_session {
+    if let Some(sid) = &resume {
         cmd.args(["--resume", sid]);
     }
     let mut child = cmd
@@ -42,34 +85,106 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
         .context("spawning claude")?;
     let mut stdin = child.stdin.take().unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let mut session = t.provider_session.clone();
+    let mut session = resume.clone();
+    // A resumed process proves it found the session by sending `system/init`; until then an
+    // error result or EOF means the resume failed.
+    let mut confirmed = resume.is_none();
+    // The user message of the turn in flight, to replay into a fresh session if resume fails.
+    let mut sent = None;
+    // request_id -> tool input (an allow must echo it back as `updatedInput`)
+    let mut pending: HashMap<String, Value> = HashMap::new();
+    // tool_use_ids the user already answered; the final `permission_denials` would repeat a deny.
+    let mut decided: HashSet<String> = HashSet::new();
 
+    // Armed from the end of the last turn, not from the last byte: agents emit unrelated chatter.
+    let mut deadline = Instant::now() + hub.idle;
+    if let Some(text) = carry {
+        write(&mut stdin, &user_msg(&text)).await?;
+        sent = Some(text);
+    }
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(Cmd::Send(text)) => {
-                    let msg = json!({"type": "user", "message": {"role": "user", "content": text}});
-                    stdin.write_all(format!("{msg}\n").as_bytes()).await?;
+                    write(&mut stdin, &user_msg(&text)).await?;
+                    sent = Some(text);
+                    deadline = Instant::now() + hub.idle;
                 }
-                // Claude approvals need an MCP permission tool; not part of this stage.
-                Some(Cmd::Approval { .. }) => {}
-                None => return Ok(()),
+                Some(Cmd::Approval { request_id, decision }) => match pending.remove(&request_id) {
+                    Some(input) => {
+                        let body = match decision {
+                            Decision::Allow => json!({"behavior": "allow", "updatedInput": input}),
+                            Decision::Deny => json!({"behavior": "deny", "message": "Denied by the user"}),
+                        };
+                        write(&mut stdin, &control_response(&request_id, Ok(body))).await?;
+                        if pending.is_empty() {
+                            hub.set_state(&t.id, State::Running)?;
+                        }
+                    }
+                    None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
+                },
+                None => return Ok(Exit::Done),
             },
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                if !confirmed {
+                    if v["type"] == "system" && v["subtype"] == "init" {
+                        confirmed = true;
+                    } else if v["type"] == "result" && v["is_error"] == true {
+                        return Ok(Exit::ResumeFailed { reason: error_text(&v), text: sent });
+                    }
+                }
                 if let Some(sid) = v["session_id"].as_str()
                     && session.as_deref() != Some(sid)
                 {
                     hub.set_session(&t.id, sid)?;
                     session = Some(sid.into());
                 }
-                for (kind, payload) in map(&v, permission_mode.as_deref()) {
-                    hub.emit(&t.id, kind, payload)?;
+                match v["type"].as_str() {
+                    Some("control_request") => {
+                        let id = v["request_id"].as_str().unwrap_or_default().to_string();
+                        let r = &v["request"];
+                        if r["subtype"] == "can_use_tool" {
+                            pending.insert(id.clone(), r["input"].clone());
+                            decided.insert(r["tool_use_id"].as_str().unwrap_or_default().into());
+                            hub.emit(&t.id, EventKind::ApprovalRequest, json!({
+                                "request_id": id,
+                                "tool_call": {"toolCallId": r["tool_use_id"], "title": r["tool_name"], "rawInput": r["input"]},
+                                "options": [
+                                    {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                                    {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                                ],
+                            }))?;
+                            hub.set_state(&t.id, State::AwaitingApproval)?;
+                        } else {
+                            // Anything else would block the CLI forever waiting for an answer.
+                            let err = format!("{} is not supported", r["subtype"]);
+                            write(&mut stdin, &control_response(&id, Err(err))).await?;
+                        }
+                    }
+                    Some("control_cancel_request") => {
+                        if pending.remove(v["request_id"].as_str().unwrap_or_default()).is_some() && pending.is_empty() {
+                            hub.set_state(&t.id, State::Running)?;
+                        }
+                    }
+                    _ => {
+                        for (kind, payload) in map(&v, permission_mode.as_deref(), &decided) {
+                            hub.emit(&t.id, kind, payload)?;
+                        }
+                        if v["type"] == "result" {
+                            sent = None;
+                            deadline = Instant::now() + hub.idle;
+                            hub.set_state(&t.id, if v["is_error"] == true { State::Failed } else { State::Idle })?;
+                        }
+                    }
                 }
-                if v["type"] == "result" {
-                    hub.set_state(&t.id, if v["is_error"] == true { State::Failed } else { State::Idle })?;
+            }
+            _ = tokio::time::sleep_until(deadline) => {
+                if hub.retire(&t.id) {
+                    return Ok(Exit::Done);
                 }
+                deadline = Instant::now() + hub.idle;
             }
         }
     }
@@ -77,12 +192,51 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     if let Some(e) = child.stderr.take() {
         let _ = e.take(2000).read_to_string(&mut err).await;
     }
+    if !confirmed {
+        return Ok(Exit::ResumeFailed {
+            reason: err.trim().into(),
+            text: sent,
+        });
+    }
     let status = child.wait().await?;
     Err(anyhow!("claude exited ({status}): {}", err.trim()))
 }
 
+fn user_msg(text: &str) -> Value {
+    json!({"type": "user", "message": {"role": "user", "content": text}})
+}
+
+fn control_response(request_id: &str, body: Result<Value, String>) -> Value {
+    let response = match body {
+        Ok(b) => json!({"subtype": "success", "request_id": request_id, "response": b}),
+        Err(e) => json!({"subtype": "error", "request_id": request_id, "error": e}),
+    };
+    json!({"type": "control_response", "response": response})
+}
+
+async fn write(stdin: &mut tokio::process::ChildStdin, m: &Value) -> Result<()> {
+    stdin.write_all(format!("{m}\n").as_bytes()).await?;
+    Ok(())
+}
+
+fn error_text(v: &Value) -> String {
+    v["result"].as_str().map(String::from).unwrap_or_else(|| {
+        v["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; ")
+    })
+}
+
 /// stream-json message -> events. Thinking blocks and system noise (hooks, init, ...) are dropped.
-fn map(v: &Value, permission_mode: Option<&str>) -> Vec<(EventKind, Value)> {
+fn map(
+    v: &Value,
+    permission_mode: Option<&str>,
+    decided: &HashSet<String>,
+) -> Vec<(EventKind, Value)> {
     let mut out = vec![];
     match v["type"].as_str() {
         Some("assistant") => {
@@ -106,11 +260,17 @@ fn map(v: &Value, permission_mode: Option<&str>) -> Vec<(EventKind, Value)> {
         }
         Some("result") => {
             for d in v["permission_denials"].as_array().into_iter().flatten() {
+                if d["tool_use_id"]
+                    .as_str()
+                    .is_some_and(|id| decided.contains(id))
+                {
+                    continue;
+                }
                 let mode = permission_mode.unwrap_or("default");
                 out.push((EventKind::Error, json!({"message": format!("tool {} was denied by permission mode '{mode}'", d["tool_name"]), "tool_use_id": d["tool_use_id"]})));
             }
             if v["is_error"] == true {
-                out.push((EventKind::Error, json!({"message": v["result"]})));
+                out.push((EventKind::Error, json!({"message": error_text(v)})));
             }
         }
         _ => {}
@@ -124,7 +284,13 @@ mod tests {
 
     #[test]
     fn maps_stream_json() {
-        let m = |s: &str| map(&serde_json::from_str(s).unwrap(), Some("default"));
+        let m = |s: &str| {
+            map(
+                &serde_json::from_str(s).unwrap(),
+                Some("default"),
+                &HashSet::from(["t3".to_string()]),
+            )
+        };
         let text = m(
             r#"{"type":"assistant","message":{"content":[{"type":"thinking","thinking":""},{"type":"text","text":"ok"}]}}"#,
         );
@@ -149,6 +315,11 @@ mod tests {
         );
         assert_eq!(done.len(), 1);
         assert!(done[0].1["message"].as_str().unwrap().contains("Write"));
+        // A deny the user already gave is not reported again as a mode denial.
+        let done = m(
+            r#"{"type":"result","is_error":false,"permission_denials":[{"tool_name":"Write","tool_use_id":"t3"}]}"#,
+        );
+        assert!(done.is_empty());
         assert!(m(r#"{"type":"system","subtype":"hook_started"}"#).is_empty());
     }
 }

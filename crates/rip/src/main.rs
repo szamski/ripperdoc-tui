@@ -1,16 +1,24 @@
-use anyhow::{Context, Result, anyhow, bail};
+mod conn;
+mod tui;
+
+use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand, ValueEnum};
-use rip_proto::{Decision, Event, EventKind, Provider, Rpc, Thread, socket_path};
-use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader, Write},
-    os::unix::{net::UnixStream, process::CommandExt},
-    path::PathBuf,
-};
+use conn::Conn;
+use rip_proto::{Decision, Event, EventKind, Provider, Thread};
+use serde_json::json;
+use std::{io::Write, os::unix::process::CommandExt, path::PathBuf};
 
 #[derive(Parser)]
-#[command(about = "Client for the ripd agent orchestrator")]
+#[command(about = "Client for the ripd agent orchestrator; without a command it opens the TUI")]
+struct Args {
+    #[command(subcommand)]
+    cmd: Option<Cli>,
+}
+
+#[derive(Subcommand)]
 enum Cli {
+    /// Interactive terminal UI (the default).
+    Tui,
     /// Run the daemon in the foreground (same as the `ripd` binary).
     Daemon,
     /// Manage threads.
@@ -68,71 +76,9 @@ enum Dec {
     Deny,
 }
 
-struct Conn {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
-    next_id: u64,
-}
-
-impl Conn {
-    fn open() -> Result<Self> {
-        let w = UnixStream::connect(socket_path()).with_context(|| {
-            format!(
-                "cannot reach ripd at {} (start it with `rip daemon`)",
-                socket_path().display()
-            )
-        })?;
-        Ok(Self {
-            r: BufReader::new(w.try_clone()?),
-            w,
-            next_id: 1,
-        })
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> Result<Value> {
-        let id = self.next_id;
-        self.next_id += 1;
-        writeln!(
-            self.w,
-            "{}",
-            serde_json::to_string(&Rpc::request(id, method, params))?
-        )?;
-        loop {
-            let m = self
-                .read()?
-                .ok_or_else(|| anyhow!("ripd closed the connection"))?;
-            if m.id == Some(json!(id)) {
-                return match m.error {
-                    Some(e) => bail!("{}", e.message),
-                    None => Ok(m.result.unwrap_or(Value::Null)),
-                };
-            }
-        }
-    }
-
-    fn read(&mut self) -> Result<Option<Rpc>> {
-        let mut line = String::new();
-        Ok(if self.r.read_line(&mut line)? == 0 {
-            None
-        } else {
-            Some(serde_json::from_str(&line)?)
-        })
-    }
-
-    /// Accepts any unique id prefix.
-    fn resolve(&mut self, prefix: &str) -> Result<String> {
-        let threads: Vec<Thread> = serde_json::from_value(self.call("thread.list", json!({}))?)?;
-        let mut hits = threads.into_iter().filter(|t| t.id.starts_with(prefix));
-        match (hits.next(), hits.next()) {
-            (Some(t), None) => Ok(t.id),
-            (None, _) => bail!("no thread matches '{prefix}'"),
-            _ => bail!("'{prefix}' matches several threads"),
-        }
-    }
-}
-
 fn main() -> Result<()> {
-    match Cli::parse() {
+    match Args::parse().cmd.unwrap_or(Cli::Tui) {
+        Cli::Tui => tui::run(),
         Cli::Daemon => {
             let ripd = std::env::current_exe()?.with_file_name("ripd");
             Err(anyhow!(std::process::Command::new(&ripd).exec()))
@@ -147,9 +93,7 @@ fn main() -> Result<()> {
         }) => {
             let provider = match provider {
                 Prov::Claude => Provider::Claude { permission_mode },
-                Prov::Grok => Provider::Acp {
-                    command: ["grok", "agent", "stdio"].map(String::from).to_vec(),
-                },
+                Prov::Grok => conn::grok(),
                 Prov::Acp => Provider::Acp { command },
             };
             let cwd = cwd.map_or_else(std::env::current_dir, |p| p.canonicalize())?;
@@ -257,6 +201,7 @@ fn render(ev: &Event) -> String {
             cut(p["tool_call"].to_string())
         ),
         EventKind::StateChanged => format!("\n[state: {}]\n", s("state")),
+        EventKind::Info => format!("\n[info] {}\n", s("message")),
         EventKind::Error => format!("\n[error] {}\n", s("message")),
     }
 }
