@@ -299,6 +299,9 @@ pub struct DelegateParams {
     /// claude only: `claude --permission-mode` of the worker.
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// Run the worker in its own git worktree (branch `rip/<program>-<unit>`).
+    #[serde(default)]
+    pub worktree: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

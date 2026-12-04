@@ -1,4 +1,5 @@
-//! Blocking JSON-RPC connection to ripd. Opening one starts the daemon if it is not running.
+//! Blocking JSON-RPC connection to ripd: the local unix socket (which starts the daemon if it is
+//! not running), or, after `set_remote`, a WebSocket to a remote ripd (never autostarted).
 
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{Provider, Rpc, Thread, home_dir, socket_path};
@@ -6,11 +7,31 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
+    net::{Shutdown, TcpStream, ToSocketAddrs},
     os::unix::{net::UnixStream, process::CommandExt},
     path::Path,
     process::{Command, Stdio},
+    sync::OnceLock,
     time::{Duration, Instant},
 };
+use tungstenite::{
+    ClientRequestBuilder, HandshakeError, Message, WebSocket, client_tls, http::Uri,
+    stream::MaybeTlsStream,
+};
+
+/// `--remote` of this process; every `Conn::open` goes there instead of the unix socket.
+static REMOTE: OnceLock<(Uri, String)> = OnceLock::new();
+
+pub fn set_remote(url: &str, token: &str) -> Result<()> {
+    let uri: Uri = url
+        .parse()
+        .with_context(|| format!("invalid --remote '{url}'"))?;
+    if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none() {
+        bail!("--remote must look like ws://host[:port] or wss://host[:port], got '{url}'");
+    }
+    let _ = REMOTE.set((uri, token.into()));
+    Ok(())
+}
 
 /// An error answer from ripd; the code tells `rip orch` which exit code it maps to.
 #[derive(Debug)]
@@ -79,15 +100,79 @@ fn connect() -> Result<UnixStream> {
     }
 }
 
+enum Io {
+    Unix {
+        r: BufReader<UnixStream>,
+        w: UnixStream,
+    },
+    /// `tcp` is a handle on the same socket, only there to `shutdown()` it from another thread.
+    Ws {
+        ws: Box<WebSocket<MaybeTlsStream<TcpStream>>>,
+        tcp: TcpStream,
+    },
+}
+
+/// Unblocks a `read` on a connection owned by another thread.
+pub enum Closer {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl Closer {
+    pub fn shutdown(&self) {
+        let _ = match self {
+            Closer::Unix(s) => s.shutdown(Shutdown::Both),
+            Closer::Tcp(s) => s.shutdown(Shutdown::Both),
+        };
+    }
+}
+
 pub struct Conn {
-    r: BufReader<UnixStream>,
-    w: UnixStream,
+    io: Io,
     next_id: u64,
+}
+
+fn remote(uri: &Uri, token: &str) -> Result<Conn> {
+    let host = uri.host().unwrap_or_default();
+    let port = uri
+        .port_u16()
+        .unwrap_or(if uri.scheme_str() == Some("wss") {
+            443
+        } else {
+            80
+        });
+    let addr = (host, port)
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| anyhow!("cannot resolve {host}"))?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(10))
+        .with_context(|| format!("connecting to {host}:{port}"))?;
+    tcp.set_nodelay(true)?;
+    let closer = tcp.try_clone()?;
+    let req = ClientRequestBuilder::new(uri.clone())
+        .with_header("Authorization", format!("Bearer {token}"));
+    let (ws, _) = client_tls(req, tcp).map_err(|e| match e {
+        HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status() == 401 => {
+            anyhow!("remote ripd rejected the token (401); check --token / RIPPERDOC_TOKEN")
+        }
+        HandshakeError::Failure(e) => anyhow!("websocket handshake with {uri}: {e}"),
+        HandshakeError::Interrupted(_) => anyhow!("websocket handshake interrupted"),
+    })?;
+    Ok(Conn {
+        io: Io::Ws {
+            ws: Box::new(ws),
+            tcp: closer,
+        },
+        next_id: 1,
+    })
 }
 
 impl Conn {
     pub fn open() -> Result<Self> {
-        Self::on(connect()?)
+        match REMOTE.get() {
+            Some((uri, token)) => remote(uri, token),
+            None => Self::on(connect()?),
+        }
     }
 
     /// Connect to a socket that must already be served (no daemon autostart).
@@ -99,25 +184,59 @@ impl Conn {
 
     fn on(w: UnixStream) -> Result<Self> {
         Ok(Self {
-            r: BufReader::new(w.try_clone()?),
-            w,
+            io: Io::Unix {
+                r: BufReader::new(w.try_clone()?),
+                w,
+            },
             next_id: 1,
         })
     }
 
     /// A handle that can `shutdown()` this connection from another thread, unblocking `read`.
-    pub fn closer(&self) -> Result<UnixStream> {
-        Ok(self.w.try_clone()?)
+    pub fn closer(&self) -> Result<Closer> {
+        Ok(match &self.io {
+            Io::Unix { w, .. } => Closer::Unix(w.try_clone()?),
+            Io::Ws { tcp, .. } => Closer::Tcp(tcp.try_clone()?),
+        })
+    }
+
+    fn send(&mut self, msg: &str) -> Result<()> {
+        match &mut self.io {
+            Io::Unix { w, .. } => writeln!(w, "{msg}")?,
+            Io::Ws { ws, .. } => ws.send(Message::text(msg))?,
+        }
+        Ok(())
+    }
+
+    /// The next message, `None` once the peer is gone (also after a `Closer::shutdown`).
+    fn recv(&mut self) -> Result<Option<String>> {
+        match &mut self.io {
+            Io::Unix { r, .. } => {
+                let mut line = String::new();
+                Ok((r.read_line(&mut line)? > 0).then_some(line))
+            }
+            Io::Ws { ws, .. } => loop {
+                match ws.read() {
+                    Ok(Message::Text(t)) => return Ok(Some(t.as_str().into())),
+                    Ok(Message::Close(_)) => return Ok(None),
+                    Ok(_) => {}
+                    Err(
+                        tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed,
+                    ) => {
+                        return Ok(None);
+                    }
+                    // A shutdown from `Closer` surfaces as an io error, like EOF on a unix socket.
+                    Err(tungstenite::Error::Io(_)) => return Ok(None),
+                    Err(e) => return Err(e.into()),
+                }
+            },
+        }
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        writeln!(
-            self.w,
-            "{}",
-            serde_json::to_string(&Rpc::request(id, method, params))?
-        )?;
+        self.send(&serde_json::to_string(&Rpc::request(id, method, params))?)?;
         loop {
             let m = self
                 .read()?
@@ -136,12 +255,9 @@ impl Conn {
     }
 
     pub fn read(&mut self) -> Result<Option<Rpc>> {
-        let mut line = String::new();
-        Ok(if self.r.read_line(&mut line)? == 0 {
-            None
-        } else {
-            Some(serde_json::from_str(&line)?)
-        })
+        self.recv()?
+            .map(|line| Ok(serde_json::from_str(&line)?))
+            .transpose()
     }
 
     pub fn threads(&mut self) -> Result<Vec<Thread>> {

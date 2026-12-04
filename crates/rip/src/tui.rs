@@ -1,7 +1,7 @@
 //! Terminal UI: a pure ripd client. The thread list is polled once a second; the transcript of the
 //! selected thread comes from one `events.subscribe` stream, replayed from the last cached `seq`.
 
-use crate::conn::{Conn, grok};
+use crate::conn::{Closer, Conn, grok};
 use anyhow::Result;
 use ratatui::{
     DefaultTerminal, Frame,
@@ -15,8 +15,6 @@ use rip_proto::{Decision, Event, EventKind, Provider, Role, State, Thread};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    net::Shutdown,
-    os::unix::net::UnixStream,
     sync::mpsc,
     time::{Duration, Instant},
 };
@@ -52,7 +50,7 @@ enum Msg {
 struct Sub {
     thread: String,
     epoch: u64,
-    closer: UnixStream,
+    closer: Closer,
 }
 
 struct App {
@@ -167,7 +165,7 @@ impl App {
             return;
         }
         if let Some(old) = self.sub.take() {
-            let _ = old.closer.shutdown(Shutdown::Both);
+            old.closer.shutdown();
         }
         self.epoch += 1;
         let from = self.events.get(&id).map_or(0, |e| e.len() as u64) + 1;
@@ -632,6 +630,10 @@ fn thread_item(t: &Thread) -> ListItem<'static> {
     let n = cwd.chars().count();
     if n > 30 {
         cwd = format!("…{}", cwd.chars().skip(n - 29).collect::<String>());
+    }
+    // A worktree's path is long and says little; its branch is what identifies it.
+    if let Some(w) = &t.worktree {
+        cwd = format!("worktree {}", w.branch);
     }
     let marker = match t.role {
         Role::Plain => "",

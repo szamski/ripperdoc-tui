@@ -335,5 +335,63 @@ fn delegate_report_wake_and_restart() {
     assert_eq!(env.orch(&["--json", "inbox", "drain", "--peek"]), inbox);
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(env.wake_prompts().len(), 2);
+
+    // `worktree: true` puts the worker in rip/<program>-<unit>; a refused delegation leaves none.
+    let repo = env.home.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let o = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "-q", "--allow-empty", "-m", "init"]);
+    let mut mcp = Mcp::start(&env, &coordinator);
+    let delegate = |mcp: &mut Mcp, unit: &str, cwd: &Path| {
+        mcp.tool(
+            "delegate",
+            json!({"brief": brief("say pong"), "provider": "grok", "cwd": cwd, "unit": unit, "worktree": true}),
+        )
+    };
+    let (is_error, text) = delegate(&mut mcp, "w4", &repo);
+    assert!(!is_error, "{text}");
+    let w4 = env
+        .threads()
+        .into_iter()
+        .find(|t| t["role"]["worker"]["unit"] == "w4")
+        .unwrap();
+    assert_eq!(w4["worktree"]["branch"], "rip/prog-w4");
+    let path = PathBuf::from(w4["worktree"]["path"].as_str().unwrap());
+    assert!(path.is_dir() && w4["cwd"] == path.to_str().unwrap());
+    let (is_error, text) = delegate(&mut mcp, "w4", &repo);
+    assert!(is_error && text.contains("already exists"), "{text}");
+    let (is_error, text) = delegate(&mut mcp, "w5", &env.home);
+    assert!(
+        is_error && text.contains("not inside a git work tree"),
+        "{text}"
+    );
+    assert_eq!(
+        env.threads()
+            .iter()
+            .filter(|t| t["worktree"].is_object())
+            .count(),
+        1
+    );
     let _ = std::fs::remove_dir_all(&env.home);
 }

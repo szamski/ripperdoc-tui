@@ -50,6 +50,16 @@ pub enum Role {
     },
 }
 
+/// A git worktree ripd created for a thread (`git worktree add -b <branch> <path>`).
+/// Nothing removes it automatically: it holds the thread's work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worktree {
+    pub path: String,
+    pub branch: String,
+    /// Top level of the repository it was created from.
+    pub repo: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
@@ -60,6 +70,8 @@ pub struct Thread {
     pub provider_session: Option<String>,
     #[serde(default)]
     pub role: Role,
+    #[serde(default)]
+    pub worktree: Option<Worktree>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +177,15 @@ pub struct CreateParams {
     pub provider: Provider,
     pub cwd: String,
     pub prompt: Option<String>,
+    /// Run the thread in a new git worktree; `Some("")`/`None` name means a short thread id.
+    #[serde(default)]
+    pub worktree: Option<WorktreeSpec>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct WorktreeSpec {
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -204,4 +225,9 @@ pub fn home_dir() -> PathBuf {
 
 pub fn socket_path() -> PathBuf {
     home_dir().join("ripd.sock")
+}
+
+/// Bearer token for the WebSocket listener (created by `ripd --ws`, printed by `rip token`).
+pub fn token_path() -> PathBuf {
+    home_dir().join("token")
 }

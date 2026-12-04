@@ -2,6 +2,7 @@ mod acp;
 mod claude;
 mod hub;
 mod orch;
+mod ws;
 
 use anyhow::{Result, bail};
 use hub::Hub;
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use std::{os::unix::fs::PermissionsExt, sync::Arc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
-    net::{UnixListener, UnixStream},
+    net::{TcpListener, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
     sync::{broadcast::error::RecvError, mpsc},
 };
@@ -25,14 +26,28 @@ async fn main() -> Result<()> {
     std::fs::create_dir_all(&home)?;
     // The socket has no auth; the directory permissions are the access control.
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    let ws_addr = ws::addr_from_args()?;
     let sock = socket_path();
     if UnixStream::connect(&sock).await.is_ok() {
         bail!("ripd is already running on {}", sock.display());
     }
+    // Bound before the old socket is touched, so a taken port leaves a failed start harmless.
+    let ws_listener = match ws_addr {
+        Some(addr) => Some((TcpListener::bind(addr).await?, ws::token()?)),
+        None => None,
+    };
     let _ = std::fs::remove_file(&sock);
     let hub = Hub::open(&home.join("ripd.db"))?;
     let listener = UnixListener::bind(&sock)?;
     eprintln!("ripd listening on {}", sock.display());
+    if let Some((l, token)) = ws_listener {
+        eprintln!(
+            "ripd websocket on ws://{} (token: {})",
+            l.local_addr()?,
+            rip_proto::token_path().display()
+        );
+        tokio::spawn(ws::accept_loop(hub.clone(), l, token));
+    }
 
     let mut term = signal(SignalKind::terminate())?;
     loop {
@@ -67,44 +82,50 @@ async fn serve(hub: Arc<Hub>, stream: UnixStream) {
 
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        let req: Rpc = match serde_json::from_str(&line) {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = out.send(Rpc::err(Value::Null, -32700, e.to_string())).await;
-                continue;
-            }
-        };
-        let (Some(id), Some(method)) = (req.id, req.method) else {
-            continue;
-        };
-        let params = req.params.unwrap_or(Value::Null);
-        let reply = if method == "events.subscribe" {
-            // Respond first, then stream, so the client sees the ack before any event.
-            match parse::<SubscribeParams>(params).and_then(|p| hub.thread(&p.thread).map(|_| p)) {
-                Ok(p) => {
-                    let _ = out.send(Rpc::ok(id, json!({}))).await;
-                    tokio::spawn(forward(hub.clone(), out.clone(), p));
-                    continue;
-                }
-                Err(e) => Err(e),
-            }
-        } else {
-            dispatch(&hub, &method, params).await
-        };
-        let _ = out
-            .send(reply.map_or_else(
-                |e| {
-                    let code = match e.downcast_ref::<orch::OrchError>() {
-                        Some(orch::OrchError::NotFound(_)) => CODE_NOT_FOUND,
-                        Some(orch::OrchError::NotInit(_)) => CODE_NOT_INIT,
-                        _ => -32000,
-                    };
-                    Rpc::err(id.clone(), code, format!("{e:#}"))
-                },
-                |v| Rpc::ok(id.clone(), v),
-            ))
-            .await;
+        handle(&hub, &out, &line).await;
     }
+}
+
+/// One request (a line on the unix socket, a text frame on the WebSocket): parse, dispatch and
+/// queue the reply on `out`. Every transport goes through here, so all share one set of methods.
+async fn handle(hub: &Arc<Hub>, out: &mpsc::Sender<Rpc>, line: &str) {
+    let req: Rpc = match serde_json::from_str(line) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = out.send(Rpc::err(Value::Null, -32700, e.to_string())).await;
+            return;
+        }
+    };
+    let (Some(id), Some(method)) = (req.id, req.method) else {
+        return;
+    };
+    let params = req.params.unwrap_or(Value::Null);
+    let reply = if method == "events.subscribe" {
+        // Respond first, then stream, so the client sees the ack before any event.
+        match parse::<SubscribeParams>(params).and_then(|p| hub.thread(&p.thread).map(|_| p)) {
+            Ok(p) => {
+                let _ = out.send(Rpc::ok(id, json!({}))).await;
+                tokio::spawn(forward(hub.clone(), out.clone(), p));
+                return;
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        dispatch(hub, &method, params).await
+    };
+    let _ = out
+        .send(reply.map_or_else(
+            |e| {
+                let code = match e.downcast_ref::<orch::OrchError>() {
+                    Some(orch::OrchError::NotFound(_)) => CODE_NOT_FOUND,
+                    Some(orch::OrchError::NotInit(_)) => CODE_NOT_INIT,
+                    _ => -32000,
+                };
+                Rpc::err(id.clone(), code, format!("{e:#}"))
+            },
+            |v| Rpc::ok(id.clone(), v),
+        ))
+        .await;
 }
 
 fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T> {

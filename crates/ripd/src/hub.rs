@@ -1,9 +1,9 @@
 //! Event store (SQLite is the source of truth), live fan-out and the agent supervisor.
 
 use crate::{acp, claude, orch};
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{
-    CreateParams, Decision, Event, EventKind, Provider, Role, State, Thread,
+    CreateParams, Decision, Event, EventKind, Provider, Role, State, Thread, Worktree,
     orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -40,6 +40,58 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Branch and directory name of a worktree: it ends up in a ref name and a path component.
+fn check_worktree_name(n: &str) -> Result<()> {
+    let ok = n.len() <= 64
+        && n.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && n.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+        && !n.contains("..")
+        && !n.ends_with('.')
+        && !n.ends_with(".lock");
+    if !ok {
+        bail!(
+            "invalid worktree name '{n}': up to 64 of letters, digits, '.', '_', '-', starting with a letter or digit"
+        );
+    }
+    Ok(())
+}
+
+fn slugify(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// FNV-1a, so the directory of a repo's worktrees stays the same across Rust versions.
+fn short_hash(s: &str) -> String {
+    let h = s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{:08x}", h as u32)
+}
+
+async fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let o = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .context("running git")?;
+    if !o.status.success() {
+        bail!("{}", String::from_utf8_lossy(&o.stderr).trim());
+    }
+    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
 fn load(db: &Connection, id: &str) -> Result<Thread> {
@@ -329,20 +381,77 @@ impl Hub {
         if !Path::new(&p.cwd).is_dir() {
             bail!("cwd is not a directory: {}", p.cwd);
         }
+        let id = uuid::Uuid::new_v4().to_string();
+        let (cwd, worktree) = match p.worktree {
+            Some(w) => {
+                let name = w
+                    .name
+                    .filter(|n| !n.is_empty())
+                    .unwrap_or_else(|| id[..8].into());
+                let (wt, cwd) = self.make_worktree(&p.cwd, &name).await?;
+                (cwd, Some(wt))
+            }
+            None => (p.cwd.clone(), None),
+        };
         let t = Thread {
-            id: uuid::Uuid::new_v4().to_string(),
-            project: p.cwd.clone(),
+            id,
+            project: p.cwd,
             provider: p.provider,
-            cwd: p.cwd,
+            cwd,
             state: State::Idle,
             provider_session: None,
             role: Role::Plain,
+            worktree,
         };
         save(&self.db.lock().unwrap(), &t)?;
         if let Some(prompt) = p.prompt {
             self.send(&t.id, prompt).await?;
         }
         self.thread(&t.id)
+    }
+
+    /// `git worktree add -b rip/<name> <home>/worktrees/<repo>-<hash>/<name> HEAD` for a thread
+    /// that starts in `cwd`. Returns the worktree and the thread's cwd inside it (the same
+    /// subdirectory `cwd` has in the repo). An existing branch or path is an error, never reused.
+    async fn make_worktree(&self, cwd: &str, name: &str) -> Result<(Worktree, String)> {
+        check_worktree_name(name)?;
+        let cwd = Path::new(cwd).canonicalize()?;
+        let top = git(&cwd, &["rev-parse", "--show-toplevel"])
+            .await
+            .map_err(|e| anyhow!("cwd is not inside a git work tree: {} ({e})", cwd.display()))?;
+        let top = Path::new(&top).canonicalize()?;
+        let repo = top.display().to_string();
+        let dir = self.home.join("worktrees").join(format!(
+            "{}-{}",
+            slugify(
+                &top.file_name()
+                    .map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())
+            ),
+            short_hash(&repo)
+        ));
+        let path = dir.join(name);
+        let branch = format!("rip/{name}");
+        if path.exists() {
+            bail!("worktree path already exists: {}", path.display());
+        }
+        std::fs::create_dir_all(&dir)?;
+        let path_s = path.display().to_string();
+        git(&top, &["worktree", "add", "-b", &branch, &path_s, "HEAD"])
+            .await
+            .map_err(|e| anyhow!("git worktree add failed: {e}"))?;
+        let inner = match cwd.strip_prefix(&top) {
+            Ok(rel) if !rel.as_os_str().is_empty() => path.join(rel),
+            _ => path.clone(),
+        };
+        let cwd = if inner.is_dir() { inner } else { path };
+        Ok((
+            Worktree {
+                path: path_s,
+                branch,
+                repo,
+            },
+            cwd.display().to_string(),
+        ))
     }
 
     pub async fn send(self: &Arc<Self>, id: &str, text: String) -> Result<()> {
@@ -519,6 +628,7 @@ impl Hub {
             role: Role::Coordinator {
                 program: program.clone(),
             },
+            worktree: None,
         };
         {
             let db = self.db.lock().unwrap();
@@ -585,7 +695,7 @@ impl Hub {
         self: &Arc<Self>,
         coord: &str,
         program: &str,
-        d: DelegateParams,
+        mut d: DelegateParams,
     ) -> Result<Delegated> {
         let missing = d.brief.missing();
         if !missing.is_empty() {
@@ -601,6 +711,26 @@ impl Hub {
         if !Path::new(&cwd).is_dir() {
             return Err(orch::user(format!("cwd is not a directory: {cwd}")));
         }
+        let project = cwd.clone();
+        // The unit is settled first so a refused delegation does not leave a worktree behind.
+        let (cwd, worktree) = if d.worktree {
+            let unit = {
+                let db = self.db.lock().unwrap();
+                orch::need(&db, program)?;
+                let unit = orch::unit_id(&db, program, d.unit.take())?;
+                if orch::units(&db, program)?.iter().any(|u| u.id == unit) {
+                    return Err(orch::user(format!("unit {unit} already exists")));
+                }
+                unit
+            };
+            let (wt, cwd) = self
+                .make_worktree(&cwd, &slugify(&format!("{program}-{unit}")))
+                .await?;
+            d.unit = Some(unit);
+            (cwd, Some(wt))
+        } else {
+            (cwd, None)
+        };
         let (t, prompt) = {
             let db = self.db.lock().unwrap();
             orch::need(&db, program)?;
@@ -614,7 +744,7 @@ impl Hub {
             std::fs::write(&brief_path, &prompt)?;
             let t = Thread {
                 id: uuid::Uuid::new_v4().to_string(),
-                project: cwd.clone(),
+                project,
                 provider: Self::provider(d.provider, d.permission_mode),
                 cwd,
                 state: State::Idle,
@@ -624,6 +754,7 @@ impl Hub {
                     parent: coord.into(),
                     unit: unit.clone(),
                 },
+                worktree,
             };
             orch::unit_insert(
                 &db,

@@ -4,7 +4,7 @@ mod mcp;
 mod orch;
 mod tui;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use conn::Conn;
 use rip_proto::{Decision, Event, EventKind, Provider, Thread};
@@ -14,6 +14,14 @@ use std::{io::Write, os::unix::process::CommandExt, path::PathBuf};
 #[derive(Parser)]
 #[command(about = "Client for the ripd agent orchestrator; without a command it opens the TUI")]
 struct Args {
+    /// Use a remote ripd over WebSocket (ws://host[:port] or wss://host[:port]) instead of the
+    /// local socket; the daemon is never auto-started.
+    #[arg(long, global = true, env = "RIPPERDOC_REMOTE")]
+    remote: Option<String>,
+    /// Token of the remote ripd (`rip token` on its host). Prefer the env var: arguments are
+    /// visible in the process list.
+    #[arg(long, global = true, env = "RIPPERDOC_TOKEN", hide_env_values = true)]
+    token: Option<String>,
     #[command(subcommand)]
     cmd: Option<Cli>,
 }
@@ -22,8 +30,17 @@ struct Args {
 enum Cli {
     /// Interactive terminal UI (the default).
     Tui,
-    /// Run the daemon in the foreground (same as the `ripd` binary).
-    Daemon,
+    /// Run the daemon in the foreground (same as the `ripd` binary); arguments go to ripd,
+    /// e.g. `rip daemon --ws 127.0.0.1:7878`.
+    Daemon {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Print the token that remote clients need (read from this host's ripperdoc home).
+    Token,
+    /// Git worktrees ripd created for threads.
+    #[command(subcommand)]
+    Worktree(WorktreeCmd),
     /// Manage threads.
     #[command(subcommand)]
     Thread(ThreadCmd),
@@ -69,10 +86,20 @@ enum ThreadCmd {
         #[arg(long)]
         permission_mode: Option<String>,
         prompt: Option<String>,
+        /// Work in a new git worktree on branch rip/<name> (default: a short thread id); the
+        /// name needs the `=` form: --worktree=NAME. cwd must be inside a git repository.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        worktree: Option<String>,
         /// acp only: the agent command, after `--`.
         #[arg(last = true)]
         command: Vec<String>,
     },
+}
+
+#[derive(Subcommand)]
+enum WorktreeCmd {
+    /// List them with their thread. Nothing removes a worktree automatically.
+    Ls,
 }
 
 #[derive(Clone, ValueEnum)]
@@ -88,22 +115,70 @@ enum Dec {
     Deny,
 }
 
+/// The subcommand name, skipping the global `--remote`/`--token` options (and their values).
+fn subcommand() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        match a.as_str() {
+            "--remote" | "--token" => {
+                args.next();
+            }
+            _ if a.starts_with('-') => {}
+            _ => return Some(a),
+        }
+    }
+    None
+}
+
 fn main() -> Result<()> {
     // orch exits 1 on a usage error (clap says 2, which orch reserves for "not found").
     let args = Args::try_parse().unwrap_or_else(|e| {
-        if e.use_stderr() && std::env::args().nth(1).as_deref() == Some("orch") {
+        if e.use_stderr() && subcommand().as_deref() == Some("orch") {
             let _ = e.print();
             std::process::exit(1);
         }
         e.exit()
     });
+    let local_only = matches!(args.cmd, Some(Cli::Token | Cli::Daemon { .. }));
+    if let Some(url) = &args.remote {
+        if local_only {
+            bail!("this command works on the local ripperdoc home, not with --remote");
+        }
+        let token = args.token.as_deref().filter(|t| !t.is_empty()).ok_or_else(|| {
+            anyhow!("--remote needs a token: pass --token or set RIPPERDOC_TOKEN (`rip token` on the remote host prints it)")
+        })?;
+        conn::set_remote(url, token)?;
+    }
     match args.cmd.unwrap_or(Cli::Tui) {
+        Cli::Token => {
+            let path = rip_proto::token_path();
+            let t = std::fs::read_to_string(&path).with_context(|| {
+                format!("reading {} (start ripd with --ws first)", path.display())
+            })?;
+            println!("{}", t.trim());
+            Ok(())
+        }
+        Cli::Worktree(WorktreeCmd::Ls) => {
+            for t in Conn::open()?.threads()? {
+                if let Some(w) = t.worktree {
+                    println!(
+                        "{}  {:<17} {}  {}  (repo {})",
+                        &t.id[..8],
+                        serde_json::to_value(t.state)?.as_str().unwrap_or("?"),
+                        w.branch,
+                        w.path,
+                        w.repo
+                    );
+                }
+            }
+            Ok(())
+        }
         Cli::Orch(a) => std::process::exit(orch::exit_code(a)),
         Cli::Mcp { thread, socket } => mcp::run(&thread, socket.as_deref()),
         Cli::Tui => tui::run(),
-        Cli::Daemon => {
+        Cli::Daemon { args } => {
             let ripd = std::env::current_exe()?.with_file_name("ripd");
-            Err(anyhow!(std::process::Command::new(&ripd).exec()))
+            Err(anyhow!(std::process::Command::new(&ripd).args(args).exec()))
                 .with_context(|| format!("exec {}", ripd.display()))
         }
         Cli::Thread(ThreadCmd::New {
@@ -111,6 +186,7 @@ fn main() -> Result<()> {
             cwd,
             permission_mode,
             prompt,
+            worktree,
             command,
         }) => {
             let provider = match provider {
@@ -121,7 +197,8 @@ fn main() -> Result<()> {
             let cwd = cwd.map_or_else(std::env::current_dir, |p| p.canonicalize())?;
             let t = Conn::open()?.call(
                 "thread.create",
-                json!({"provider": provider, "cwd": cwd, "prompt": prompt}),
+                json!({"provider": provider, "cwd": cwd, "prompt": prompt,
+                    "worktree": worktree.map(|n| json!({"name": (!n.is_empty()).then_some(n)}))}),
             )?;
             println!("{}", t["id"].as_str().unwrap_or_default());
             Ok(())
@@ -141,11 +218,13 @@ fn main() -> Result<()> {
                     Provider::Acp { command } => format!("acp:{}", command.join(" ")),
                 };
                 println!(
-                    "{}  {:<17} {}  {}",
+                    "{}  {:<17} {}  {}{}",
                     &t.id[..8],
                     serde_json::to_value(t.state)?.as_str().unwrap_or("?"),
                     t.cwd,
-                    provider
+                    provider,
+                    t.worktree
+                        .map_or(String::new(), |w| format!("  worktree:{}", w.branch))
                 );
             }
             Ok(())

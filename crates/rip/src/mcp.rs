@@ -50,6 +50,7 @@ fn tools() -> Value {
                 "unit": text_field("Unit id (default: generated)."),
                 "track": text_field("Track name (default: the program's)."),
                 "permission_mode": text_field("claude workers only: --permission-mode."),
+                "worktree": {"type": "boolean", "description": "Run the worker in its own git worktree on branch rip/<program>-<unit> (default false); cwd must be inside a git repository."},
             }, "required": ["brief", "provider"]}
         },
         {
