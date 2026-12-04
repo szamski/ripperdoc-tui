@@ -60,6 +60,15 @@ pub struct Worktree {
     pub repo: String,
 }
 
+/// Where an imported thread came from. `title` is the label shown in the thread list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportedFrom {
+    /// Always `"t3"` for now.
+    pub source: String,
+    pub t3_thread_id: String,
+    pub title: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Thread {
     pub id: ThreadId,
@@ -72,6 +81,9 @@ pub struct Thread {
     pub role: Role,
     #[serde(default)]
     pub worktree: Option<Worktree>,
+    #[serde(default)]
+    /// Boxed so a `Thread` stays small enough to travel in the TUI's message enum.
+    pub imported_from: Option<Box<ImportedFrom>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -265,6 +277,46 @@ pub struct ApprovalParams {
     pub thread: ThreadId,
     pub request_id: String,
     pub decision: Decision,
+}
+
+/// `t3.list`: threads of the T3 Code project whose directory is `cwd` or contains it.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct T3ListParams {
+    pub cwd: String,
+}
+
+/// One T3 Code thread as `t3.list` reports it (deleted ones and subagent threads are not listed).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3Thread {
+    pub t3_thread_id: String,
+    pub title: String,
+    /// T3's driver name: `claudeAgent`, `grok`, `codex`, ...
+    pub provider: String,
+    /// ISO 8601 as T3 stores it.
+    pub updated_at: String,
+    pub message_count: u64,
+    pub archived: bool,
+    /// The ripd thread it was imported as, if it already was.
+    pub imported_thread: Option<ThreadId>,
+    /// An import would continue the agent's own session instead of starting a new one with the
+    /// history as context.
+    pub resumable: bool,
+}
+
+/// `t3.import`: each id must be one `t3.list` returns for `cwd`; importing a thread twice
+/// returns the first import.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct T3ImportParams {
+    pub cwd: String,
+    pub t3_thread_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct T3Imported {
+    pub t3_thread_id: String,
+    pub thread_id: ThreadId,
+    pub resumable: bool,
+    pub already_imported: bool,
 }
 
 // ---- paths ----------------------------------------------------------------------

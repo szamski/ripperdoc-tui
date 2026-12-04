@@ -1413,6 +1413,7 @@ dependencies = [
  "libc",
  "ratatui",
  "rip-proto",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

@@ -2,12 +2,14 @@ mod acp;
 mod claude;
 mod hub;
 mod orch;
+mod t3;
 mod ws;
 
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, CreateParams, Rpc, SendParams, SubscribeParams, Thread, home_dir,
+    ApprovalParams, CreateParams, Rpc, SendParams, SubscribeParams, T3ImportParams, T3ListParams,
+    Thread, home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
     socket_path,
 };
@@ -175,6 +177,10 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             json!({})
         }
         "thread.list" => serde_json::to_value(hub.threads()?)?,
+        "t3.list" => serde_json::to_value(hub.t3_list(parse::<T3ListParams>(params)?.cwd).await?)?,
+        "t3.import" => {
+            serde_json::to_value(hub.t3_import(parse::<T3ImportParams>(params)?).await?)?
+        }
         "orch" => hub.orch(parse::<OrchCall>(params)?).await?,
         "orch.coordinator" => {
             serde_json::to_value(hub.coordinator(parse::<CoordinatorParams>(params)?).await?)?

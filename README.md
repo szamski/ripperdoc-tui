@@ -53,3 +53,12 @@ tailscale serve --https=8443 off
 `--remote` / `--token` can also come from `RIPPERDOC_REMOTE` / `RIPPERDOC_TOKEN` (prefer the env var: arguments show up in
 `ps`). A remote client never auto-starts a daemon. Without Tailscale: `ssh -L 7878:127.0.0.1:7878 host` and
 `rip --remote ws://127.0.0.1:7878`.
+
+## Import from T3 Code
+
+`rip import t3` lists the T3 Code threads of the project in the current directory (`--list` or no arguments);
+`rip import t3 2 <t3-id-prefix>` or `--all` imports them. Each T3 thread is imported once as a ripd thread with its
+transcript as history, labelled with its T3 title in `rip ls`. The next `rip send` continues the agent's own
+session when it still exists (Claude `--resume`, ACP `session/load`); otherwise it starts a new session whose first
+message carries the earlier conversation. ripd reads `~/.t3/userdata/statev2.sqlite` (override: `RIPPERDOC_T3_DB`)
+read-only, also for remote clients. Details: [docs/t3-import.md](docs/t3-import.md).

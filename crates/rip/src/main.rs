@@ -7,7 +7,7 @@ mod tui;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use conn::Conn;
-use rip_proto::{Decision, Event, EventKind, Provider, Thread};
+use rip_proto::{Decision, Event, EventKind, Provider, T3Imported, T3Thread, Thread};
 use serde_json::json;
 use std::{io::Write, os::unix::process::CommandExt, path::PathBuf};
 
@@ -41,6 +41,9 @@ enum Cli {
     /// Git worktrees ripd created for threads.
     #[command(subcommand)]
     Worktree(WorktreeCmd),
+    /// Bring in conversations from another tool.
+    #[command(subcommand)]
+    Import(ImportCmd),
     /// Manage threads.
     #[command(subcommand)]
     Thread(ThreadCmd),
@@ -93,6 +96,23 @@ enum ThreadCmd {
         /// acp only: the agent command, after `--`.
         #[arg(last = true)]
         command: Vec<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ImportCmd {
+    /// T3 Code threads of the project in the current directory. Without arguments (or with
+    /// --list) it lists them; each is imported once, and sending to it continues its agent session
+    /// when T3's still exists.
+    T3 {
+        /// Import every thread that is not imported yet.
+        #[arg(long, conflicts_with_all = ["list", "ids"])]
+        all: bool,
+        /// Only list them.
+        #[arg(long, conflicts_with = "ids")]
+        list: bool,
+        /// Numbers from the list, or unique prefixes of T3 thread ids.
+        ids: Vec<String>,
     },
 }
 
@@ -173,6 +193,7 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cli::Import(ImportCmd::T3 { all, list, ids }) => import_t3(all, list, ids),
         Cli::Orch(a) => std::process::exit(orch::exit_code(a)),
         Cli::Mcp { thread, socket } => mcp::run(&thread, socket.as_deref()),
         Cli::Tui => tui::run(),
@@ -218,13 +239,15 @@ fn main() -> Result<()> {
                     Provider::Acp { command } => format!("acp:{}", command.join(" ")),
                 };
                 println!(
-                    "{}  {:<17} {}  {}{}",
+                    "{}  {:<17} {}  {}{}{}",
                     &t.id[..8],
                     serde_json::to_value(t.state)?.as_str().unwrap_or("?"),
                     t.cwd,
                     provider,
                     t.worktree
-                        .map_or(String::new(), |w| format!("  worktree:{}", w.branch))
+                        .map_or(String::new(), |w| format!("  worktree:{}", w.branch)),
+                    t.imported_from
+                        .map_or(String::new(), |i| format!("  {}:\"{}\"", i.source, i.title))
                 );
             }
             Ok(())
@@ -263,6 +286,93 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `rip import t3`. `all` imports everything not imported yet; with no ids and not `all` it lists.
+fn import_t3(all: bool, list: bool, ids: Vec<String>) -> Result<()> {
+    let mut c = Conn::open()?;
+    let cwd = std::env::current_dir()?;
+    let found: Vec<T3Thread> = serde_json::from_value(c.call("t3.list", json!({"cwd": cwd}))?)?;
+    let pick: Vec<&T3Thread> = if all {
+        found
+            .iter()
+            .filter(|t| t.imported_thread.is_none())
+            .collect()
+    } else if list || ids.is_empty() {
+        for (i, t) in found.iter().enumerate() {
+            let mut title: String = t.title.chars().take(44).collect();
+            if t.title.chars().count() > 44 {
+                title.push('…');
+            }
+            println!(
+                "{:>3}  {:<45} {:<11} {}  {:>4} msgs  {}{}{}  {}",
+                i + 1,
+                title,
+                t.provider,
+                t.updated_at
+                    .get(..16)
+                    .unwrap_or(&t.updated_at)
+                    .replace('T', " "),
+                t.message_count,
+                if t.resumable {
+                    "resumable"
+                } else {
+                    "history-only"
+                },
+                if t.archived { "  archived" } else { "" },
+                t.imported_thread
+                    .as_ref()
+                    .map_or(String::new(), |i| format!(
+                        "  imported:{}",
+                        &i[..8.min(i.len())]
+                    )),
+                t.t3_thread_id,
+            );
+        }
+        if found.is_empty() {
+            eprintln!("no T3 Code threads for {}", cwd.display());
+        }
+        return Ok(());
+    } else {
+        ids.iter()
+            .map(|a| match a.parse::<usize>() {
+                Ok(n) if (1..=found.len()).contains(&n) => Ok(&found[n - 1]),
+                _ => {
+                    let mut hits = found
+                        .iter()
+                        .filter(|t| t.t3_thread_id.starts_with(a.as_str()));
+                    match (hits.next(), hits.next()) {
+                        (Some(t), None) => Ok(t),
+                        (None, _) => bail!("no T3 thread matches '{a}' (see `rip import t3`)"),
+                        _ => bail!("'{a}' matches several T3 threads"),
+                    }
+                }
+            })
+            .collect::<Result<_>>()?
+    };
+    if pick.is_empty() {
+        eprintln!("nothing to import");
+        return Ok(());
+    }
+    let done: Vec<T3Imported> = serde_json::from_value(c.call(
+        "t3.import",
+        json!({"cwd": cwd, "t3_thread_ids": pick.iter().map(|t| &t.t3_thread_id).collect::<Vec<_>>()}),
+    )?)?;
+    for (d, t) in done.iter().zip(&pick) {
+        println!(
+            "{}  {}  {}",
+            d.thread_id,
+            if d.already_imported {
+                "already imported"
+            } else if d.resumable {
+                "imported, resumable"
+            } else {
+                "imported, history-only (new session with the history as context)"
+            },
+            t.title
+        );
+    }
+    Ok(())
 }
 
 /// Write and flush; a closed pipe (`rip tail | head`) ends the process quietly.

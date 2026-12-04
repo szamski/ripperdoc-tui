@@ -96,6 +96,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
             match load {
                 Ok(Ok(Ok(_))) => session_id = Some(prev.clone()),
                 Ok(Ok(Err(e))) => {
+                    hub.arm_seed(&t.id)?;
                     hub.emit(
                         &t.id,
                         EventKind::Error,
@@ -113,6 +114,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                 }
             }
         } else {
+            hub.arm_seed(&t.id)?;
             hub.emit(
                 &t.id,
                 EventKind::Info,
@@ -156,6 +158,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(Cmd::Send(text)) => {
+                    let text = hub.seeded(&t.id, text)?;
                     deadline = Instant::now() + hub.idle;
                     prompt_id = Some(next_id);
                     let p = json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]});

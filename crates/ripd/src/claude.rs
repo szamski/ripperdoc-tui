@@ -41,7 +41,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     json!({"message": format!("could not resume session ({reason}); started a new one")}),
                 )?;
                 hub.clear_session(&t.id)?;
-                carry = text;
+                carry = text.map(|x| hub.seeded(&t.id, x)).transpose()?;
             }
         }
     }
@@ -114,6 +114,7 @@ async fn session(
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(Cmd::Send(text)) => {
+                    let text = hub.seeded(&t.id, text)?;
                     write(&mut stdin, &user_msg(&text)).await?;
                     sent = Some(text);
                     deadline = Instant::now() + hub.idle;

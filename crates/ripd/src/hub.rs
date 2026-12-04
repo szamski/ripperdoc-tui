@@ -1,9 +1,10 @@
 //! Event store (SQLite is the source of truth), live fan-out and the agent supervisor.
 
-use crate::{acp, claude, orch};
+use crate::{acp, claude, orch, t3};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{
-    CreateParams, Decision, Event, EventKind, Provider, Role, State, Thread, Worktree,
+    CreateParams, Decision, Event, EventKind, ImportedFrom, Provider, Role, State, T3ImportParams,
+    T3Imported, T3Thread, Thread, Worktree,
     orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -153,7 +154,11 @@ impl Hub {
              CREATE TABLE IF NOT EXISTS events (
                  thread TEXT NOT NULL, seq INTEGER NOT NULL, ts INTEGER NOT NULL,
                  kind TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY (thread, seq)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             -- `seed`: the thread's agent does not remember the imported history yet.
+             CREATE TABLE IF NOT EXISTS t3_imports (
+                 thread TEXT PRIMARY KEY, t3_thread_id TEXT NOT NULL UNIQUE, seed INTEGER NOT NULL
+             );",
         )?;
         db.execute_batch(orch::SCHEMA)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
@@ -247,6 +252,17 @@ impl Hub {
         kind: EventKind,
         payload: Value,
     ) -> Result<Event> {
+        self.append_at(db, thread, kind, payload, now_ms())
+    }
+
+    fn append_at(
+        &self,
+        db: &Connection,
+        thread: &str,
+        kind: EventKind,
+        payload: Value,
+        ts: i64,
+    ) -> Result<Event> {
         let seq: i64 = db.query_row(
             "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE thread = ?1",
             [thread],
@@ -255,7 +271,7 @@ impl Hub {
         let ev = Event {
             thread: thread.into(),
             seq: seq as u64,
-            ts: now_ms(),
+            ts,
             kind,
             payload,
         };
@@ -378,7 +394,61 @@ impl Hub {
         let db = self.db.lock().unwrap();
         let mut t = load(&db, id)?;
         t.provider_session = None;
-        save(&db, &t)
+        save(&db, &t)?;
+        self.arm_seed_locked(&db, id)
+    }
+
+    fn arm_seed_locked(&self, db: &Connection, id: &str) -> Result<()> {
+        db.execute("UPDATE t3_imports SET seed = 1 WHERE thread = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The agent of an imported thread could not take up its old session: the next message must
+    /// carry the history (see `seeded`). No-op for any other thread.
+    pub fn arm_seed(&self, id: &str) -> Result<()> {
+        self.arm_seed_locked(&self.db.lock().unwrap(), id)
+    }
+
+    /// `text` as the agent should get it. An imported thread whose agent does not remember the
+    /// T3 history gets it once, in front of its next message; everything else passes through.
+    pub fn seeded(&self, id: &str, text: String) -> Result<String> {
+        let db = self.db.lock().unwrap();
+        if db.execute(
+            "UPDATE t3_imports SET seed = 0 WHERE thread = ?1 AND seed = 1",
+            [id],
+        )? == 0
+        {
+            return Ok(text);
+        }
+        let title = load(&db, id)?
+            .imported_from
+            .map(|i| i.title)
+            .unwrap_or_default();
+        let mut st = db.prepare(
+            "SELECT kind, payload FROM events
+              WHERE thread = ?1 AND kind IN ('user_msg', 'agent_text') ORDER BY seq",
+        )?;
+        let log = st
+            .query_map([id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?
+            .map(|r| {
+                let (kind, payload) = r?;
+                let text = serde_json::from_str::<Value>(&payload)?["text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                Ok((serde_json::from_value(Value::String(kind))?, text))
+            })
+            .collect::<Result<Vec<(EventKind, String)>>>()?;
+        let (text, n) = t3::with_history(&title, &log, &text);
+        self.append(
+            &db,
+            id,
+            EventKind::Info,
+            json!({"message": format!("T3 history ({n} turns) was added to this message as context")}),
+        )?;
+        Ok(text)
     }
 
     /// Check-and-set under one lock, so two concurrent sends cannot both start a turn.
@@ -420,6 +490,7 @@ impl Hub {
             provider_session: None,
             role: Role::Plain,
             worktree,
+            imported_from: None,
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
         if let Some(prompt) = p.prompt {
@@ -601,6 +672,142 @@ impl Hub {
         tx
     }
 
+    // ---- T3 Code import ---------------------------------------------------------------------
+
+    fn t3_imported(db: &Connection, t3_id: &str) -> Result<Option<String>> {
+        Ok(db
+            .query_row(
+                "SELECT thread FROM t3_imports WHERE t3_thread_id = ?1",
+                [t3_id],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Reads happen on the blocking pool: T3's file is big and its pages may not be cached.
+    async fn t3_found(cwd: String) -> Result<Vec<t3::Found>> {
+        tokio::task::spawn_blocking(move || t3::list(&t3::db_path(), &cwd)).await?
+    }
+
+    pub async fn t3_list(&self, cwd: String) -> Result<Vec<T3Thread>> {
+        let found = Self::t3_found(cwd).await?;
+        let db = self.db.lock().unwrap();
+        found
+            .into_iter()
+            .map(|f| {
+                Ok(T3Thread {
+                    imported_thread: Self::t3_imported(&db, &f.id)?,
+                    t3_thread_id: f.id,
+                    title: f.title,
+                    provider: f.driver,
+                    updated_at: f.updated_at,
+                    message_count: f.messages,
+                    archived: f.archived,
+                    resumable: f.resumable,
+                })
+            })
+            .collect()
+    }
+
+    /// Each T3 thread becomes a ripd thread once: its transcript is the event log, and the next
+    /// send continues the agent's own session when there is one to resume.
+    pub async fn t3_import(self: &Arc<Self>, p: T3ImportParams) -> Result<Vec<T3Imported>> {
+        let found = Self::t3_found(p.cwd.clone()).await?;
+        let picked = p
+            .t3_thread_ids
+            .iter()
+            .map(|id| {
+                found
+                    .iter()
+                    .find(|f| f.id == *id)
+                    .ok_or_else(|| anyhow!("no T3 thread {id} in a project of {}", p.cwd))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = vec![];
+        for f in picked {
+            let existing = Self::t3_imported(&self.db.lock().unwrap(), &f.id)?;
+            let entries = match existing {
+                Some(_) => vec![],
+                None => {
+                    tokio::task::spawn_blocking({
+                        let id = f.id.clone();
+                        move || t3::transcript(&t3::db_path(), &id)
+                    })
+                    .await??
+                }
+            };
+            out.push(self.t3_insert(f, entries)?);
+        }
+        Ok(out)
+    }
+
+    fn t3_insert(&self, f: &t3::Found, entries: Vec<t3::Entry>) -> Result<T3Imported> {
+        let db = self.db.lock().unwrap();
+        if let Some(thread) = Self::t3_imported(&db, &f.id)? {
+            let t = load(&db, &thread)?;
+            return Ok(T3Imported {
+                t3_thread_id: f.id.clone(),
+                resumable: t.provider_session.is_some(),
+                thread_id: thread,
+                already_imported: true,
+            });
+        }
+        if !Path::new(&f.cwd).is_dir() {
+            bail!("directory of T3 thread {} is gone: {}", f.id, f.cwd);
+        }
+        let t = Thread {
+            id: uuid::Uuid::new_v4().to_string(),
+            project: f.project_root.clone(),
+            provider: Self::provider(
+                if f.driver == "grok" {
+                    ProviderChoice::Grok
+                } else {
+                    ProviderChoice::Claude
+                },
+                None,
+            ),
+            cwd: f.cwd.clone(),
+            state: State::Idle,
+            provider_session: f.resume_id().map(String::from),
+            role: Role::Plain,
+            worktree: None,
+            imported_from: Some(Box::new(ImportedFrom {
+                source: "t3".into(),
+                t3_thread_id: f.id.clone(),
+                title: f.title.clone(),
+            })),
+        };
+        let resumable = t.provider_session.is_some();
+        let tx = db.unchecked_transaction()?;
+        save(&db, &t)?;
+        db.execute(
+            "INSERT INTO t3_imports (thread, t3_thread_id, seed) VALUES (?1, ?2, ?3)",
+            params![t.id, f.id, !resumable],
+        )?;
+        for e in entries {
+            self.append_at(&db, &t.id, e.kind, e.payload, e.ts)?;
+        }
+        let how = if resumable {
+            "the agent session will be resumed"
+        } else {
+            "the agent session cannot be resumed; the first message will carry the history as context"
+        };
+        self.append(
+            &db,
+            &t.id,
+            EventKind::Info,
+            json!({"message": format!("imported from T3 Code \"{}\" ({} messages); {how}", f.title, f.messages)}),
+        )?;
+        tx.commit()?;
+        let _ = self.changes.send(t.clone());
+        Ok(T3Imported {
+            t3_thread_id: f.id.clone(),
+            thread_id: t.id,
+            resumable,
+            already_imported: false,
+        })
+    }
+
     // ---- Orchestrate ------------------------------------------------------------------------
 
     /// The MCP server a coordinator's agent gets: `rip mcp` bound to its thread. Workers and
@@ -648,6 +855,7 @@ impl Hub {
                 program: program.clone(),
             },
             worktree: None,
+            imported_from: None,
         };
         let prompt = {
             let db = self.db.lock().unwrap();
@@ -775,6 +983,7 @@ impl Hub {
                     unit: unit.clone(),
                 },
                 worktree,
+                imported_from: None,
             };
             orch::unit_insert(
                 &db,
