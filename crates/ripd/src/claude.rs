@@ -2,7 +2,7 @@
 //! Approvals use the SDK's stdio control protocol (`--permission-prompt-tool stdio`): the CLI sends
 //! `control_request` / `can_use_tool` on stdout and waits for a `control_response` on stdin.
 
-use crate::hub::{Cmd, Hub, Msg, image_data};
+use crate::hub::{Cmd, Hub, Msg, image_data, tool_label};
 use anyhow::{Context, Result, anyhow};
 use rip_proto::{Decision, EventKind, Provider, State, Thread};
 use serde_json::{Value, json};
@@ -70,6 +70,7 @@ async fn session(
         "--output-format",
         "stream-json",
         "--verbose",
+        "--include-partial-messages",
         "--permission-prompt-tool",
         "stdio",
     ]);
@@ -188,8 +189,14 @@ async fn session(
                             hub.set_state(&t.id, State::Running)?;
                         }
                     }
+                    Some("stream_event") => stream(hub, &t.id, &v["event"]),
                     _ => {
                         for (kind, payload) in map(&v, permission_mode.as_deref(), &decided) {
+                            match kind {
+                                EventKind::ToolCall => hub.set_activity(&t.id, "tool", Some(tool_label(&payload["name"], &payload["input"]))),
+                                EventKind::ToolResult => hub.set_activity(&t.id, "thinking", None),
+                                _ => {}
+                            }
                             hub.emit(&t.id, kind, payload)?;
                         }
                         if v["type"] == "result" {
@@ -277,6 +284,46 @@ fn error_text(v: &Value) -> String {
             .collect::<Vec<_>>()
             .join("; ")
     })
+}
+
+/// `--include-partial-messages` `stream_event`: the Messages API stream of the turn. Only what the
+/// UI shows live goes out (deltas and the activity); the stored events still come from the
+/// complete `assistant` messages, which follow each block.
+fn stream(hub: &Hub, thread: &str, e: &Value) {
+    let (block, delta) = (&e["content_block"], &e["delta"]);
+    match (
+        e["type"].as_str(),
+        block["type"].as_str(),
+        delta["type"].as_str(),
+    ) {
+        (Some("content_block_start"), Some("thinking"), _) => {
+            hub.set_activity(thread, "thinking", None)
+        }
+        (Some("content_block_start"), Some("text"), _) => hub.set_activity(thread, "writing", None),
+        (Some("content_block_start"), Some("tool_use"), _) => {
+            hub.set_activity(thread, "tool", Some(tool_label(&block["name"], &json!({}))));
+        }
+        (Some("content_block_delta"), _, Some("text_delta")) => {
+            hub.set_activity(thread, "writing", None);
+            hub.delta(thread, "text", delta["text"].as_str().unwrap_or_default());
+        }
+        (Some("content_block_delta"), _, Some("thinking_delta")) => {
+            hub.set_activity(thread, "thinking", None);
+            hub.delta(
+                thread,
+                "thinking",
+                delta["thinking"].as_str().unwrap_or_default(),
+            );
+        }
+        (Some("content_block_delta"), _, Some("input_json_delta")) => {
+            hub.delta(
+                thread,
+                "tool_input",
+                delta["partial_json"].as_str().unwrap_or_default(),
+            );
+        }
+        _ => {}
+    }
 }
 
 /// stream-json message -> events. Thinking blocks and system noise (hooks, init, ...) are dropped.

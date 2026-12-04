@@ -179,9 +179,9 @@ fn thread_view_renders_at_all_sizes() {
             "claude",
             "1a2b3c4d",
             "approval",
-            "❯ hello there",
+            "▌ hello there",
             "reply text",
-            "› Bash ls -la",
+            "⏺ Bash  ls -la",
             "↳ total 0",
             "APPROVAL NEEDED",
             "approvals 1/1",
@@ -675,7 +675,7 @@ fn a_thread_shows_its_mode_and_attachments_in_the_transcript() {
     for (w, h) in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, w, h);
         for want in [
-            "❯ what is this?",
+            "▌ what is this?",
             "[img: red.png]",
             "[file: x.bin]",
             "claude · plan",
@@ -779,4 +779,423 @@ fn a_replaced_binary_is_noticed_and_a_missing_one_is_not() {
     // The running test binary is what `Stamp::now` looks at: stable while nobody rebuilds it.
     let s = state::Stamp::now().unwrap();
     assert!(!s.changed());
+}
+
+// ---- stage 8: live activity, streaming, markdown in the transcript ------------------------------
+
+/// A thread view on `id` with a transcript stream that is not connected to anything.
+fn open(a: &mut App, id: &str, state: State) -> u64 {
+    a.upsert(thread(id, state));
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    a.epoch += 1;
+    a.sub = Some(Sub {
+        thread: id.into(),
+        epoch: a.epoch,
+        stream: Stream {
+            stop: Arc::default(),
+            open: Arc::default(),
+        },
+    });
+    a.epoch
+}
+
+fn rows_of(text: &str) -> Vec<&str> {
+    text.lines().map(str::trim_end).collect()
+}
+
+fn working(status: &str, detail: Option<&str>, secs: u64) -> chat::Act {
+    chat::Act {
+        status: status.into(),
+        detail: detail.map(String::from),
+        start: Instant::now() - Duration::from_secs(secs),
+    }
+}
+
+#[test]
+fn the_work_indicator_sits_right_above_the_prompt() {
+    let (mut a, _l) = app();
+    let id = "aa11aa11-1";
+    open(&mut a, id, State::Running);
+    a.act
+        .insert(id.into(), working("tool", Some("Bash: cargo test"), 48));
+    for w in [40, 45, 100] {
+        let text = render(&mut a, w, 20);
+        let rows = rows_of(&text);
+        let at = rows
+            .iter()
+            .position(|r| r.starts_with(" ⠋ Bash: cargo test · 48s"));
+        let at = at.unwrap_or_else(|| panic!("{w}: no indicator\n{text}"));
+        assert!(
+            rows[at + 1].contains('┌'),
+            "{w}: the prompt box is not next\n{text}"
+        );
+    }
+    // The spinner turns with the tick; the label follows what ripd says.
+    a.tick = 1;
+    assert!(render(&mut a, 45, 20).contains(" ⠙ Bash: cargo test · 48s"));
+    a.tick = 12;
+    a.act.insert(id.into(), working("thinking", None, 125));
+    assert!(render(&mut a, 45, 20).contains(" ⠹ thinking · 2m05s"));
+    a.act.insert(id.into(), working("writing", None, 3));
+    assert!(render(&mut a, 45, 20).contains("writing · 3s"));
+    // A long command gives way to the time, which stays.
+    a.act.insert(
+        id.into(),
+        working("tool", Some(&format!("Bash: {}", "x".repeat(80))), 7),
+    );
+    let text = render(&mut a, 40, 20);
+    assert!(text.contains("xxx… · 7s"), "{text}");
+    // Waiting for an approval does not spin; an idle thread shows nothing.
+    a.upsert(thread(id, State::AwaitingApproval));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains(" ◆ waiting for approval") && !text.contains('⠹'),
+        "{text}"
+    );
+    a.upsert(thread(id, State::Idle));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        !text.contains("thinking") && !text.contains("approval") && !text.contains("⠹"),
+        "{text}"
+    );
+}
+
+#[test]
+fn activity_notifications_set_and_clear_the_status() {
+    let (mut a, _l) = app();
+    let id = "bb22bb22-1";
+    open(&mut a, id, State::Running);
+    let activity = |status: &str, detail: Option<&str>| {
+        Msg::Activity(
+            id.into(),
+            Some(Box::new(Activity {
+                status: status.into(),
+                detail: detail.map(String::from),
+                since: 1_000,
+                now: 49_000,
+            })),
+        )
+    };
+    a.net(activity("tool", Some("Read: src/main.rs")));
+    let text = render(&mut a, 45, 20);
+    assert!(text.contains("Read: src/main.rs · 48s"), "{text}");
+    // ripd's clock is not ours: only the difference counts.
+    a.net(activity("approval", None));
+    a.upsert(thread(id, State::Running));
+    assert!(render(&mut a, 45, 20).contains("waiting for approval · 48s"));
+    a.net(Msg::Activity(id.into(), None));
+    assert!(a.act.is_empty());
+    assert!(
+        render(&mut a, 45, 20).contains("thinking"),
+        "still running, nothing said yet"
+    );
+    // A finished turn drops a stale activity, and a reconnect forgets all of them.
+    a.net(activity("writing", None));
+    a.net(Msg::Thread(Box::new(thread(id, State::Idle))));
+    assert!(a.act.is_empty());
+    a.net(activity("writing", None));
+    a.net(Msg::Snapshot(vec![thread(id, State::Running)]));
+    assert!(a.act.is_empty());
+}
+
+#[test]
+fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
+    let (mut a, _l) = app();
+    let id = "cc33cc33-1";
+    open(&mut a, id, State::Idle);
+    a.input = "hello there".into();
+    a.key(key(KeyCode::Enter));
+    // Nothing was sent yet: the frame comes first.
+    assert!(a.job.is_some() && a.input.is_empty());
+    for w in [40, 45, 100] {
+        let text = render(&mut a, w, 20);
+        assert!(text.contains("▌ hello there"), "{w}\n{text}");
+        assert!(text.contains(" ⠋ thinking · 0s"), "{w}\n{text}");
+    }
+    assert!(a.spinning(), "the clock runs from the first frame");
+    // ripd stores the message: its copy replaces ours, once.
+    let epoch = a.epoch;
+    a.net(Msg::Event(
+        epoch,
+        ev(id, 1, EventKind::UserMsg, json!({"text": "hello there"})),
+    ));
+    let text = render(&mut a, 45, 20);
+    assert_eq!(text.matches("▌ hello there").count(), 1, "{text}");
+    // A send that fails gives the text back and no spinner is left.
+    a.sent.insert(
+        id.into(),
+        chat::Sent {
+            text: "again".into(),
+            chips: vec![],
+            at: Instant::now(),
+        },
+    );
+    a.upsert(thread(id, State::Idle));
+    a.status = "thread is busy".into();
+    let job = Job {
+        thread: id.into(),
+        text: "again".into(),
+        files: vec![],
+        raw: "again".into(),
+        chips: vec![],
+    };
+    a.job_done(job, false);
+    assert_eq!(a.input, "again");
+    let text = render(&mut a, 45, 20);
+    assert!(
+        !text.contains('⠋') && text.contains("thread is busy"),
+        "{text}"
+    );
+    assert!(!text.contains("▌ again"), "{text}");
+}
+
+#[test]
+fn streamed_text_is_drawn_live_and_replaced_by_the_stored_message() {
+    let (mut a, _l) = app();
+    let id = "dd44dd44-1";
+    let epoch = open(&mut a, id, State::Running);
+    a.net(Msg::Event(
+        epoch,
+        ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+    ));
+    let delta = |text: &str| Msg::Delta(epoch, id.into(), "text".into(), text.into());
+    a.net(delta("# Plan\n\nFirst **bo"));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("Plan") && text.contains("First **bo"),
+        "{text}"
+    );
+    a.net(delta("ld** step\n\n```rust\nlet x"));
+    let text = render(&mut a, 45, 20);
+    // The block that is not closed yet is drawn as a code block already.
+    assert!(
+        text.contains("First bold step") && text.contains(" rust") && text.contains(" let x"),
+        "{text}"
+    );
+    assert!(!text.contains("```"), "{text}");
+    // Its stored version takes its place: the same text once, not twice.
+    let whole = "# Plan\n\nFirst **bold** step\n\n```rust\nlet x = 1;\n```";
+    a.net(Msg::Event(
+        epoch,
+        ev(id, 2, EventKind::AgentText, json!({"text": whole})),
+    ));
+    assert!(a.live.is_empty());
+    let text = render(&mut a, 45, 20);
+    assert_eq!(text.matches("Plan").count(), 1, "{text}");
+    assert_eq!(text.matches("First bold step").count(), 1, "{text}");
+    assert!(text.contains(" let x = 1;"), "{text}");
+    // The next message streams below it, the first stays.
+    a.net(delta("second"));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("First bold step") && text.contains("second"),
+        "{text}"
+    );
+    // A delta of another stream (an old epoch) is ignored, and the end of the turn clears the rest.
+    a.net(Msg::Delta(
+        epoch - 1,
+        id.into(),
+        "text".into(),
+        "stale".into(),
+    ));
+    assert!(!render(&mut a, 45, 20).contains("stale"));
+    a.net(Msg::Event(
+        epoch,
+        ev(id, 3, EventKind::StateChanged, json!({"state": "idle"})),
+    ));
+    assert!(a.live.is_empty());
+}
+
+#[test]
+fn thinking_is_one_dim_line_with_the_last_words() {
+    let (mut a, _l) = app();
+    let id = "ee55ee55-1";
+    let epoch = open(&mut a, id, State::Running);
+    let think = |t: &str| Msg::Delta(epoch, id.into(), "thinking".into(), t.into());
+    a.net(think("the very first idea that should scroll away "));
+    a.net(think(&"filler words ".repeat(40)));
+    a.net(think("and the final conclusion"));
+    let text = render(&mut a, 45, 20);
+    let row = rows_of(&text)
+        .into_iter()
+        .find(|r| r.starts_with("thinking… "))
+        .unwrap_or_else(|| panic!("no thinking line\n{text}"));
+    assert!(
+        row.ends_with("and the final conclusion") && row.chars().count() <= 45,
+        "{row}"
+    );
+    assert!(!text.contains("very first idea"), "{text}");
+    assert_eq!(text.matches("thinking…").count(), 1);
+    // The text starts: the thinking line is gone.
+    a.net(Msg::Delta(epoch, id.into(), "text".into(), "Answer".into()));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("Answer") && !text.contains("thinking…"),
+        "{text}"
+    );
+    // Only the tail of a long thought is kept.
+    let mut l = chat::Live::default();
+    l.push("thinking", &"é".repeat(1000));
+    assert!(l.think.len() <= 302 && l.think.is_char_boundary(0));
+}
+
+#[test]
+fn spinners_show_in_the_picker_and_on_home() {
+    let (mut a, _l) = app();
+    a.upsert(Thread {
+        title: Some("long job".into()),
+        ..thread("ff66ff66-1", State::Running)
+    });
+    a.upsert(Thread {
+        title: Some("done job".into()),
+        ..thread("ff66ff66-2", State::Idle)
+    });
+    assert!(a.spinning());
+    assert!(render(&mut a, 45, 20).contains("⠋ 1 running"));
+    a.tick = 3;
+    assert!(render(&mut a, 45, 20).contains("⠸ 1 running"));
+    a.overlay = Some(Overlay::Picker(Picker::default()));
+    let text = render(&mut a, 45, 20);
+    let rows = rows_of(&text);
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("⠸ claude") && r.contains("long job")),
+        "{text}"
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("● claude") && r.contains("done job")),
+        "{text}"
+    );
+    // Nothing runs, nothing ticks: the screen is redrawn for events only.
+    a.upsert(thread("ff66ff66-1", State::Idle));
+    assert!(!a.spinning());
+    a.overlay = Some(Overlay::Import(Import::default()));
+    a.upsert(thread("ff66ff66-1", State::Running));
+    assert!(!a.spinning(), "the import list has nothing to spin");
+}
+
+#[test]
+fn the_transcript_is_formatted_markdown_at_45_and_100_columns() {
+    let (mut a, _l) = app();
+    let id = "1177aa11-1";
+    a.upsert(thread(id, State::Idle));
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    let reply = "## Result\n\nIt **works**: see `main.rs`.\n\n- one\n  - nested\n\n> quote\n\n| Component | Responsibility |\n|---|---|\n| ripd daemon | owns threads and agents and everything else |\n\n```rust\nlet a_rather_long_binding_name = compute(1, 2, 3);\n```\n";
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "explain"})),
+            ev(
+                id,
+                2,
+                EventKind::ToolCall,
+                json!({"name": "Bash", "input": {"command": "ls -la"}}),
+            ),
+            ev(
+                id,
+                3,
+                EventKind::ToolResult,
+                json!({"content": "total 8\nfile-a\nfile-b\nfile-c"}),
+            ),
+            ev(id, 4, EventKind::AgentText, json!({"text": reply})),
+            ev(id, 5, EventKind::Error, json!({"message": "boom"})),
+            ev(id, 6, EventKind::Info, json!({"message": "note"})),
+        ],
+    );
+    let wide = render(&mut a, 100, 40);
+    let rows = rows_of(&wide);
+    for want in [
+        "▌ explain",
+        "⏺ Bash  ls -la",
+        "  ↳ total 8 (+3 lines)",
+        "Result",
+        "It works: see main.rs.",
+        "• one",
+        "  ◦ nested",
+        "│ quote",
+        "Component   │ Responsibility",
+        "ripd daemon │ owns threads and agents and everything else",
+        " rust",
+        " let a_rather_long_binding_name = compute(1, 2, 3);",
+        "✕ boom",
+        "note",
+    ] {
+        assert!(
+            rows.iter().any(|r| r.contains(want)),
+            "100: lacks {want:?}\n{wide}"
+        );
+    }
+    assert!(
+        !wide.contains("##") && !wide.contains("**") && !wide.contains("```"),
+        "{wide}"
+    );
+    // The same on a phone: the table becomes records and the long code line wraps.
+    let narrow = rows_of(&render(&mut a, 45, 40)).join("\n");
+    for want in [
+        "Result",
+        "Component: ripd daemon",
+        "Responsibility: owns threads",
+        "↩",
+        "✕ boom",
+    ] {
+        assert!(narrow.contains(want), "45: lacks {want:?}\n{narrow}");
+    }
+    // The cache holds what was drawn, and another width starts over.
+    assert_eq!(a.chat[id].n, 6);
+    assert_eq!(a.chat[id].w, 45);
+}
+
+#[test]
+fn a_long_transcript_scrolls_from_the_cache() {
+    let (mut a, _l) = app();
+    let id = "2288bb22-1";
+    a.upsert(thread(id, State::Idle));
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    let mut evs = vec![];
+    for n in 0..300u64 {
+        evs.push(ev(
+            id,
+            3 * n + 1,
+            EventKind::UserMsg,
+            json!({"text": format!("question {n}")}),
+        ));
+        let body =
+            format!("## Answer {n}\n\n- point **a**\n- point `b`\n\n```rust\nfn f{n}() {{}}\n```");
+        evs.push(ev(
+            id,
+            3 * n + 2,
+            EventKind::AgentText,
+            json!({"text": body}),
+        ));
+        evs.push(ev(
+            id,
+            3 * n + 3,
+            EventKind::StateChanged,
+            json!({"state": "idle"}),
+        ));
+    }
+    a.events.insert(id.into(), evs);
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains("fn f299() {}"), "{text}");
+    // PageUp walks back through the whole history, one screenful at a time.
+    for _ in 0..40 {
+        a.key(key(KeyCode::PageUp));
+        render(&mut a, 45, 24);
+    }
+    assert!(a.scroll > 0);
+    assert!(
+        render(&mut a, 45, 24).contains("Answer 2"),
+        "scrolled far back"
+    );
+    a.scroll = usize::MAX / 2;
+    let text = render(&mut a, 45, 24);
+    assert!(
+        text.contains("question 0") && !text.contains("question 299"),
+        "{text}"
+    );
+    assert_eq!(a.chat[id].n, 900);
 }

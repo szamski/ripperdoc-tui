@@ -106,6 +106,22 @@ pub enum EventKind {
     Info,
 }
 
+/// What a running thread is doing right now. Never stored: ripd keeps it in memory for threads in
+/// `Running`/`AwaitingApproval` and tells clients with `activity` notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Activity {
+    /// `thinking`, `writing`, `tool` or `approval`.
+    pub status: String,
+    /// For `tool`: the tool and a short hint, e.g. `Bash: cargo test`.
+    #[serde(default)]
+    pub detail: Option<String>,
+    /// Unix milliseconds the turn started.
+    pub since: i64,
+    /// Unix milliseconds on ripd's clock when this was sent, so a client with another clock can
+    /// still tell how long the turn has run (`now - since`).
+    pub now: i64,
+}
+
 /// Append-only; `seq` starts at 1 and is gap-free per thread.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Event {

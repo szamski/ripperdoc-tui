@@ -9,9 +9,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Clear, Paragraph},
 };
-use rip_proto::{EventKind, Provider, Role, State, Thread};
+use rip_proto::{Provider, Role, State, Thread};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const COL: u16 = 76;
 
@@ -128,12 +129,24 @@ impl App {
                 Style::new().yellow(),
             )]
         } else {
+            let running = self
+                .threads
+                .iter()
+                .filter(|t| t.state == State::Running)
+                .count();
+            let busy = if running > 0 {
+                format!("{} {running} running ", self.spinner())
+            } else {
+                String::new()
+            };
+            let room = room.saturating_sub(busy.chars().count());
             let branch = self
                 .branch
                 .as_ref()
                 .map_or(String::new(), |b| format!("{b} "));
             let path = short_path(&self.cwd, room.saturating_sub(branch.chars().count()));
             vec![
+                Span::styled(busy, Style::new().fg(Color::Yellow)),
                 Span::styled(branch, Style::new().fg(Color::Magenta).bold()),
                 Span::styled(path, Style::new().dark_gray()),
             ]
@@ -264,9 +277,11 @@ impl App {
         let sel = self.req.min(pend.len().saturating_sub(1));
         let shown = pend.len().min(if area.height >= 24 { 4 } else { 2 });
         let chips = self.chips_line(area.width as usize);
-        let [head, chat, waiting, chips_a, input, caption, foot] = Layout::vertical([
+        let working = self.activity_line(area.width as usize);
+        let [head, chat, work, waiting, chips_a, input, caption, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
+            Constraint::Length(u16::from(working.is_some())),
             Constraint::Length(if pend.is_empty() { 0 } else { 1 + shown as u16 }),
             Constraint::Length(u16::from(chips.is_some())),
             Constraint::Length(self.input_h(area.width)),
@@ -277,15 +292,11 @@ impl App {
 
         f.render_widget(self.header(area.width as usize), head);
 
-        let lines = self.transcript(chat.width as usize);
-        let h = chat.height as usize;
-        self.view_h = h;
-        self.scroll = self.scroll.min(lines.len().saturating_sub(h));
-        let end = lines.len() - self.scroll;
-        f.render_widget(
-            Paragraph::new(lines[end.saturating_sub(h)..end].to_vec()),
-            chat,
-        );
+        let lines = self.chat_lines(chat.width as usize, chat.height as usize);
+        f.render_widget(Paragraph::new(lines), chat);
+        if let Some(line) = working {
+            f.render_widget(line, work);
+        }
 
         if !pend.is_empty() {
             let w = waiting.width as usize;
@@ -455,107 +466,6 @@ impl App {
         ])
     }
 
-    /// Events -> display lines. AgentText chunks are glued into one message here, not in the DB.
-    fn transcript(&self, w: usize) -> Vec<Line<'static>> {
-        let Some(id) = &self.current else {
-            return vec![];
-        };
-        let pending = self.chosen().map(|e| e.seq);
-        let mut out: Vec<Line> = vec![];
-        let mut agent = String::new();
-        for ev in self.events.get(id).into_iter().flatten() {
-            if ev.kind != EventKind::AgentText && !agent.is_empty() {
-                wrap(&mut out, &std::mem::take(&mut agent), w, Style::new(), "");
-            }
-            let p = &ev.payload;
-            match ev.kind {
-                EventKind::AgentText => agent.push_str(p["text"].as_str().unwrap_or_default()),
-                EventKind::UserMsg => {
-                    out.push(Line::default());
-                    wrap(
-                        &mut out,
-                        p["text"].as_str().unwrap_or_default(),
-                        w,
-                        Style::new().fg(Color::Cyan).bold(),
-                        "❯ ",
-                    );
-                    for a in p["attachments"].as_array().into_iter().flatten() {
-                        let kind = if a["mime"].as_str().is_some_and(|m| m.starts_with("image/")) {
-                            "img"
-                        } else {
-                            "file"
-                        };
-                        out.push(cut(
-                            format!("  [{kind}: {}]", flat(&a["name"])),
-                            w,
-                            Style::new().fg(Color::Magenta),
-                        ));
-                    }
-                }
-                EventKind::ToolCall => out.push(cut(
-                    format!("  › {} {}", flat(&p["name"]), brief(&p["input"])),
-                    w,
-                    Style::new().fg(Color::Yellow).dim(),
-                )),
-                EventKind::ToolResult => {
-                    let bad = p["is_error"] == true;
-                    out.push(cut(
-                        format!(
-                            "    {} {}",
-                            if bad { "✕" } else { "↳" },
-                            flat(&p["content"])
-                        ),
-                        w,
-                        if bad {
-                            Style::new().fg(Color::Red).dim()
-                        } else {
-                            Style::new().dark_gray()
-                        },
-                    ));
-                }
-                EventKind::Error => wrap(
-                    &mut out,
-                    &flat(&p["message"]),
-                    w,
-                    Style::new().fg(Color::Red),
-                    "✕ ",
-                ),
-                EventKind::Info => wrap(
-                    &mut out,
-                    &flat(&p["message"]),
-                    w,
-                    Style::new().dark_gray().italic(),
-                    "",
-                ),
-                EventKind::ApprovalRequest => {
-                    let what = approval_what(p);
-                    if Some(ev.seq) == pending {
-                        let hl = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
-                        out.push(Line::default());
-                        out.push(cut(format!(" APPROVAL NEEDED: {what}"), w, hl));
-                        out.push(cut(
-                            format!(" {}  (a allow, d deny)", options(&p["options"])),
-                            w,
-                            hl,
-                        ));
-                    } else {
-                        out.push(cut(
-                            format!("  ? {what}"),
-                            w,
-                            Style::new().fg(Color::Yellow).dim(),
-                        ));
-                    }
-                }
-                EventKind::StateChanged => {}
-            }
-        }
-        wrap(&mut out, &agent, w, Style::new(), "");
-        if out.is_empty() {
-            out.push(Line::styled(" no messages yet", Style::new().dark_gray()));
-        }
-        out
-    }
-
     // ---- overlays ----------------------------------------------------------------------
 
     fn draw_overlay(&self, f: &mut Frame) {
@@ -649,6 +559,11 @@ impl App {
     /// `▸ ● claude  title            t3 5m`, workers indented under their coordinator.
     fn picker_row(&self, t: &Thread, on: bool, w: usize) -> Line<'static> {
         let (state, glyph, color) = state_style(t.state);
+        let glyph = if t.state == State::Running {
+            self.spinner()
+        } else {
+            glyph
+        };
         let role = match t.role {
             Role::Plain => "",
             Role::Coordinator { .. } => "C ",
@@ -927,12 +842,12 @@ pub(super) fn short_path(p: &str, max: usize) -> String {
     }
 }
 
-fn approval_what(p: &Value) -> String {
+pub(super) fn approval_what(p: &Value) -> String {
     let tc = &p["tool_call"];
     format!("{} {}", flat(&tc["title"]), brief(&tc["rawInput"])).replace('\n', " ")
 }
 
-fn options(o: &Value) -> String {
+pub(super) fn options(o: &Value) -> String {
     o.as_array()
         .into_iter()
         .flatten()
@@ -988,18 +903,20 @@ fn fold(para: &str, room: usize) -> Vec<String> {
 }
 
 pub(super) fn clip(s: &str, w: usize) -> String {
-    if s.chars().count() <= w {
-        s.to_string()
-    } else {
-        format!(
-            "{}…",
-            s.chars().take(w.saturating_sub(1)).collect::<String>()
-        )
+    if s.width() <= w {
+        return s.to_string();
     }
-}
-
-fn cut(s: String, w: usize, style: Style) -> Line<'static> {
-    Line::styled(clip(&s.replace('\n', " "), w), style)
+    let (mut out, mut n) = (String::new(), 0);
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if n + cw + 1 > w {
+            break;
+        }
+        out.push(c);
+        n += cw;
+    }
+    out.push('…');
+    out
 }
 
 /// Text of a payload value: plain strings, ACP/Claude content blocks, else compact JSON.
@@ -1017,7 +934,7 @@ pub(super) fn flat(v: &Value) -> String {
 }
 
 /// One-line summary of a tool input: its command or path when it has one.
-fn brief(input: &Value) -> String {
+pub(super) fn brief(input: &Value) -> String {
     ["command", "file_path", "path", "pattern", "url"]
         .iter()
         .find_map(|k| input[k].as_str())

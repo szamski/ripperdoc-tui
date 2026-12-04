@@ -5,10 +5,14 @@
 //! `seq`. Both streams reconnect on their own, so a ripd restart only shows as "disconnected".
 
 mod attach;
+mod chat;
 mod logo;
+mod md;
 mod state;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_md;
 mod ui;
 
 use crate::conn::{Closer, Conn, grok};
@@ -24,7 +28,8 @@ use ratatui::{
     },
 };
 use rip_proto::{
-    DaemonState, Decision, Event, EventKind, Provider, Role, T3Imported, T3Thread, Thread,
+    Activity, DaemonState, Decision, Event, EventKind, Provider, Role, State, T3Imported, T3Thread,
+    Thread,
     orch::{CoordinatorParams, ProviderChoice},
     pending_approvals,
 };
@@ -116,6 +121,10 @@ enum Msg {
     Daemon(DaemonState),
     Down,
     Event(u64, Event),
+    /// A piece of the message being written (`kind`: text, thinking, tool_input); never stored.
+    Delta(u64, String, String, String),
+    /// What a thread is doing now, `None` once its turn is over.
+    Activity(String, Option<Box<Activity>>),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -179,6 +188,18 @@ fn decode<T: serde::de::DeserializeOwned>(m: rip_proto::Rpc, method: &str) -> Op
         .flatten()
 }
 
+fn activity(m: rip_proto::Rpc) -> Option<Msg> {
+    let p = m.params?;
+    let a = serde_json::from_value::<Option<Activity>>(p["activity"].clone()).ok()?;
+    Some(Msg::Activity(p["thread"].as_str()?.into(), a.map(Box::new)))
+}
+
+fn delta(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
+    let p = m.params?;
+    let s = |k: &str| p[k].as_str().map(String::from);
+    Some(Msg::Delta(epoch, s("thread")?, s("kind")?, s("text")?))
+}
+
 fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
     let down = tx.clone();
     Stream::spawn(
@@ -196,6 +217,7 @@ fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
                 let msg = match m.method.as_deref() {
                     Some("thread") => decode(m, "thread").map(|t| Msg::Thread(Box::new(t))),
                     Some("daemon") => decode(m, "daemon").map(Msg::Daemon),
+                    Some("activity") => activity(m),
                     _ => None,
                 };
                 if let Some(msg) = msg
@@ -223,17 +245,32 @@ fn events_stream(tx: mpsc::Sender<Msg>, epoch: u64, thread: String, mut next: u6
                 return false;
             }
             while let Ok(Some(m)) = c.read() {
-                if let Some(ev) = decode::<Event>(m, "event") {
-                    next = ev.seq + 1;
-                    if tx.send(Msg::Event(epoch, ev)).is_err() {
-                        break;
-                    }
+                let msg = match m.method.as_deref() {
+                    Some("delta") => delta(epoch, m),
+                    _ => decode::<Event>(m, "event").map(|ev| {
+                        next = ev.seq + 1;
+                        Msg::Event(epoch, ev)
+                    }),
+                };
+                if let Some(msg) = msg
+                    && tx.send(msg).is_err()
+                {
+                    break;
                 }
             }
             true
         },
         || true,
     )
+}
+
+/// A `thread.send` that is shown before it is made: on failure the text and chips go back to the prompt.
+struct Job {
+    thread: String,
+    text: String,
+    files: Vec<PathBuf>,
+    raw: String,
+    chips: Vec<PathBuf>,
 }
 
 struct Sub {
@@ -248,6 +285,18 @@ struct App {
     raw: Vec<Thread>,
     threads: Vec<Thread>,
     events: HashMap<String, Vec<Event>>,
+    /// Text and thinking streaming in per thread (ripd stores a message only when it is whole).
+    live: HashMap<String, chat::Live>,
+    /// What each running thread is doing, as ripd last said.
+    act: HashMap<String, chat::Act>,
+    /// The message just sent to a thread, until ripd has stored it.
+    sent: HashMap<String, chat::Sent>,
+    /// The transcript of a thread as lines, per width.
+    chat: HashMap<String, chat::Cache>,
+    /// The send Enter just started, run after the next frame has shown it.
+    job: Option<Job>,
+    /// Tenth of a second since start while something spins; the spinner frame.
+    tick: u64,
     /// (thread, seq) of approval requests this TUI already answered.
     answered: HashSet<(String, u64)>,
     /// Index into the open thread's pending approvals.
@@ -304,6 +353,12 @@ impl App {
             raw: vec![],
             threads: vec![],
             events: Default::default(),
+            live: Default::default(),
+            act: Default::default(),
+            sent: Default::default(),
+            chat: Default::default(),
+            job: None,
+            tick: 0,
             answered: Default::default(),
             req: 0,
             connected: true,
@@ -357,8 +412,14 @@ impl App {
                     self.hot_reload(term);
                 }
             }
-            // Only the home logo moves; everywhere else a frame is drawn for an event, not a clock.
+            // The logo and the work spinners move; everywhere else a frame is drawn for an event.
             let moving = self.moving();
+            if self.spinning() {
+                let t = (start.elapsed().as_millis() / 100) as u64;
+                if t != self.tick {
+                    (self.tick, self.dirty) = (t, true);
+                }
+            }
             if moving || self.dirty {
                 self.t = if self.anim {
                     start.elapsed().as_secs_f32()
@@ -367,6 +428,10 @@ impl App {
                 };
                 term.draw(|f| self.draw(f))?;
                 self.dirty = false;
+            }
+            if self.job.is_some() {
+                self.run_job();
+                self.dirty = true;
             }
             if event::poll(if moving {
                 FRAME
@@ -551,10 +616,36 @@ impl App {
                 }
                 self.connected = true;
                 self.drain = None;
+                // ripd tells the activity of every running thread again right after this.
+                self.act.clear();
                 self.threads = tree(list.clone());
                 self.raw = list;
             }
-            Msg::Thread(t) => self.upsert(*t),
+            Msg::Thread(t) => {
+                if !matches!(t.state, State::Running | State::AwaitingApproval) {
+                    self.act.remove(&t.id);
+                }
+                self.upsert(*t);
+            }
+            Msg::Activity(id, Some(a)) => {
+                let ran = Duration::from_millis((a.now - a.since).max(0) as u64);
+                let start = Instant::now().checked_sub(ran).unwrap_or_else(Instant::now);
+                let act = chat::Act {
+                    status: a.status,
+                    detail: a.detail,
+                    start,
+                };
+                self.act.insert(id, act);
+            }
+            Msg::Activity(id, None) => {
+                self.act.remove(&id);
+            }
+            Msg::Delta(g, thread, kind, text)
+                if self.sub.as_ref().is_some_and(|s| s.epoch == g) =>
+            {
+                self.live.entry(thread).or_default().push(&kind, &text);
+            }
+            Msg::Delta(..) => {}
             Msg::Daemon(d) => {
                 self.drain = d.draining.then_some(d.active_turns);
                 if let Some(e) = d.error.filter(|_| !d.draining) {
@@ -566,6 +657,22 @@ impl App {
                 let cache = self.events.entry(ev.thread.clone()).or_default();
                 // The stream resumes from the cache's end, so anything else is a stray.
                 if ev.seq == cache.len() as u64 + 1 {
+                    // The stored message is the whole of what was streaming in, or the turn is over.
+                    match ev.kind {
+                        EventKind::UserMsg => {
+                            self.sent.remove(&ev.thread);
+                        }
+                        EventKind::AgentText | EventKind::ToolCall => {
+                            self.live.remove(&ev.thread);
+                        }
+                        EventKind::StateChanged
+                            if matches!(ev.payload["state"].as_str(), Some("idle" | "failed")) =>
+                        {
+                            self.live.remove(&ev.thread);
+                            self.sent.remove(&ev.thread);
+                        }
+                        _ => {}
+                    }
                     cache.push(ev);
                 }
             }
@@ -882,12 +989,28 @@ impl App {
         let id = t.id.clone();
         self.upsert(t);
         self.open_thread(id.clone());
+        if let Some(text) = prompt
+            .as_ref()
+            .filter(|t| !t.is_empty() || !files.is_empty())
+        {
+            let at = Instant::now();
+            let chips = chip_names(files);
+            self.sent.insert(
+                id.clone(),
+                chat::Sent {
+                    text: text.clone(),
+                    chips,
+                    at,
+                },
+            );
+        }
         if !files.is_empty() {
             let text = prompt.unwrap_or_default();
             if self.send_to(&id, &text, files) {
                 forget_clips(&self.home, files);
             } else {
                 // The thread is open; the message waits in its input for another Enter.
+                self.sent.remove(&id);
                 (self.input, self.attached) = (text, files.to_vec());
             }
         }
@@ -952,12 +1075,40 @@ impl App {
             std::mem::take(&mut self.input),
             std::mem::take(&mut self.attached),
         );
-        if self.send_to(&id, &text, &files) {
-            self.scroll = 0;
-            self.status.clear();
-            forget_clips(&self.home, &files);
+        // Shown at once; the call itself runs after the next frame (`run_job`).
+        self.sent.insert(
+            id.clone(),
+            chat::Sent {
+                text: text.clone(),
+                chips: chip_names(&files),
+                at: Instant::now(),
+            },
+        );
+        self.scroll = 0;
+        self.status.clear();
+        self.job = Some(Job {
+            thread: id,
+            text,
+            files,
+            raw,
+            chips,
+        });
+    }
+
+    /// The send the last frame showed. A failure takes the message off the screen again and puts
+    /// it back in the prompt, with ripd's reason in the status line.
+    fn run_job(&mut self) {
+        let Some(j) = self.job.take() else { return };
+        let ok = self.send_to(&j.thread, &j.text, &j.files);
+        self.job_done(j, ok);
+    }
+
+    fn job_done(&mut self, j: Job, ok: bool) {
+        if ok {
+            forget_clips(&self.home, &j.files);
         } else {
-            (self.input, self.attached) = (raw, chips);
+            self.sent.remove(&j.thread);
+            (self.input, self.attached) = (j.raw, j.chips);
         }
     }
 
@@ -1193,6 +1344,19 @@ impl App {
         }
         Some(f)
     }
+}
+
+/// `[img: name]` for each image going with a message.
+fn chip_names(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .map(|p| {
+            let n = p
+                .file_name()
+                .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+            format!("[img: {n}]")
+        })
+        .collect()
 }
 
 /// Clipboard images are copied by ripd on send; our own copy is no use after that.

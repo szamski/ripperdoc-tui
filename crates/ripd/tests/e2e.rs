@@ -171,12 +171,9 @@ fn resubscribe_and_restart() {
     );
     let id = thread["id"].as_str().unwrap().to_string();
 
-    // First client reads until the second chunk, then drops mid-turn.
-    let mut chunks = 0;
-    let first = a.collect(1, &id, |_, ev| {
-        chunks += (ev["kind"] == "agent_text") as u32;
-        chunks == 2
-    });
+    // First client reads until the first message (the chunks a, b, c are stored as one, when the
+    // approval request closes it), then drops mid-turn.
+    let first = a.collect(1, &id, |_, ev| ev["kind"] == "agent_text");
     drop(a);
 
     // Second client resumes right after the last event it saw and answers the approval.
@@ -550,16 +547,31 @@ fn threads_subscription_streams_create_and_state() {
         json!({"provider": {"acp": {"command": [agent]}}, "cwd": home, "prompt": "go"}),
     );
     let id = t["id"].as_str().unwrap();
-    // Created idle, then the turn: running, idle. Every message is the full thread.
+    // Created idle, then the turn: running, idle. Every `thread` message is the full thread; the
+    // turn's `activity` notifications come in between.
     let mut states = vec![];
+    let mut activity = vec![];
     while states.last() != Some(&"idle".to_string()) || states.len() < 3 {
         let m = watcher.read();
+        if m.method.as_deref() == Some("activity") {
+            activity.push(m.params.unwrap());
+            continue;
+        }
         assert_eq!(m.method.as_deref(), Some("thread"));
         let t = m.params.unwrap();
         assert_eq!(t["id"], id);
         states.push(t["state"].as_str().unwrap().to_string());
     }
     assert_eq!(states, ["idle", "running", "idle"]);
+    // The end of the turn clears the activity; it may come just before or after the last `thread`.
+    while !activity.last().is_some_and(|a| a["activity"].is_null()) {
+        let m = watcher.read();
+        assert_eq!(m.method.as_deref(), Some("activity"));
+        activity.push(m.params.unwrap());
+    }
+    assert_eq!(activity[0]["thread"], id);
+    assert_eq!(activity[0]["activity"]["status"], "thinking");
+    assert!(activity.last().unwrap()["activity"].is_null());
     drop(watcher);
     let _ = std::fs::remove_dir_all(&home);
 }

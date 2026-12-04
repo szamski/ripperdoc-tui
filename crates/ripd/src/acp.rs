@@ -1,7 +1,7 @@
 //! Agent Client Protocol adapter (https://agentclientprotocol.com): JSON-RPC over the agent's stdio.
 //! Vendor extension methods (e.g. Grok's `_x.ai/*`) are ignored.
 
-use crate::hub::{Cmd, Hub, image_data};
+use crate::hub::{Cmd, Hub, image_data, tool_label};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{Decision, EventKind, Provider, Rpc, State, Thread};
 use serde_json::{Value, json};
@@ -151,6 +151,8 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     hub.set_session(&t.id, &session_id)?;
 
     let mut prompt_id = None;
+    // The agent message being streamed in chunks; see `flush`.
+    let mut said = String::new();
     // approval request_id -> (agent's JSON-RPC id, permission options)
     let mut pending: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
 
@@ -200,9 +202,16 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                 deadline = Instant::now() + hub.idle;
             }
             m = read(&mut lines) => {
-                let m = m?;
+                let m = match m {
+                    Ok(m) => m,
+                    Err(e) => {
+                        flush(hub, &t.id, &mut said)?;
+                        return Err(e);
+                    }
+                };
                 match (m.method.as_deref(), m.id) {
                     (Some("session/request_permission"), Some(id)) => {
+                        flush(hub, &t.id, &mut said)?;
                         let p = m.params.unwrap_or_default();
                         let request_id = id.as_str().map_or_else(|| id.to_string(), String::from);
                         let options = p["options"].as_array().cloned().unwrap_or_default();
@@ -214,11 +223,34 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                         write(&mut stdin, &Rpc::err(id, -32601, format!("{method} is not supported"))).await?;
                     }
                     (Some("session/update"), None) => {
-                        if let Some((kind, payload)) = map_update(&m.params.unwrap_or_default()["update"]) {
-                            hub.emit(&t.id, kind, payload)?;
+                        let params = m.params.unwrap_or_default();
+                        let u = &params["update"];
+                        let chunk = u["content"]["text"].as_str().filter(|_| u["content"]["type"] == "text");
+                        match (u["sessionUpdate"].as_str(), chunk) {
+                            // The chunks of a message are one stored event, written when it is over.
+                            (Some("agent_message_chunk"), Some(s)) => {
+                                said.push_str(s);
+                                hub.set_activity(&t.id, "writing", None);
+                                hub.delta(&t.id, "text", s);
+                            }
+                            (Some("agent_thought_chunk"), Some(s)) => {
+                                hub.set_activity(&t.id, "thinking", None);
+                                hub.delta(&t.id, "thinking", s);
+                            }
+                            _ => {
+                                if let Some((kind, payload)) = map_update(u) {
+                                    flush(hub, &t.id, &mut said)?;
+                                    match kind {
+                                        EventKind::ToolCall => hub.set_activity(&t.id, "tool", Some(tool_label(&payload["name"], &payload["input"]))),
+                                        _ => hub.set_activity(&t.id, "thinking", None),
+                                    }
+                                    hub.emit(&t.id, kind, payload)?;
+                                }
+                            }
                         }
                     }
                     (None, Some(id)) if prompt_id.is_some_and(|p| id == json!(p)) => {
+                        flush(hub, &t.id, &mut said)?;
                         prompt_id = None;
                         deadline = Instant::now() + hub.idle;
                         match m.error {
@@ -236,11 +268,17 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     }
 }
 
+/// Store the message the chunks added up to (if it says anything).
+fn flush(hub: &Hub, thread: &str, said: &mut String) -> Result<()> {
+    let text = std::mem::take(said);
+    if !text.trim().is_empty() {
+        hub.emit(thread, EventKind::AgentText, json!({"text": text}))?;
+    }
+    Ok(())
+}
+
 fn map_update(u: &Value) -> Option<(EventKind, Value)> {
     match u["sessionUpdate"].as_str()? {
-        "agent_message_chunk" if u["content"]["type"] == "text" => {
-            Some((EventKind::AgentText, json!({"text": u["content"]["text"]})))
-        }
         "tool_call" => Some((
             EventKind::ToolCall,
             json!({"id": u["toolCallId"], "name": u["title"], "input": u["rawInput"]}),

@@ -33,8 +33,22 @@ an import) and how long ago it last did anything.
 | import | space marks, `a` marks all, Enter imports the marked threads (or the one under the cursor) and opens the first |
 
 `RIPPERDOC_NO_ANIM=1` freezes the logo (static gradient, no glitch). The logo is drawn in 24-bit colour when `COLORTERM` says
-`truecolor`/`24bit`, else with the 256-colour palette. Only Home animates (~20 fps); every other screen redraws on events
-only.
+`truecolor`/`24bit`, else with the 256-colour palette. Home animates (~20 fps); the thread view, the picker and Home spin
+(~10 fps) only while a thread runs, and every screen is redrawn on events only when nothing runs.
+
+### Live activity and markdown
+
+Enter shows the message and a `⠋ thinking · 12s` line above the prompt at once, before the call is made; the line follows
+what ripd reports (`thinking`, `writing`, `Bash: cargo test`, `waiting for approval`). Streamed text is drawn at the bottom
+of the transcript and replaced by the stored message when it arrives. Agent text is rendered as markdown (headings,
+emphasis, code, highlighted fenced code with a `↩` wrap marker, nested lists, quotes, links, tables as aligned columns or
+`header: value` records when they do not fit); user messages sit behind a `▌` bar, tool calls are one dim line with the
+result cut to its first line (`(+N lines)`).
+
+ripd carries this on two ephemeral notifications that are never stored in SQLite: `delta` `{thread, kind: text|thinking|tool_input,
+text}` (no `seq`; a subscriber connected mid-turn sees deltas only from then on) and `activity` `{thread, activity: {status,
+detail, since, now} | null}` (sent after the replay by `events.subscribe` and in `threads.subscribe`, for running threads).
+Claude runs with `--include-partial-messages`; ACP chunks become deltas and ripd stores one `agent_text` when the block ends.
 
 ## Permission mode (Claude)
 

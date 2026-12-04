@@ -252,6 +252,17 @@ async fn forward_threads(
     // A `daemon` notification whenever a reload starts, progresses or ends (and once on subscribing
     // in the middle of one); clients that never see one assume a daemon that is not reloading.
     let mut state: watch::Receiver<DaemonState> = hub.daemon_state();
+    // Subscribed before the snapshot, so an activity change in between is seen twice, not never.
+    let mut eph = hub.watch_eph();
+    for a in hub.activities() {
+        if out
+            .send(Rpc::notification(a.method, a.params))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     let first = state.borrow_and_update().clone();
     if (first.draining || first.error.is_some())
         && out
@@ -264,6 +275,17 @@ async fn forward_threads(
     loop {
         let batch = tokio::select! {
             _ = out.closed() => return,
+            // Deltas are only for the thread's own stream; a missed activity is corrected by the next.
+            e = eph.recv() => match e {
+                Ok(e) if e.method == "activity" => {
+                    if out.send(Rpc::notification(e.method, e.params)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Err(RecvError::Closed) => return,
+                _ => continue,
+            },
             changed = state.changed() => {
                 if changed.is_err() {
                     return;
@@ -296,13 +318,39 @@ async fn forward_threads(
 /// read and delivery is deduplicated by `seq`, so no event is lost or repeated at the seam.
 async fn forward(hub: Arc<Hub>, out: mpsc::Sender<Rpc>, p: SubscribeParams) {
     let mut live = hub.sender(&p.thread).subscribe();
+    let mut eph = hub.watch_eph();
     let mut next = p.from_seq.max(1);
     if !catch_up(&hub, &out, &p.thread, &mut next).await {
         return;
     }
+    for a in hub
+        .activities()
+        .into_iter()
+        .filter(|a| a.thread == p.thread)
+    {
+        if out
+            .send(Rpc::notification(a.method, a.params))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     loop {
         tokio::select! {
+            // Deltas are emitted before the event that replaces them, so polling them first keeps
+            // that order on the wire. Lagging only loses deltas, which the event makes whole.
+            biased;
             _ = out.closed() => return,
+            e = eph.recv() => match e {
+                Ok(e) if e.thread == p.thread => {
+                    if out.send(Rpc::notification(e.method, e.params)).await.is_err() {
+                        return;
+                    }
+                }
+                Err(RecvError::Closed) => return,
+                _ => {}
+            },
             ev = live.recv() => {
                 let ok = match ev {
                     Ok(ev) if ev.seq < next => true,

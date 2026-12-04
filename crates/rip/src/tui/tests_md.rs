@@ -1,0 +1,314 @@
+//! Markdown: every element at 45 columns (a phone) and at 100, as literal rows.
+
+use super::md::render;
+use ratatui::{
+    style::{Color, Modifier, Style},
+    text::Line,
+};
+
+/// The rows as the screen shows them, without the blanks trailing a row (code rows are padded).
+fn rows(src: &str, w: usize) -> Vec<String> {
+    let rows: Vec<String> = render(src, w)
+        .iter()
+        .map(|l| l.to_string().trim_end().to_string())
+        .collect();
+    for (r, l) in rows.iter().zip(render(src, w)) {
+        assert!(l.width() <= w, "{r:?} is wider than {w}");
+    }
+    rows
+}
+
+fn style_of(lines: &[Line<'static>], text: &str) -> Style {
+    lines
+        .iter()
+        .flat_map(|l| &l.spans)
+        .find(|s| s.content == text)
+        .unwrap_or_else(|| panic!("no span {text:?} in {lines:?}"))
+        .style
+}
+
+#[test]
+fn headings_and_inline_styles() {
+    let src = "# Title\n\nSome **bold** and *italic* and ~~gone~~ and `code` text.\n\n### Third";
+    for w in [45, 100] {
+        assert_eq!(
+            rows(src, w),
+            [
+                "Title",
+                "",
+                "Some bold and italic and gone and code text.",
+                "",
+                "Third"
+            ],
+            "{w}"
+        );
+    }
+    let l = render(src, 45);
+    let h = style_of(&l, "Title");
+    assert!(h.add_modifier.contains(Modifier::BOLD) && h.fg == Some(Color::Cyan));
+    assert!(h.add_modifier.contains(Modifier::UNDERLINED));
+    assert!(style_of(&l, "bold").add_modifier.contains(Modifier::BOLD));
+    assert!(
+        style_of(&l, "italic")
+            .add_modifier
+            .contains(Modifier::ITALIC)
+    );
+    assert!(
+        style_of(&l, "gone")
+            .add_modifier
+            .contains(Modifier::CROSSED_OUT)
+    );
+    let code = style_of(&l, "code");
+    assert!(code.bg.is_some() && code.fg.is_some());
+    assert!(style_of(&l, "Third").add_modifier.contains(Modifier::BOLD));
+}
+
+#[test]
+fn paragraphs_wrap_at_words_and_split_what_is_too_long() {
+    let src = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+    assert_eq!(
+        rows(src, 45),
+        [
+            "alpha beta gamma delta epsilon zeta eta theta",
+            "iota kappa lambda mu nu xi omicron"
+        ]
+    );
+    assert_eq!(rows(src, 100), [src]);
+    assert_eq!(rows("0123456789abcdef", 6), ["012345", "6789ab", "cdef"]);
+    // Wide characters count two columns.
+    assert_eq!(rows("日本語のテキスト", 8), ["日本語の", "テキスト"]);
+    // A hard break keeps its row.
+    assert_eq!(rows("one  \ntwo", 45), ["one", "two"]);
+}
+
+#[test]
+fn links_show_their_address_dimmed() {
+    let src = "see [the docs](https://example.com/docs) or <https://example.com>.";
+    for w in [45, 100] {
+        let r = rows(src, w);
+        assert_eq!(
+            r.join(" ").split_whitespace().collect::<Vec<_>>().join(" "),
+            "see the docs (https://example.com/docs) or https://example.com .".replace(" .", "."),
+            "{w}"
+        );
+    }
+    let l = render(src, 100);
+    assert!(
+        style_of(&l, "the docs")
+            .add_modifier
+            .contains(Modifier::UNDERLINED)
+    );
+    let url = style_of(&l, " (https://example.com/docs)");
+    assert!(!url.add_modifier.contains(Modifier::UNDERLINED) && url.fg.is_some());
+    // The address is not repeated when it is the text.
+    assert_eq!(rows("<https://a.b/c>", 45), ["https://a.b/c"]);
+}
+
+#[test]
+fn nested_lists_hang_their_wrapped_lines() {
+    let src = "- first item that is rather long and wraps around the screen edge\n  - nested bullet with some more words to wrap on narrow screens\n- second\n\n1. one\n2. two\n   - under two";
+    assert_eq!(
+        rows(src, 45),
+        [
+            "• first item that is rather long and wraps",
+            "  around the screen edge",
+            "  ◦ nested bullet with some more words to",
+            "    wrap on narrow screens",
+            "• second",
+            "",
+            "1. one",
+            "2. two",
+            "   ◦ under two",
+        ]
+    );
+    assert_eq!(
+        rows(src, 100),
+        [
+            "• first item that is rather long and wraps around the screen edge",
+            "  ◦ nested bullet with some more words to wrap on narrow screens",
+            "• second",
+            "",
+            "1. one",
+            "2. two",
+            "   ◦ under two",
+        ]
+    );
+}
+
+#[test]
+fn task_lists_quotes_and_rules() {
+    for w in [45, 100] {
+        assert_eq!(
+            rows("- [ ] todo\n- [x] done", w),
+            ["☐ todo", "☑ done"],
+            "{w}"
+        );
+        assert_eq!(
+            rows("> quoted *text*\n> second line\n\nafter", w),
+            ["│ quoted text second line", "", "after"],
+            "{w}"
+        );
+        assert_eq!(
+            rows("a\n\n---\n\nb", w),
+            ["a", "", &"─".repeat(w), "", "b"],
+            "{w}"
+        );
+    }
+    // A quote wraps behind its bar, and holds a list.
+    assert_eq!(
+        rows(
+            "> aaa bbb ccc ddd eee fff ggg hhh iii jjj kkk lll mmm nnn ooo\n>\n> - x",
+            20
+        ),
+        [
+            "│ aaa bbb ccc ddd",
+            "│ eee fff ggg hhh",
+            "│ iii jjj kkk lll",
+            "│ mmm nnn ooo",
+            "│",
+            "│ • x"
+        ]
+    );
+}
+
+#[test]
+fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
+    let src = "```rust\nfn main() {\n    let greeting = \"hello there\"; println!(\"{}\", greeting);\n}\n```";
+    assert_eq!(
+        rows(src, 45),
+        [
+            " rust",
+            " fn main() {",
+            "     let greeting = \"hello there\"; println!(↩",
+            " \"{}\", greeting);",
+            " }",
+        ]
+    );
+    assert_eq!(
+        rows(src, 100),
+        [
+            " rust",
+            " fn main() {",
+            "     let greeting = \"hello there\"; println!(\"{}\", greeting);",
+            " }",
+        ]
+    );
+    // Every row is as wide as the screen, so the background is one block.
+    for w in [45, 100] {
+        assert!(render(src, w).iter().all(|l| l.width() == w), "{w}");
+    }
+    // Keywords, strings and comments get colours; the text itself is untouched.
+    let l = render("```rust\nfn x() { \"s\" } // c\n```", 100);
+    let fg = |t: &str| style_of(&l, t).fg;
+    assert_eq!(fg("fn"), Some(Color::Indexed(176)));
+    assert_eq!(fg("\"s\""), Some(Color::Indexed(114)));
+    assert_eq!(fg("// c"), Some(Color::Indexed(244)));
+    assert!(style_of(&l, "fn").bg.is_some());
+    // No language: no label row.
+    assert_eq!(rows("```\nplain\n```", 45), [" plain"]);
+}
+
+#[test]
+fn every_language_has_its_comments_strings_and_keywords() {
+    let fg = |lang: &str, code: &str, text: &str| {
+        let l = render(&format!("```{lang}\n{code}\n```"), 100);
+        style_of(&l, text).fg
+    };
+    let (kw, st, cm, num) = (
+        Some(Color::Indexed(176)),
+        Some(Color::Indexed(114)),
+        Some(Color::Indexed(244)),
+        Some(Color::Indexed(179)),
+    );
+    assert_eq!(fg("swift", "let x = \"a\" // c", "let"), kw);
+    assert_eq!(fg("ts", "const s = `t`; /* c */", "const"), kw);
+    assert_eq!(fg("ts", "const s = `t`; /* c */", "`t`"), st);
+    assert_eq!(fg("ts", "const s = `t`; /* c */", "/* c */"), cm);
+    assert_eq!(fg("py", "x = 'a' # c", "'a'"), st);
+    assert_eq!(fg("py", "x = 'a' # c", "# c"), cm);
+    assert_eq!(fg("sh", "if true; then echo 42; fi", "then"), kw);
+    assert_eq!(fg("json", "{\"a\": 1, \"b\": null}", "\"a\""), st);
+    assert_eq!(fg("json", "{\"a\": 1, \"b\": null}", "null"), kw);
+    assert_eq!(fg("js", "let n = 42;", "42"), num);
+    // A Rust lifetime is no string, a char literal is.
+    let l = render("```rust\nfn f<'a>(c: char) { 'x' }\n```", 100);
+    assert_eq!(
+        style_of(&l, " f<'a>(c: char) { ").fg,
+        Some(Color::Indexed(252))
+    );
+    assert_eq!(style_of(&l, "'x'").fg, st);
+    // A block comment goes on over lines.
+    let l = render("```rust\n/* one\ntwo */ let\n```", 100);
+    assert_eq!(style_of(&l, "/* one").fg, cm);
+    assert_eq!(style_of(&l, "two */").fg, cm);
+    // Unknown languages are left as they are.
+    let l = render("```cobol\nIF X\n```", 100);
+    assert_eq!(style_of(&l, "IF X").fg, Some(Color::Indexed(252)));
+}
+
+#[test]
+fn tables_align_when_they_fit_and_become_records_when_they_do_not() {
+    let src = "| Component | Responsibility | Status |\n|---|---|---|\n| ripd daemon | owns threads and agents | stable |\n| rip tui | renders the conversation | new |";
+    assert_eq!(
+        rows(src, 100),
+        [
+            "Component   │ Responsibility           │ Status",
+            "────────────┼──────────────────────────┼───────",
+            "ripd daemon │ owns threads and agents  │ stable",
+            "rip tui     │ renders the conversation │ new",
+        ]
+    );
+    // 47 columns of table on a 45 column screen.
+    assert_eq!(
+        rows(src, 45),
+        [
+            "Component: ripd daemon",
+            "Responsibility: owns threads and agents",
+            "Status: stable",
+            "",
+            "Component: rip tui",
+            "Responsibility: renders the conversation",
+            "Status: new",
+        ]
+    );
+    // Narrower still, a long value wraps under its name.
+    assert_eq!(
+        rows("| k | v |\n|---|---|\n| a | one two three four |", 14),
+        ["k: a", "v: one two", "  three four"]
+    );
+    // Alignment of the columns, and inline styles in cells.
+    assert_eq!(
+        rows(
+            "| n | Qty | c |\n|:--|--:|:-:|\n| apple | 3 | **x** |\n| kiwi | 12 | yy |",
+            45
+        ),
+        [
+            "n     │ Qty │ c",
+            "──────┼─────┼───",
+            "apple │   3 │ x",
+            "kiwi  │  12 │ yy",
+        ]
+    );
+    assert!(
+        style_of(&render(src, 100), "Component")
+            .add_modifier
+            .contains(Modifier::BOLD)
+    );
+}
+
+#[test]
+fn a_message_that_is_still_streaming_renders_as_far_as_it_got() {
+    // An unclosed fence is a code block up to the end.
+    assert_eq!(
+        rows("Intro\n\n```rust\nlet x = 1;", 45),
+        ["Intro", "", " rust", " let x = 1;"]
+    );
+    // Unclosed emphasis stays literal; half a table is a paragraph; a lone fence opens a block.
+    assert_eq!(rows("**not closed yet", 45), ["**not closed yet"]);
+    assert_eq!(rows("| a | b", 45), ["| a | b"]);
+    assert_eq!(rows("text\n\n```", 45), ["text", "", ""]);
+    assert_eq!(rows("", 45), Vec::<String>::new());
+    assert_eq!(rows("\n\n", 45), Vec::<String>::new());
+    // A header with its separator but no row yet.
+    assert_eq!(rows("| a | b |\n|---|---|", 45), ["a │ b", "──┼──"]);
+}

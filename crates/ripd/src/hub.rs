@@ -3,8 +3,8 @@
 use crate::{acp, claude, orch, t3};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{
-    Attached, Attachment, CreateParams, DaemonState, Decision, Event, EventKind, ImportedFrom,
-    Provider, Role, State, T3ImportParams, T3Imported, T3Thread, Thread, Worktree,
+    Activity, Attached, Attachment, CreateParams, DaemonState, Decision, Event, EventKind,
+    ImportedFrom, Provider, Role, State, T3ImportParams, T3Imported, T3Thread, Thread, Worktree,
     orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -72,6 +72,71 @@ pub async fn image_data(f: &Attached) -> std::io::Result<String> {
     Ok(base64(&bytes))
 }
 
+/// A notification that is never stored (token deltas, activity): a subscriber gets it from the
+/// moment it subscribes, and a slow one just misses some.
+#[derive(Clone)]
+pub struct Eph {
+    pub thread: String,
+    pub method: &'static str,
+    pub params: Value,
+}
+
+/// What a running thread does; `since` is the start of its turn.
+struct Act {
+    status: &'static str,
+    detail: Option<String>,
+    since: i64,
+    /// Where a thread waiting for an approval goes back to when it is answered.
+    resume: Option<(&'static str, Option<String>)>,
+}
+
+impl Act {
+    fn new(since: i64) -> Self {
+        Self {
+            status: "thinking",
+            detail: None,
+            since,
+            resume: None,
+        }
+    }
+
+    fn eph(&self, id: &str) -> Eph {
+        let activity = Activity {
+            status: self.status.into(),
+            detail: self.detail.clone(),
+            since: self.since,
+            now: now_ms(),
+        };
+        Eph {
+            thread: id.into(),
+            method: "activity",
+            params: json!({"thread": id, "activity": activity}),
+        }
+    }
+}
+
+/// `Bash: cargo test`: the tool and the one field of its input a person would recognise it by.
+pub fn tool_label(name: &Value, input: &Value) -> String {
+    let name = name.as_str().filter(|n| !n.is_empty()).unwrap_or("tool");
+    let hint = [
+        "command",
+        "file_path",
+        "path",
+        "pattern",
+        "url",
+        "description",
+    ]
+    .iter()
+    .find_map(|k| input[k].as_str())
+    .unwrap_or_default();
+    let hint = hint.split_whitespace().collect::<Vec<_>>().join(" ");
+    match hint.chars().count() {
+        0 => name.into(),
+        1..=80 => format!("{name}: {hint}"),
+        _ => format!("{name}: {}…", hint.chars().take(79).collect::<String>()),
+    }
+}
+
 pub enum Cmd {
     Send(Msg),
     Approval {
@@ -105,6 +170,10 @@ pub struct Hub {
     wake: mpsc::UnboundedSender<String>,
     /// Every thread as it was just created or changed state (`threads.subscribe`).
     changes: broadcast::Sender<Thread>,
+    /// Deltas and activity of every thread, for the subscribers of one thread or of all.
+    eph: broadcast::Sender<Eph>,
+    /// Threads in a turn and what they are doing; memory only, gone with the turn.
+    activity: Mutex<HashMap<String, Act>>,
 }
 
 fn now_ms() -> i64 {
@@ -315,6 +384,8 @@ impl Hub {
             ),
             wake,
             changes: broadcast::channel(256).0,
+            eph: broadcast::channel(1024).0,
+            activity: Default::default(),
         });
         let waker = hub.clone();
         tokio::spawn(async move {
@@ -510,6 +581,7 @@ impl Hub {
         }
         let turn_ended = matches!(t.state, State::Running | State::AwaitingApproval)
             && matches!(state, State::Idle | State::Failed);
+        let was = t.state;
         t.state = state;
         // The state change and the inbox entry it causes commit together, so a crash can neither
         // lose the entry nor, with the dedupe key (thread + seq), write it twice.
@@ -521,6 +593,7 @@ impl Hub {
         }
         tx.commit()?;
         t.updated_at = ev.ts;
+        self.track_activity(id, was, state);
         let _ = self.changes.send(t.clone());
         match &t.role {
             Role::Coordinator { .. } if state == State::Idle => {
@@ -563,6 +636,74 @@ impl Hub {
             Some(&format!("{}:{seq}", t.id)),
         )?;
         Ok(())
+    }
+
+    /// The activity follows the state: a new turn starts at `thinking`, an approval pauses it and
+    /// its answer resumes it, the end of the turn clears it.
+    fn track_activity(&self, id: &str, was: State, now: State) {
+        let mut all = self.activity.lock().unwrap();
+        match now {
+            State::Running => match all.get_mut(id) {
+                Some(a) if was == State::AwaitingApproval => {
+                    (a.status, a.detail) = a.resume.take().unwrap_or(("thinking", None));
+                }
+                _ => {
+                    all.insert(id.into(), Act::new(now_ms()));
+                }
+            },
+            State::AwaitingApproval => {
+                let a = all.entry(id.into()).or_insert_with(|| Act::new(now_ms()));
+                if a.status != "approval" {
+                    a.resume = Some((a.status, a.detail.take()));
+                    a.status = "approval";
+                }
+            }
+            State::Idle | State::Failed => {
+                if all.remove(id).is_some() {
+                    let _ = self.eph.send(Eph {
+                        thread: id.into(),
+                        method: "activity",
+                        params: json!({"thread": id, "activity": null}),
+                    });
+                }
+                return;
+            }
+        }
+        if let Some(a) = all.get(id) {
+            let _ = self.eph.send(a.eph(id));
+        }
+    }
+
+    /// What the agent is doing now; ignored outside a turn and while an approval is pending.
+    pub fn set_activity(&self, id: &str, status: &'static str, detail: Option<String>) {
+        let mut all = self.activity.lock().unwrap();
+        let Some(a) = all.get_mut(id) else { return };
+        if a.status == "approval" || (a.status == status && a.detail == detail) {
+            return;
+        }
+        (a.status, a.detail) = (status, detail);
+        let _ = self.eph.send(a.eph(id));
+    }
+
+    /// A piece of the message being written (`kind`: `text`, `thinking`, `tool_input`). Not stored.
+    pub fn delta(&self, id: &str, kind: &str, text: &str) {
+        if !text.is_empty() {
+            let _ = self.eph.send(Eph {
+                thread: id.into(),
+                method: "delta",
+                params: json!({"thread": id, "kind": kind, "text": text}),
+            });
+        }
+    }
+
+    pub fn watch_eph(&self) -> broadcast::Receiver<Eph> {
+        self.eph.subscribe()
+    }
+
+    /// `activity` notifications of the threads in a turn, for a subscriber that just arrived.
+    pub fn activities(&self) -> Vec<Eph> {
+        let all = self.activity.lock().unwrap();
+        all.iter().map(|(id, a)| a.eph(id)).collect()
     }
 
     pub fn set_state(&self, id: &str, state: State) -> Result<()> {
