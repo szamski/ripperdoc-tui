@@ -1,7 +1,7 @@
 //! Agent Client Protocol adapter (https://agentclientprotocol.com): JSON-RPC over the agent's stdio.
 //! Vendor extension methods (e.g. Grok's `_x.ai/*`) are ignored.
 
-use crate::hub::{Cmd, Hub};
+use crate::hub::{Cmd, Hub, image_data};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{Decision, EventKind, Provider, Rpc, State, Thread};
 use serde_json::{Value, json};
@@ -81,9 +81,11 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     // Coordinators get ripd's MCP server (stdio entry: name, command, args, env).
     let mcp: Vec<Value> = hub
         .mcp_server(&t)
-        .map(|(command, args)| json!({"name": "ripd", "command": command, "args": args, "env": []}))
+        .map(|(command, args, _)| json!({"name": "ripd", "command": command, "args": args, "env": []}))
         .into_iter()
         .collect();
+    // Images only go to an agent that said it takes them; any other gets the path in the text.
+    let images = init["agentCapabilities"]["promptCapabilities"]["image"] == true;
     if let Some(prev) = &t.provider_session {
         if init["agentCapabilities"]["loadSession"] == true {
             let params = json!({"sessionId": prev, "cwd": t.cwd, "mcpServers": mcp});
@@ -157,11 +159,22 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
-                Some(Cmd::Send(text)) => {
-                    let text = hub.seeded(&t.id, text)?;
+                Some(Cmd::Send(m)) => {
+                    let text = m.with_paths(&hub.seeded(&t.id, m.text.clone())?, images);
+                    let mut prompt = vec![json!({"type": "text", "text": text})];
+                    if images {
+                        for f in m.files.iter().filter(|f| f.is_image()) {
+                            match image_data(f).await {
+                                Ok(data) => prompt.push(json!({"type": "image", "data": data, "mimeType": f.mime})),
+                                Err(e) => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("cannot read {}: {e}", f.path)}))?; }
+                            }
+                        }
+                    } else if m.files.iter().any(|f| f.is_image()) {
+                        hub.emit(&t.id, EventKind::Info, json!({"message": "this agent does not take images: the file path was added to the message instead"}))?;
+                    }
                     deadline = Instant::now() + hub.idle;
                     prompt_id = Some(next_id);
-                    let p = json!({"sessionId": session_id, "prompt": [{"type": "text", "text": text}]});
+                    let p = json!({"sessionId": session_id, "prompt": prompt});
                     write(&mut stdin, &Rpc::request(next_id, "session/prompt", p)).await?;
                     next_id += 1;
                 }
@@ -174,10 +187,14 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     }
                     None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
                 },
-                None => return Ok(()),
+                None => {
+                    let _ = child.kill().await;
+                    return Ok(());
+                }
             },
             _ = tokio::time::sleep_until(deadline) => {
                 if hub.retire(&t.id) {
+                    let _ = child.kill().await;
                     return Ok(());
                 }
                 deadline = Instant::now() + hub.idle;

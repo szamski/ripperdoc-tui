@@ -2,7 +2,7 @@
 //! ripd injects it into coordinator threads. Every tool is one `Op` of `rip orch`, run with the
 //! thread id so ripd resolves the program, and its text reuses the `rip orch` formatters.
 
-use crate::{conn::Conn, orch::*};
+use crate::{conn::Conn, orch::*, reload};
 use anyhow::Result;
 use rip_proto::orch::*;
 use serde_json::{Value, json};
@@ -15,6 +15,8 @@ use std::{
 const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 
 const INSTRUCTIONS: &str = "Tools of the ripd orchestrator. delegate starts a worker thread from a complete brief (all eight fields are required; an incomplete brief is refused). Workers report on their own: when they finish, an inbox entry appears and you receive one '[ripd] inbox: N new' message. Read entries with inbox_drain; use unit_set, ledger_record, ledger_check, gate_open and standing for bookkeeping.";
+
+const RELOAD_INSTRUCTIONS: &str = "reload builds ripperdoc from the repository you work in (cargo install of ripd and rip over the running binaries) and restarts the ripd daemon in place once every running turn, including this one, has ended. Call it as the last step of your turn. If the build fails you get the compiler output and nothing restarts; call it again after fixing. Pass build=false to restart ripd without building.";
 
 fn text_field(desc: &str) -> Value {
     json!({"type": "string", "description": desc})
@@ -100,8 +102,19 @@ fn tools() -> Value {
             "name": "standing",
             "description": "Standing orders pasted into every worker brief. With `line`, adds one; without, lists them.",
             "inputSchema": {"type": "object", "properties": {"line": {"type": "string"}}}
-        }
+        },
+        reload_tool()
     ])
+}
+
+fn reload_tool() -> Value {
+    json!({
+        "name": "reload",
+        "description": "Rebuild and install ripperdoc (when working in its repository) and restart the ripd daemon in place. Returns at once: ripd restarts after every running turn has ended, yours included, so call it last. A failed build is returned as an error and nothing restarts.",
+        "inputSchema": {"type": "object", "properties": {
+            "build": {"type": "boolean", "description": "Build and install first (default: yes when the working directory is in the ripperdoc repository)."},
+        }}
+    })
 }
 
 /// The `Op` a tool call stands for, built through serde so argument errors read like `rip orch`'s.
@@ -173,6 +186,8 @@ struct Server<'a> {
     thread: &'a str,
     socket: Option<&'a Path>,
     client: Option<Client>,
+    /// Plain threads: `reload` and nothing else.
+    reload_only: bool,
 }
 
 impl Server<'_> {
@@ -195,13 +210,44 @@ impl Server<'_> {
         r
     }
 
+    /// Build in this process (the thread's directory), then ask ripd to restart after its turns.
+    fn reload(&self, args: &serde_json::Map<String, Value>) -> Result<String, String> {
+        let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+        let repo = reload::plan(args.get("build").and_then(Value::as_bool), &dir)
+            .map_err(|e| format!("{e:#}"))?;
+        if let Some(repo) = &repo {
+            reload::build(repo, true).map_err(|e| format!("{e:#}"))?;
+        }
+        let conn = match self.socket {
+            Some(s) => Conn::open_at(s),
+            None => Conn::open(),
+        };
+        let (st, _) = reload::request(&mut conn.map_err(|e| format!("{e:#}"))?, None, false)
+            .map_err(|e| format!("{e:#}"))?;
+        Ok(format!(
+            "{}ripd restarts when {} running turn(s) have ended (this one included); messages sent meanwhile are queued and delivered after the restart.",
+            if repo.is_some() {
+                "built and installed ripperdoc; "
+            } else {
+                ""
+            },
+            st.active_turns
+        ))
+    }
+
     fn tool(&mut self, params: &Value) -> Value {
         let name = params["name"].as_str().unwrap_or_default();
         let args = params["arguments"].as_object().cloned().unwrap_or_default();
-        let result = op(name, args).map_err(|e| e.to_string()).and_then(|op| {
-            let v = self.call(op.clone()).map_err(|e| format!("{e:#}"))?;
-            render(&op, v).map_err(|e| e.to_string())
-        });
+        let result = if name == "reload" {
+            self.reload(&args)
+        } else if self.reload_only {
+            Err(format!("unknown tool: {name}"))
+        } else {
+            op(name, args).map_err(|e| e.to_string()).and_then(|op| {
+                let v = self.call(op.clone()).map_err(|e| format!("{e:#}"))?;
+                render(&op, v).map_err(|e| e.to_string())
+            })
+        };
         match result {
             Ok(t) => json!({"content": [{"type": "text", "text": t}]}),
             Err(t) => json!({"content": [{"type": "text", "text": t}], "isError": true}),
@@ -222,10 +268,11 @@ impl Server<'_> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": INSTRUCTIONS,
+                    "instructions": if self.reload_only { RELOAD_INSTRUCTIONS } else { INSTRUCTIONS },
                 })
             }
             "ping" => json!({}),
+            "tools/list" if self.reload_only => json!({"tools": [reload_tool()]}),
             "tools/list" => json!({"tools": tools()}),
             "tools/call" => self.tool(params),
             other => {
@@ -237,11 +284,12 @@ impl Server<'_> {
     }
 }
 
-pub fn run(thread: &str, socket: Option<&Path>) -> Result<()> {
+pub fn run(thread: &str, socket: Option<&Path>, reload_only: bool) -> Result<()> {
     let mut server = Server {
         thread,
         socket,
         client: None,
+        reload_only,
     };
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -302,6 +350,7 @@ mod tests {
             thread: "t",
             socket: None,
             client: None,
+            reload_only: false,
         };
         let r = s
             .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -311,7 +360,21 @@ mod tests {
         let r = s
             .handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
             .unwrap();
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
+        s.reload_only = true;
+        let r = s
+            .handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+            .unwrap();
+        let names: Vec<&str> = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(names, ["reload"]);
+        // The coordinator tools are not reachable by name either.
+        let r = s.tool(&json!({"name": "delegate", "arguments": {}}));
+        assert_eq!(r["isError"], true);
         assert!(
             s.handle(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
                 .is_none()

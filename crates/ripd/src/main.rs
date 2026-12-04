@@ -8,20 +8,26 @@ mod ws;
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, CreateParams, Rpc, SendParams, SubscribeParams, T3ImportParams, T3ListParams,
-    Thread, home_dir,
+    ApprovalParams, ConfigureParams, CreateParams, DaemonState, ReloadParams, Rpc, SendParams,
+    SubscribeParams, T3ImportParams, T3ListParams, Thread, home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
     socket_path,
 };
 use serde_json::{Value, json};
-use std::{fs::TryLockError, io::Write, os::unix::fs::PermissionsExt, sync::Arc};
+use std::{
+    fs::TryLockError,
+    io::Write,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, UnixListener, UnixStream},
     signal::unix::{SignalKind, signal},
     sync::{
         broadcast::{self, error::RecvError},
-        mpsc,
+        mpsc, watch,
     },
 };
 
@@ -84,10 +90,29 @@ async fn main() -> Result<()> {
             }
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
+            // Only returns when the exec failed; the daemon then carries on as it was.
+            _ = hub.exec.notified() => {
+                let err = reexec();
+                eprintln!("ripd: reload failed: {err}");
+                hub.reload_failed(format!("could not start the new ripd: {err}")).await;
+            }
         }
     }
     let _ = std::fs::remove_file(&sock);
     Ok(())
+}
+
+/// Replace this process by the ripd on disk, with the same arguments and environment. Agents are
+/// gone and the lock and sockets close on exec (all opened close-on-exec), so the new process starts
+/// as if after a stop, under the same pid. Returns only on failure.
+fn reexec() -> std::io::Error {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return e,
+    };
+    std::process::Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .exec()
 }
 
 async fn serve(hub: Arc<Hub>, stream: UnixStream) {
@@ -168,14 +193,37 @@ fn parse<T: serde::de::DeserializeOwned>(params: Value) -> Result<T> {
     Ok(serde_json::from_value(params)?)
 }
 
+fn parse_or_default<T: serde::de::DeserializeOwned + Default>(params: Value) -> Result<T> {
+    if params.is_null() {
+        return Ok(T::default());
+    }
+    parse(params)
+}
+
+/// `pid` stays across a reload (exec), `boot` does not.
+fn daemon_status(hub: &Hub, st: &DaemonState) -> Value {
+    json!({"pid": std::process::id(), "boot": hub.boot, "draining": st.draining,
+        "active_turns": st.active_turns, "error": st.error})
+}
+
 async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> {
     Ok(match method {
         "thread.create" => serde_json::to_value(hub.create(parse::<CreateParams>(params)?).await?)?,
         "thread.send" => {
             let p: SendParams = parse(params)?;
-            hub.send(&p.thread, p.text).await?;
+            hub.send(&p.thread, p.text, p.attachments).await?;
             json!({})
         }
+        "thread.configure" => {
+            let p: ConfigureParams = parse(params)?;
+            serde_json::to_value(hub.configure(&p.thread, p.permission_mode)?)?
+        }
+        "daemon.reload" => {
+            let p: ReloadParams = parse_or_default(params)?;
+            let st = hub.reload(p.timeout_secs.map(Duration::from_secs), p.force)?;
+            daemon_status(hub, &st)
+        }
+        "daemon.status" => daemon_status(hub, &hub.daemon_state().borrow().clone()),
         "thread.list" => serde_json::to_value(hub.threads()?)?,
         "t3.list" => serde_json::to_value(hub.t3_list(parse::<T3ListParams>(params)?.cwd).await?)?,
         "t3.import" => {
@@ -201,9 +249,31 @@ async fn forward_threads(
     out: mpsc::Sender<Rpc>,
     mut rx: broadcast::Receiver<Thread>,
 ) {
+    // A `daemon` notification whenever a reload starts, progresses or ends (and once on subscribing
+    // in the middle of one); clients that never see one assume a daemon that is not reloading.
+    let mut state: watch::Receiver<DaemonState> = hub.daemon_state();
+    let first = state.borrow_and_update().clone();
+    if (first.draining || first.error.is_some())
+        && out
+            .send(Rpc::notification("daemon", json!(first)))
+            .await
+            .is_err()
+    {
+        return;
+    }
     loop {
         let batch = tokio::select! {
             _ = out.closed() => return,
+            changed = state.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let now = state.borrow_and_update().clone();
+                if out.send(Rpc::notification("daemon", json!(now))).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             t = rx.recv() => match t {
                 Ok(t) => vec![t],
                 Err(RecvError::Lagged(_)) => hub.threads().unwrap_or_default(),

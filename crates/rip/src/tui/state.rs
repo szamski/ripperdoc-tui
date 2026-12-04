@@ -1,0 +1,168 @@
+//! What the TUI keeps outside its process: the config file (default permission mode), the stamp
+//! of its own binary, and the view it saves to exec a newer `rip` without losing the prompt.
+
+use rip_proto::home_dir;
+use serde_json::{Value, json};
+use std::{
+    io,
+    os::unix::{fs::MetadataExt, process::CommandExt},
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
+/// `shift+tab` walks this ring.
+pub const MODES: [&str; 4] = ["default", "acceptEdits", "auto", "plan"];
+
+pub fn next_mode(cur: &str) -> &'static str {
+    let i = MODES.iter().position(|m| *m == cur);
+    MODES[i.map_or(0, |i| (i + 1) % MODES.len())]
+}
+
+fn config_path(home: &Path) -> PathBuf {
+    home.join("config")
+}
+
+/// `permission_mode=<mode>` of the config file (`key=value` lines, `#` comments).
+pub fn read_mode(home: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(config_path(home)).ok()?;
+    text.lines()
+        .filter_map(|l| l.split_once('='))
+        .find(|(k, _)| k.trim() == "permission_mode")
+        .map(|(_, v)| v.trim().to_string())
+        .filter(|m| MODES.contains(&m.as_str()))
+}
+
+/// Sets `permission_mode`, keeping every other line of the file.
+pub fn write_mode(home: &Path, mode: &str) -> io::Result<()> {
+    let path = config_path(home);
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = old
+        .lines()
+        .filter(|l| {
+            l.split_once('=')
+                .is_none_or(|(k, _)| k.trim() != "permission_mode")
+        })
+        .map(String::from)
+        .collect();
+    lines.push(format!("permission_mode={mode}"));
+    std::fs::create_dir_all(home)?;
+    std::fs::write(path, lines.join("\n") + "\n")
+}
+
+/// Where clipboard images wait to be sent.
+pub fn attachments_dir(home: &Path) -> PathBuf {
+    home.join("attachments")
+}
+
+/// Identity of the running executable's file: a new build replaces it (new inode, time or size).
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+pub struct Stamp {
+    mtime: Option<SystemTime>,
+    ino: u64,
+    len: u64,
+}
+
+impl Stamp {
+    pub fn now() -> Option<Self> {
+        let m = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+        Some(Self {
+            mtime: m.modified().ok(),
+            ino: m.ino(),
+            len: m.len(),
+        })
+    }
+
+    /// The file at our path is not the one this process was started from. A missing file (the
+    /// moment between remove and copy) is not a change.
+    pub fn changed(&self) -> bool {
+        Self::now().is_some_and(|n| n != *self)
+    }
+}
+
+/// The part of the view that survives an exec: the open thread (`None` = Home), the unsent text
+/// and chips, the home menu row and the provider choice.
+#[derive(Debug, PartialEq)]
+pub struct View {
+    pub thread: Option<String>,
+    pub input: String,
+    pub attached: Vec<PathBuf>,
+    pub menu: usize,
+    pub claude: bool,
+}
+
+impl View {
+    fn to_json(&self) -> Value {
+        json!({"thread": self.thread, "input": self.input, "attached": self.attached,
+               "menu": self.menu, "claude": self.claude})
+    }
+
+    fn from_json(v: &Value) -> Self {
+        Self {
+            thread: v["thread"].as_str().map(String::from),
+            input: v["input"].as_str().unwrap_or_default().into(),
+            attached: v["attached"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.as_str().map(PathBuf::from))
+                .collect(),
+            menu: v["menu"].as_u64().unwrap_or(0) as usize,
+            claude: v["claude"].as_bool().unwrap_or(true),
+        }
+    }
+}
+
+/// One file per TUI process: the exec keeps the pid, so the new image finds exactly its own.
+fn view_path() -> PathBuf {
+    home_dir().join(format!("tui-state-{}.json", std::process::id()))
+}
+
+pub fn save_view(v: &View) -> io::Result<()> {
+    std::fs::create_dir_all(home_dir())?;
+    let tmp = view_path().with_extension("tmp");
+    std::fs::write(&tmp, v.to_json().to_string())?;
+    std::fs::rename(tmp, view_path())
+}
+
+/// The view saved before the exec that started this process; the file is removed.
+pub fn take_view() -> Option<View> {
+    let text = std::fs::read_to_string(view_path()).ok()?;
+    let _ = std::fs::remove_file(view_path());
+    Some(View::from_json(&serde_json::from_str(&text).ok()?))
+}
+
+/// Become the `rip` on disk, same arguments and environment. Returns only on failure.
+pub fn exec_self() -> io::Error {
+    match std::env::current_exe() {
+        Ok(exe) => std::process::Command::new(exe)
+            .args(std::env::args_os().skip(1))
+            .exec(),
+        Err(e) => e,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_cycle_through_the_four() {
+        assert_eq!(next_mode("default"), "acceptEdits");
+        assert_eq!(next_mode("acceptEdits"), "auto");
+        assert_eq!(next_mode("auto"), "plan");
+        assert_eq!(next_mode("plan"), "default");
+        assert_eq!(next_mode("bypassPermissions"), "default");
+    }
+
+    #[test]
+    fn view_survives_json() {
+        let v = View {
+            thread: Some("t-1".into()),
+            input: "half a\nmessage ".into(),
+            attached: vec!["/tmp/a b.png".into()],
+            menu: 2,
+            claude: false,
+        };
+        assert_eq!(View::from_json(&v.to_json()), v);
+    }
+}

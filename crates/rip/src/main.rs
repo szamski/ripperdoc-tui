@@ -2,6 +2,7 @@ mod conn;
 mod gt;
 mod mcp;
 mod orch;
+mod reload;
 mod tui;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -48,7 +49,30 @@ enum Cli {
     #[command(subcommand)]
     Thread(ThreadCmd),
     /// Send a message to an idle thread.
-    Send { thread: String, text: String },
+    Send {
+        thread: String,
+        text: String,
+        /// Attach a file (an image is shown to the agent); repeatable. Paths are read by ripd.
+        #[arg(long)]
+        attach: Vec<PathBuf>,
+    },
+    /// Restart ripd on the binaries on disk without losing a turn: builds and installs ripperdoc
+    /// first when run inside its repository, then ripd waits for the running turns, queues new
+    /// messages and execs the new binary. Agent processes are restarted (and resumed) afterwards.
+    Reload {
+        /// Build and install first; fails outside the ripperdoc repository (or RIPPERDOC_REPO).
+        #[arg(long, conflicts_with = "no_build")]
+        build: bool,
+        /// Only restart ripd.
+        #[arg(long)]
+        no_build: bool,
+        /// Give up draining after this many seconds and report it (default: wait for ever).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// After the timeout restart anyway; the turns still running fail.
+        #[arg(long, requires = "timeout")]
+        force: bool,
+    },
     /// List threads.
     Ls,
     /// Replay a thread's events from --from (inclusive), then follow live. Ctrl-C to stop.
@@ -68,6 +92,9 @@ enum Cli {
         thread: String,
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Serve only `reload` (what plain threads get).
+        #[arg(long)]
+        reload_only: bool,
     },
     /// Answer a pending approval request.
     Approve {
@@ -195,7 +222,22 @@ fn main() -> Result<()> {
         }
         Cli::Import(ImportCmd::T3 { all, list, ids }) => import_t3(all, list, ids),
         Cli::Orch(a) => std::process::exit(orch::exit_code(a)),
-        Cli::Mcp { thread, socket } => mcp::run(&thread, socket.as_deref()),
+        Cli::Mcp {
+            thread,
+            socket,
+            reload_only,
+        } => mcp::run(&thread, socket.as_deref(), reload_only),
+        Cli::Reload {
+            build,
+            no_build,
+            timeout,
+            force,
+        } => reload_cmd(
+            (build || no_build).then_some(build),
+            args.remote.is_some(),
+            timeout,
+            force,
+        ),
         Cli::Tui => tui::run(),
         Cli::Daemon { args } => {
             let ripd = std::env::current_exe()?.with_file_name("ripd");
@@ -224,10 +266,22 @@ fn main() -> Result<()> {
             println!("{}", t["id"].as_str().unwrap_or_default());
             Ok(())
         }
-        Cli::Send { thread, text } => {
+        Cli::Send {
+            thread,
+            text,
+            attach,
+        } => {
             let mut c = Conn::open()?;
             let id = c.resolve(&thread)?;
-            c.call("thread.send", json!({"thread": id, "text": text}))?;
+            let files: Vec<_> = attach
+                .iter()
+                .map(|p| p.canonicalize().map(|p| json!({"path": p})))
+                .collect::<Result<_, _>>()
+                .context("--attach")?;
+            c.call(
+                "thread.send",
+                json!({"thread": id, "text": text, "attachments": files}),
+            )?;
             Ok(())
         }
         Cli::Ls => {
@@ -286,6 +340,31 @@ fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `rip reload`: build (when asked or in the repo), then drain and restart ripd, and wait for it.
+fn reload_cmd(build: Option<bool>, remote: bool, timeout: Option<u64>, force: bool) -> Result<()> {
+    // A remote ripd runs binaries this machine's build knows nothing about.
+    if remote && build == Some(true) {
+        bail!("--build installs on this machine; it does not apply to --remote");
+    }
+    let repo = if remote {
+        None
+    } else {
+        reload::plan(build, &std::env::current_dir()?)?
+    };
+    if let Some(repo) = &repo {
+        eprintln!("building ripperdoc in {}", repo.display());
+        reload::build(repo, false)?;
+    }
+    let (st, boot) = reload::request(&mut Conn::open()?, timeout, force)?;
+    eprintln!(
+        "ripd is draining: {} turn(s) to finish; messages sent meanwhile are queued",
+        st.active_turns
+    );
+    reload::wait(boot, |n| eprintln!("  waiting for {n} turn(s)"))?;
+    eprintln!("ripd reloaded");
+    Ok(())
 }
 
 /// `rip import t3`. `all` imports everything not imported yet; with no ids and not `all` it lists.

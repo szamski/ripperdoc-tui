@@ -33,12 +33,14 @@ impl App {
         let area = f.area();
         let rows = logo::rows(area.width, area.height);
         let items = self.items();
-        let [logo_a, _, menu_a, _, input_a, caption_a, bar_a] = Layout::vertical([
+        let chips = self.chips_line(column(area, COL).width as usize);
+        let [logo_a, _, menu_a, _, chips_a, input_a, caption_a, bar_a] = Layout::vertical([
             Constraint::Length(rows.len() as u16),
             Constraint::Length(1),
             Constraint::Length(items.len() as u16),
             Constraint::Fill(1),
-            Constraint::Length(3),
+            Constraint::Length(u16::from(chips.is_some())),
+            Constraint::Length(self.input_h(column(area, COL).width)),
             Constraint::Length(1),
             Constraint::Length(1),
         ])
@@ -76,19 +78,30 @@ impl App {
             .collect();
         f.render_widget(Paragraph::new(lines), menu_a);
 
+        if let Some(c) = chips {
+            f.render_widget(c, column(chips_a, COL));
+        }
         self.draw_input(f, column(input_a, COL), "Ask anything…");
 
         let w = column(caption_a, COL);
         let left = format!(
             " {}",
             if self.claude {
-                "claude · default"
+                format!("claude · {}", self.mode)
             } else {
-                "grok · acp"
+                "grok · acp".into()
             }
         );
         let room = (w.width as usize).saturating_sub(left.chars().count() + 1);
-        let right = fit(&["ctrl+p switch provider ", "ctrl+p switch ", ""], room);
+        let right = fit(
+            &[
+                "shift+tab mode · ctrl+p provider ",
+                "shift+tab mode ",
+                "ctrl+p provider ",
+                "",
+            ],
+            room,
+        );
         f.render_widget(
             spread(
                 vec![Span::styled(left, Style::new().fg(Color::Cyan))],
@@ -109,6 +122,11 @@ impl App {
         let room = (w.width as usize).saturating_sub(right.as_ref().map_or(0, Span::width) + 1);
         let left = if !self.status.is_empty() {
             vec![Span::styled(clip(&self.status, room), Style::new().red())]
+        } else if let Some(n) = self.drain {
+            vec![Span::styled(
+                clip(&reloading(n), room),
+                Style::new().yellow(),
+            )]
         } else {
             let branch = self
                 .branch
@@ -126,25 +144,112 @@ impl App {
         );
     }
 
-    /// The prompt box; its text keeps its tail in view, where typing happens.
+    /// Rows of the prompt text at a box `box_w` wide (border and `❯ ` taken off), newlines kept.
+    fn input_rows(&self, box_w: u16) -> Vec<String> {
+        let mut lines = vec![];
+        wrap(
+            &mut lines,
+            &self.input,
+            (box_w as usize).saturating_sub(4).max(1),
+            Style::new(),
+            "",
+        );
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    /// The prompt grows with its text up to six rows, then shows its last six.
+    fn input_h(&self, box_w: u16) -> u16 {
+        self.input_rows(box_w).len().clamp(1, 6) as u16 + 2
+    }
+
+    /// `[img: name]` for every image that goes with the next message.
+    fn chips_line(&self, w: usize) -> Option<Line<'static>> {
+        let names: Vec<String> = self
+            .split_input()
+            .1
+            .iter()
+            .map(|p| {
+                let n = p
+                    .file_name()
+                    .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                format!("[img: {n}]")
+            })
+            .collect();
+        if names.is_empty() {
+            return None;
+        }
+        let hint = " ctrl+x remove";
+        let text = names.join(" ");
+        let room = w.saturating_sub(hint.chars().count());
+        Some(Line::from(vec![
+            Span::styled(
+                clip(&text, w.max(1)),
+                Style::new().fg(Color::Magenta).bold(),
+            ),
+            Span::styled(
+                if text.chars().count() <= room {
+                    hint
+                } else {
+                    ""
+                },
+                Style::new().dark_gray(),
+            ),
+        ]))
+    }
+
+    /// The prompt box; a long text wraps and its tail stays in view, where typing happens.
     fn draw_input(&self, f: &mut Frame, a: Rect, placeholder: &str) {
-        let room = (a.width as usize).saturating_sub(5);
-        let n = self.input.chars().count();
-        let shown: String = self.input.chars().skip(n.saturating_sub(room)).collect();
-        let body = if self.input.is_empty() {
-            Span::styled(clip(placeholder, room), Style::new().dark_gray())
-        } else {
-            Span::raw(shown.clone())
+        let room = (a.width as usize).saturating_sub(4);
+        let rows = self.input_rows(a.width);
+        let inner = (a.height as usize).saturating_sub(2).max(1);
+        let hidden = rows.len().saturating_sub(inner);
+        let prompt = |i: usize| {
+            if i == 0 {
+                Span::styled("❯ ", Style::new().fg(Color::Cyan).bold())
+            } else {
+                Span::raw("  ")
+            }
         };
+        let lines: Vec<Line> = if rows.is_empty() {
+            vec![Line::from(vec![
+                prompt(0),
+                Span::styled(clip(placeholder, room), Style::new().dark_gray()),
+            ])]
+        } else {
+            rows[hidden..]
+                .iter()
+                .enumerate()
+                .map(|(i, r)| Line::from(vec![prompt(hidden + i), Span::raw(r.clone())]))
+                .collect()
+        };
+        let (last, row) = (
+            rows.last().map_or(0, |r| r.chars().count()),
+            lines.len().saturating_sub(1),
+        );
         f.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled("❯ ", Style::new().fg(Color::Cyan).bold()),
-                body,
-            ]))
-            .block(ratatui::widgets::Block::bordered().border_style(Style::new().fg(Color::Cyan))),
+            Paragraph::new(lines).block(
+                ratatui::widgets::Block::bordered().border_style(Style::new().fg(Color::Cyan)),
+            ),
             a,
         );
-        f.set_cursor_position((a.x + 3 + shown.chars().count() as u16, a.y + 1));
+        f.set_cursor_position((
+            a.x + 3 + last.min(room.saturating_sub(1)) as u16,
+            a.y + 1 + row as u16,
+        ));
+    }
+
+    /// `claude · acceptEdits` for a thread (Home has its own for the next one).
+    fn thread_mode(&self) -> String {
+        match self.cur().map(|t| &t.provider) {
+            Some(Provider::Claude { permission_mode }) => {
+                format!(
+                    "claude · {}",
+                    permission_mode.as_deref().unwrap_or("default")
+                )
+            }
+            Some(p @ Provider::Acp { .. }) => format!("{} · acp", provider_name(p)),
+            None => String::new(),
+        }
     }
 
     // ---- thread view -------------------------------------------------------------------
@@ -158,11 +263,14 @@ impl App {
             .collect();
         let sel = self.req.min(pend.len().saturating_sub(1));
         let shown = pend.len().min(if area.height >= 24 { 4 } else { 2 });
-        let [head, chat, waiting, input, foot] = Layout::vertical([
+        let chips = self.chips_line(area.width as usize);
+        let [head, chat, waiting, chips_a, input, caption, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
             Constraint::Length(if pend.is_empty() { 0 } else { 1 + shown as u16 }),
-            Constraint::Length(3),
+            Constraint::Length(u16::from(chips.is_some())),
+            Constraint::Length(self.input_h(area.width)),
+            Constraint::Length(1),
             Constraint::Length(1),
         ])
         .areas(area);
@@ -212,6 +320,9 @@ impl App {
             f.render_widget(Paragraph::new(lines), waiting);
         }
 
+        if let Some(c) = chips {
+            f.render_widget(c, chips_a);
+        }
         self.draw_input(
             f,
             input,
@@ -220,6 +331,30 @@ impl App {
             } else {
                 "a allow · d deny"
             },
+        );
+
+        let left = format!(" {}", self.thread_mode());
+        let room = (area.width as usize).saturating_sub(left.chars().count() + 1);
+        let keys: &[&str] = if matches!(
+            self.cur().map(|t| &t.provider),
+            Some(Provider::Claude { .. })
+        ) {
+            &[
+                "shift+tab mode · alt+enter newline ",
+                "shift+tab mode ",
+                "alt+enter newline ",
+                "",
+            ]
+        } else {
+            &["alt+enter newline ", ""]
+        };
+        f.render_widget(
+            spread(
+                vec![Span::styled(left, Style::new().fg(Color::Cyan))],
+                vec![Span::styled(fit(keys, room), Style::new().dark_gray())],
+                area.width as usize,
+            ),
+            caption,
         );
 
         let w = area.width as usize;
@@ -238,6 +373,11 @@ impl App {
             Line::styled(
                 format!(" {}", clip(&self.status, w - 1)),
                 Style::new().red(),
+            )
+        } else if let Some(n) = self.drain {
+            Line::styled(
+                format!(" {}", clip(&reloading(n), w - 1)),
+                Style::new().yellow(),
             )
         } else {
             let hints: &[&str] = if pend.is_empty() {
@@ -339,6 +479,18 @@ impl App {
                         Style::new().fg(Color::Cyan).bold(),
                         "❯ ",
                     );
+                    for a in p["attachments"].as_array().into_iter().flatten() {
+                        let kind = if a["mime"].as_str().is_some_and(|m| m.starts_with("image/")) {
+                            "img"
+                        } else {
+                            "file"
+                        };
+                        out.push(cut(
+                            format!("  [{kind}: {}]", flat(&a["name"])),
+                            w,
+                            Style::new().fg(Color::Magenta),
+                        ));
+                    }
                 }
                 EventKind::ToolCall => out.push(cut(
                     format!("  › {} {}", flat(&p["name"]), brief(&p["input"])),
@@ -502,7 +654,9 @@ impl App {
             Role::Coordinator { .. } => "C ",
             Role::Worker { .. } => "  W ",
         };
-        let last = self.events.get(&t.id).and_then(|e| e.last()).map(|e| e.ts);
+        let last = Some(t.updated_at)
+            .filter(|ts| *ts > 0)
+            .or_else(|| self.events.get(&t.id).and_then(|e| e.last()).map(|e| e.ts));
         let tail = format!(
             "{}{}",
             if t.imported_from.is_some() { " t3" } else { "" },
@@ -650,6 +804,15 @@ impl App {
 }
 
 // ---- helpers -----------------------------------------------------------------------------
+
+/// The footer while ripd waits for turns to end before it restarts.
+fn reloading(turns: u64) -> String {
+    match turns {
+        0 => "reloading ripd…".into(),
+        1 => "reloading after 1 turn…".into(),
+        n => format!("reloading after {n} turns…"),
+    }
+}
 
 fn item_text(it: Item) -> (String, &'static str) {
     match it {

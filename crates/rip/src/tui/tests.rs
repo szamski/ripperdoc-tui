@@ -2,7 +2,7 @@ use super::logo::{self, Glitch, Rng, neon_rgb, paint};
 use super::ui::{clip, fit, short_path, wrap};
 use super::*;
 use ratatui::{Terminal, backend::TestBackend, style::Color, style::Style};
-use rip_proto::{ImportedFrom, State, Worktree};
+use rip_proto::{DaemonState, ImportedFrom, State, Worktree};
 use std::os::unix::net::UnixListener;
 use std::sync::atomic::AtomicUsize;
 
@@ -22,7 +22,25 @@ fn app() -> (App, UnixListener) {
     a.truecolor = true;
     a.branch = Some("main".into());
     a.cwd = "/usr/local/src/ripperdoc-tui".into();
+    // Never the developer's own config or clipboard images.
+    a.home = std::env::temp_dir().join(format!("rt-home-{}", std::process::id()));
     (a, l)
+}
+
+/// A directory of its own with a file of each name in it (the content is not an image, only the
+/// extension matters to the prompt).
+fn files(names: &[&str]) -> std::path::PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "rt-files-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    for n in names {
+        std::fs::write(d.join(n), "x").unwrap();
+    }
+    d.canonicalize().unwrap()
 }
 
 fn thread(id: &str, state: State) -> Thread {
@@ -38,6 +56,8 @@ fn thread(id: &str, state: State) -> Thread {
         role: Role::Plain,
         worktree: None,
         imported_from: None,
+        title: None,
+        updated_at: 0,
     }
 }
 
@@ -477,4 +497,286 @@ fn several_pending_approvals_can_be_picked() {
     a.input = "x".into();
     a.key(key(KeyCode::Char(']')));
     assert_eq!(a.input, "x]");
+}
+
+#[test]
+fn the_prompt_grows_with_its_text_up_to_six_rows() {
+    let (mut a, _l) = app();
+    a.input = "one\ntwo\nthree".into();
+    let text = render(&mut a, 40, 24);
+    for want in ["❯ one", "  two", "  three"] {
+        assert!(text.contains(want), "{text}");
+    }
+    let boxed = |t: &str| {
+        t.lines()
+            .filter(|l| l.contains('┌') || l.contains('└'))
+            .count()
+    };
+    assert_eq!(boxed(&text), 2);
+    // Ten rows: the box stops at six and shows the last ones.
+    a.input = (1..=10)
+        .map(|n| format!("row{n}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = render(&mut a, 40, 30);
+    assert!(
+        text.contains("row10") && text.contains("row5") && !text.contains("row4"),
+        "{text}"
+    );
+    // A long line wraps instead of scrolling sideways.
+    a.input = "word ".repeat(30);
+    assert!(render(&mut a, 40, 30).matches("word").count() >= 25);
+    // Newline keys do not send; they are in the text.
+    a.input.clear();
+    a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+    a.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    a.key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+    assert_eq!(a.input, "a\nb\n\n");
+}
+
+#[test]
+fn a_paste_keeps_its_newlines_and_a_dragged_image_becomes_a_chip() {
+    let (mut a, _l) = app();
+    let d = files(&["my shot.png", "notes.txt", "plain.png"]);
+    a.paste("line one\r\nline two\n\nline four");
+    assert_eq!(a.input, "line one\nline two\n\nline four");
+    a.input.clear();
+    // A terminal escapes the space of a dragged file like a shell does.
+    a.paste(&format!("{}/my\\ shot.png", d.display()));
+    assert!(a.input.is_empty());
+    assert_eq!(a.attached, [d.join("my shot.png")]);
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains("[img: my shot.png]"), "{text}");
+    // Other files and a word that merely looks like a file stay text.
+    a.paste(&format!("{}/notes.txt", d.display()));
+    assert_eq!(a.input, format!("{}/notes.txt ", d.display()));
+    a.input.clear();
+    a.paste("plain.png");
+    assert_eq!(a.input, "plain.png");
+    // Pasting does nothing under an overlay (it has no free text but its own fields).
+    a.overlay = Some(Overlay::Picker(Picker::default()));
+    a.paste("zzz");
+    assert_eq!(a.input, "plain.png");
+}
+
+#[test]
+fn image_paths_in_the_text_are_chips_and_leave_the_message() {
+    let (mut a, _l) = app();
+    let d = files(&["a.PNG", "b.jpg", "c.txt"]);
+    a.cwd = d.display().to_string();
+    a.input = format!("look at {}/a.PNG and b.jpg now c.txt nope.png", d.display());
+    let (text, found) = a.split_input();
+    assert_eq!(text, "look at and now c.txt nope.png");
+    assert_eq!(found, [d.join("a.PNG"), d.join("b.jpg")]);
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains("[img: a.PNG] [img: b.jpg]"), "{text}");
+    assert!(text.contains("ctrl+x"), "{text}");
+    // ctrl+x takes the last chip away, from the text first, then the added ones.
+    a.attached.push(d.join("c.txt"));
+    let ctrl_x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    a.key(ctrl_x);
+    assert_eq!(a.split_input().1, [d.join("c.txt"), d.join("a.PNG")]);
+    a.key(ctrl_x);
+    a.key(ctrl_x);
+    assert!(a.attached.is_empty());
+    assert_eq!(a.input, "look at and now c.txt nope.png");
+}
+
+#[test]
+fn slash_attach_takes_images_as_chips_and_other_files_as_paths() {
+    let (mut a, _l) = app();
+    let d = files(&["i.webp", "doc.txt"]);
+    a.cwd = d.display().to_string();
+    a.input = "/attach i.webp".into();
+    assert!(a.slash());
+    assert_eq!((a.input.as_str(), a.attached.len()), ("", 1));
+    a.input = "/attach doc.txt".into();
+    assert!(a.slash());
+    assert_eq!(a.input, format!("{}/doc.txt ", d.display()));
+    assert_eq!(a.attached.len(), 1);
+    // A missing file changes nothing but the status.
+    a.input = "/attach nope.png".into();
+    assert!(a.slash());
+    assert_eq!(a.input, "/attach nope.png");
+    assert!(a.status.contains("no such file"));
+    a.input = "/attach".into();
+    assert!(a.slash() && a.status.contains("usage"));
+    // Only the command itself is one.
+    a.input = "/attachment".into();
+    assert!(!a.slash());
+}
+
+#[test]
+fn shift_tab_walks_the_modes_and_the_caption_shows_them() {
+    let (mut a, _l) = app();
+    let tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
+    let mut seen = vec![a.mode.clone()];
+    for _ in 0..4 {
+        a.key(tab);
+        seen.push(a.mode.clone());
+    }
+    assert_eq!(seen, ["default", "acceptEdits", "auto", "plan", "default"]);
+    a.key(tab);
+    for size in [(40, 20), (45, 24), (80, 24)] {
+        let text = render(&mut a, size.0, size.1);
+        assert!(text.contains("claude · acceptEdits"), "{text}");
+        assert!(text.contains("shift+tab"), "{text}");
+    }
+    // The choice outlives the TUI, in the config file next to the other lines.
+    std::fs::create_dir_all(&a.home).unwrap();
+    std::fs::write(
+        a.home.join("config"),
+        "# mine\nother=1\npermission_mode=auto\n",
+    )
+    .unwrap();
+    assert_eq!(state::read_mode(&a.home).as_deref(), Some("auto"));
+    state::write_mode(&a.home, "plan").unwrap();
+    let cfg = std::fs::read_to_string(a.home.join("config")).unwrap();
+    assert_eq!(cfg, "# mine\nother=1\npermission_mode=plan\n");
+    // grok has no modes: no cycle, and the caption says acp.
+    a.claude = false;
+    a.key(tab);
+    assert_eq!(a.mode, "acceptEdits");
+    assert!(render(&mut a, 40, 20).contains("grok · acp"));
+}
+
+#[test]
+fn a_thread_shows_its_mode_and_attachments_in_the_transcript() {
+    let (mut a, _l) = app();
+    let id = "7a7a7a7a-1";
+    a.upsert(Thread {
+        provider: Provider::Claude {
+            permission_mode: Some("plan".into()),
+        },
+        ..thread(id, State::Idle)
+    });
+    let grok = "8b8b8b8b-2";
+    a.upsert(Thread {
+        provider: Provider::Acp {
+            command: vec!["grok".into()],
+        },
+        ..thread(grok, State::Idle)
+    });
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    a.events.insert(
+        id.into(),
+        vec![ev(
+            id,
+            1,
+            EventKind::UserMsg,
+            json!({"text": "what is this?", "attachments": [
+                {"path": "/h/a/1-red.png", "name": "red.png", "mime": "image/png"},
+                {"path": "/h/a/2-x.bin", "name": "x.bin", "mime": "application/octet-stream"}]}),
+        )],
+    );
+    for (w, h) in [(40, 20), (45, 24), (80, 24)] {
+        let text = render(&mut a, w, h);
+        for want in [
+            "❯ what is this?",
+            "[img: red.png]",
+            "[file: x.bin]",
+            "claude · plan",
+        ] {
+            assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
+        }
+    }
+    a.current = Some(grok.into());
+    assert!(render(&mut a, 45, 24).contains("grok · acp"));
+}
+
+#[test]
+fn the_footer_says_when_ripd_is_reloading() {
+    let (mut a, _l) = app();
+    let drain = |turns| DaemonState {
+        draining: true,
+        active_turns: turns,
+        error: None,
+    };
+    a.net(Msg::Daemon(drain(2)));
+    assert!(render(&mut a, 45, 20).contains("reloading after 2 turns…"));
+    a.net(Msg::Daemon(drain(1)));
+    assert!(render(&mut a, 45, 20).contains("reloading after 1 turn…"));
+    a.upsert(thread("9c9c9c9c-1", State::Running));
+    a.screen = Screen::Thread;
+    a.current = Some("9c9c9c9c-1".into());
+    assert!(render(&mut a, 45, 20).contains("reloading after 1 turn…"));
+    // Done: the daemon came back (a fresh snapshot), or it gave up and said why.
+    a.net(Msg::Snapshot(vec![]));
+    assert_eq!(a.drain, None);
+    a.net(Msg::Daemon(drain(3)));
+    a.net(Msg::Daemon(DaemonState {
+        draining: false,
+        active_turns: 3,
+        error: Some("reload aborted: 3 turn(s) still running".into()),
+    }));
+    assert_eq!(a.drain, None);
+    assert!(render(&mut a, 60, 20).contains("reload aborted"));
+}
+
+#[test]
+fn the_picker_shows_titles_and_ages_for_every_thread() {
+    let (mut a, _l) = app();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    a.upsert(Thread {
+        title: Some("fix the flaky login test".into()),
+        updated_at: now - 5 * 60_000,
+        ..thread("aaaa0000-1", State::Idle)
+    });
+    a.upsert(Thread {
+        title: Some("rename the module".into()),
+        updated_at: now - 3 * 3_600_000,
+        ..thread("bbbb0000-2", State::Idle)
+    });
+    a.overlay = Some(Overlay::Picker(Picker::default()));
+    for (w, h) in [(40, 20), (45, 24), (80, 24)] {
+        let text = render(&mut a, w, h);
+        for want in ["fix the flaky", "rename the", "5m", "3h"] {
+            assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
+        }
+    }
+}
+
+#[test]
+fn a_view_comes_back_after_an_exec() {
+    let (mut a, _l) = app();
+    let d = files(&["keep.png", "gone.png"]);
+    std::fs::remove_file(d.join("gone.png")).unwrap();
+    a.restore_view(Some(state::View {
+        thread: Some("abcd1234-5".into()),
+        input: "half a\nmessage".into(),
+        attached: vec![d.join("keep.png"), d.join("gone.png")],
+        menu: 1,
+        claude: false,
+    }));
+    assert_eq!(a.screen, Screen::Thread);
+    assert_eq!(a.current.as_deref(), Some("abcd1234-5"));
+    assert_eq!(
+        (a.input.as_str(), a.menu, a.claude),
+        ("half a\nmessage", 1, false)
+    );
+    assert_eq!(a.attached, [d.join("keep.png")]);
+    assert!(a.sub.is_some(), "the transcript is followed again");
+}
+
+#[test]
+fn a_replaced_binary_is_noticed_and_a_missing_one_is_not() {
+    let d = files(&["bin"]);
+    let f = d.join("bin");
+    let stamp = |p: &std::path::Path| {
+        let m = std::fs::metadata(p).unwrap();
+        (m.len(), std::os::unix::fs::MetadataExt::ino(&m))
+    };
+    let before = stamp(&f);
+    std::fs::remove_file(&f).unwrap();
+    std::fs::write(&f, "a longer binary").unwrap();
+    assert_ne!(stamp(&f), before);
+    // The running test binary is what `Stamp::now` looks at: stable while nobody rebuilds it.
+    let s = state::Stamp::now().unwrap();
+    assert!(!s.changed());
 }

@@ -2,7 +2,7 @@
 //! Approvals use the SDK's stdio control protocol (`--permission-prompt-tool stdio`): the CLI sends
 //! `control_request` / `can_use_tool` on stdout and waits for a `control_response` on stdin.
 
-use crate::hub::{Cmd, Hub};
+use crate::hub::{Cmd, Hub, Msg, image_data};
 use anyhow::{Context, Result, anyhow};
 use rip_proto::{Decision, EventKind, Provider, State, Thread};
 use serde_json::{Value, json};
@@ -21,10 +21,7 @@ enum Exit {
     /// Retired for idleness, or the hub dropped us.
     Done,
     /// `--resume` was rejected; `text` is the message that was in flight, if it had been read.
-    ResumeFailed {
-        reason: String,
-        text: Option<String>,
-    },
+    ResumeFailed { reason: String, msg: Option<Msg> },
 }
 
 pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()> {
@@ -34,14 +31,21 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     loop {
         match session(hub, &t, &mut rx, resume.take(), carry.take()).await? {
             Exit::Done => return Ok(()),
-            Exit::ResumeFailed { reason, text } => {
+            Exit::ResumeFailed { reason, msg } => {
                 hub.emit(
                     &t.id,
                     EventKind::Error,
                     json!({"message": format!("could not resume session ({reason}); started a new one")}),
                 )?;
                 hub.clear_session(&t.id)?;
-                carry = text.map(|x| hub.seeded(&t.id, x)).transpose()?;
+                carry = msg
+                    .map(|m| {
+                        Ok::<_, anyhow::Error>(Msg {
+                            text: hub.seeded(&t.id, m.text)?,
+                            files: m.files,
+                        })
+                    })
+                    .transpose()?;
             }
         }
     }
@@ -52,7 +56,7 @@ async fn session(
     t: &Thread,
     rx: &mut mpsc::Receiver<Cmd>,
     resume: Option<String>,
-    carry: Option<String>,
+    carry: Option<Msg>,
 ) -> Result<Exit> {
     let Provider::Claude { permission_mode } = &t.provider else {
         unreachable!()
@@ -73,12 +77,15 @@ async fn session(
         cmd.args(["--permission-mode", mode]);
     }
     // A coordinator gets ripd's own tools and nothing else; they are pre-approved so a turn driven
-    // by a wake message never stalls on a prompt nobody is there to answer.
-    if let Some((command, args)) = hub.mcp_server(t) {
+    // by a wake message never stalls on a prompt nobody is there to answer. A plain thread gets
+    // `reload` on top of the user's own MCP servers, and asking before it restarts the daemon.
+    if let Some((command, args, strict)) = hub.mcp_server(t) {
         let cfg =
             json!({"mcpServers": {"ripd": {"type": "stdio", "command": command, "args": args}}});
-        cmd.args(["--mcp-config", &cfg.to_string(), "--strict-mcp-config"]);
-        cmd.args(["--allowedTools", "mcp__ripd"]);
+        cmd.args(["--mcp-config", &cfg.to_string()]);
+        if strict {
+            cmd.args(["--strict-mcp-config", "--allowedTools", "mcp__ripd"]);
+        }
     }
     if let Some(sid) = &resume {
         cmd.args(["--resume", sid]);
@@ -106,17 +113,17 @@ async fn session(
 
     // Armed from the end of the last turn, not from the last byte: agents emit unrelated chatter.
     let mut deadline = Instant::now() + hub.idle;
-    if let Some(text) = carry {
-        write(&mut stdin, &user_msg(&text)).await?;
-        sent = Some(text);
+    if let Some(m) = carry {
+        write(&mut stdin, &user_msg(hub, &t.id, &m).await).await?;
+        sent = Some(m);
     }
     loop {
         tokio::select! {
             cmd = rx.recv() => match cmd {
-                Some(Cmd::Send(text)) => {
-                    let text = hub.seeded(&t.id, text)?;
-                    write(&mut stdin, &user_msg(&text)).await?;
-                    sent = Some(text);
+                Some(Cmd::Send(m)) => {
+                    let m = Msg { text: hub.seeded(&t.id, m.text)?, files: m.files };
+                    write(&mut stdin, &user_msg(hub, &t.id, &m).await).await?;
+                    sent = Some(m);
                     deadline = Instant::now() + hub.idle;
                 }
                 Some(Cmd::Approval { request_id, decision }) => match pending.remove(&request_id) {
@@ -132,7 +139,11 @@ async fn session(
                     }
                     None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
                 },
-                None => return Ok(Exit::Done),
+                None => {
+                    // `kill_on_drop` alone leaves the reaping to chance; a reload execs right after.
+                    let _ = child.kill().await;
+                    return Ok(Exit::Done);
+                }
             },
             line = lines.next_line() => {
                 let Some(line) = line? else { break };
@@ -141,7 +152,7 @@ async fn session(
                     if v["type"] == "system" && v["subtype"] == "init" {
                         confirmed = true;
                     } else if v["type"] == "result" && v["is_error"] == true {
-                        return Ok(Exit::ResumeFailed { reason: error_text(&v), text: sent });
+                        return Ok(Exit::ResumeFailed { reason: error_text(&v), msg: sent });
                     }
                 }
                 if let Some(sid) = v["session_id"].as_str()
@@ -191,6 +202,7 @@ async fn session(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 if hub.retire(&t.id) {
+                    let _ = child.kill().await;
                     return Ok(Exit::Done);
                 }
                 deadline = Instant::now() + hub.idle;
@@ -204,15 +216,42 @@ async fn session(
     if !confirmed {
         return Ok(Exit::ResumeFailed {
             reason: err.trim().into(),
-            text: sent,
+            msg: sent,
         });
     }
     let status = child.wait().await?;
     Err(anyhow!("claude exited ({status}): {}", err.trim()))
 }
 
-fn user_msg(text: &str) -> Value {
-    json!({"type": "user", "message": {"role": "user", "content": text}})
+/// A plain string for a text message; with images, content blocks (`image` with a base64
+/// `source`, then the text). Files that are not images, or cannot be read, go in as paths.
+async fn user_msg(hub: &Hub, thread: &str, m: &Msg) -> Value {
+    if m.files.is_empty() {
+        return json!({"type": "user", "message": {"role": "user", "content": m.text}});
+    }
+    let mut blocks = vec![];
+    let mut as_paths = Msg {
+        text: String::new(),
+        files: vec![],
+    };
+    for f in &m.files {
+        if !f.is_image() {
+            as_paths.files.push(f.clone());
+            continue;
+        }
+        match image_data(f).await {
+            Ok(data) => blocks.push(json!({"type": "image", "source": {"type": "base64", "media_type": f.mime, "data": data}})),
+            Err(e) => {
+                let _ = hub.emit(thread, EventKind::Error, json!({"message": format!("cannot read {}: {e}", f.path)}));
+                as_paths.files.push(f.clone());
+            }
+        }
+    }
+    let text = as_paths.with_paths(&m.text, false);
+    if !text.trim().is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    json!({"type": "user", "message": {"role": "user", "content": blocks}})
 }
 
 fn control_response(request_id: &str, body: Result<Value, String>) -> Value {

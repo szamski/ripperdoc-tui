@@ -4,7 +4,9 @@
 //! transcript of the open thread from one `events.subscribe` stream replayed from the last cached
 //! `seq`. Both streams reconnect on their own, so a ripd restart only shows as "disconnected".
 
+mod attach;
 mod logo;
+mod state;
 #[cfg(test)]
 mod tests;
 mod ui;
@@ -13,16 +15,23 @@ use crate::conn::{Closer, Conn, grok};
 use anyhow::Result;
 use ratatui::{
     DefaultTerminal,
-    crossterm::event::{self, Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers},
+    crossterm::{
+        event::{
+            self, DisableBracketedPaste, EnableBracketedPaste, Event as Term, KeyCode, KeyEvent,
+            KeyEventKind, KeyModifiers,
+        },
+        execute,
+    },
 };
 use rip_proto::{
-    Decision, Event, EventKind, Provider, Role, T3Imported, T3Thread, Thread,
+    DaemonState, Decision, Event, EventKind, Provider, Role, T3Imported, T3Thread, Thread,
     orch::{CoordinatorParams, ProviderChoice},
     pending_approvals,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -33,13 +42,29 @@ use std::{
 
 pub fn run() -> Result<()> {
     let mut app = App::new(Conn::open()?);
-    let mut term = ratatui::init();
+    app.mode = state::read_mode(&app.home).unwrap_or_else(|| "default".into());
+    app.exe = state::Stamp::now();
+    app.restore_view(state::take_view());
+    let mut term = init();
     let res = app.run(&mut term);
-    ratatui::restore();
+    restore();
     res
 }
 
-#[derive(PartialEq, Clone, Copy)]
+/// Bracketed paste makes a pasted brief arrive as one event, newlines and all, instead of as keys
+/// (where every newline would send it).
+fn init() -> DefaultTerminal {
+    let term = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    term
+}
+
+fn restore() {
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+}
+
+#[derive(PartialEq, Clone, Copy, Debug)]
 enum Screen {
     Home,
     Thread,
@@ -86,7 +111,9 @@ enum Item {
 enum Msg {
     /// The whole thread list, on every (re)connect.
     Snapshot(Vec<Thread>),
-    Thread(Thread),
+    Thread(Box<Thread>),
+    /// ripd is reloading, or just gave up on it.
+    Daemon(DaemonState),
     Down,
     Event(u64, Event),
 }
@@ -166,8 +193,13 @@ fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
                 return true;
             }
             while let Ok(Some(m)) = c.read() {
-                if let Some(t) = decode(m, "thread")
-                    && tx.send(Msg::Thread(t)).is_err()
+                let msg = match m.method.as_deref() {
+                    Some("thread") => decode(m, "thread").map(|t| Msg::Thread(Box::new(t))),
+                    Some("daemon") => decode(m, "daemon").map(Msg::Daemon),
+                    _ => None,
+                };
+                if let Some(msg) = msg
+                    && tx.send(msg).is_err()
                 {
                     break;
                 }
@@ -228,8 +260,21 @@ struct App {
     /// Selected row of the home menu.
     menu: usize,
     input: String,
+    /// Images waiting to go with the next message (`/attach`, a pasted path, ctrl+v); image paths
+    /// typed into the text count too, see `found`.
+    attached: Vec<PathBuf>,
     /// Provider of the next new thread (claude or grok).
     claude: bool,
+    /// Permission mode of the next new Claude thread; kept in the config file.
+    mode: String,
+    /// The ripperdoc home: config file and clipboard images.
+    home: PathBuf,
+    /// ripd is draining for a reload: how many turns it still waits for.
+    drain: Option<u64>,
+    /// Our binary as it was when we started; a different file on disk means a reload.
+    exe: Option<state::Stamp>,
+    /// Look at the binary now rather than at the next tick (we just reconnected).
+    exe_check: bool,
     /// Transcript lines hidden below the viewport; 0 follows the tail.
     scroll: usize,
     /// Height of the transcript viewport at the last draw, for page-sized scrolling.
@@ -267,7 +312,13 @@ impl App {
             overlay: None,
             menu: 0,
             input: String::new(),
+            attached: vec![],
             claude: true,
+            mode: "default".into(),
+            home: rip_proto::home_dir(),
+            drain: None,
+            exe: None,
+            exe_check: false,
             scroll: 0,
             view_h: 10,
             status: String::new(),
@@ -294,10 +345,17 @@ impl App {
         // Lives as long as the process: the UI exits by returning from `main`.
         threads_stream(self.tx.clone());
         let start = Instant::now();
+        let mut checked = Instant::now();
         while !self.quit {
             while let Ok(m) = self.rx.try_recv() {
                 self.net(m);
                 self.dirty = true;
+            }
+            if self.exe_check || checked.elapsed() >= Duration::from_secs(3) {
+                (checked, self.exe_check) = (Instant::now(), false);
+                if self.exe.as_ref().is_some_and(state::Stamp::changed) {
+                    self.hot_reload(term);
+                }
             }
             // Only the home logo moves; everywhere else a frame is drawn for an event, not a clock.
             let moving = self.moving();
@@ -320,12 +378,62 @@ impl App {
                         self.key(k);
                         self.dirty = true;
                     }
+                    Term::Paste(s) => {
+                        self.paste(&s);
+                        self.dirty = true;
+                    }
                     Term::Resize(..) => self.dirty = true,
                     _ => {}
                 }
             }
         }
         Ok(())
+    }
+
+    /// Back from an exec: the view the previous image saved.
+    fn restore_view(&mut self, v: Option<state::View>) {
+        let Some(v) = v else { return };
+        self.input = v.input;
+        self.attached = v.attached.into_iter().filter(|p| p.is_file()).collect();
+        self.menu = v.menu;
+        self.claude = v.claude;
+        if let Some(id) = v.thread {
+            self.screen = Screen::Thread;
+            self.current = Some(id);
+            self.subscribe();
+        }
+    }
+
+    /// The `rip` on disk is not the one running: save the view, leave the terminal and become the
+    /// new one, which restores the view. A failed exec leaves us running and says so.
+    fn hot_reload(&mut self, term: &mut DefaultTerminal) {
+        let Some(old) = self.exe.take() else { return };
+        // A build may still be writing the file: only a stable one is executed.
+        let before = state::Stamp::now();
+        std::thread::sleep(Duration::from_millis(400));
+        if before.is_none() || state::Stamp::now() != before {
+            self.exe = Some(old);
+            return;
+        }
+        let view = state::View {
+            thread: (self.screen == Screen::Thread)
+                .then(|| self.current.clone())
+                .flatten(),
+            input: self.input.clone(),
+            attached: self.attached.clone(),
+            menu: self.menu,
+            claude: self.claude,
+        };
+        if let Err(e) = state::save_view(&view) {
+            self.exe = before;
+            self.status = format!("cannot reload, the view was not saved: {e}");
+            return;
+        }
+        restore();
+        let err = state::exec_self();
+        *term = init();
+        self.exe = before;
+        self.status = format!("reload failed: {err}");
     }
 
     fn moving(&self) -> bool {
@@ -438,12 +546,21 @@ impl App {
                     }
                     self.status.clear();
                     self.refresh_t3();
+                    // A reload of ripd usually comes with a new `rip`.
+                    self.exe_check = true;
                 }
                 self.connected = true;
+                self.drain = None;
                 self.threads = tree(list.clone());
                 self.raw = list;
             }
-            Msg::Thread(t) => self.upsert(t),
+            Msg::Thread(t) => self.upsert(*t),
+            Msg::Daemon(d) => {
+                self.drain = d.draining.then_some(d.active_turns);
+                if let Some(e) = d.error.filter(|_| !d.draining) {
+                    self.status = e;
+                }
+            }
             Msg::Down => self.connected = false,
             Msg::Event(g, ev) if self.sub.as_ref().is_some_and(|s| s.epoch == g) => {
                 let cache = self.events.entry(ev.thread.clone()).or_default();
@@ -476,10 +593,11 @@ impl App {
 
     /// What names a thread: T3 title, program, first prompt, worktree branch, directory.
     fn label(&self, t: &Thread) -> String {
-        let text = match (&t.imported_from, &t.role) {
-            (Some(i), _) => i.title.clone(),
-            (_, Role::Coordinator { program }) => format!("orchestrate {program}"),
-            (_, Role::Worker { unit, .. }) => format!("worker {unit}"),
+        let text = match (&t.title, &t.imported_from, &t.role) {
+            (Some(title), ..) => title.clone(),
+            (_, Some(i), _) => i.title.clone(),
+            (.., Role::Coordinator { program }) => format!("orchestrate {program}"),
+            (.., Role::Worker { unit, .. }) => format!("worker {unit}"),
             _ => self
                 .events
                 .get(&t.id)
@@ -493,9 +611,9 @@ impl App {
 
     fn provider(&self) -> Provider {
         if self.claude {
-            // Explicit: the user's own default mode (e.g. auto) would never ask.
+            // Always explicit: the user's own default mode in claude's settings would win otherwise.
             Provider::Claude {
-                permission_mode: Some("default".into()),
+                permission_mode: Some(self.mode.clone()),
             }
         } else {
             grok()
@@ -511,9 +629,26 @@ impl App {
         if self.overlay.is_some() {
             return self.overlay_key(k);
         }
+        match k.code {
+            KeyCode::BackTab => return self.cycle_mode(),
+            // A terminal that cannot tell shift+enter from enter still sends alt+enter as such.
+            KeyCode::Enter
+                if k.modifiers
+                    .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+            {
+                self.input.push('\n');
+                return;
+            }
+            _ => {}
+        }
         if ctrl {
             match k.code {
-                KeyCode::Char('n') => self.create(None),
+                KeyCode::Char('n') => {
+                    self.create(None, &[]);
+                }
+                KeyCode::Char('j') => self.input.push('\n'),
+                KeyCode::Char('x') => self.drop_chip(),
+                KeyCode::Char('v') => self.paste_clipboard(),
                 KeyCode::Char('r') => self.open_picker(),
                 KeyCode::Char('o') => self.open_orch(),
                 KeyCode::Char('t') => self.open_import(),
@@ -550,22 +685,181 @@ impl App {
         match k.code {
             KeyCode::Up => self.menu = self.menu.saturating_sub(1),
             KeyCode::Down => self.menu = (self.menu + 1).min(n - 1),
-            KeyCode::Esc => self.input.clear(),
-            KeyCode::Enter if self.input.is_empty() => {
+            KeyCode::Esc => {
+                self.input.clear();
+                self.attached.clear();
+            }
+            KeyCode::Enter if self.input.is_empty() && self.attached.is_empty() => {
                 let item = self.items()[self.menu.min(n - 1)];
                 self.activate(item);
             }
-            KeyCode::Enter => {
-                let text = std::mem::take(&mut self.input);
-                self.create(Some(text));
-            }
+            KeyCode::Enter => self.start(),
             _ => self.type_into_input(k),
+        }
+    }
+
+    /// Enter on Home with a prompt: a new thread whose first message is the prompt. On failure the
+    /// prompt and the chips are back in the input.
+    fn start(&mut self) {
+        if self.slash() {
+            return;
+        }
+        let (text, files) = self.split_input();
+        if text.is_empty() && files.is_empty() {
+            return;
+        }
+        let (raw, chips) = (
+            std::mem::take(&mut self.input),
+            std::mem::take(&mut self.attached),
+        );
+        if !self.create(Some(text), &files) {
+            (self.input, self.attached) = (raw, chips);
+        }
+    }
+
+    // ---- prompt: attachments, paste, mode ----------------------------------------------------
+
+    /// Image paths in the text, by position: a word that names an existing image file.
+    fn found(&self) -> Vec<(std::ops::Range<usize>, PathBuf)> {
+        attach::tokens(&self.input)
+            .into_iter()
+            .filter(|t| attach::is_image(std::path::Path::new(&t.value)))
+            .filter_map(|t| Some((t.range, attach::resolve(&t.value, &self.cwd)?)))
+            .collect()
+    }
+
+    /// What Enter sends: the text without the image paths in it, and every image (chips first).
+    fn split_input(&self) -> (String, Vec<PathBuf>) {
+        let mut files = self.attached.clone();
+        let (mut text, mut at) = (String::new(), 0);
+        for (r, p) in self.found() {
+            text.push_str(&self.input[at..r.start]);
+            at = r.end + usize::from(self.input[r.end..].starts_with(' '));
+            if !files.contains(&p) {
+                files.push(p);
+            }
+        }
+        text.push_str(&self.input[at..]);
+        (text.trim().to_string(), files)
+    }
+
+    /// `/attach <path>...`: images become chips, any other file puts its path in the text, where
+    /// the agent reads it from.
+    fn slash(&mut self) -> bool {
+        let Some(rest) = self.input.trim_start().strip_prefix("/attach") else {
+            return false;
+        };
+        if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+            return false;
+        }
+        let words = attach::tokens(rest);
+        if words.is_empty() {
+            self.status = "usage: /attach <path to a file or an image>".into();
+            return true;
+        }
+        let (mut chips, mut text) = (vec![], String::new());
+        for w in words {
+            match attach::resolve(&w.value, &self.cwd) {
+                Some(p) if attach::is_image(&p) => chips.push(p),
+                Some(p) => text.push_str(&format!("{} ", attach::quoted(&p))),
+                None => {
+                    self.status = format!("no such file: {}", w.value);
+                    return true;
+                }
+            }
+        }
+        for p in chips {
+            if !self.attached.contains(&p) {
+                self.attached.push(p);
+            }
+        }
+        self.input = text;
+        self.status.clear();
+        true
+    }
+
+    /// A paste. A dragged file arrives as its path: an image becomes a chip, other files put the
+    /// path in the text. Anything else is text, multi-line included.
+    fn paste(&mut self, s: &str) {
+        if self.overlay.is_some() {
+            return;
+        }
+        let s = s.replace("\r\n", "\n").replace('\r', "\n");
+        let words = attach::tokens(s.trim());
+        let files: Vec<PathBuf> = words
+            .iter()
+            .filter(|w| w.value.starts_with('/') || w.value.starts_with("~/"))
+            .filter_map(|w| attach::resolve(&w.value, &self.cwd))
+            .collect();
+        if !s.trim().contains('\n') && !words.is_empty() && files.len() == words.len() {
+            for p in files {
+                if attach::is_image(&p) {
+                    if !self.attached.contains(&p) {
+                        self.attached.push(p);
+                    }
+                } else {
+                    self.input.push_str(&format!("{} ", attach::quoted(&p)));
+                }
+            }
+        } else {
+            self.input.push_str(&s);
+        }
+    }
+
+    /// ctrl+v: an image on the clipboard becomes a chip, otherwise its text is pasted. A terminal
+    /// that already turns cmd+v into a paste never gets here for text.
+    fn paste_clipboard(&mut self) {
+        match attach::clipboard_image(&state::attachments_dir(&self.home)) {
+            Some(p) => self.attached.push(p),
+            None => {
+                if let Some(t) = attach::clipboard_text() {
+                    self.paste(&t);
+                }
+            }
+        }
+    }
+
+    /// ctrl+x: remove the last chip; those typed into the text come after the added ones.
+    fn drop_chip(&mut self) {
+        if let Some((r, _)) = self.found().pop() {
+            let end = r.end + usize::from(self.input[r.end..].starts_with(' '));
+            self.input.replace_range(r.start..end, "");
+        } else if let Some(p) = self.attached.pop() {
+            forget_clips(&self.home, &[p]);
+        }
+    }
+
+    /// shift+tab: the next permission mode, for the next new thread (Home) or from the next turn
+    /// of the open one (ripd restarts its claude then).
+    fn cycle_mode(&mut self) {
+        match self.screen {
+            Screen::Home if self.claude => {
+                self.mode = state::next_mode(&self.mode).into();
+                if let Err(e) = state::write_mode(&self.home, &self.mode) {
+                    self.status = format!("cannot save the mode: {e}");
+                }
+            }
+            Screen::Thread => {
+                let Some(t) = self.cur() else { return };
+                let Provider::Claude { permission_mode } = &t.provider else {
+                    return;
+                };
+                let next = state::next_mode(permission_mode.as_deref().unwrap_or("default"));
+                let id = t.id.clone();
+                self.call(
+                    "thread.configure",
+                    json!({"thread": id, "permission_mode": next}),
+                );
+            }
+            Screen::Home => {}
         }
     }
 
     fn activate(&mut self, item: Item) {
         match item {
-            Item::New => self.create(None),
+            Item::New => {
+                self.create(None, &[]);
+            }
             Item::Resume => self.open_picker(),
             Item::Orch => self.open_orch(),
             Item::Import(_) => self.open_import(),
@@ -573,25 +867,43 @@ impl App {
         }
     }
 
-    /// A new thread in the current directory; with a prompt it starts the first turn. On failure
-    /// the prompt goes back to the input.
-    fn create(&mut self, prompt: Option<String>) {
-        let p = json!({"provider": self.provider(), "cwd": self.cwd, "prompt": prompt});
-        match self
+    /// A new thread in the current directory; with a prompt it starts the first turn. False when
+    /// the thread could not be created. With images the thread is created first and the message
+    /// sent to it, as `thread.create` takes no attachments.
+    fn create(&mut self, prompt: Option<String>, files: &[PathBuf]) -> bool {
+        let first = if files.is_empty() { &prompt } else { &None };
+        let p = json!({"provider": self.provider(), "cwd": self.cwd, "prompt": first});
+        let Some(t) = self
             .call("thread.create", p)
             .and_then(|t| serde_json::from_value::<Thread>(t).ok())
-        {
-            Some(t) => {
-                let id = t.id.clone();
-                self.upsert(t);
-                self.open_thread(id);
-            }
-            None => {
-                if let Some(p) = prompt {
-                    self.input = p;
-                }
+        else {
+            return false;
+        };
+        let id = t.id.clone();
+        self.upsert(t);
+        self.open_thread(id.clone());
+        if !files.is_empty() {
+            let text = prompt.unwrap_or_default();
+            if self.send_to(&id, &text, files) {
+                forget_clips(&self.home, files);
+            } else {
+                // The thread is open; the message waits in its input for another Enter.
+                (self.input, self.attached) = (text, files.to_vec());
             }
         }
+        true
+    }
+
+    fn send_to(&mut self, id: &str, text: &str, files: &[PathBuf]) -> bool {
+        let files: Vec<Value> = files
+            .iter()
+            .map(|p| json!({"path": p, "mime": attach::mime(p)}))
+            .collect();
+        self.call(
+            "thread.send",
+            json!({"thread": id, "text": text, "attachments": files}),
+        )
+        .is_some()
     }
 
     fn thread_key(&mut self, k: KeyEvent) {
@@ -620,7 +932,7 @@ impl App {
                     (at + 1).min(last)
                 };
             }
-            KeyCode::Enter if !self.input.is_empty() => self.send(),
+            KeyCode::Enter if !self.input.is_empty() || !self.attached.is_empty() => self.send(),
             _ => self.type_into_input(k),
         }
     }
@@ -629,15 +941,23 @@ impl App {
         let Some(id) = self.current.clone() else {
             return;
         };
-        let text = std::mem::take(&mut self.input);
-        if self
-            .call("thread.send", json!({"thread": id, "text": text}))
-            .is_some()
-        {
+        if self.slash() {
+            return;
+        }
+        let (text, files) = self.split_input();
+        if text.is_empty() && files.is_empty() {
+            return;
+        }
+        let (raw, chips) = (
+            std::mem::take(&mut self.input),
+            std::mem::take(&mut self.attached),
+        );
+        if self.send_to(&id, &text, &files) {
             self.scroll = 0;
             self.status.clear();
+            forget_clips(&self.home, &files);
         } else {
-            self.input = text;
+            (self.input, self.attached) = (raw, chips);
         }
     }
 
@@ -872,6 +1192,19 @@ impl App {
             _ => {}
         }
         Some(f)
+    }
+}
+
+/// Clipboard images are copied by ripd on send; our own copy is no use after that.
+fn forget_clips(home: &std::path::Path, files: &[PathBuf]) {
+    let dir = state::attachments_dir(home);
+    for p in files {
+        let ours = p.parent() == Some(dir.as_path())
+            && p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("clip-"));
+        if ours {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
 

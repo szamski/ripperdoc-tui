@@ -18,13 +18,16 @@ program's standing orders); a Failed coordinator is woken by new inbox entries l
 
 `rip` without arguments opens a one-column TUI that works from 40 columns x 20 rows (phone terminals): **Home** (animated
 logo, menu, prompt), a full-screen **thread view** and full-screen overlays. A prompt typed on Home + Enter starts a thread
-in the current directory with the current provider (`ctrl+p` switches claude/grok; Claude threads use
-`permission_mode: default`) and opens it.
+in the current directory with the current provider (`ctrl+p` switches claude/grok) and opens it. The prompt takes several
+lines (`alt+enter`, `shift+enter` or `ctrl+j` for a newline, Enter sends; it grows to 6 rows) and bracketed paste, so a
+pasted block stays one message. The picker (`ctrl+r`) shows every thread with its title (the first prompt, or the T3 title of
+an import) and how long ago it last did anything.
 
 | Where | Keys |
 | --- | --- |
 | everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code, `ctrl+q` / `ctrl+c` quit (agents keep running) |
-| Home | arrows + Enter pick a menu entry, `ctrl+p` provider, `esc` clears the prompt |
+| Home | arrows + Enter pick a menu entry, `ctrl+p` provider, `shift+tab` permission mode, `esc` clears the prompt and chips |
+| prompt | `shift+tab` permission mode, `/attach PATH`, `ctrl+v` paste a clipboard image (macOS), `ctrl+x` remove the last chip |
 | thread | `esc` Home, PgUp/PgDn/`ctrl+u`/`ctrl+d` scroll (it follows the tail again at the bottom), `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
 | picker | type to filter, arrows, Enter opens |
 | import | space marks, `a` marks all, Enter imports the marked threads (or the one under the cursor) and opens the first |
@@ -32,6 +35,52 @@ in the current directory with the current provider (`ctrl+p` switches claude/gro
 `RIPPERDOC_NO_ANIM=1` freezes the logo (static gradient, no glitch). The logo is drawn in 24-bit colour when `COLORTERM` says
 `truecolor`/`24bit`, else with the 256-colour palette. Only Home animates (~20 fps); every other screen redraws on events
 only.
+
+## Permission mode (Claude)
+
+`shift+tab` walks `default` -> `acceptEdits` -> `auto` -> `plan`; the caption under the prompt shows it (`claude · plan`).
+On Home it is the mode of the next new thread and is remembered in `$RIPPERDOC_HOME/config` (`permission_mode=...`); in a thread
+it is sent with `thread.configure {thread, permission_mode}` and takes effect from the next turn: ripd restarts the claude
+process quietly with `--resume` when that turn begins (the turn in flight keeps its old mode). A grok thread shows `acp`: ACP has
+no such modes and `thread.configure` answers with an error.
+
+## Attachments
+
+Images and files travel with `thread.send {thread, text, attachments: [{path, mime}]}` (`rip send --attach PATH`, repeatable).
+In the TUI an image path typed or pasted into the prompt (a terminal pastes a dragged file as a path, spaces escaped) becomes a chip
+`[img: name]` above the prompt and leaves the text; `/attach PATH` does the same (a non-image file is added to the text as
+its path), `ctrl+x` takes the last chip back, and `ctrl+v` saves the macOS clipboard's image (`osascript`) and attaches it.
+ripd copies each file to `$RIPPERDOC_HOME/attachments/<thread>/` (regular files only, symlinks refused, at most 20 MB) and
+decides the type from the first bytes, not the name. Claude gets images as base64 `image` blocks and other files as a path
+in the text; an ACP agent gets an image only if its `initialize` answer has `promptCapabilities.image`, otherwise ripd adds the
+path to the text and notes it in the thread (`this agent does not take images`).
+
+A phone cannot upload through the TUI: Rex mobile has no file picker for a terminal. `rex cp FILE :dir/` copies from a computer
+with the Rex CLI to the host (then attach the host path), and `rex open FILE` goes the other way (host to client).
+
+## Reload: change ripperdoc with ripperdoc
+
+`rip reload` (in the repository, or with `RIPPERDOC_REPO` set) runs `cargo install --locked --path crates/ripd` and
+`crates/rip` with `--root` the directory above the `bin/` of the running `rip`, so the binaries in use are replaced; a build error
+stops there and nothing restarts. Then it sends `daemon.reload`: ripd stops starting turns (a `thread.send` meanwhile is stored
+in SQLite and delivered after the restart; the TUI footer shows `reloading after N turns...`), lets running turns and pending
+approvals finish, shuts the agents down quietly and `exec`s the new `ripd` with the same arguments and environment (same pid,
+the lock and sockets are released and taken again). Idle threads stay idle, and the next send resumes their sessions like after any
+restart. `--no-build` only restarts, `--build` insists on building, `--timeout SECS` gives up when turns do not end (nothing is
+restarted, the error is shown), `--force` restarts at the deadline anyway (the turns in flight are lost). `rip reload --remote`
+only restarts.
+
+Agents can do it themselves: plain threads get an MCP tool `reload` (via `rip mcp --reload-only`, added next to the user's own MCP servers, which still
+load), a coordinator has it among its tools, a worker does not. The tool builds in the
+thread's directory and returns the compiler output as an error if the build fails; on success it returns at once and ripd
+restarts after the calling turn has ended, so call it last.
+
+The TUI reloads itself when the `rip` file on disk is replaced (checked every 3 seconds and after a reconnect): it saves the open thread, the unsent
+text and the chips in `$RIPPERDOC_HOME/tui-state-<pid>.json`, restores the terminal and execs the new binary.
+
+The loop on one machine: `cargo install --path crates/ripd && cargo install --path crates/rip` once, `rip` in a terminal, brief
+the agent in the TUI to change ripperdoc, let it call `reload`, carry on in the same screen. Not covered: handing running agent processes from one ripd
+to the next (they end quietly and resume).
 
 ## Worktree per thread
 

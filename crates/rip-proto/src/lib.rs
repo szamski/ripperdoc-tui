@@ -84,6 +84,12 @@ pub struct Thread {
     #[serde(default)]
     /// Boxed so a `Thread` stays small enough to travel in the TUI's message enum.
     pub imported_from: Option<Box<ImportedFrom>>,
+    /// Set by ripd: the first prompt of a plain thread (max 60 characters), or the T3 title.
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Unix milliseconds of the thread's last event; ripd fills it in whenever it reads the thread.
+    #[serde(default)]
+    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -262,6 +268,65 @@ pub struct WorktreeSpec {
 pub struct SendParams {
     pub thread: ThreadId,
     pub text: String,
+    /// Files on the host of ripd; it copies them and decides their type from their first bytes.
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+}
+
+/// A file sent with a message. `mime` is the client's guess and is not trusted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub path: String,
+    #[serde(default)]
+    pub mime: String,
+}
+
+/// An attachment as ripd stored it (a copy under `attachments/<thread>/`) and as the
+/// `attachments` list of a `user_msg` payload carries it. `mime` is `image/*` only for a PNG,
+/// JPEG, GIF or WebP that ripd recognised; anything else is `application/octet-stream`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Attached {
+    pub path: String,
+    pub name: String,
+    pub mime: String,
+}
+
+impl Attached {
+    pub fn is_image(&self) -> bool {
+        self.mime.starts_with("image/")
+    }
+}
+
+/// `thread.configure`: the claude `--permission-mode` from the thread's next turn on (`None` =
+/// the CLI's own default).
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ConfigureParams {
+    pub thread: ThreadId,
+    pub permission_mode: Option<String>,
+}
+
+/// `daemon.reload`. Building is the client's business; ripd only restarts itself.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ReloadParams {
+    /// Give up draining after this long (the reload is then reported as aborted); default: never.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// After the timeout restart anyway; the turns still running fail.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// What ripd tells its clients about a reload in progress (`daemon` notification on
+/// `threads.subscribe`, and part of `daemon.status`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonState {
+    /// New `thread.send`s are queued until the daemon has restarted.
+    pub draining: bool,
+    /// Turns (running or waiting for an approval) the drain still waits for.
+    pub active_turns: u64,
+    /// Why the last reload was aborted.
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

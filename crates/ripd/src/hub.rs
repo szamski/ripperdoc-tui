@@ -3,32 +3,100 @@
 use crate::{acp, claude, orch, t3};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{
-    CreateParams, Decision, Event, EventKind, ImportedFrom, Provider, Role, State, T3ImportParams,
-    T3Imported, T3Thread, Thread, Worktree,
+    Attached, Attachment, CreateParams, DaemonState, Decision, Event, EventKind, ImportedFrom,
+    Provider, Role, State, T3ImportParams, T3Imported, T3Thread, Thread, Worktree,
     orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+
+/// A message on its way to an agent: the user's text and the files already copied for it.
+#[derive(Clone)]
+pub struct Msg {
+    pub text: String,
+    pub files: Vec<Attached>,
+}
+
+impl Msg {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            files: vec![],
+        }
+    }
+
+    /// The text with the path of every file the agent does not get another way (all of them, or
+    /// all but the images when those travel as content blocks).
+    pub fn with_paths(&self, text: &str, images_sent: bool) -> String {
+        let mut out = text.to_string();
+        for f in self.files.iter().filter(|f| !(images_sent && f.is_image())) {
+            out.push_str(&format!("\n\n[attached file: {}]", f.path));
+        }
+        out
+    }
+}
+
+/// Standard base64 with padding (RFC 4648); a few lines instead of a dependency.
+pub fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = c.iter().fold(0u32, |n, &b| n << 8 | u32::from(b)) << (8 * (3 - c.len()));
+        for i in 0..4 {
+            out.push(if i <= c.len() {
+                ABC[(n >> (18 - 6 * i) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    out
+}
+
+/// The base64 data of an attachment's copy, as an agent that takes images wants it.
+pub async fn image_data(f: &Attached) -> std::io::Result<String> {
+    let path = f.path.clone();
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(path))
+        .await
+        .map_err(std::io::Error::other)??;
+    Ok(base64(&bytes))
+}
 
 pub enum Cmd {
-    Send(String),
+    Send(Msg),
     Approval {
         request_id: String,
         decision: Decision,
     },
 }
 
+/// Largest file a message may carry.
+const MAX_ATTACHMENT: u64 = 20 * 1024 * 1024;
+
 pub struct Hub {
     db: Mutex<Connection>,
     live: Mutex<HashMap<String, broadcast::Sender<Event>>>,
     agents: Mutex<HashMap<String, mpsc::Sender<Cmd>>>,
+    /// Agent tasks that have not ended yet; a reload execs only when it is 0, so no child outlives it.
+    running: Arc<AtomicUsize>,
+    /// Threads whose permission mode changed: their agent process is replaced at the next send.
+    reconfigured: Mutex<HashSet<String>>,
+    /// Reload progress; `draining` also makes `send` queue instead of start a turn.
+    state: watch::Sender<DaemonState>,
+    /// Woken when the drain is over and `main` should exec the new binary.
+    pub exec: Notify,
+    /// Start time (ms), told to clients so they can tell a restarted daemon from the same one.
+    pub boot: i64,
     /// How long an agent process may sit without a turn before `retire` lets it go.
     pub idle: Duration,
     home: PathBuf,
@@ -97,13 +165,68 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
+/// `updated_at` is never stored: it is the `ts` of the thread's newest event, read together with it.
+const THREAD_SQL: &str = "SELECT data, (SELECT ts FROM events WHERE thread = threads.id ORDER BY seq DESC LIMIT 1) FROM threads";
+
+fn thread_row(data: String, last: Option<i64>) -> Result<Thread> {
+    let mut t: Thread = serde_json::from_str(&data)?;
+    t.updated_at = last.unwrap_or(0);
+    Ok(t)
+}
+
+/// Counts an agent task until it is dropped.
+struct Live(Arc<AtomicUsize>);
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 fn load(db: &Connection, id: &str) -> Result<Thread> {
-    let data: Option<String> = db
-        .query_row("SELECT data FROM threads WHERE id = ?1", [id], |r| r.get(0))
+    let row: Option<(String, Option<i64>)> = db
+        .query_row(&format!("{THREAD_SQL} WHERE id = ?1"), [id], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .optional()?;
-    Ok(serde_json::from_str(
-        &data.ok_or_else(|| anyhow!("no such thread: {id}"))?,
-    )?)
+    let (data, last) = row.ok_or_else(|| anyhow!("no such thread: {id}"))?;
+    thread_row(data, last)
+}
+
+/// First 60 characters of a prompt, whitespace collapsed; `None` for a prompt that is only blanks.
+fn title_of(text: &str) -> Option<String> {
+    let t = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let n = t.chars().count();
+    match n {
+        0 => None,
+        1..=60 => Some(t),
+        _ => Some(format!("{}…", t.chars().take(59).collect::<String>())),
+    }
+}
+
+/// Decides the type from the first bytes; the extension and the client's `mime` prove nothing.
+fn sniff_image(head: &[u8]) -> Option<&'static str> {
+    match head {
+        [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, ..] => Some("image/png"),
+        [0xff, 0xd8, 0xff, ..] => Some("image/jpeg"),
+        [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
+        [
+            b'R',
+            b'I',
+            b'F',
+            b'F',
+            _,
+            _,
+            _,
+            _,
+            b'W',
+            b'E',
+            b'B',
+            b'P',
+            ..,
+        ] => Some("image/webp"),
+        _ => None,
+    }
 }
 
 fn save(db: &Connection, t: &Thread) -> Result<()> {
@@ -158,6 +281,11 @@ impl Hub {
              -- `seed`: the thread's agent does not remember the imported history yet.
              CREATE TABLE IF NOT EXISTS t3_imports (
                  thread TEXT PRIMARY KEY, t3_thread_id TEXT NOT NULL UNIQUE, seed INTEGER NOT NULL
+             );
+             -- Messages sent while ripd was draining for a reload; `files` is a JSON list of `Attached`.
+             CREATE TABLE IF NOT EXISTS queue (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL,
+                 text TEXT NOT NULL, files TEXT NOT NULL
              );",
         )?;
         db.execute_batch(orch::SCHEMA)?;
@@ -166,6 +294,11 @@ impl Hub {
             db: Mutex::new(db),
             live: Default::default(),
             agents: Default::default(),
+            running: Default::default(),
+            reconfigured: Default::default(),
+            state: watch::channel(DaemonState::default()).0,
+            exec: Notify::new(),
+            boot: now_ms(),
             idle: Duration::from_secs(
                 std::env::var("RIPPERDOC_IDLE_SECS")
                     .ok()
@@ -205,8 +338,44 @@ impl Hub {
             if matches!(t.role, Role::Coordinator { .. }) {
                 let _ = hub.wake.send(t.id.clone());
             }
+            hub.backfill_title(&t)?;
         }
+        // Messages queued by the daemon that exec'd into this one.
+        let queued = hub.clone();
+        tokio::spawn(async move { queued.flush_queue().await });
         Ok(hub)
+    }
+
+    /// Threads from before titles existed get theirs from their history.
+    fn backfill_title(&self, t: &Thread) -> Result<()> {
+        if t.title.is_some() {
+            return Ok(());
+        }
+        let db = self.db.lock().unwrap();
+        let title = match (&t.imported_from, &t.role) {
+            (Some(i), _) => title_of(&i.title),
+            (None, Role::Plain) => db
+                .query_row(
+                    "SELECT payload FROM events WHERE thread = ?1 AND kind = 'user_msg' ORDER BY seq LIMIT 1",
+                    [&t.id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|p| serde_json::from_str::<Value>(&p).ok())
+                .and_then(|p| title_of(p["text"].as_str().unwrap_or_default())),
+            _ => None,
+        };
+        if title.is_some() {
+            // Reloaded: the caller may just have changed the state of `t`.
+            save(
+                &db,
+                &Thread {
+                    title,
+                    ..load(&db, &t.id)?
+                },
+            )?;
+        }
+        Ok(())
     }
 
     pub fn thread(&self, id: &str) -> Result<Thread> {
@@ -215,9 +384,25 @@ impl Hub {
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
         let db = self.db.lock().unwrap();
-        let mut st = db.prepare("SELECT data FROM threads ORDER BY rowid")?;
-        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
-        rows.map(|r| Ok(serde_json::from_str(&r?)?)).collect()
+        let mut st = db.prepare(&format!("{THREAD_SQL} ORDER BY rowid"))?;
+        let rows = st.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?;
+        rows.map(|r| {
+            let (data, last) = r?;
+            thread_row(data, last)
+        })
+        .collect()
+    }
+
+    /// Threads with a turn that has not ended (running, or waiting for an approval).
+    fn active_turns(&self) -> Result<u64> {
+        let n: i64 = self.db.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM threads WHERE json_extract(data, '$.state') IN ('running', 'awaiting_approval')",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
     }
 
     /// Take the subscription before the list, so a change in between shows up in both and the
@@ -335,6 +520,7 @@ impl Hub {
             self.worker_done(db, &t, program, unit, ev.seq, state == State::Failed)?;
         }
         tx.commit()?;
+        t.updated_at = ev.ts;
         let _ = self.changes.send(t.clone());
         match &t.role {
             Role::Coordinator { .. } if state == State::Idle => {
@@ -452,12 +638,23 @@ impl Hub {
     }
 
     /// Check-and-set under one lock, so two concurrent sends cannot both start a turn.
-    fn begin_turn(&self, db: &Connection, id: &str, text: &str) -> Result<Thread> {
-        let t = load(db, id)?;
+    fn begin_turn(&self, db: &Connection, id: &str, m: &Msg) -> Result<Thread> {
+        let mut t = load(db, id)?;
         if matches!(t.state, State::Running | State::AwaitingApproval) {
             bail!("thread is busy ({:?})", t.state);
         }
-        self.append(db, id, EventKind::UserMsg, json!({"text": text}))?;
+        // Coordinators and workers are named by their role; their first prompt is a long preamble.
+        if t.title.is_none() && t.role == Role::Plain && t.imported_from.is_none() {
+            t.title = title_of(&m.text);
+            if t.title.is_some() {
+                save(db, &t)?;
+            }
+        }
+        let mut payload = json!({"text": m.text});
+        if !m.files.is_empty() {
+            payload["attachments"] = json!(m.files);
+        }
+        self.append(db, id, EventKind::UserMsg, payload)?;
         self.set_state_locked(db, id, State::Running)?;
         Ok(t)
     }
@@ -491,10 +688,12 @@ impl Hub {
             role: Role::Plain,
             worktree,
             imported_from: None,
+            title: None,
+            updated_at: 0,
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
         if let Some(prompt) = p.prompt {
-            self.send(&t.id, prompt).await?;
+            self.send(&t.id, prompt, vec![]).await?;
         }
         self.thread(&t.id)
     }
@@ -543,26 +742,259 @@ impl Hub {
         ))
     }
 
-    pub async fn send(self: &Arc<Self>, id: &str, text: String) -> Result<()> {
+    pub async fn send(
+        self: &Arc<Self>,
+        id: &str,
+        text: String,
+        attachments: Vec<Attachment>,
+    ) -> Result<()> {
+        let files = self.stage(id, &attachments)?;
+        self.send_staged(id, Msg { text, files }).await
+    }
+
+    async fn send_staged(self: &Arc<Self>, id: &str, m: Msg) -> Result<()> {
         // `agents` is held across begin_turn so `retire` cannot slip between "turn started" and
         // "agent found": it either sees Running and keeps the agent, or removes it before we look.
+        // The drain flag is read under it too, so no turn starts once a reload has seen "quiet".
         let tx = {
             let mut agents = self.agents.lock().unwrap();
-            let t = self.begin_turn(&self.db.lock().unwrap(), id, &text)?;
+            if self.state.borrow().draining {
+                return self.enqueue(id, &m);
+            }
+            let t = self.begin_turn(&self.db.lock().unwrap(), id, &m)?;
+            // The thread was reconfigured: let the old process go, the new one starts with its mode.
+            if self.reconfigured.lock().unwrap().remove(id) {
+                agents.remove(id);
+            }
             agents
                 .entry(id.into())
                 .or_insert_with(|| self.spawn(t))
                 .clone()
         };
-        self.deliver(id, tx, text).await
+        self.deliver(id, tx, m).await
     }
 
-    async fn deliver(&self, id: &str, tx: mpsc::Sender<Cmd>, text: String) -> Result<()> {
-        if tx.send(Cmd::Send(text)).await.is_err() {
+    async fn deliver(&self, id: &str, tx: mpsc::Sender<Cmd>, m: Msg) -> Result<()> {
+        if tx.send(Cmd::Send(m)).await.is_err() {
             self.set_state(id, State::Failed)?;
             bail!("agent process just exited, send again");
         }
         Ok(())
+    }
+
+    /// Copy the files of a message to `attachments/<thread>/` (the agent reads the copy, so the
+    /// original may change or vanish) and say what they are. Nothing but a regular file of at most
+    /// 20 MB is accepted: not a directory, not a symlink (whose target nobody vetted).
+    fn stage(&self, id: &str, files: &[Attachment]) -> Result<Vec<Attached>> {
+        if files.is_empty() {
+            return Ok(vec![]);
+        }
+        self.thread(id)?;
+        let dir = self.home.join("attachments").join(id);
+        let mut out = vec![];
+        for f in files {
+            let meta = std::fs::symlink_metadata(&f.path)
+                .map_err(|e| anyhow!("attachment {}: {e}", f.path))?;
+            if !meta.is_file() {
+                bail!(
+                    "attachment {} is not a regular file (symlinks are refused)",
+                    f.path
+                );
+            }
+            if meta.len() > MAX_ATTACHMENT {
+                bail!(
+                    "attachment {} is too large ({} bytes, the limit is {MAX_ATTACHMENT})",
+                    f.path,
+                    meta.len()
+                );
+            }
+            let bytes =
+                std::fs::read(&f.path).map_err(|e| anyhow!("attachment {}: {e}", f.path))?;
+            let base = Path::new(&f.path)
+                .file_name()
+                .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+            let name = slugify(&base);
+            std::fs::create_dir_all(&dir)?;
+            let copy = dir.join(format!("{}-{name}", now_ms()));
+            std::fs::write(&copy, &bytes)?;
+            out.push(Attached {
+                path: copy.display().to_string(),
+                name: base,
+                mime: sniff_image(&bytes)
+                    .unwrap_or("application/octet-stream")
+                    .into(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// A send during a drain: kept in SQLite (it survives the exec) and told to the user.
+    fn enqueue(&self, id: &str, m: &Msg) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        load(&db, id)?;
+        db.execute(
+            "INSERT INTO queue (thread, text, files) VALUES (?1, ?2, ?3)",
+            params![id, m.text, serde_json::to_string(&m.files)?],
+        )?;
+        self.append(
+            &db,
+            id,
+            EventKind::Info,
+            json!({"message": "ripd is reloading: the message is queued and goes out when it is back"}),
+        )?;
+        Ok(())
+    }
+
+    /// Deliver what `enqueue` kept, in order; messages for one thread travel as one turn. A message
+    /// that cannot be delivered is reported on its thread and dropped: retrying forever helps nobody.
+    async fn flush_queue(self: &Arc<Self>) {
+        let rows: Vec<(i64, String, String, String)> = {
+            let db = self.db.lock().unwrap();
+            let Ok(mut st) = db.prepare("SELECT id, thread, text, files FROM queue ORDER BY id")
+            else {
+                return;
+            };
+            let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            else {
+                return;
+            };
+            rows.flatten().collect()
+        };
+        let mut order: Vec<String> = vec![];
+        for (_, thread, ..) in &rows {
+            if !order.contains(thread) {
+                order.push(thread.clone());
+            }
+        }
+        for thread in order {
+            let mine = rows.iter().filter(|r| r.1 == thread);
+            let text = mine
+                .clone()
+                .map(|r| r.2.as_str())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let files = mine
+                .clone()
+                .flat_map(|r| serde_json::from_str::<Vec<Attached>>(&r.3).unwrap_or_default())
+                .collect();
+            let res = self.send_staged(&thread, Msg { text, files }).await;
+            let _ = self.db.lock().unwrap().execute(
+                "DELETE FROM queue WHERE thread = ?1 AND id <= ?2",
+                params![thread, mine.map(|r| r.0).max()],
+            );
+            if let Err(e) = res {
+                let _ = self.emit(
+                    &thread,
+                    EventKind::Error,
+                    json!({"message": format!("queued message was not delivered: {e:#}")}),
+                );
+            }
+        }
+    }
+
+    /// `thread.configure`: the claude permission mode for the next turn on.
+    pub fn configure(&self, id: &str, mode: Option<String>) -> Result<Thread> {
+        if mode.as_ref().is_some_and(|m| {
+            m.is_empty() || m.len() > 32 || !m.chars().all(|c| c.is_ascii_alphanumeric())
+        }) {
+            bail!("invalid permission mode");
+        }
+        let db = self.db.lock().unwrap();
+        let mut t = load(&db, id)?;
+        let Provider::Claude { permission_mode } = &mut t.provider else {
+            bail!("this agent has no permission modes");
+        };
+        *permission_mode = mode.clone();
+        save(&db, &t)?;
+        // Only the process in flight keeps the old mode, and the next send replaces it.
+        self.reconfigured.lock().unwrap().insert(id.into());
+        let ev = self.append(
+            &db,
+            id,
+            EventKind::Info,
+            json!({"message": format!("permission mode: {} (from the next turn)", mode.as_deref().unwrap_or("default"))}),
+        )?;
+        t.updated_at = ev.ts;
+        let _ = self.changes.send(t.clone());
+        Ok(t)
+    }
+
+    // ---- reload ------------------------------------------------------------------------------
+
+    pub fn daemon_state(&self) -> watch::Receiver<DaemonState> {
+        self.state.subscribe()
+    }
+
+    /// `daemon.reload`: stop starting turns, wait for the running ones, then ask `main` to exec.
+    /// Returns at once; a second call while draining just reports the same drain.
+    pub fn reload(self: &Arc<Self>, timeout: Option<Duration>, force: bool) -> Result<DaemonState> {
+        let agents = self.agents.lock().unwrap();
+        if self.state.borrow().draining {
+            return Ok(self.state.borrow().clone());
+        }
+        let now = DaemonState {
+            draining: true,
+            active_turns: self.active_turns()?,
+            error: None,
+        };
+        self.state.send_replace(now.clone());
+        drop(agents);
+        let hub = self.clone();
+        tokio::spawn(async move { hub.drain(timeout, force).await });
+        Ok(now)
+    }
+
+    async fn drain(self: Arc<Self>, timeout: Option<Duration>, force: bool) {
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        loop {
+            let active = {
+                // The lock `send` takes: nothing starts a turn between the count and the close.
+                let mut agents = self.agents.lock().unwrap();
+                let n = self.active_turns().unwrap_or(u64::MAX);
+                if n == 0 || (force && deadline.is_some_and(|d| tokio::time::Instant::now() >= d)) {
+                    // Dropping the senders ends every agent the quiet way (idle shutdown).
+                    agents.clear();
+                    break;
+                }
+                n
+            };
+            if deadline.is_some_and(|d| tokio::time::Instant::now() >= d) {
+                self.state.send_replace(DaemonState {
+                    draining: false,
+                    active_turns: active,
+                    error: Some(format!(
+                        "reload aborted: {active} turn(s) still running after {}s (use --force to restart anyway)",
+                        timeout.map_or(0, |t| t.as_secs())
+                    )),
+                });
+                self.flush_queue().await;
+                return;
+            }
+            self.state.send_if_modified(|s| {
+                let changed = s.active_turns != active;
+                s.active_turns = active;
+                changed
+            });
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // The children are killed when their tasks end; the exec must not leave one behind.
+        for _ in 0..100 {
+            if self.running.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.exec.notify_one();
+    }
+
+    /// `main` could not exec the new binary: carry on as before and say so.
+    pub async fn reload_failed(self: &Arc<Self>, why: String) {
+        self.state.send_replace(DaemonState {
+            draining: false,
+            active_turns: 0,
+            error: Some(why),
+        });
+        self.flush_queue().await;
     }
 
     /// Tell an idle coordinator what its workers finished: one `[ripd] inbox: N new` message for
@@ -571,14 +1003,17 @@ impl Hub {
     /// one is woken too (a send resumes it); marking entries announced first keeps a coordinator
     /// that fails at once from being retried for the same entries.
     async fn wake_coordinator(self: &Arc<Self>, id: &str) -> Result<()> {
-        let (tx, text) = {
+        let (tx, m) = {
             let mut agents = self.agents.lock().unwrap();
             let db = self.db.lock().unwrap();
             let t = load(&db, id)?;
             let Role::Coordinator { program } = &t.role else {
                 return Ok(());
             };
-            if matches!(t.state, State::Running | State::AwaitingApproval) {
+            // The entries stay unannounced; a restarted ripd wakes every coordinator at start.
+            if matches!(t.state, State::Running | State::AwaitingApproval)
+                || self.state.borrow().draining
+            {
                 return Ok(());
             }
             let n: i64 = db.query_row(
@@ -593,17 +1028,17 @@ impl Hub {
                 "UPDATE inbox SET announced = 1 WHERE program = ?1 AND announced = 0",
                 [program],
             )?;
-            let text = format!("[ripd] inbox: {n} new");
-            let t = self.begin_turn(&db, id, &text)?;
+            let m = Msg::text(format!("[ripd] inbox: {n} new"));
+            let t = self.begin_turn(&db, id, &m)?;
             (
                 agents
                     .entry(id.into())
                     .or_insert_with(|| self.spawn(t))
                     .clone(),
-                text,
+                m,
             )
         };
-        self.deliver(id, tx, text).await
+        self.deliver(id, tx, m).await
     }
 
     /// Called by an agent that has been quiet for `idle`: true means it was unregistered and must
@@ -640,9 +1075,14 @@ impl Hub {
 
     fn spawn(self: &Arc<Self>, t: Thread) -> mpsc::Sender<Cmd> {
         let (tx, rx) = mpsc::channel(8);
-        let mine = tx.clone();
+        // Weak: a sender kept here would stop the agent from seeing "every sender dropped", which
+        // is how `agents.remove`/`clear` (reconfigure, reload) tells it to go.
+        let mine = tx.downgrade();
         let hub = self.clone();
+        self.running.fetch_add(1, Ordering::SeqCst);
+        let live = Live(self.running.clone());
         tokio::spawn(async move {
+            let _live = live;
             let id = t.id.clone();
             let res = match t.provider {
                 Provider::Claude { .. } => claude::run(&hub, t, rx).await,
@@ -651,7 +1091,10 @@ impl Hub {
             // A retired agent is already unregistered (and maybe replaced): nothing left to report.
             let current = {
                 let mut agents = hub.agents.lock().unwrap();
-                let ours = agents.get(&id).is_some_and(|c| c.same_channel(&mine));
+                let ours = agents
+                    .get(&id)
+                    .zip(mine.upgrade())
+                    .is_some_and(|(c, m)| c.same_channel(&m));
                 if ours {
                     agents.remove(&id);
                 }
@@ -776,8 +1219,13 @@ impl Hub {
                 t3_thread_id: f.id.clone(),
                 title: f.title.clone(),
             })),
+            title: title_of(&f.title),
+            updated_at: 0,
         };
         let resumable = t.provider_session.is_some();
+        // Dated like the conversation, so the thread list shows when it was last active, not when
+        // it was imported.
+        let last = entries.iter().map(|e| e.ts).max().unwrap_or_else(now_ms);
         let tx = db.unchecked_transaction()?;
         save(&db, &t)?;
         db.execute(
@@ -792,14 +1240,18 @@ impl Hub {
         } else {
             "the agent session cannot be resumed; the first message will carry the history as context"
         };
-        self.append(
+        self.append_at(
             &db,
             &t.id,
             EventKind::Info,
             json!({"message": format!("imported from T3 Code \"{}\" ({} messages); {how}", f.title, f.messages)}),
+            last,
         )?;
         tx.commit()?;
-        let _ = self.changes.send(t.clone());
+        let _ = self.changes.send(Thread {
+            updated_at: last,
+            ..t.clone()
+        });
         Ok(T3Imported {
             t3_thread_id: f.id.clone(),
             thread_id: t.id,
@@ -810,23 +1262,23 @@ impl Hub {
 
     // ---- Orchestrate ------------------------------------------------------------------------
 
-    /// The MCP server a coordinator's agent gets: `rip mcp` bound to its thread. Workers and
-    /// plain threads get none.
-    pub fn mcp_server(&self, t: &Thread) -> Option<(String, Vec<String>)> {
-        matches!(t.role, Role::Coordinator { .. }).then(|| {
-            (
-                self.rip_bin.display().to_string(),
-                [
-                    "mcp",
-                    "--thread",
-                    &t.id,
-                    "--socket",
-                    &rip_proto::socket_path().display().to_string(),
-                ]
-                .map(String::from)
-                .to_vec(),
-            )
-        })
+    /// The MCP server an agent gets: `rip mcp` bound to its thread. A coordinator gets all the
+    /// orchestrator tools and nothing else (the `bool` asks for strict config); a plain thread gets
+    /// `reload` only, next to whatever MCP servers the user has. Workers get none.
+    pub fn mcp_server(&self, t: &Thread) -> Option<(String, Vec<String>, bool)> {
+        let coordinator = match t.role {
+            Role::Coordinator { .. } => true,
+            Role::Plain => false,
+            Role::Worker { .. } => return None,
+        };
+        let mut args = ["mcp", "--thread", &t.id, "--socket"]
+            .map(String::from)
+            .to_vec();
+        args.push(rip_proto::socket_path().display().to_string());
+        if !coordinator {
+            args.push("--reload-only".into());
+        }
+        Some((self.rip_bin.display().to_string(), args, coordinator))
     }
 
     fn provider(choice: ProviderChoice, permission_mode: Option<String>) -> Provider {
@@ -856,6 +1308,8 @@ impl Hub {
             },
             worktree: None,
             imported_from: None,
+            title: None,
+            updated_at: 0,
         };
         let prompt = {
             let db = self.db.lock().unwrap();
@@ -876,7 +1330,7 @@ impl Hub {
             )?;
             orch::render_coordinator_prompt(&program, &orch::standing(&db, &program)?, &p.prompt)
         };
-        self.send(&t.id, prompt).await?;
+        self.send(&t.id, prompt, vec![]).await?;
         self.thread(&t.id)
     }
 
@@ -984,6 +1438,8 @@ impl Hub {
                 },
                 worktree,
                 imported_from: None,
+                title: None,
+                updated_at: 0,
             };
             orch::unit_insert(
                 &db,
@@ -1006,7 +1462,48 @@ impl Hub {
             unit: unit.clone(),
             thread: t.id.clone(),
         };
-        self.send(&t.id, prompt).await?;
+        self.send(&t.id, prompt, vec![]).await?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc_4648() {
+        for (raw, enc) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64(raw.as_bytes()), enc);
+        }
+        assert_eq!(base64(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    #[test]
+    fn titles_are_one_short_line() {
+        assert_eq!(title_of("  fix\n the   bug "), Some("fix the bug".into()));
+        assert_eq!(title_of(" \n "), None);
+        let t = title_of(&"x".repeat(100)).unwrap();
+        assert_eq!(t.chars().count(), 60);
+        assert!(t.ends_with('…'));
+        assert_eq!(title_of(&"y".repeat(60)).unwrap().chars().count(), 60);
+    }
+
+    #[test]
+    fn images_are_told_by_their_first_bytes() {
+        assert_eq!(sniff_image(b"\x89PNG\r\n\x1a\n...."), Some("image/png"));
+        assert_eq!(sniff_image(&[0xff, 0xd8, 0xff, 0xe0]), Some("image/jpeg"));
+        assert_eq!(sniff_image(b"GIF89a"), Some("image/gif"));
+        assert_eq!(sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
+        assert_eq!(sniff_image(b"RIFF\0\0\0\0WAVEfmt "), None);
+        assert_eq!(sniff_image(b"just text"), None);
     }
 }
