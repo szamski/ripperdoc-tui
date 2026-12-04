@@ -25,12 +25,23 @@ an import) and how long ago it last did anything.
 
 | Where | Keys |
 | --- | --- |
-| everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code, `ctrl+q` / `ctrl+c` quit (agents keep running) |
+| everywhere | `ctrl+n` new thread, `ctrl+r` resume picker, `ctrl+o` Orchestrate form, `ctrl+t` import from T3 Code, `ctrl+q` quit (agents keep running; `ctrl+c` quits too, except while the agent works, see below), `ctrl+g` mouse capture on/off |
 | Home | arrows + Enter pick a menu entry, `ctrl+p` provider, `shift+tab` permission mode, `esc` clears the prompt and chips |
 | prompt | `shift+tab` permission mode, `/attach PATH`, `ctrl+v` paste a clipboard image (macOS), `ctrl+x` remove the last chip |
-| thread | `esc` Home, PgUp/PgDn/`ctrl+u`/`ctrl+d` scroll (it follows the tail again at the bottom), `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
+| thread | `esc` Home, `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
+| thread, scroll | arrows scroll 3 lines while the prompt is empty (`alt+↑/↓` always), PgUp/PgDn a page, `ctrl+u`/`ctrl+d` half a page, `End` or `ctrl+e` back to the tail; the wheel (and a finger drag, where the terminal turns it into the wheel) scrolls 3 lines per notch, in the overlays too |
+| thread, agent working | Enter queues the message, `ctrl+s` steers, `esc` `esc` or `ctrl+c` stops the turn, `ctrl+x` on an empty prompt takes the last queued message back, `/queue clear` all of them |
 | picker | type to filter, arrows, Enter opens |
 | import | space marks, `a` marks all, Enter imports the marked threads (or the one under the cursor) and opens the first |
+
+The logo is one data table (`GLYPHS` in `crates/rip/src/tui/logo.rs`, a 4-row face with cut corners and a circuit trace under
+it) in four sizes: `RIPPERDOC` on one line (76 columns, 18 rows or more), `RIPPER` over `DOC` (39 columns, 22 rows), a spaced one-line
+title (23 columns) and plain text. Swapping the font means replacing the table.
+
+Scrolling: the view stays where it is while news arrives (the offset follows the tail), and a row above the prompt says how
+much came in: `↓ 12 new · ctrl+e`. Mouse capture is on by default; the price is that selecting text needs shift (option on macOS),
+so `ctrl+g` turns it off (the footer shows `mouse:on|off`) and keeps the choice as `mouse=off` in `$RIPPERDOC_HOME/config`. The
+prompt has no cursor, so with text in it plain arrows do nothing; `alt+↑/↓` scroll anyway.
 
 `RIPPERDOC_NO_ANIM=1` freezes the logo (static gradient, no glitch). The logo is drawn in 24-bit colour when `COLORTERM` says
 `truecolor`/`24bit`, else with the 256-colour palette. Home animates (~20 fps); the thread view, the picker and Home spin
@@ -49,6 +60,25 @@ ripd carries this on two ephemeral notifications that are never stored in SQLite
 text}` (no `seq`; a subscriber connected mid-turn sees deltas only from then on) and `activity` `{thread, activity: {status,
 detail, since, now} | null}` (sent after the replay by `events.subscribe` and in `threads.subscribe`, for running threads).
 Claude runs with `--include-partial-messages`; ACP chunks become deltas and ripd stores one `agent_text` when the block ends.
+
+### Queue, steer and interrupt
+
+`thread.send {thread, text, attachments, mode}` takes `mode`: `auto` (default: queue when the thread is in a turn, else start one),
+`queue` (always behind the thread's queue) or `steer`; it answers `{queued: bool}`. The queue is a SQLite table per thread (the one a
+reload drains into), so it survives a restart of ripd; messages and their attachments go out one per turn, each when the previous
+turn went idle. `queue.list {thread}`, `queue.remove {thread, id? | all?}` (neither: the last one) and `queue.resume {thread}` answer
+`{items: [{id, text, attachments}], paused}`; `events.subscribe` starts with a `queue` notification `{thread, queue}` and sends
+another on every change. In the TUI the queue shows above the prompt: `⏳ queued (2): first words… · ctrl+x`.
+
+`thread.interrupt {thread}` stops the turn in flight: Claude gets a `control_request` `interrupt` (the process lives on and the
+next message uses it), ACP gets `session/cancel` (pending permission requests are answered `cancelled`). The thread goes Idle
+with an `info` event `interrupted` (no error), and its queue is **held**: the TUI says `queue paused — Enter to resume` (Enter on
+the empty prompt calls `queue.resume`; any message the user sends starts again too). A failed turn holds the queue the same way.
+
+Steer cuts the turn short and sends the message at once, stored as a `user_msg` with `steer: true` (drawn with `↪`). Claude's
+stream-json does not steer: a user message written during a turn is queued by the CLI and run as a separate turn after it
+(verified live with claude 2.1.x), so steer is an interrupt followed by the message, with the thread staying `running`. ACP steer
+is `session/cancel` and a new `session/prompt`.
 
 ## Permission mode (Claude)
 

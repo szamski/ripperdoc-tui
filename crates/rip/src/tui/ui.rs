@@ -278,11 +278,28 @@ impl App {
         let shown = pend.len().min(if area.height >= 24 { 4 } else { 2 });
         let chips = self.chips_line(area.width as usize);
         let working = self.activity_line(area.width as usize);
-        let [head, chat, work, waiting, chips_a, input, caption, foot] = Layout::vertical([
+        let queued = self.queue_line(area.width as usize);
+        // The row is there while the view is off the bottom (decided before the lines are laid out,
+        // so it is blank for the moment a short transcript clamps the offset back to 0).
+        let off_bottom = self.scroll > 0;
+        let [
+            head,
+            chat,
+            pos,
+            work,
+            waiting,
+            queue_a,
+            chips_a,
+            input,
+            caption,
+            foot,
+        ] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
+            Constraint::Length(u16::from(off_bottom)),
             Constraint::Length(u16::from(working.is_some())),
             Constraint::Length(if pend.is_empty() { 0 } else { 1 + shown as u16 }),
+            Constraint::Length(u16::from(queued.is_some())),
             Constraint::Length(u16::from(chips.is_some())),
             Constraint::Length(self.input_h(area.width)),
             Constraint::Length(1),
@@ -294,8 +311,26 @@ impl App {
 
         let lines = self.chat_lines(chat.width as usize, chat.height as usize);
         f.render_widget(Paragraph::new(lines), chat);
+        if off_bottom && self.scroll > 0 {
+            let new = self.anchor.1.saturating_sub(self.bottom);
+            let text = if new > 0 {
+                format!(" ↓ {new} new · ctrl+e")
+            } else {
+                " ↓ ctrl+e bottom".into()
+            };
+            f.render_widget(
+                Line::styled(
+                    clip(&text, pos.width as usize),
+                    Style::new().fg(Color::Black).bg(Color::Cyan),
+                ),
+                pos,
+            );
+        }
         if let Some(line) = working {
             f.render_widget(line, work);
+        }
+        if let Some(line) = queued {
+            f.render_widget(line, queue_a);
         }
 
         if !pend.is_empty() {
@@ -390,26 +425,78 @@ impl App {
                 format!(" {}", clip(&reloading(n), w - 1)),
                 Style::new().yellow(),
             )
+        } else if self.armed {
+            Line::styled(
+                format!(
+                    " {}",
+                    fit(&["esc again to stop the agent", "esc again to stop"], w - 1)
+                ),
+                Style::new().yellow().bold(),
+            )
         } else {
-            let hints: &[&str] = if pend.is_empty() {
-                &[
-                    "esc home · ctrl+r threads · ctrl+n new · pgup/pgdn scroll · ctrl+q quit",
-                    "esc home · ctrl+r threads · pgup/pgdn scroll · ctrl+q quit",
-                    "esc home · ctrl+r threads · ctrl+q quit",
-                    "esc home · ctrl+r threads",
-                    "esc home",
+            let mouse = if self.mouse { "on" } else { "off" };
+            let busy = self.current.as_deref().is_some_and(|id| self.busy(id));
+            let hints: Vec<String> = if pend.is_empty() && busy {
+                [
+                    "ctrl+s steer · esc esc stop · enter queue · ctrl+q quit",
+                    "ctrl+s steer · esc esc stop · enter queue",
+                    "ctrl+s steer · esc esc stop",
+                    "ctrl+s steer",
+                ]
+                .map(String::from)
+                .to_vec()
+            } else if pend.is_empty() {
+                vec![
+                    format!(
+                        "esc home · ctrl+r threads · ↑↓ scroll · ctrl+g mouse:{mouse} · ctrl+q quit"
+                    ),
+                    format!("esc home · ctrl+r threads · ↑↓ scroll · ctrl+g mouse:{mouse}"),
+                    format!("esc home · ↑↓ scroll · ctrl+g mouse:{mouse} · ctrl+q quit"),
+                    format!("esc home · ↑↓ scroll · ctrl+g mouse:{mouse}"),
+                    "esc home · ctrl+r threads".into(),
+                    "esc home".into(),
                 ]
             } else {
-                &[
+                [
                     "a allow · d deny · [ ] pick · esc home · ctrl+q quit",
                     "a allow · d deny · [ ] pick · esc home",
                     "a/d · [ ] · esc home",
                     "esc home",
                 ]
+                .map(String::from)
+                .to_vec()
             };
-            Line::styled(format!(" {}", fit(hints, w - 1)), Style::new().dark_gray())
+            Line::styled(format!(" {}", fit(&hints, w - 1)), Style::new().dark_gray())
         };
         f.render_widget(line, foot);
+    }
+
+    /// `⏳ queued (2): first words…` above the prompt; a held queue says how to go on.
+    fn queue_line(&self, w: usize) -> Option<Line<'static>> {
+        let q = self.queue.get(self.current.as_ref()?)?;
+        let first = q.items.first()?;
+        let n = q.items.len();
+        let one = first.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if q.paused {
+            let head = format!(" ⏸ queue paused ({n}) — Enter to resume");
+            return Some(Line::styled(
+                clip(&head, w),
+                Style::new().fg(Color::Yellow).bold(),
+            ));
+        }
+        let head = format!(" ⏳ queued ({n}): ");
+        let hint = " · ctrl+x";
+        let room = w.saturating_sub(head.width());
+        let (text, hint) = if one.width() + hint.width() <= room {
+            (one, hint)
+        } else {
+            (clip(&one, room), "")
+        };
+        Some(Line::from(vec![
+            Span::styled(head, Style::new().fg(Color::Yellow)),
+            Span::styled(text, Style::new().fg(Color::Yellow).dim()),
+            Span::styled(hint, Style::new().dark_gray()),
+        ]))
     }
 
     /// `claude · 1a2b3c4d · running · title · worktree rip/x · C`, the tail dropped when it does not fit.

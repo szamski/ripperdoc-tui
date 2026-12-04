@@ -22,31 +22,44 @@ fn config_path(home: &Path) -> PathBuf {
     home.join("config")
 }
 
-/// `permission_mode=<mode>` of the config file (`key=value` lines, `#` comments).
-pub fn read_mode(home: &Path) -> Option<String> {
+/// `key=value` of the config file (`#` comments).
+fn read_key(home: &Path, key: &str) -> Option<String> {
     let text = std::fs::read_to_string(config_path(home)).ok()?;
     text.lines()
         .filter_map(|l| l.split_once('='))
-        .find(|(k, _)| k.trim() == "permission_mode")
+        .find(|(k, _)| k.trim() == key)
         .map(|(_, v)| v.trim().to_string())
-        .filter(|m| MODES.contains(&m.as_str()))
 }
 
-/// Sets `permission_mode`, keeping every other line of the file.
-pub fn write_mode(home: &Path, mode: &str) -> io::Result<()> {
+/// Sets `key`, keeping every other line of the file.
+fn write_key(home: &Path, key: &str, value: &str) -> io::Result<()> {
     let path = config_path(home);
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut lines: Vec<String> = old
         .lines()
-        .filter(|l| {
-            l.split_once('=')
-                .is_none_or(|(k, _)| k.trim() != "permission_mode")
-        })
+        .filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key))
         .map(String::from)
         .collect();
-    lines.push(format!("permission_mode={mode}"));
+    lines.push(format!("{key}={value}"));
     std::fs::create_dir_all(home)?;
     std::fs::write(path, lines.join("\n") + "\n")
+}
+
+pub fn read_mode(home: &Path) -> Option<String> {
+    read_key(home, "permission_mode").filter(|m| MODES.contains(&m.as_str()))
+}
+
+pub fn write_mode(home: &Path, mode: &str) -> io::Result<()> {
+    write_key(home, "permission_mode", mode)
+}
+
+/// Mouse capture (wheel and touch scrolling); on unless the config says `mouse=off`.
+pub fn read_mouse(home: &Path) -> bool {
+    read_key(home, "mouse").is_none_or(|v| v != "off")
+}
+
+pub fn write_mouse(home: &Path, on: bool) -> io::Result<()> {
+    write_key(home, "mouse", if on { "on" } else { "off" })
 }
 
 /// Where clipboard images wait to be sent.

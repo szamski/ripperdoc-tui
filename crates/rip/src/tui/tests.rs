@@ -124,10 +124,11 @@ fn home_renders_at_all_sizes() {
         // input box has to be there.
         assert!(text.contains('┌') && text.contains('┘'), "{w}x{h}\n{text}");
     }
-    // The big logo needs room; the narrow ones fall back to the compact one.
-    assert!(render(&mut a, 160, 40).contains("██╔══██╗"));
-    assert!(render(&mut a, 40, 20).contains("█▀▄ █ █▀▀ █▀▀ ██▄"));
-    assert!(render(&mut a, 30, 20).contains("RIPPERDOC"));
+    // The wide logo needs room; narrower screens get RIPPER over DOC, then the spaced title.
+    assert!(render(&mut a, 160, 40).contains("██▄▄▄█    ██    ██▄▄▄█"));
+    assert!(render(&mut a, 45, 30).contains("██▄▄▄█  ██  ██▄▄▄█"));
+    assert!(render(&mut a, 40, 20).contains("╶┤ R I P P E R D O C ├╴"));
+    assert!(render(&mut a, 22, 20).contains("RIPPERDOC"));
 }
 
 #[test]
@@ -400,19 +401,20 @@ fn gradient_moves_with_time_and_falls_back_to_256_colours() {
 
 #[test]
 fn every_logo_row_has_one_width() {
-    let rows = logo::rows(160, 40);
-    assert_eq!(rows.len(), 6);
-    assert!(
-        rows.iter()
-            .all(|r| r.chars().count() == logo::BIG_W as usize)
-    );
-    let small = logo::rows(40, 20);
-    assert!(
-        small
-            .iter()
-            .all(|r| r.chars().count() == logo::SMALL_W as usize)
-    );
+    let same = |rows: &[String], n: usize, w: u16| {
+        assert_eq!(rows.len(), n);
+        for r in rows {
+            assert_eq!(r.chars().count(), w as usize, "{r:?}");
+        }
+    };
+    same(&logo::rows(160, 40), 5, logo::WIDE_W);
+    same(&logo::rows(45, 30), 9, logo::STACK_W);
+    same(&logo::rows(40, 20), 1, logo::MINI_W);
     assert_eq!(logo::rows(20, 20), ["RIPPERDOC"]);
+    // The phone variant fits 40 columns of height 22 and the wide one 80x18.
+    assert_eq!(logo::rows(80, 18).len(), 5);
+    assert_eq!(logo::rows(39, 22).len(), 9);
+    assert_eq!(logo::rows(80, 17).len(), 1);
 }
 
 #[test]
@@ -939,6 +941,7 @@ fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
         files: vec![],
         raw: "again".into(),
         chips: vec![],
+        mode: "auto",
     };
     a.job_done(job, false);
     assert_eq!(a.input, "again");
@@ -1155,30 +1158,7 @@ fn a_long_transcript_scrolls_from_the_cache() {
     a.upsert(thread(id, State::Idle));
     a.screen = Screen::Thread;
     a.current = Some(id.into());
-    let mut evs = vec![];
-    for n in 0..300u64 {
-        evs.push(ev(
-            id,
-            3 * n + 1,
-            EventKind::UserMsg,
-            json!({"text": format!("question {n}")}),
-        ));
-        let body =
-            format!("## Answer {n}\n\n- point **a**\n- point `b`\n\n```rust\nfn f{n}() {{}}\n```");
-        evs.push(ev(
-            id,
-            3 * n + 2,
-            EventKind::AgentText,
-            json!({"text": body}),
-        ));
-        evs.push(ev(
-            id,
-            3 * n + 3,
-            EventKind::StateChanged,
-            json!({"state": "idle"}),
-        ));
-    }
-    a.events.insert(id.into(), evs);
+    a.events.insert(id.into(), history(id, 300));
     let text = render(&mut a, 45, 24);
     assert!(text.contains("fn f299() {}"), "{text}");
     // PageUp walks back through the whole history, one screenful at a time.
@@ -1198,4 +1178,357 @@ fn a_long_transcript_scrolls_from_the_cache() {
         "{text}"
     );
     assert_eq!(a.chat[id].n, 900);
+}
+
+/// `n` question/answer pairs of 3 events each (the answer is a few lines of markdown).
+fn history(id: &str, n: u64) -> Vec<Event> {
+    let mut evs = vec![];
+    for n in 0..n {
+        let body =
+            format!("## Answer {n}\n\n- point **a**\n- point `b`\n\n```rust\nfn f{n}() {{}}\n```");
+        for (i, (kind, payload)) in [
+            (EventKind::UserMsg, json!({"text": format!("question {n}")})),
+            (EventKind::AgentText, json!({"text": body})),
+            (EventKind::StateChanged, json!({"state": "idle"})),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            evs.push(ev(id, 3 * n + i as u64 + 1, kind, payload));
+        }
+    }
+    evs
+}
+
+/// Answers every call on the app's connection with `result`; the receiver sees (method, params).
+fn answering(l: UnixListener, result: Value) -> mpsc::Receiver<(String, Value)> {
+    use std::io::{BufRead, Write};
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let mut w = s.try_clone().unwrap();
+        for line in std::io::BufReader::new(s).lines().map_while(|l| l.ok()) {
+            let m: Value = serde_json::from_str(&line).unwrap();
+            let _ = tx.send((m["method"].as_str().unwrap().into(), m["params"].clone()));
+            let _ = writeln!(
+                w,
+                "{}",
+                json!({"jsonrpc": "2.0", "id": m["id"], "result": result})
+            );
+        }
+    });
+    rx
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn wheel(kind: MouseEventKind) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column: 5,
+        row: 5,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+fn queued(texts: &[&str], paused: bool) -> QueueState {
+    QueueState {
+        items: texts
+            .iter()
+            .zip(1..)
+            .map(|(t, id)| rip_proto::Queued {
+                id,
+                text: (*t).into(),
+                attachments: vec![],
+            })
+            .collect(),
+        paused,
+    }
+}
+
+#[test]
+fn arrows_wheel_and_halves_scroll_and_a_row_says_where_you_are() {
+    let (mut a, _l) = app();
+    let id = "5599ee55-1";
+    a.upsert(thread(id, State::Idle));
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    a.events.insert(id.into(), history(id, 100));
+    let text = render(&mut a, 45, 24);
+    assert!(
+        text.contains("fn f99() {}") && !text.contains(" ↓ "),
+        "{text}"
+    );
+    // Three lines per press with an empty prompt, both ways; the wheel does the same.
+    a.key(key(KeyCode::Up));
+    a.key(key(KeyCode::Up));
+    assert_eq!(a.scroll, 6);
+    a.key(key(KeyCode::Down));
+    assert_eq!(a.scroll, 3);
+    a.mouse_event(wheel(MouseEventKind::ScrollUp));
+    assert_eq!(a.scroll, 6);
+    a.mouse_event(wheel(MouseEventKind::ScrollDown));
+    a.mouse_event(wheel(MouseEventKind::ScrollDown));
+    a.mouse_event(wheel(MouseEventKind::ScrollDown));
+    assert_eq!(a.scroll, 0, "the wheel stops at the bottom");
+    // ctrl+u / ctrl+d move half of the visible lines.
+    render(&mut a, 45, 24);
+    let half = a.view_h / 2;
+    assert!(half > 3, "{half}");
+    a.key(ctrl('u'));
+    assert_eq!(a.scroll, half);
+    a.key(ctrl('d'));
+    assert_eq!(a.scroll, 0);
+    // Off the bottom a row of its own says so (and how to get back).
+    a.key(key(KeyCode::Up));
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains(" ↓ ctrl+e bottom"), "{text}");
+    // With text in the prompt only alt+arrows scroll.
+    a.input = "draft".into();
+    a.key(key(KeyCode::Up));
+    assert_eq!(a.scroll, 3);
+    a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+    assert_eq!(a.scroll, 6);
+    assert_eq!(a.input, "draft");
+    // End and ctrl+e both jump to the bottom.
+    a.key(key(KeyCode::End));
+    assert_eq!(a.scroll, 0);
+    a.scroll = 9;
+    a.key(ctrl('e'));
+    assert_eq!(a.scroll, 0);
+    assert!(!render(&mut a, 45, 24).contains(" ↓ "));
+}
+
+#[test]
+fn what_you_read_stays_put_while_news_arrives_and_is_counted() {
+    let (mut a, _l) = app();
+    let id = "5599ee55-2";
+    a.upsert(thread(id, State::Running));
+    a.screen = Screen::Thread;
+    a.current = Some(id.into());
+    a.events.insert(id.into(), history(id, 100));
+    render(&mut a, 45, 24);
+    for _ in 0..4 {
+        a.key(key(KeyCode::PageUp));
+    }
+    let before = render(&mut a, 45, 24);
+    let off = a.scroll;
+    a.events.get_mut(id).unwrap().push(ev(
+        id,
+        301,
+        EventKind::AgentText,
+        json!({"text": "one\n\ntwo\n\nthree"}),
+    ));
+    let after = render(&mut a, 45, 24);
+    assert!(a.scroll > off, "the offset follows the news");
+    assert_eq!(rows_of(&before)[1..10], rows_of(&after)[1..10], "{after}");
+    let new = a.anchor.1 - a.bottom;
+    assert!(new >= 5, "{new}");
+    assert!(after.contains(&format!("↓ {new} new · ctrl+e")), "{after}");
+    a.key(ctrl('e'));
+    let end = render(&mut a, 45, 24);
+    assert!(
+        end.contains("three") && !end.contains("new · ctrl+e"),
+        "{end}"
+    );
+}
+
+#[test]
+fn enter_queues_in_a_turn_ctrl_s_steers_and_an_idle_thread_just_sends() {
+    let (mut a, _l) = app();
+    let id = "6600ff66-1";
+    open(&mut a, id, State::Running);
+    a.input = "next step".into();
+    a.key(key(KeyCode::Enter));
+    let j = a.job.take().unwrap();
+    assert_eq!((j.mode, j.text.as_str()), ("queue", "next step"));
+    assert!(a.sent.is_empty(), "a queued message is not shown as sent");
+    assert!(a.input.is_empty());
+    a.input = "no, this instead".into();
+    a.key(ctrl('s'));
+    assert_eq!(a.job.take().unwrap().mode, "steer");
+    let text = render(&mut a, 45, 20);
+    assert!(text.contains("ctrl+s steer · esc esc stop"), "{text}");
+
+    open(&mut a, "6600ff66-2", State::Idle);
+    a.input = "hello".into();
+    a.key(key(KeyCode::Enter));
+    assert_eq!(a.job.take().unwrap().mode, "auto");
+    assert!(a.sent.contains_key("6600ff66-2"));
+}
+
+#[test]
+fn a_steering_message_is_marked_in_the_transcript() {
+    let (mut a, _l) = app();
+    let id = "6600ff66-3";
+    let epoch = open(&mut a, id, State::Running);
+    a.net(Msg::Event(
+        epoch,
+        ev(id, 1, EventKind::UserMsg, json!({"text": "go left"})),
+    ));
+    a.net(Msg::Event(
+        epoch,
+        ev(
+            id,
+            2,
+            EventKind::UserMsg,
+            json!({"text": "go right", "steer": true}),
+        ),
+    ));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("▌ go left") && text.contains("▌ ↪ go right"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_queue_shows_above_the_prompt_and_a_held_one_says_how_to_go_on() {
+    let (mut a, _l) = app();
+    let id = "6600ff66-4";
+    let epoch = open(&mut a, id, State::Running);
+    a.net(Msg::Queue(
+        epoch,
+        id.into(),
+        queued(&["first words\nof it", "second"], false),
+    ));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("queued (2): first words of it · ctrl+x"),
+        "{text}"
+    );
+    let rows = rows_of(&text);
+    let at = rows.iter().position(|r| r.contains("queued (2)")).unwrap();
+    assert!(rows[at + 1].contains('┌'), "right above the prompt: {text}");
+    // A long first message is cut to the row, without the hint.
+    a.net(Msg::Queue(
+        epoch,
+        id.into(),
+        queued(
+            &["a very long message that cannot possibly fit in the row"],
+            false,
+        ),
+    ));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("queued (1): a very long message that can…"),
+        "{text}"
+    );
+    a.net(Msg::Queue(epoch, id.into(), queued(&["x", "y"], true)));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("queue paused (2) — Enter to resume"),
+        "{text}"
+    );
+    // A queue that emptied leaves no row.
+    a.net(Msg::Queue(epoch, id.into(), queued(&[], false)));
+    let text = render(&mut a, 45, 20);
+    assert!(
+        !text.contains("queued (") && !text.contains("paused"),
+        "{text}"
+    );
+}
+
+#[test]
+fn ctrl_x_unqueues_ctrl_c_and_esc_esc_stop_and_enter_resumes_a_held_queue() {
+    let (mut a, l) = app();
+    let calls = answering(l, json!({"items": [], "paused": false}));
+    let id = "6600ff66-5";
+    let epoch = open(&mut a, id, State::Running);
+    let q = |paused| Msg::Queue(epoch, id.into(), queued(&["one", "two"], paused));
+    a.net(q(false));
+    a.key(ctrl('x'));
+    assert_eq!(
+        calls.try_recv().unwrap(),
+        ("queue.remove".into(), json!({"thread": id, "all": false}))
+    );
+    assert!(a.queue[id].items.is_empty());
+    // Not on a prompt with text: that is chip removal / nothing.
+    a.input = "typing".into();
+    a.key(ctrl('x'));
+    assert!(calls.try_recv().is_err());
+    a.input.clear();
+
+    // Esc has to be pressed twice, in a row, to stop a working agent.
+    a.key(key(KeyCode::Esc));
+    assert!(a.armed && calls.try_recv().is_err());
+    assert!(render(&mut a, 45, 20).contains("esc again to stop"));
+    a.key(key(KeyCode::Char('x')));
+    assert!(!a.armed, "any other key disarms");
+    a.key(key(KeyCode::Esc));
+    a.key(key(KeyCode::Esc));
+    assert_eq!(
+        calls.try_recv().unwrap(),
+        ("thread.interrupt".into(), json!({"thread": id}))
+    );
+    assert_eq!(a.screen, Screen::Thread);
+    // ctrl+c stops too, and does not leave; ctrl+q does.
+    a.input.clear();
+    a.key(ctrl('c'));
+    assert_eq!(calls.try_recv().unwrap().0, "thread.interrupt");
+    assert!(!a.quit);
+
+    // Held after the interrupt: Enter on the empty prompt lets it go on.
+    a.upsert(thread(id, State::Idle));
+    a.net(q(true));
+    a.key(key(KeyCode::Enter));
+    assert_eq!(
+        calls.try_recv().unwrap(),
+        ("queue.resume".into(), json!({"thread": id}))
+    );
+    a.key(ctrl('q'));
+    assert!(a.quit);
+}
+
+#[test]
+fn ctrl_c_leaves_an_idle_thread_and_esc_goes_home() {
+    let (mut a, _l) = app();
+    open(&mut a, "6600ff66-6", State::Idle);
+    a.key(key(KeyCode::Esc));
+    assert_eq!(a.screen, Screen::Home);
+    open(&mut a, "6600ff66-6", State::Idle);
+    a.key(ctrl('c'));
+    assert!(a.quit);
+}
+
+#[test]
+fn ctrl_g_switches_the_mouse_and_keeps_the_choice_in_the_config() {
+    let (mut a, _l) = app();
+    a.home = files(&[]);
+    open(&mut a, "7711aa77-1", State::Idle);
+    assert!(a.mouse && state::read_mouse(&a.home));
+    assert!(render(&mut a, 45, 20).contains("ctrl+g mouse:on"));
+    a.key(ctrl('g'));
+    assert!(!a.mouse && a.mouse_sync);
+    assert!(!state::read_mouse(&a.home));
+    assert!(render(&mut a, 45, 20).contains("ctrl+g mouse:off"));
+    assert!(
+        std::fs::read_to_string(a.home.join("config"))
+            .unwrap()
+            .contains("mouse=off")
+    );
+    a.key(ctrl('g'));
+    assert!(a.mouse && state::read_mouse(&a.home));
+}
+
+#[test]
+fn the_wheel_moves_the_selection_of_an_overlay() {
+    let (mut a, _l) = app();
+    for n in 0..8 {
+        a.upsert(thread(&format!("88bb{n}bb8-1"), State::Idle));
+    }
+    a.open_picker();
+    a.mouse_event(wheel(MouseEventKind::ScrollDown));
+    let Some(Overlay::Picker(p)) = &a.overlay else {
+        panic!("picker closed")
+    };
+    assert_eq!(p.sel, STEP);
+    a.mouse_event(wheel(MouseEventKind::ScrollUp));
+    let Some(Overlay::Picker(p)) = &a.overlay else {
+        panic!("picker closed")
+    };
+    assert_eq!(p.sel, 0);
+    assert_eq!(a.scroll, 0, "the transcript behind it does not move");
 }

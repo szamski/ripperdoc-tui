@@ -287,6 +287,56 @@ pub struct SendParams {
     /// Files on the host of ripd; it copies them and decides their type from their first bytes.
     #[serde(default)]
     pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub mode: SendMode,
+}
+
+/// What `thread.send` does with a message for a thread that is in a turn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendMode {
+    /// Queue it when the thread is busy, else send it.
+    #[default]
+    Auto,
+    /// Keep it in the thread's queue (delivered one by one after each turn); sent at once only
+    /// when the thread is idle and nothing waits.
+    Queue,
+    /// Cut the turn in flight short and send it now (stored as a `user_msg` with `steer: true`).
+    Steer,
+}
+
+/// A message waiting in a thread's queue (`queue.list`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Queued {
+    pub id: u64,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<Attached>,
+}
+
+/// A thread's queue as `queue.list` answers and the `queue` notification of `events.subscribe`
+/// carries it. `paused`: an interrupt or a failed turn stopped the delivery until `queue.resume`
+/// (or the next message the user sends).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueState {
+    pub items: Vec<Queued>,
+    pub paused: bool,
+}
+
+/// `queue.remove`: one entry by `id`, `all` of them, or (neither) the last one.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct QueueRemoveParams {
+    pub thread: ThreadId,
+    #[serde(default)]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+/// `queue.list`, `queue.resume` and `thread.interrupt`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ThreadParams {
+    pub thread: ThreadId,
 }
 
 /// A file sent with a message. `mime` is the client's guess and is not trusted.

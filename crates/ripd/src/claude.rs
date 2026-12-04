@@ -112,6 +112,12 @@ async fn session(
     // tool_use_ids the user already answered; the final `permission_denials` would repeat a deny.
     let mut decided: HashSet<String> = HashSet::new();
 
+    // The message that replaces the turn being interrupted; it goes out when that turn's `result`
+    // arrives. (A message written to stdin mid-turn is not taken into the turn: the CLI keeps it
+    // for a turn of its own after the current one, so a steer has to cut the turn short first.)
+    let mut steer: Option<Msg> = None;
+    let mut interrupts = 0;
+
     // Armed from the end of the last turn, not from the last byte: agents emit unrelated chatter.
     let mut deadline = Instant::now() + hub.idle;
     if let Some(m) = carry {
@@ -126,6 +132,29 @@ async fn session(
                     write(&mut stdin, &user_msg(hub, &t.id, &m).await).await?;
                     sent = Some(m);
                     deadline = Instant::now() + hub.idle;
+                }
+                Some(Cmd::Steer(m)) if sent.is_none() => {
+                    // The turn ended while the request was on its way: just start the next one.
+                    let m = Msg { text: hub.seeded(&t.id, m.text)?, files: m.files };
+                    hub.set_state(&t.id, State::Running)?;
+                    write(&mut stdin, &user_msg(hub, &t.id, &m).await).await?;
+                    sent = Some(m);
+                    deadline = Instant::now() + hub.idle;
+                }
+                // The turn ended while the request was on its way.
+                Some(Cmd::Interrupt) if sent.is_none() => {}
+                Some(cmd @ (Cmd::Steer(_) | Cmd::Interrupt)) => {
+                    interrupts += 1;
+                    let request = json!({"type": "control_request", "request_id": format!("ripd-int-{interrupts}"), "request": {"subtype": "interrupt"}});
+                    write(&mut stdin, &request).await?;
+                    if let Cmd::Steer(m) = cmd {
+                        steer = Some(m);
+                    }
+                    // The approvals in flight die with the turn.
+                    if !pending.is_empty() {
+                        pending.clear();
+                        hub.set_state(&t.id, State::Running)?;
+                    }
                 }
                 Some(Cmd::Approval { request_id, decision }) => match pending.remove(&request_id) {
                     Some(input) => {
@@ -191,7 +220,12 @@ async fn session(
                     }
                     Some("stream_event") => stream(hub, &t.id, &v["event"]),
                     _ => {
-                        for (kind, payload) in map(&v, permission_mode.as_deref(), &decided) {
+                        // An interrupted turn ends with an error result (`terminal_reason:
+                        // aborted_streaming`) that is the user's doing, not a failure.
+                        let aborted = v["type"] == "result"
+                            && v["terminal_reason"].as_str().is_some_and(|r| r.starts_with("aborted"));
+                        let events = if aborted { vec![] } else { map(&v, permission_mode.as_deref(), &decided) };
+                        for (kind, payload) in events {
                             match kind {
                                 EventKind::ToolCall => hub.set_activity(&t.id, "tool", Some(tool_label(&payload["name"], &payload["input"]))),
                                 EventKind::ToolResult => hub.set_activity(&t.id, "thinking", None),
@@ -202,7 +236,18 @@ async fn session(
                         if v["type"] == "result" {
                             sent = None;
                             deadline = Instant::now() + hub.idle;
-                            hub.set_state(&t.id, if v["is_error"] == true { State::Failed } else { State::Idle })?;
+                            if let Some(m) = steer.take() {
+                                // The thread stays Running: the steering message is the next turn.
+                                let m = Msg { text: hub.seeded(&t.id, m.text)?, files: m.files };
+                                hub.set_activity(&t.id, "thinking", None);
+                                write(&mut stdin, &user_msg(hub, &t.id, &m).await).await?;
+                                sent = Some(m);
+                            } else if aborted {
+                                hub.emit(&t.id, EventKind::Info, json!({"message": "interrupted"}))?;
+                                hub.set_state(&t.id, State::Idle)?;
+                            } else {
+                                hub.set_state(&t.id, if v["is_error"] == true { State::Failed } else { State::Idle })?;
+                            }
                         }
                     }
                 }

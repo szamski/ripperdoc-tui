@@ -1,78 +1,68 @@
 //! The RIPPERDOC logo of the home screen: a neon gradient that drifts with time plus a periodic
 //! glitch. Colour and glitch are pure functions of (position, time), so tests can pin them down.
+//!
+//! The face ("scan": chunky two-column stems, cut corners, half blocks) lives in `GLYPHS` only;
+//! swapping the font means replacing that table (4 rows per letter, equal widths per letter).
 
 use ratatui::{
     style::{Color, Style},
     text::{Line, Span},
 };
 
-const R: [&str; 6] = [
-    "██████╗ ",
-    "██╔══██╗",
-    "██████╔╝",
-    "██╔══██╗",
-    "██║  ██║",
-    "╚═╝  ╚═╝",
-];
-const I: [&str; 6] = ["██╗", "██║", "██║", "██║", "██║", "╚═╝"];
-const P: [&str; 6] = [
-    "██████╗ ",
-    "██╔══██╗",
-    "██████╔╝",
-    "██╔═══╝ ",
-    "██║     ",
-    "╚═╝     ",
-];
-const E: [&str; 6] = [
-    "███████╗",
-    "██╔════╝",
-    "█████╗  ",
-    "██╔══╝  ",
-    "███████╗",
-    "╚══════╝",
-];
-const D: [&str; 6] = [
-    "██████╗ ",
-    "██╔══██╗",
-    "██║  ██║",
-    "██║  ██║",
-    "██████╔╝",
-    "╚═════╝ ",
-];
-const O: [&str; 6] = [
-    " ██████╗ ",
-    "██╔═══██╗",
-    "██║   ██║",
-    "██║   ██║",
-    "╚██████╔╝",
-    " ╚═════╝ ",
-];
-const C: [&str; 6] = [
-    " ██████╗",
-    "██╔════╝",
-    "██║     ",
-    "██║     ",
-    "╚██████╗",
-    " ╚═════╝",
+const GLYPHS: [(char, [&str; 4]); 7] = [
+    ('R', ["▄█▀▀▀▄", "██▄▄▄█", "██ ▀█▄", "██   ▀"]),
+    ('I', ["▀██▀", " ██ ", " ██ ", "▄██▄"]),
+    ('P', ["▄█▀▀▀▄", "██▄▄▄█", "██ ▀▀▀", "██    "]),
+    ('E', ["▄█▀▀▀▀", "██▄▄▄ ", "██    ", "▀█▄▄▄▄"]),
+    ('D', ["▄█▀▀▀▄", "██   █", "██   █", "▀█▄▄▄▀"]),
+    ('O', ["▄█▀▀▀▄", "██   █", "██   █", "▀█▄▄▄▀"]),
+    ('C', ["▄█▀▀▀▀", "██    ", "██    ", "▀█▄▄▄▄"]),
 ];
 
-pub const BIG_W: u16 = 68;
-pub const SMALL_W: u16 = 33;
-const SMALL: [&str; 2] = [
-    "█▀█ █ █▀█ █▀█ █▀▀ █▀█ █▀▄ █▀█ █▀▀",
-    "█▀▄ █ █▀▀ █▀▀ ██▄ █▀▄ █▄▀ █▄█ █▄▄",
-];
+/// One line of the face: `text` letter by letter with `gap` blanks between.
+fn word(text: &str, gap: usize) -> [String; 4] {
+    let glyph = |c: char| GLYPHS.iter().find(|(l, _)| *l == c).map(|(_, g)| g);
+    std::array::from_fn(|y| {
+        text.chars()
+            .filter_map(glyph)
+            .map(|g| g[y])
+            .collect::<Vec<_>>()
+            .join(&" ".repeat(gap))
+    })
+}
+
+/// A circuit trace of exactly `w` columns (at least 10).
+fn circuit(w: usize) -> String {
+    format!("╶─┤·├{}┤·├─╴", "─".repeat(w - 10))
+}
+
+fn width(s: &str) -> usize {
+    s.chars().count()
+}
+
+/// Width of the one-line logo (gap 3); phone and minimal ones are derived the same way.
+pub const WIDE_W: u16 = 76;
+/// RIPPER above DOC, for ~45 columns.
+pub const STACK_W: u16 = 39;
+pub const MINI_W: u16 = 23;
 const NOISE: [char; 4] = ['█', '▓', '▒', '░'];
 
-/// The largest variant that fits: big blocks, a two-row compact one, or plain text.
+/// The largest variant that fits: the face on one line, the face on two (RIPPER / DOC), a spaced
+/// one-line title, or plain text. Every row of a variant has the same width.
 pub fn rows(w: u16, h: u16) -> Vec<String> {
-    if w >= BIG_W && h >= 18 {
-        let letters = [&R, &I, &P, &P, &E, &R, &D, &O, &C];
-        (0..6)
-            .map(|y| letters.iter().map(|l| l[y]).collect())
-            .collect()
-    } else if w >= SMALL_W && h >= 12 {
-        SMALL.map(String::from).to_vec()
+    if w >= WIDE_W && h >= 18 {
+        let mut r = word("RIPPERDOC", 3).to_vec();
+        r.push(circuit(width(&r[0])));
+        r
+    } else if w >= STACK_W && h >= 22 {
+        let (top, bottom) = (word("RIPPER", 1), word("DOC", 1));
+        let pad = (width(&top[0]) - width(&bottom[0])) / 2;
+        let mut r = top.to_vec();
+        r.extend(bottom.map(|b| format!("{:pad$}{b:<rest$}", "", rest = width(&top[0]) - pad)));
+        r.push(circuit(width(&top[0])));
+        r
+    } else if w >= MINI_W && h >= 12 {
+        vec!["╶┤ R I P P E R D O C ├╴".into()]
     } else {
         vec!["RIPPERDOC".into()]
     }

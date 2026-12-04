@@ -118,8 +118,16 @@ impl Client {
         self.w
             .set_read_timeout(Some(Duration::from_millis(700)))
             .unwrap();
-        let mut l = String::new();
-        let quiet = self.r.read_line(&mut l).is_err();
+        let quiet = loop {
+            let mut l = String::new();
+            if self.r.read_line(&mut l).is_err() {
+                break true;
+            }
+            // The queue snapshot every subscription starts with is not an event.
+            if !l.contains(r#""method":"queue""#) {
+                break false;
+            }
+        };
         self.w
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();

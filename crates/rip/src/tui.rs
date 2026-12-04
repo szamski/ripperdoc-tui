@@ -21,15 +21,16 @@ use ratatui::{
     DefaultTerminal,
     crossterm::{
         event::{
-            self, DisableBracketedPaste, EnableBracketedPaste, Event as Term, KeyCode, KeyEvent,
-            KeyEventKind, KeyModifiers,
+            self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+            EnableMouseCapture, Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
+            MouseEvent, MouseEventKind,
         },
         execute,
     },
 };
 use rip_proto::{
-    Activity, DaemonState, Decision, Event, EventKind, Provider, Role, State, T3Imported, T3Thread,
-    Thread,
+    Activity, DaemonState, Decision, Event, EventKind, Provider, QueueState, Role, State,
+    T3Imported, T3Thread, Thread,
     orch::{CoordinatorParams, ProviderChoice},
     pending_approvals,
 };
@@ -50,24 +51,37 @@ pub fn run() -> Result<()> {
     app.mode = state::read_mode(&app.home).unwrap_or_else(|| "default".into());
     app.exe = state::Stamp::now();
     app.restore_view(state::take_view());
-    let mut term = init();
+    app.mouse = state::read_mouse(&app.home);
+    let mut term = init(app.mouse);
     let res = app.run(&mut term);
     restore();
     res
 }
 
 /// Bracketed paste makes a pasted brief arrive as one event, newlines and all, instead of as keys
-/// (where every newline would send it).
-fn init() -> DefaultTerminal {
+/// (where every newline would send it). Mouse capture turns the wheel (and a finger drag, where
+/// the terminal maps it to the wheel) into scroll events; the price is that selecting text needs
+/// shift or option, hence the `ctrl+g` switch.
+fn init(mouse: bool) -> DefaultTerminal {
     let term = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    if mouse {
+        let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    }
     term
 }
 
 fn restore() {
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
     ratatui::restore();
 }
+
+/// Lines per wheel notch (and per arrow press): a phone needs more than one to get anywhere.
+const STEP: usize = 3;
 
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum Screen {
@@ -125,6 +139,8 @@ enum Msg {
     Delta(u64, String, String, String),
     /// What a thread is doing now, `None` once its turn is over.
     Activity(String, Option<Box<Activity>>),
+    /// The queue of a thread, whole, whenever it changes.
+    Queue(u64, String, QueueState),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -200,6 +216,12 @@ fn delta(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
     Some(Msg::Delta(epoch, s("thread")?, s("kind")?, s("text")?))
 }
 
+fn queue(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
+    let p = m.params?;
+    let q = serde_json::from_value(p["queue"].clone()).ok()?;
+    Some(Msg::Queue(epoch, p["thread"].as_str()?.into(), q))
+}
+
 fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
     let down = tx.clone();
     Stream::spawn(
@@ -247,6 +269,7 @@ fn events_stream(tx: mpsc::Sender<Msg>, epoch: u64, thread: String, mut next: u6
             while let Ok(Some(m)) = c.read() {
                 let msg = match m.method.as_deref() {
                     Some("delta") => delta(epoch, m),
+                    Some("queue") => queue(epoch, m),
                     _ => decode::<Event>(m, "event").map(|ev| {
                         next = ev.seq + 1;
                         Msg::Event(epoch, ev)
@@ -271,6 +294,8 @@ struct Job {
     files: Vec<PathBuf>,
     raw: String,
     chips: Vec<PathBuf>,
+    /// `thread.send` mode: `queue` for a thread in a turn, `steer` for ctrl+s, else `auto`.
+    mode: &'static str,
 }
 
 struct Sub {
@@ -328,6 +353,19 @@ struct App {
     scroll: usize,
     /// Height of the transcript viewport at the last draw, for page-sized scrolling.
     view_h: usize,
+    /// (thread, line count) at the last draw: lines that arrive while the user reads history
+    /// move `scroll` along, so the view stays on the same text.
+    anchor: (String, usize),
+    /// Line count when the view was last at the bottom, and so what `↓ N new` counts from.
+    bottom: usize,
+    /// Queued messages per thread, as ripd last said (only the open thread's stream tells).
+    queue: HashMap<String, QueueState>,
+    /// Esc was pressed once on a working thread; the next one stops the agent.
+    armed: bool,
+    /// Wheel and touch scrolling (mouse capture); `ctrl+g` switches it and the config keeps it.
+    mouse: bool,
+    /// The terminal still has to be told about a change of `mouse`.
+    mouse_sync: bool,
     status: String,
     cwd: String,
     branch: Option<String>,
@@ -376,6 +414,12 @@ impl App {
             exe_check: false,
             scroll: 0,
             view_h: 10,
+            anchor: Default::default(),
+            bottom: 0,
+            queue: Default::default(),
+            armed: false,
+            mouse: true,
+            mouse_sync: false,
             status: String::new(),
             cwd: std::env::current_dir()
                 .map(|p| p.display().to_string())
@@ -433,6 +477,13 @@ impl App {
                 self.run_job();
                 self.dirty = true;
             }
+            if std::mem::take(&mut self.mouse_sync) {
+                let _ = if self.mouse {
+                    execute!(std::io::stdout(), EnableMouseCapture)
+                } else {
+                    execute!(std::io::stdout(), DisableMouseCapture)
+                };
+            }
             if event::poll(if moving {
                 FRAME
             } else {
@@ -441,6 +492,10 @@ impl App {
                 match event::read()? {
                     Term::Key(k) if k.kind == KeyEventKind::Press => {
                         self.key(k);
+                        self.dirty = true;
+                    }
+                    Term::Mouse(m) => {
+                        self.mouse_event(m);
                         self.dirty = true;
                     }
                     Term::Paste(s) => {
@@ -496,7 +551,7 @@ impl App {
         }
         restore();
         let err = state::exec_self();
-        *term = init();
+        *term = init(self.mouse);
         self.exe = before;
         self.status = format!("reload failed: {err}");
     }
@@ -646,6 +701,10 @@ impl App {
                 self.live.entry(thread).or_default().push(&kind, &text);
             }
             Msg::Delta(..) => {}
+            Msg::Queue(g, thread, q) if self.sub.as_ref().is_some_and(|s| s.epoch == g) => {
+                self.queue.insert(thread, q);
+            }
+            Msg::Queue(..) => {}
             Msg::Daemon(d) => {
                 self.drain = d.draining.then_some(d.active_turns);
                 if let Some(e) = d.error.filter(|_| !d.draining) {
@@ -727,14 +786,41 @@ impl App {
         }
     }
 
+    /// The open thread is in a turn (or the message that starts one has just been sent).
+    fn busy(&self, id: &str) -> bool {
+        self.sent.contains_key(id)
+            || self
+                .threads
+                .iter()
+                .any(|t| t.id == id && matches!(t.state, State::Running | State::AwaitingApproval))
+    }
+
+    /// The thread view is showing a thread whose agent is working.
+    fn stoppable(&self) -> bool {
+        self.screen == Screen::Thread
+            && self.overlay.is_none()
+            && self.current.as_deref().is_some_and(|id| self.busy(id))
+    }
+
     fn key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let armed = std::mem::take(&mut self.armed);
         if ctrl && matches!(k.code, KeyCode::Char('c' | 'q')) {
+            // While the agent works ctrl+c stops it instead of leaving; ctrl+q always leaves.
+            if k.code == KeyCode::Char('c') && self.stoppable() {
+                return self.interrupt();
+            }
             self.quit = true;
             return;
         }
+        if ctrl && k.code == KeyCode::Char('g') {
+            return self.toggle_mouse();
+        }
         if self.overlay.is_some() {
             return self.overlay_key(k);
+        }
+        if k.code == KeyCode::Esc && armed && self.stoppable() {
+            return self.interrupt();
         }
         match k.code {
             KeyCode::BackTab => return self.cycle_mode(),
@@ -754,12 +840,18 @@ impl App {
                     self.create(None, &[]);
                 }
                 KeyCode::Char('j') => self.input.push('\n'),
-                KeyCode::Char('x') => self.drop_chip(),
+                KeyCode::Char('x') => {
+                    if !self.drop_chip() && self.input.is_empty() && self.screen == Screen::Thread {
+                        self.unqueue(false);
+                    }
+                }
                 KeyCode::Char('v') => self.paste_clipboard(),
                 KeyCode::Char('r') => self.open_picker(),
                 KeyCode::Char('o') => self.open_orch(),
                 KeyCode::Char('t') => self.open_import(),
                 KeyCode::Char('p') if self.screen == Screen::Home => self.claude = !self.claude,
+                KeyCode::Char('s') if self.screen == Screen::Thread => self.send_with(true),
+                KeyCode::Char('e') if self.screen == Screen::Thread => self.scroll = 0,
                 KeyCode::Char('u') if self.screen == Screen::Thread => {
                     self.scroll += (self.view_h / 2).max(1)
                 }
@@ -853,6 +945,11 @@ impl App {
     /// `/attach <path>...`: images become chips, any other file puts its path in the text, where
     /// the agent reads it from.
     fn slash(&mut self) -> bool {
+        if self.screen == Screen::Thread && self.input.trim() == "/queue clear" {
+            self.input.clear();
+            self.unqueue(true);
+            return true;
+        }
         let Some(rest) = self.input.trim_start().strip_prefix("/attach") else {
             return false;
         };
@@ -926,14 +1023,104 @@ impl App {
         }
     }
 
-    /// ctrl+x: remove the last chip; those typed into the text come after the added ones.
-    fn drop_chip(&mut self) {
+    /// ctrl+x: remove the last chip; those typed into the text come after the added ones. False
+    /// when there was none.
+    fn drop_chip(&mut self) -> bool {
         if let Some((r, _)) = self.found().pop() {
             let end = r.end + usize::from(self.input[r.end..].starts_with(' '));
             self.input.replace_range(r.start..end, "");
         } else if let Some(p) = self.attached.pop() {
             forget_clips(&self.home, &[p]);
+        } else {
+            return false;
         }
+        true
+    }
+
+    /// ctrl+x on an empty prompt takes the last queued message back; `/queue clear` all of them.
+    fn unqueue(&mut self, all: bool) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if let Some(q) = self
+            .call("queue.remove", json!({"thread": id, "all": all}))
+            .and_then(|v| serde_json::from_value(v).ok())
+        {
+            self.queue.insert(id, q);
+        }
+    }
+
+    /// Enter on an empty prompt while the queue is held: it goes on.
+    fn resume_queue(&mut self) {
+        let Some(id) = self.current.clone() else {
+            return;
+        };
+        if let Some(q) = self
+            .call("queue.resume", json!({"thread": id}))
+            .and_then(|v| serde_json::from_value(v).ok())
+        {
+            self.queue.insert(id, q);
+        }
+    }
+
+    /// Stop the agent's turn; ripd goes Idle and holds the queue.
+    fn interrupt(&mut self) {
+        if let Some(id) = self.current.clone() {
+            self.status.clear();
+            self.call("thread.interrupt", json!({"thread": id}));
+        }
+    }
+
+    /// ctrl+g: wheel and touch scrolling on or off (selecting text then needs no shift/option).
+    fn toggle_mouse(&mut self) {
+        self.mouse = !self.mouse;
+        self.mouse_sync = true;
+        if let Err(e) = state::write_mouse(&self.home, self.mouse) {
+            self.status = format!("cannot save the mouse setting: {e}");
+        }
+    }
+
+    /// The wheel scrolls the transcript, or the list of an overlay.
+    fn mouse_event(&mut self, m: MouseEvent) {
+        let up = match m.kind {
+            MouseEventKind::ScrollUp => true,
+            MouseEventKind::ScrollDown => false,
+            _ => return,
+        };
+        match self.overlay.take() {
+            Some(Overlay::Picker(mut p)) => {
+                let n = self.picked(&p.filter).len().saturating_sub(1);
+                p.sel = if up {
+                    p.sel.saturating_sub(STEP)
+                } else {
+                    (p.sel + STEP).min(n)
+                };
+                self.overlay = Some(Overlay::Picker(p));
+            }
+            Some(Overlay::Import(mut i)) => {
+                let n = self.t3.len().saturating_sub(1);
+                i.sel = if up {
+                    i.sel.saturating_sub(1)
+                } else {
+                    (i.sel + 1).min(n)
+                };
+                self.overlay = Some(Overlay::Import(i));
+            }
+            o => {
+                self.overlay = o;
+                if self.overlay.is_none() && self.screen == Screen::Thread {
+                    self.scroll_by(up);
+                }
+            }
+        }
+    }
+
+    fn scroll_by(&mut self, up: bool) {
+        self.scroll = if up {
+            self.scroll + STEP
+        } else {
+            self.scroll.saturating_sub(STEP)
+        };
     }
 
     /// shift+tab: the next permission mode, for the next new thread (Home) or from the next turn
@@ -1006,7 +1193,7 @@ impl App {
         }
         if !files.is_empty() {
             let text = prompt.unwrap_or_default();
-            if self.send_to(&id, &text, files) {
+            if self.send_to(&id, &text, files, "auto") {
                 forget_clips(&self.home, files);
             } else {
                 // The thread is open; the message waits in its input for another Enter.
@@ -1017,26 +1204,41 @@ impl App {
         true
     }
 
-    fn send_to(&mut self, id: &str, text: &str, files: &[PathBuf]) -> bool {
+    fn send_to(&mut self, id: &str, text: &str, files: &[PathBuf], mode: &str) -> bool {
         let files: Vec<Value> = files
             .iter()
             .map(|p| json!({"path": p, "mime": attach::mime(p)}))
             .collect();
         self.call(
             "thread.send",
-            json!({"thread": id, "text": text, "attachments": files}),
+            json!({"thread": id, "text": text, "attachments": files, "mode": mode}),
         )
         .is_some()
     }
 
     fn thread_key(&mut self, k: KeyEvent) {
         let h = self.view_h.saturating_sub(1).max(1);
+        // Alt+arrows scroll even with text in the prompt (which has no cursor to move).
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let paused = self
+            .current
+            .as_ref()
+            .and_then(|id| self.queue.get(id))
+            .is_some_and(|q| q.paused && !q.items.is_empty());
         match k.code {
-            KeyCode::Esc => self.go_home(),
+            KeyCode::Esc => match self.current.as_deref() {
+                // Twice: the first only arms the stop, so a stray Esc cannot kill a long turn.
+                Some(id) if self.busy(id) => self.armed = true,
+                _ => self.go_home(),
+            },
             KeyCode::PageUp => self.scroll += h,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(h),
-            KeyCode::Up if self.input.is_empty() => self.scroll += 1,
-            KeyCode::Down if self.input.is_empty() => self.scroll = self.scroll.saturating_sub(1),
+            KeyCode::End => self.scroll = 0,
+            KeyCode::Up if self.input.is_empty() || alt => self.scroll_by(true),
+            KeyCode::Down if self.input.is_empty() || alt => self.scroll_by(false),
+            KeyCode::Enter if paused && self.input.is_empty() && self.attached.is_empty() => {
+                self.resume_queue()
+            }
             KeyCode::Char(c @ ('a' | 'd')) if self.input.is_empty() && self.chosen().is_some() => {
                 self.answer(if c == 'a' {
                     Decision::Allow
@@ -1055,12 +1257,16 @@ impl App {
                     (at + 1).min(last)
                 };
             }
-            KeyCode::Enter if !self.input.is_empty() || !self.attached.is_empty() => self.send(),
+            KeyCode::Enter if !self.input.is_empty() || !self.attached.is_empty() => {
+                self.send_with(false)
+            }
             _ => self.type_into_input(k),
         }
     }
 
-    fn send(&mut self) {
+    /// Enter (`steer`: ctrl+s). A thread in a turn queues the message, or with `steer` has the turn
+    /// cut short for it; an idle one just starts a turn.
+    fn send_with(&mut self, steer: bool) {
         let Some(id) = self.current.clone() else {
             return;
         };
@@ -1075,15 +1281,20 @@ impl App {
             std::mem::take(&mut self.input),
             std::mem::take(&mut self.attached),
         );
-        // Shown at once; the call itself runs after the next frame (`run_job`).
-        self.sent.insert(
-            id.clone(),
-            chat::Sent {
-                text: text.clone(),
-                chips: chip_names(&files),
-                at: Instant::now(),
-            },
-        );
+        let busy = self.busy(&id);
+        // Only a message that starts a turn is shown at once: a queued one shows in the queue line
+        // and a steering one as soon as ripd stores it. The call itself runs after the next frame
+        // (`run_job`).
+        if !busy {
+            self.sent.insert(
+                id.clone(),
+                chat::Sent {
+                    text: text.clone(),
+                    chips: chip_names(&files),
+                    at: Instant::now(),
+                },
+            );
+        }
         self.scroll = 0;
         self.status.clear();
         self.job = Some(Job {
@@ -1092,6 +1303,11 @@ impl App {
             files,
             raw,
             chips,
+            mode: match (steer, busy) {
+                (true, _) => "steer",
+                (false, true) => "queue",
+                (false, false) => "auto",
+            },
         });
     }
 
@@ -1099,7 +1315,7 @@ impl App {
     /// it back in the prompt, with ripd's reason in the status line.
     fn run_job(&mut self) {
         let Some(j) = self.job.take() else { return };
-        let ok = self.send_to(&j.thread, &j.text, &j.files);
+        let ok = self.send_to(&j.thread, &j.text, &j.files, j.mode);
         self.job_done(j, ok);
     }
 

@@ -8,8 +8,8 @@ mod ws;
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, ConfigureParams, CreateParams, DaemonState, ReloadParams, Rpc, SendParams,
-    SubscribeParams, T3ImportParams, T3ListParams, Thread, home_dir,
+    ApprovalParams, ConfigureParams, CreateParams, DaemonState, QueueRemoveParams, ReloadParams,
+    Rpc, SendParams, SubscribeParams, T3ImportParams, T3ListParams, Thread, ThreadParams, home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
     socket_path,
 };
@@ -211,8 +211,23 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         "thread.create" => serde_json::to_value(hub.create(parse::<CreateParams>(params)?).await?)?,
         "thread.send" => {
             let p: SendParams = parse(params)?;
-            hub.send(&p.thread, p.text, p.attachments).await?;
+            let queued = hub.send(&p.thread, p.text, p.attachments, p.mode).await?;
+            json!({"queued": queued})
+        }
+        "thread.interrupt" => {
+            hub.interrupt(&parse::<ThreadParams>(params)?.thread)
+                .await?;
             json!({})
+        }
+        "queue.list" => {
+            serde_json::to_value(hub.queue_list(&parse::<ThreadParams>(params)?.thread)?)?
+        }
+        "queue.remove" => {
+            let p: QueueRemoveParams = parse(params)?;
+            serde_json::to_value(hub.queue_remove(&p.thread, p.id, p.all)?)?
+        }
+        "queue.resume" => {
+            serde_json::to_value(hub.queue_resume(&parse::<ThreadParams>(params)?.thread)?)?
         }
         "thread.configure" => {
             let p: ConfigureParams = parse(params)?;
@@ -327,6 +342,7 @@ async fn forward(hub: Arc<Hub>, out: mpsc::Sender<Rpc>, p: SubscribeParams) {
         .activities()
         .into_iter()
         .filter(|a| a.thread == p.thread)
+        .chain(hub.queue_eph(&p.thread))
     {
         if out
             .send(Rpc::notification(a.method, a.params))

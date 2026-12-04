@@ -4,7 +4,8 @@ use crate::{acp, claude, orch, t3};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{
     Activity, Attached, Attachment, CreateParams, DaemonState, Decision, Event, EventKind,
-    ImportedFrom, Provider, Role, State, T3ImportParams, T3Imported, T3Thread, Thread, Worktree,
+    ImportedFrom, Provider, QueueState, Queued, Role, SendMode, State, T3ImportParams, T3Imported,
+    T3Thread, Thread, Worktree,
     orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
 };
 use rusqlite::{Connection, OptionalExtension, params};
@@ -139,6 +140,10 @@ pub fn tool_label(name: &Value, input: &Value) -> String {
 
 pub enum Cmd {
     Send(Msg),
+    /// Cut the turn in flight short and start a new one with this message.
+    Steer(Msg),
+    /// Cut the turn in flight short; the thread goes Idle.
+    Interrupt,
     Approval {
         request_id: String,
         decision: Decision,
@@ -351,11 +356,14 @@ impl Hub {
              CREATE TABLE IF NOT EXISTS t3_imports (
                  thread TEXT PRIMARY KEY, t3_thread_id TEXT NOT NULL UNIQUE, seed INTEGER NOT NULL
              );
-             -- Messages sent while ripd was draining for a reload; `files` is a JSON list of `Attached`.
+             -- Messages waiting for a thread's next turn (sent while it was busy, or while ripd was
+             -- draining for a reload); `files` is a JSON list of `Attached`.
              CREATE TABLE IF NOT EXISTS queue (
                  id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL,
                  text TEXT NOT NULL, files TEXT NOT NULL
-             );",
+             );
+             -- Threads whose queue waits for the user: an interrupt or a failed turn put them here.
+             CREATE TABLE IF NOT EXISTS queue_paused (thread TEXT PRIMARY KEY);",
         )?;
         db.execute_batch(orch::SCHEMA)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
@@ -393,6 +401,8 @@ impl Hub {
                 if let Err(e) = waker.wake_coordinator(&id).await {
                     eprintln!("ripd: waking {id}: {e:#}");
                 }
+                // After the inbox: a coordinator that just started a turn for it is busy now.
+                waker.deliver_queued(&id).await;
             }
         });
         // No agent process survives a restart, so a turn that was in flight can never finish.
@@ -595,14 +605,19 @@ impl Hub {
         t.updated_at = ev.ts;
         self.track_activity(id, was, state);
         let _ = self.changes.send(t.clone());
+        if turn_ended && state == State::Failed {
+            // A queue behind a failure waits for the user instead of piling more turns on it.
+            self.pause_queue(db, id, false)?;
+        }
         match &t.role {
-            Role::Coordinator { .. } if state == State::Idle => {
-                let _ = self.wake.send(id.into());
-            }
             Role::Worker { parent, .. } if turn_ended => {
                 let _ = self.wake.send(parent.clone());
             }
             _ => {}
+        }
+        // The waker serves the inbox of a coordinator and the queue of any thread.
+        if state == State::Idle && (turn_ended || matches!(t.role, Role::Coordinator { .. })) {
+            let _ = self.wake.send(id.into());
         }
         Ok(())
     }
@@ -784,6 +799,10 @@ impl Hub {
         if matches!(t.state, State::Running | State::AwaitingApproval) {
             bail!("thread is busy ({:?})", t.state);
         }
+        // Whoever starts a turn is driving the thread again: a paused queue runs on after it.
+        if db.execute("DELETE FROM queue_paused WHERE thread = ?1", [id])? > 0 {
+            self.queue_notify(db, id);
+        }
         // Coordinators and workers are named by their role; their first prompt is a long preamble.
         if t.title.is_none() && t.role == Role::Plain && t.imported_from.is_none() {
             t.title = title_of(&m.text);
@@ -834,7 +853,7 @@ impl Hub {
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
         if let Some(prompt) = p.prompt {
-            self.send(&t.id, prompt, vec![]).await?;
+            self.send(&t.id, prompt, vec![], SendMode::Auto).await?;
         }
         self.thread(&t.id)
     }
@@ -883,40 +902,109 @@ impl Hub {
         ))
     }
 
+    /// `thread.send`. Returns whether the message was queued instead of started or steered in.
     pub async fn send(
         self: &Arc<Self>,
         id: &str,
         text: String,
         attachments: Vec<Attachment>,
-    ) -> Result<()> {
+        mode: SendMode,
+    ) -> Result<bool> {
         let files = self.stage(id, &attachments)?;
-        self.send_staged(id, Msg { text, files }).await
+        self.send_staged(id, Msg { text, files }, mode, None).await
     }
 
-    async fn send_staged(self: &Arc<Self>, id: &str, m: Msg) -> Result<()> {
+    /// `from_queue`: the queue row this message is (it is deleted together with the turn start, so
+    /// a message is never lost between the two nor delivered twice).
+    async fn send_staged(
+        self: &Arc<Self>,
+        id: &str,
+        m: Msg,
+        mode: SendMode,
+        from_queue: Option<i64>,
+    ) -> Result<bool> {
         // `agents` is held across begin_turn so `retire` cannot slip between "turn started" and
         // "agent found": it either sees Running and keeps the agent, or removes it before we look.
         // The drain flag is read under it too, so no turn starts once a reload has seen "quiet".
-        let tx = {
+        let (tx, cmd) = {
             let mut agents = self.agents.lock().unwrap();
+            let db = self.db.lock().unwrap();
             if self.state.borrow().draining {
-                return self.enqueue(id, &m);
+                if from_queue.is_some() {
+                    bail!("ripd is reloading");
+                }
+                self.enqueue(&db, id, &m, true)?;
+                return Ok(true);
             }
-            let t = self.begin_turn(&self.db.lock().unwrap(), id, &m)?;
-            // The thread was reconfigured: let the old process go, the new one starts with its mode.
-            if self.reconfigured.lock().unwrap().remove(id) {
-                agents.remove(id);
+            let state = load(&db, id)?.state;
+            let busy = matches!(state, State::Running | State::AwaitingApproval);
+            if from_queue.is_none() {
+                let (queued, paused) = self.queue_len(&db, id)?;
+                match mode {
+                    SendMode::Steer if busy => {
+                        let tx = agents
+                            .get(id)
+                            .cloned()
+                            .ok_or_else(|| anyhow!("agent is not running"))?;
+                        let mut payload = json!({"text": m.text, "steer": true});
+                        if !m.files.is_empty() {
+                            payload["attachments"] = json!(m.files);
+                        }
+                        self.append(&db, id, EventKind::UserMsg, payload)?;
+                        (tx, Cmd::Steer(m))
+                    }
+                    // Behind a delivery that is about to happen the order is kept too.
+                    SendMode::Auto | SendMode::Queue if busy || (queued > 0 && !paused) => {
+                        self.enqueue(&db, id, &m, false)?;
+                        if !busy {
+                            let _ = self.wake.send(id.into());
+                        }
+                        return Ok(true);
+                    }
+                    _ => return self.start_turn(&mut agents, &db, id, m, None),
+                }
+            } else {
+                return self.start_turn(&mut agents, &db, id, m, from_queue);
             }
-            agents
-                .entry(id.into())
-                .or_insert_with(|| self.spawn(t))
-                .clone()
         };
-        self.deliver(id, tx, m).await
+        self.deliver(id, tx, cmd).await?;
+        Ok(false)
     }
 
-    async fn deliver(&self, id: &str, tx: mpsc::Sender<Cmd>, m: Msg) -> Result<()> {
-        if tx.send(Cmd::Send(m)).await.is_err() {
+    /// Begin a turn on `id` and hand `m` to its agent, which is started if it is not running. The
+    /// caller holds both locks.
+    fn start_turn(
+        self: &Arc<Self>,
+        agents: &mut HashMap<String, mpsc::Sender<Cmd>>,
+        db: &Connection,
+        id: &str,
+        m: Msg,
+        from_queue: Option<i64>,
+    ) -> Result<bool> {
+        let t = self.begin_turn(db, id, &m)?;
+        if let Some(row) = from_queue {
+            db.execute("DELETE FROM queue WHERE id = ?1", [row])?;
+            self.queue_notify(db, id);
+        }
+        // The thread was reconfigured: let the old process go, the new one starts with its mode.
+        if self.reconfigured.lock().unwrap().remove(id) {
+            agents.remove(id);
+        }
+        let tx = agents
+            .entry(id.into())
+            .or_insert_with(|| self.spawn(t))
+            .clone();
+        // The channel has room (8) and nothing else is in flight for an idle thread, so this
+        // cannot wait; a closed one is a dead agent.
+        if tx.try_send(Cmd::Send(m)).is_err() {
+            self.set_state_locked(db, id, State::Failed)?;
+            bail!("agent process just exited, send again");
+        }
+        Ok(false)
+    }
+
+    async fn deliver(&self, id: &str, tx: mpsc::Sender<Cmd>, cmd: Cmd) -> Result<()> {
+        if tx.send(cmd).await.is_err() {
             self.set_state(id, State::Failed)?;
             bail!("agent process just exited, send again");
         }
@@ -969,63 +1057,215 @@ impl Hub {
         Ok(out)
     }
 
-    /// A send during a drain: kept in SQLite (it survives the exec) and told to the user.
-    fn enqueue(&self, id: &str, m: &Msg) -> Result<()> {
-        let db = self.db.lock().unwrap();
-        load(&db, id)?;
+    // ---- queue, steer, interrupt -------------------------------------------------------------
+
+    /// Keep a message for the thread's next turn: in SQLite, so it survives a reload or restart.
+    /// `drain`: it is queued only because ripd is about to restart, which the thread is told.
+    fn enqueue(&self, db: &Connection, id: &str, m: &Msg, drain: bool) -> Result<()> {
+        load(db, id)?;
         db.execute(
             "INSERT INTO queue (thread, text, files) VALUES (?1, ?2, ?3)",
             params![id, m.text, serde_json::to_string(&m.files)?],
         )?;
-        self.append(
-            &db,
-            id,
-            EventKind::Info,
-            json!({"message": "ripd is reloading: the message is queued and goes out when it is back"}),
-        )?;
+        if drain {
+            self.append(
+                db,
+                id,
+                EventKind::Info,
+                json!({"message": "ripd is reloading: the message is queued and goes out when it is back"}),
+            )?;
+        }
+        self.queue_notify(db, id);
         Ok(())
     }
 
-    /// Deliver what `enqueue` kept, in order; messages for one thread travel as one turn. A message
-    /// that cannot be delivered is reported on its thread and dropped: retrying forever helps nobody.
-    async fn flush_queue(self: &Arc<Self>) {
-        let rows: Vec<(i64, String, String, String)> = {
+    /// Entries waiting for `id`, and whether the delivery is paused.
+    fn queue_len(&self, db: &Connection, id: &str) -> Result<(u64, bool)> {
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM queue WHERE thread = ?1", [id], |r| {
+            r.get(0)
+        })?;
+        let paused = db
+            .query_row("SELECT 1 FROM queue_paused WHERE thread = ?1", [id], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some();
+        Ok((n as u64, paused))
+    }
+
+    fn queue_state(&self, db: &Connection, id: &str) -> Result<QueueState> {
+        let mut st =
+            db.prepare("SELECT id, text, files FROM queue WHERE thread = ?1 ORDER BY id")?;
+        let items = st
+            .query_map([id], |r| {
+                Ok(Queued {
+                    id: r.get::<_, i64>(0)? as u64,
+                    text: r.get(1)?,
+                    attachments: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(QueueState {
+            items,
+            paused: self.queue_len(db, id)?.1,
+        })
+    }
+
+    /// Tell the subscribers of `id` what its queue looks like now (never stored).
+    fn queue_notify(&self, db: &Connection, id: &str) {
+        if let Ok(q) = self.queue_state(db, id) {
+            let _ = self.eph.send(Eph {
+                thread: id.into(),
+                method: "queue",
+                params: json!({"thread": id, "queue": q}),
+            });
+        }
+    }
+
+    /// The queue as a subscriber that just arrived should see it.
+    pub fn queue_eph(&self, id: &str) -> Option<Eph> {
+        let db = self.db.lock().unwrap();
+        let q = self.queue_state(&db, id).ok()?;
+        Some(Eph {
+            thread: id.into(),
+            method: "queue",
+            params: json!({"thread": id, "queue": q}),
+        })
+    }
+
+    pub fn queue_list(&self, id: &str) -> Result<QueueState> {
+        let db = self.db.lock().unwrap();
+        load(&db, id)?;
+        self.queue_state(&db, id)
+    }
+
+    /// `queue.remove`: one entry, all of them, or the last one.
+    pub fn queue_remove(&self, id: &str, which: Option<u64>, all: bool) -> Result<QueueState> {
+        let db = self.db.lock().unwrap();
+        load(&db, id)?;
+        if all {
+            db.execute("DELETE FROM queue WHERE thread = ?1", [id])?;
+        } else if let Some(row) = which {
+            db.execute(
+                "DELETE FROM queue WHERE thread = ?1 AND id = ?2",
+                params![id, row as i64],
+            )?;
+        } else {
+            db.execute(
+                "DELETE FROM queue WHERE id = (SELECT MAX(id) FROM queue WHERE thread = ?1)",
+                [id],
+            )?;
+        }
+        self.queue_notify(&db, id);
+        self.queue_state(&db, id)
+    }
+
+    /// `queue.resume`: the delivery goes on, starting now when the thread is idle.
+    pub fn queue_resume(&self, id: &str) -> Result<QueueState> {
+        let db = self.db.lock().unwrap();
+        load(&db, id)?;
+        db.execute("DELETE FROM queue_paused WHERE thread = ?1", [id])?;
+        self.queue_notify(&db, id);
+        let _ = self.wake.send(id.into());
+        self.queue_state(&db, id)
+    }
+
+    /// Hold the delivery. `always`: also with nothing queued yet (an interrupt); a failed turn only
+    /// pauses a queue that exists.
+    fn pause_queue(&self, db: &Connection, id: &str, always: bool) -> Result<()> {
+        if always || self.queue_len(db, id)?.0 > 0 {
+            db.execute(
+                "INSERT OR IGNORE INTO queue_paused (thread) VALUES (?1)",
+                [id],
+            )?;
+            self.queue_notify(db, id);
+        }
+        Ok(())
+    }
+
+    /// `thread.interrupt`: end the turn in flight. The thread goes Idle and its queue waits.
+    pub async fn interrupt(&self, id: &str) -> Result<()> {
+        let tx = {
+            let agents = self.agents.lock().unwrap();
             let db = self.db.lock().unwrap();
-            let Ok(mut st) = db.prepare("SELECT id, thread, text, files FROM queue ORDER BY id")
-            else {
+            if !matches!(
+                load(&db, id)?.state,
+                State::Running | State::AwaitingApproval
+            ) {
+                bail!("thread is not running");
+            }
+            self.pause_queue(&db, id, true)?;
+            agents
+                .get(id)
+                .cloned()
+                .ok_or_else(|| anyhow!("agent is not running"))?
+        };
+        self.deliver(id, tx, Cmd::Interrupt).await
+    }
+
+    /// Start the first queued message of every thread that has one (after a restart, or when a
+    /// reload gave up); each later one follows when the turn before it ends.
+    async fn flush_queue(self: &Arc<Self>) {
+        let threads: Vec<String> = {
+            let db = self.db.lock().unwrap();
+            let Ok(mut st) = db.prepare("SELECT DISTINCT thread FROM queue") else {
                 return;
             };
-            let Ok(rows) = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-            else {
+            let Ok(rows) = st.query_map([], |r| r.get(0)) else {
                 return;
             };
             rows.flatten().collect()
         };
-        let mut order: Vec<String> = vec![];
-        for (_, thread, ..) in &rows {
-            if !order.contains(thread) {
-                order.push(thread.clone());
-            }
+        for thread in threads {
+            self.deliver_queued(&thread).await;
         }
-        for thread in order {
-            let mine = rows.iter().filter(|r| r.1 == thread);
-            let text = mine
-                .clone()
-                .map(|r| r.2.as_str())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let files = mine
-                .clone()
-                .flat_map(|r| serde_json::from_str::<Vec<Attached>>(&r.3).unwrap_or_default())
-                .collect();
-            let res = self.send_staged(&thread, Msg { text, files }).await;
-            let _ = self.db.lock().unwrap().execute(
-                "DELETE FROM queue WHERE thread = ?1 AND id <= ?2",
-                params![thread, mine.map(|r| r.0).max()],
-            );
-            if let Err(e) = res {
+    }
+
+    /// The next queued message of `id` becomes a turn, if the thread is idle, its queue is not
+    /// paused and ripd is not about to restart. One at a time: the end of that turn comes back here.
+    /// A message that cannot be delivered is reported on its thread and dropped.
+    async fn deliver_queued(self: &Arc<Self>, id: &str) {
+        let next = {
+            let db = self.db.lock().unwrap();
+            // A failed thread is fine too: its queue is paused, and `queue.resume` is the user's go.
+            let free = load(&db, id).is_ok_and(|t| matches!(t.state, State::Idle | State::Failed));
+            let paused = self.queue_len(&db, id).map_or(true, |q| q.1);
+            if !free || paused || self.state.borrow().draining {
+                return;
+            }
+            db.query_row(
+                "SELECT id, text, files FROM queue WHERE thread = ?1 ORDER BY id LIMIT 1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+        };
+        let Ok(Some((row, text, files))) = next else {
+            return;
+        };
+        let m = Msg {
+            text,
+            files: serde_json::from_str(&files).unwrap_or_default(),
+        };
+        if let Err(e) = self.send_staged(id, m, SendMode::Auto, Some(row)).await {
+            let gone = self
+                .db
+                .lock()
+                .unwrap()
+                .query_row("SELECT 1 FROM queue WHERE id = ?1", [row], |_| Ok(()))
+                .optional()
+                .is_ok_and(|r| r.is_none());
+            // A row that is still there was not started (the thread got busy meanwhile); it goes
+            // out when that turn ends.
+            if gone {
                 let _ = self.emit(
-                    &thread,
+                    id,
                     EventKind::Error,
                     json!({"message": format!("queued message was not delivered: {e:#}")}),
                 );
@@ -1179,7 +1419,7 @@ impl Hub {
                 m,
             )
         };
-        self.deliver(id, tx, m).await
+        self.deliver(id, tx, Cmd::Send(m)).await
     }
 
     /// Called by an agent that has been quiet for `idle`: true means it was unregistered and must
@@ -1471,7 +1711,7 @@ impl Hub {
             )?;
             orch::render_coordinator_prompt(&program, &orch::standing(&db, &program)?, &p.prompt)
         };
-        self.send(&t.id, prompt, vec![]).await?;
+        self.send(&t.id, prompt, vec![], SendMode::Auto).await?;
         self.thread(&t.id)
     }
 
@@ -1603,7 +1843,7 @@ impl Hub {
             unit: unit.clone(),
             thread: t.id.clone(),
         };
-        self.send(&t.id, prompt, vec![]).await?;
+        self.send(&t.id, prompt, vec![], SendMode::Auto).await?;
         Ok(out)
     }
 }

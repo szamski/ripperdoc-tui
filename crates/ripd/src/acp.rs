@@ -1,7 +1,7 @@
 //! Agent Client Protocol adapter (https://agentclientprotocol.com): JSON-RPC over the agent's stdio.
 //! Vendor extension methods (e.g. Grok's `_x.ai/*`) are ignored.
 
-use crate::hub::{Cmd, Hub, image_data, tool_label};
+use crate::hub::{Cmd, Hub, Msg, image_data, tool_label};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{Decision, EventKind, Provider, Rpc, State, Thread};
 use serde_json::{Value, json};
@@ -151,6 +151,9 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     hub.set_session(&t.id, &session_id)?;
 
     let mut prompt_id = None;
+    // `session/cancel` is out for the turn in flight; `steer` is the message that replaces it.
+    let mut cancelling = false;
+    let mut steer: Option<Msg> = None;
     // The agent message being streamed in chunks; see `flush`.
     let mut said = String::new();
     // approval request_id -> (agent's JSON-RPC id, permission options)
@@ -162,23 +165,32 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
         tokio::select! {
             cmd = rx.recv() => match cmd {
                 Some(Cmd::Send(m)) => {
-                    let text = m.with_paths(&hub.seeded(&t.id, m.text.clone())?, images);
-                    let mut prompt = vec![json!({"type": "text", "text": text})];
-                    if images {
-                        for f in m.files.iter().filter(|f| f.is_image()) {
-                            match image_data(f).await {
-                                Ok(data) => prompt.push(json!({"type": "image", "data": data, "mimeType": f.mime})),
-                                Err(e) => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("cannot read {}: {e}", f.path)}))?; }
-                            }
-                        }
-                    } else if m.files.iter().any(|f| f.is_image()) {
-                        hub.emit(&t.id, EventKind::Info, json!({"message": "this agent does not take images: the file path was added to the message instead"}))?;
-                    }
+                    prompt(hub, &t.id, &mut stdin, &m, images, &session_id, &mut next_id, &mut prompt_id).await?;
                     deadline = Instant::now() + hub.idle;
-                    prompt_id = Some(next_id);
-                    let p = json!({"sessionId": session_id, "prompt": prompt});
-                    write(&mut stdin, &Rpc::request(next_id, "session/prompt", p)).await?;
-                    next_id += 1;
+                }
+                Some(Cmd::Steer(m)) if prompt_id.is_none() => {
+                    // The turn ended while the request was on its way: just start the next one.
+                    hub.set_state(&t.id, State::Running)?;
+                    prompt(hub, &t.id, &mut stdin, &m, images, &session_id, &mut next_id, &mut prompt_id).await?;
+                    deadline = Instant::now() + hub.idle;
+                }
+                Some(Cmd::Interrupt) if prompt_id.is_none() => {}
+                Some(cmd @ (Cmd::Steer(_) | Cmd::Interrupt)) => {
+                    // ACP cannot inject into a turn: `session/cancel` ends it (the prompt request is
+                    // answered with `stopReason: cancelled`), and a steer sends its message then.
+                    // Permission requests still open are answered as cancelled, as the protocol asks.
+                    let open = !pending.is_empty();
+                    for (_, (id, _)) in pending.drain() {
+                        write(&mut stdin, &Rpc::ok(id, json!({"outcome": {"outcome": "cancelled"}}))).await?;
+                    }
+                    if open {
+                        hub.set_state(&t.id, State::Running)?;
+                    }
+                    write(&mut stdin, &Rpc::notification("session/cancel", json!({"sessionId": session_id}))).await?;
+                    cancelling = true;
+                    if let Cmd::Steer(m) = cmd {
+                        steer = Some(m);
+                    }
                 }
                 Some(Cmd::Approval { request_id, decision }) => match pending.remove(&request_id) {
                     Some((id, options)) => {
@@ -253,12 +265,24 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                         flush(hub, &t.id, &mut said)?;
                         prompt_id = None;
                         deadline = Instant::now() + hub.idle;
-                        match m.error {
-                            Some(e) => {
-                                hub.emit(&t.id, EventKind::Error, json!({"message": e.message}))?;
-                                hub.set_state(&t.id, State::Failed)?;
+                        let stopped = m.result.as_ref().is_some_and(|r| r["stopReason"] == "cancelled");
+                        if let Some(next) = steer.take() {
+                            // The thread stays Running: the steering message is the next turn.
+                            cancelling = false;
+                            hub.set_activity(&t.id, "thinking", None);
+                            prompt(hub, &t.id, &mut stdin, &next, images, &session_id, &mut next_id, &mut prompt_id).await?;
+                        } else if std::mem::take(&mut cancelling) || stopped {
+                            // Some agents answer a cancelled prompt with an error: the user's doing.
+                            hub.emit(&t.id, EventKind::Info, json!({"message": "interrupted"}))?;
+                            hub.set_state(&t.id, State::Idle)?;
+                        } else {
+                            match m.error {
+                                Some(e) => {
+                                    hub.emit(&t.id, EventKind::Error, json!({"message": e.message}))?;
+                                    hub.set_state(&t.id, State::Failed)?;
+                                }
+                                None => hub.set_state(&t.id, State::Idle)?,
                             }
-                            None => hub.set_state(&t.id, State::Idle)?,
                         }
                     }
                     _ => {}
@@ -266,6 +290,44 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
             }
         }
     }
+}
+
+/// `session/prompt` with the message: its text (and the paths of files the agent cannot take as
+/// content) and, for an agent that takes images, the images.
+#[allow(clippy::too_many_arguments)]
+async fn prompt(
+    hub: &Hub,
+    thread: &str,
+    stdin: &mut ChildStdin,
+    m: &Msg,
+    images: bool,
+    session_id: &str,
+    next_id: &mut i64,
+    prompt_id: &mut Option<i64>,
+) -> Result<()> {
+    let text = m.with_paths(&hub.seeded(thread, m.text.clone())?, images);
+    let mut blocks = vec![json!({"type": "text", "text": text})];
+    if images {
+        for f in m.files.iter().filter(|f| f.is_image()) {
+            match image_data(f).await {
+                Ok(data) => blocks.push(json!({"type": "image", "data": data, "mimeType": f.mime})),
+                Err(e) => {
+                    hub.emit(
+                        thread,
+                        EventKind::Error,
+                        json!({"message": format!("cannot read {}: {e}", f.path)}),
+                    )?;
+                }
+            }
+        }
+    } else if m.files.iter().any(|f| f.is_image()) {
+        hub.emit(thread, EventKind::Info, json!({"message": "this agent does not take images: the file path was added to the message instead"}))?;
+    }
+    *prompt_id = Some(*next_id);
+    let p = json!({"sessionId": session_id, "prompt": blocks});
+    write(stdin, &Rpc::request(*next_id, "session/prompt", p)).await?;
+    *next_id += 1;
+    Ok(())
 }
 
 /// Store the message the chunks added up to (if it says anything).

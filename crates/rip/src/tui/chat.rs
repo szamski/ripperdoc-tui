@@ -101,8 +101,11 @@ fn padded(mut spans: Vec<Span<'static>>, w: usize, bg: Style) -> Line<'static> {
 
 /// The user's message: a colour bar on the left, the text on a slightly lighter row, attachments
 /// as chips under it.
-fn user_block(out: &mut Vec<Line<'static>>, text: &str, chips: &[String], w: usize) {
-    let bar = Style::new().fg(Color::Cyan).bg(USER_BG);
+fn user_block(out: &mut Vec<Line<'static>>, text: &str, chips: &[String], w: usize, steer: bool) {
+    // A steering message (it cut the turn short) has a magenta bar and a `↪` in front.
+    let bar = Style::new()
+        .fg(if steer { Color::Magenta } else { Color::Cyan })
+        .bg(USER_BG);
     let body = Style::new().fg(Color::White).bg(USER_BG);
     let mut rows = vec![];
     wrap(
@@ -110,7 +113,7 @@ fn user_block(out: &mut Vec<Line<'static>>, text: &str, chips: &[String], w: usi
         text,
         w.saturating_sub(2).max(1),
         Style::new(),
-        "",
+        if steer { "↪ " } else { "" },
     );
     let mut chip_rows: Vec<String> = vec![];
     for c in chips {
@@ -169,6 +172,7 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize, cho
                 p["text"].as_str().unwrap_or_default(),
                 &chip_names(&p["attachments"]),
                 w,
+                p["steer"] == true,
             );
         }
         EventKind::AgentText => {
@@ -365,7 +369,8 @@ impl App {
             cut -= 1;
         }
         let cache = self.chat.entry(id.clone()).or_default();
-        if cache.w != w || cache.n > cut {
+        let resized = cache.w != w;
+        if resized || cache.n > cut {
             *cache = Cache {
                 w,
                 ..Default::default()
@@ -384,7 +389,7 @@ impl App {
         run(&mut tail, &mut last, &evs[cut..], w, chosen);
         if let Some(s) = self.sent.get(&id) {
             sep(&mut tail, &mut last, Blk::User);
-            user_block(&mut tail, &s.text, &s.chips, w);
+            user_block(&mut tail, &s.text, &s.chips, w, false);
         }
         if let Some(l) = self.live.get(&id) {
             if !l.text.trim().is_empty() {
@@ -409,7 +414,16 @@ impl App {
         let base = cache.lines.len();
         let total = base + tail.len();
         self.view_h = h;
+        // History being read stays put: what arrives at the bottom moves the offset along (not
+        // when the width changed, where the counts are not comparable).
+        if self.scroll > 0 && !resized && self.anchor.0 == id {
+            self.scroll += total.saturating_sub(self.anchor.1);
+        }
+        self.anchor = (id, total);
         self.scroll = self.scroll.min(total.saturating_sub(h));
+        if self.scroll == 0 {
+            self.bottom = total;
+        }
         let end = total - self.scroll;
         (end.saturating_sub(h)..end)
             .map(|i| {
