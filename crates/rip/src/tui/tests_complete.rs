@@ -18,7 +18,6 @@ fn app() -> (App, UnixListener) {
     std::fs::remove_file(&path).unwrap();
     let mut a = App::new(conn);
     a.anim = false;
-    a.truecolor = true;
     a.home = std::env::temp_dir().join(format!("rc-home-{}", std::process::id()));
     (a, l)
 }
@@ -209,9 +208,12 @@ fn popup_is_drawn_above_the_prompt_in_a_thread_and_on_home_at_100_and_45_columns
             .expect("popup frame");
         let sel = rows
             .iter()
-            .position(|r| r.contains("▸ /attach"))
+            .position(|r| r.contains("❯ /attach"))
             .expect("selected row");
-        let input = rows.iter().position(|r| r.contains("❱ /")).expect("prompt");
+        let input = rows
+            .iter()
+            .rposition(|r| r.contains("❯ /"))
+            .expect("prompt");
         assert!(top < sel && sel < input, "{w}x{h}\n{}", rows.join("\n"));
         assert!(rows.iter().any(|r| r.contains("/context")));
         for r in &rows {
@@ -222,7 +224,7 @@ fn popup_is_drawn_above_the_prompt_in_a_thread_and_on_home_at_100_and_45_columns
         type_str(&mut a, "/");
         let rows = render(&mut a, w, h);
         assert!(
-            rows.iter().any(|r| r.contains("▸ /attach")),
+            rows.iter().any(|r| r.contains("❯ /attach")),
             "{}",
             rows.join("\n")
         );

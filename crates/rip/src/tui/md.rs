@@ -2,6 +2,7 @@
 //! given width (the caller decides how wide). A message that is still streaming is rendered the
 //! same way, so an unclosed code fence or emphasis just shows as far as it got.
 
+use super::theme as th;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
     style::{Color, Style},
@@ -9,9 +10,16 @@ use ratatui::{
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-const CODE_BG: Color = Color::Indexed(236);
-const INLINE_BG: Color = Color::Indexed(238);
-const DIM: Color = Color::Indexed(244);
+fn code_bg() -> Color {
+    th::BAND.bg_color()
+}
+fn inline_bg() -> Color {
+    th::HILITE.bg_color()
+}
+/// Rules, quote bars, labels: seen, but not read.
+fn dim() -> Color {
+    th::MUTED.recede(0.25).color()
+}
 
 /// Styled inline text of the block being collected; a `\n` is a hard line break.
 type Seg = (String, Style);
@@ -96,7 +104,7 @@ impl Renderer {
             },
             Event::Code(t) => self.segs.push((
                 t.into_string(),
-                self.cur().fg(Color::Indexed(180)).bg(INLINE_BG),
+                self.cur().fg(th::PATH.color()).bg(inline_bg()),
             )),
             // No HTML here: a tag is shown as the text it is.
             Event::Html(t) | Event::InlineHtml(t) => self.text(&t),
@@ -106,15 +114,15 @@ impl Renderer {
                 self.flush();
                 self.gap();
                 let rule = "─".repeat(self.avail());
-                self.emit(vec![Span::styled(rule, Style::new().fg(DIM))]);
+                self.emit(vec![Span::styled(rule, Style::new().fg(dim()))]);
             }
             Event::TaskListMarker(done) => {
                 if let Some(c) = self.ctx.last_mut().filter(|c| c.item) {
                     let width: usize = c.cont.iter().map(Span::width).sum();
                     let (glyph, color) = if done {
-                        ("☑", Color::Green)
+                        ("☑", th::OK.color())
                     } else {
-                        ("☐", DIM)
+                        ("☐", dim())
                     };
                     c.first = vec![
                         Span::styled(glyph, Style::new().fg(color)),
@@ -135,7 +143,7 @@ impl Renderer {
             Tag::Heading { level, .. } => {
                 self.flush();
                 self.gap();
-                let s = Style::new().fg(Color::Cyan).bold();
+                let s = Style::new().fg(th::ACCENT.color()).bold();
                 self.style.push(if level == HeadingLevel::H1 {
                     s.underlined()
                 } else {
@@ -145,7 +153,7 @@ impl Renderer {
             Tag::BlockQuote(_) => {
                 self.flush();
                 self.gap();
-                let bar = vec![Span::styled("│ ", Style::new().fg(DIM))];
+                let bar = vec![Span::styled("│ ", Style::new().fg(dim()))];
                 self.ctx.push(Ctx {
                     first: bar.clone(),
                     cont: bar,
@@ -185,7 +193,7 @@ impl Renderer {
                 };
                 let cont = vec![Span::raw(" ".repeat(marker.width()))];
                 self.ctx.push(Ctx {
-                    first: vec![Span::styled(marker, Style::new().fg(Color::Cyan))],
+                    first: vec![Span::styled(marker, Style::new().fg(th::ACCENT.color()))],
                     cont,
                     used: false,
                     item: true,
@@ -195,7 +203,8 @@ impl Renderer {
             Tag::Strong => self.style.push(self.cur().bold()),
             Tag::Strikethrough => self.style.push(self.cur().crossed_out()),
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.style.push(self.cur().fg(Color::Cyan).underlined());
+                self.style
+                    .push(self.cur().fg(th::ACCENT.color()).underlined());
                 self.links.push((dest_url.into_string(), self.segs.len()));
             }
             Tag::Table(aligns) => {
@@ -238,7 +247,8 @@ impl Renderer {
                 if let Some((url, at)) = self.links.pop() {
                     let text: String = self.segs[at..].iter().map(|s| s.0.as_str()).collect();
                     if text != url {
-                        self.segs.push((format!(" ({url})"), Style::new().fg(DIM)));
+                        self.segs
+                            .push((format!(" ({url})"), Style::new().fg(dim())));
                     }
                 }
             }
@@ -319,21 +329,21 @@ impl Renderer {
     fn code_block(&mut self, c: &Code) {
         // One column of margin on each side; the right one carries the `↩` of a wrapped line.
         let inner = self.avail().saturating_sub(2).max(1);
-        let bg = Style::new().bg(CODE_BG);
+        let bg = Style::new().bg(code_bg());
         let row = |spans: Vec<Span<'static>>, more: bool| {
             let used: usize = spans.iter().map(Span::width).sum();
             let mut v = vec![Span::styled(" ", bg)];
             v.extend(spans);
             v.push(Span::styled(" ".repeat(inner.saturating_sub(used)), bg));
             v.push(if more {
-                Span::styled("↩", bg.fg(DIM))
+                Span::styled("↩", bg.fg(dim()))
             } else {
                 Span::styled(" ", bg)
             });
             v
         };
         if !c.lang.is_empty() {
-            let label = Span::styled(clip_to(&c.lang, inner), bg.fg(DIM).italic());
+            let label = Span::styled(clip_to(&c.lang, inner), bg.fg(dim()).italic());
             self.emit(row(vec![label], false));
         }
         let mut hl = Hl::new(&c.lang);
@@ -376,7 +386,7 @@ impl Renderer {
                 let mut v = vec![];
                 for (i, w) in widths.iter().enumerate() {
                     if i > 0 {
-                        v.push(Span::styled(" │ ", Style::new().fg(DIM)));
+                        v.push(Span::styled(" │ ", Style::new().fg(dim())));
                     }
                     let cell = cells.get(i).map_or(&[][..], Vec::as_slice);
                     let gap = w - width(cell);
@@ -400,7 +410,7 @@ impl Renderer {
                 .map(|w| "─".repeat(*w))
                 .collect::<Vec<_>>()
                 .join("─┼─");
-            self.emit(vec![Span::styled(rule, Style::new().fg(DIM))]);
+            self.emit(vec![Span::styled(rule, Style::new().fg(dim()))]);
             for r in &rows {
                 self.emit(line(r, false));
             }
@@ -420,7 +430,7 @@ impl Renderer {
             for (i, cell) in r.iter().enumerate() {
                 let mut segs = vec![(
                     format!("{}: ", name(i)),
-                    Style::new().fg(Color::Cyan).bold(),
+                    Style::new().fg(th::ACCENT.color()).bold(),
                 )];
                 segs.extend(cell.iter().cloned());
                 let room = self.avail().saturating_sub(2).max(1);
@@ -764,11 +774,11 @@ impl Hl {
         toks.into_iter()
             .map(|(s, t)| {
                 let fg = match t {
-                    Tok::Plain => Color::Indexed(252),
-                    Tok::Keyword => Color::Indexed(176),
-                    Tok::Str => Color::Indexed(114),
-                    Tok::Comment => Color::Indexed(244),
-                    Tok::Num => Color::Indexed(179),
+                    Tok::Plain => th::SECONDARY.color(),
+                    Tok::Keyword => th::ERROR.blend(th::TEXT, 0.2).color(),
+                    Tok::Str => th::OK.color(),
+                    Tok::Comment => th::MUTED.color(),
+                    Tok::Num => th::PATH.color(),
                 };
                 Span::styled(s, base.fg(fg))
             })

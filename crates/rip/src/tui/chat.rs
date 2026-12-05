@@ -3,12 +3,15 @@
 //! top of them, so a stored message replaces its live copy without a flicker or a duplicate.
 
 use super::{
-    App, Screen, local_ms, md,
-    tools::{self, Status, Subs, is_agent_call, summary},
-    ui::{approval_what, brief, clip, flat, wrap},
+    App, Hit, Screen,
+    icons::{self, Icon, icon},
+    local_ms, md,
+    theme::{self as th, Rgb},
+    tools::{self, Status, Subs, is_agent_call, summary_in},
+    ui::{approval_what, brief, clip, flat, fmt_tokens_short, wrap},
 };
 use ratatui::{
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
 };
 use rip_proto::{Event, EventKind, State, pending_approvals};
@@ -18,13 +21,23 @@ use unicode_width::UnicodeWidthStr;
 
 pub(crate) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// What opens a line a click folds or unfolds: a tool group, a tool call (opened), a subagent.
-const GROUP_MARK: &str = "◈ ";
-const CALL_MARK: &str = "⏺ ";
-const SUB_MARK: &str = "⧉ ";
-const USER_BG: Color = Color::Indexed(236);
+fn group_mark() -> String {
+    format!("{} ", icon(Icon::ToolGroup))
+}
+fn call_mark() -> String {
+    format!("{} ", icon(Icon::Tool))
+}
+fn sub_mark() -> String {
+    format!("{} ", icon(Icon::Subagent))
+}
 /// What agent work is set in under the user's message.
 const IND: usize = 2;
-const ERROR_BG: Color = Color::Indexed(52);
+
+/// The bullet of work in progress: a wave of brightness running over time (`tick`, 10 a second).
+fn wave(tick: u64) -> Rgb {
+    let b = (tick as f32 * 0.3).sin().powi(2);
+    th::BG.blend(th::ACCENT, 0.3 + 0.7 * b)
+}
 
 /// What ripd streams for the open thread and has not stored (yet): the text of the message being
 /// written and the tail of the thinking.
@@ -141,7 +154,7 @@ fn clock(ts: i64) -> Option<String> {
     Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
 }
 
-/// The user's message: a full-width band on a slightly lighter row, `❱` in front, the time at the
+/// The user's message: a full-width band on a slightly lighter row, `❯` in front, the time at the
 /// right end of the first row (wide screens only), attachments as chips under it.
 fn user_block(
     out: &mut Vec<Line<'static>>,
@@ -152,11 +165,10 @@ fn user_block(
     at: Option<String>,
 ) {
     // A steering message (it cut the turn short) has a magenta marker and a `↪` in front.
-    let mark = Style::new()
-        .fg(if steer { Color::Magenta } else { Color::Cyan })
-        .bold()
-        .bg(USER_BG);
-    let body = Style::new().fg(Color::White).bg(USER_BG);
+    let mark = (if steer { th::ERROR } else { th::ACCENT })
+        .on(th::BAND)
+        .bold();
+    let body = th::TEXT.on(th::BAND);
     let time = at.filter(|_| w >= 66);
     let reserve = time.as_ref().map_or(0, |t| t.width() + 2);
     let mut rows = vec![];
@@ -178,7 +190,11 @@ fn user_block(
         }
     }
     for (i, r) in rows.into_iter().enumerate() {
-        let lead = if i == 0 { " ❱ " } else { "   " };
+        let lead = if i == 0 {
+            format!(" {} ", icon(Icon::Prompt))
+        } else {
+            "   ".into()
+        };
         let mut spans = vec![Span::styled(lead, mark), Span::styled(r.to_string(), body)];
         if let (0, Some(t)) = (i, &time) {
             let used: usize = spans.iter().map(Span::width).sum();
@@ -186,15 +202,12 @@ fn user_block(
                 " ".repeat(w.saturating_sub(used + t.width() + 1)),
                 body,
             ));
-            spans.push(Span::styled(
-                t.clone(),
-                Style::new().fg(Color::DarkGray).bg(USER_BG),
-            ));
+            spans.push(Span::styled(t.clone(), th::MUTED.on(th::BAND)));
         }
         out.push(padded(spans, w, body));
     }
     for r in chip_rows {
-        let chip = Style::new().fg(Color::Magenta).bg(USER_BG);
+        let chip = th::PATH.on(th::BAND);
         out.push(padded(
             vec![
                 Span::styled("   ", mark),
@@ -237,6 +250,8 @@ struct Ctx<'a> {
     now: i64,
     /// What the agent is doing this moment (`Bash: cargo test`), for the group still being written.
     live: Option<&'a str>,
+    /// The animation clock (10 a second): the bullet of the group being written waves.
+    tick: u64,
 }
 
 /// One stored event (`AgentText` runs are glued by the caller).
@@ -264,9 +279,9 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
             let head = 2 + name.width() + 2;
             let arg = brief(&p["input"]).replace('\n', " ");
             out.push(Line::from(vec![
-                Span::styled(CALL_MARK, Style::new().fg(Color::Yellow).dim()),
-                Span::styled(format!("{name}  "), Style::new().bold().dim()),
-                Span::styled(clip(&arg, w.saturating_sub(head)), Style::new().dark_gray()),
+                Span::styled(call_mark(), th::WARNING.recede(0.45).fg()),
+                Span::styled(format!("{name}  "), th::SECONDARY.fg().bold()),
+                Span::styled(clip(&arg, w.saturating_sub(head)), th::MUTED.fg()),
             ]));
         }
         EventKind::ToolResult => {
@@ -283,14 +298,17 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
             let first = lines.first().map_or("(no output)", |l| l.trim());
             let room = w.saturating_sub(4 + tail.width());
             let (glyph, st) = if bad {
-                ("  ✕ ", Style::new().fg(Color::Red).dim())
+                (
+                    format!("  {} ", icon(Icon::Cross)),
+                    th::ERROR.recede(0.3).fg(),
+                )
             } else {
-                ("  ↳ ", Style::new().dark_gray())
+                ("  ↳ ".into(), th::MUTED.fg())
             };
             out.push(Line::from(vec![
                 Span::styled(glyph, st),
                 Span::styled(clip(first, room), st),
-                Span::styled(tail, Style::new().dark_gray().dim()),
+                Span::styled(tail, th::DIM.fg()),
             ]));
         }
         EventKind::Error => {
@@ -303,21 +321,21 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
                 Style::new(),
                 "",
             );
-            let st = Style::new().fg(Color::Indexed(210)).bg(ERROR_BG);
+            let st = th::ERROR
+                .blend(th::TEXT, 0.4)
+                .on(th::BG.blend(th::ERROR, 0.2));
             for (i, r) in rows.iter().enumerate() {
-                let lead = if i == 0 { "✕ " } else { "  " };
+                let lead = if i == 0 {
+                    format!("{} ", icon(Icon::Cross))
+                } else {
+                    "  ".into()
+                };
                 out.push(padded(vec![Span::styled(format!("{lead}{r}"), st)], w, st));
             }
         }
         EventKind::Info => {
             sep(out, last, Blk::Note);
-            wrap(
-                out,
-                &flat(&p["message"]),
-                w,
-                Style::new().dark_gray().italic(),
-                "",
-            );
+            wrap(out, &flat(&p["message"]), w, th::MUTED.fg().italic(), "");
         }
         // An approval is drawn by `approval`, outside the tool groups.
         EventKind::ApprovalRequest | EventKind::StateChanged | EventKind::Task => {}
@@ -350,7 +368,7 @@ fn outcome(all: &[Event], req: &Event) -> Option<bool> {
 fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     sep(out, last, Blk::Tool);
     let pending = pending_approvals(c.all).iter().any(|p| p.seq == ev.seq);
-    let mut st = Style::new().fg(Color::Yellow);
+    let mut st = th::WARNING.fg();
     if !pending {
         st = st.dim();
     } else if Some(ev.seq) == c.chosen {
@@ -368,18 +386,18 @@ fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
         return;
     };
     let (text, color) = if allowed {
-        ("✓ allowed", Color::Green)
+        ("✓ allowed", th::OK)
     } else {
-        ("✕ denied", Color::Red)
+        ("✕ denied", th::ERROR)
     };
     let used = out[from..].last().map_or(0, Line::width);
     if used + 2 + text.width() <= c.w {
         out[from..]
             .last_mut()
             .unwrap()
-            .push_span(Span::styled(format!("  {text}"), Style::new().fg(color)));
+            .push_span(Span::styled(format!("  {text}"), color.fg()));
     } else {
-        out.push(Line::styled(format!("  {text}"), Style::new().fg(color)));
+        out.push(Line::styled(format!("  {text}"), color.fg()));
     }
 }
 
@@ -389,16 +407,19 @@ pub(super) fn is_fold_line(l: &Line) -> bool {
     l.spans
         .iter()
         .find(|s| !s.content.trim().is_empty())
-        .is_some_and(|s| matches!(s.content.as_ref(), GROUP_MARK | CALL_MARK | SUB_MARK))
+        .is_some_and(|s| {
+            let c = s.content.as_ref();
+            c == group_mark() || c == call_mark() || c == sub_mark()
+        })
 }
 
 /// `⧉ Count files · running · 5 tools · 32s`, the description cut to what the rest leaves.
 fn sub_line(s: &tools::Sub, w: usize, now: i64) -> Line<'static> {
     let (label, color) = match s.status() {
-        Status::Running => ("running", Color::Cyan),
-        Status::Done => ("done", Color::Green),
-        Status::Failed => ("failed", Color::Red),
-        Status::Stopped => ("stopped", Color::DarkGray),
+        Status::Running => ("running", th::ACCENT),
+        Status::Done => ("done", th::OK),
+        Status::Failed => ("failed", th::ERROR),
+        Status::Stopped => ("stopped", th::DIM),
     };
     let n = s.tools();
     let rest = format!(
@@ -407,15 +428,15 @@ fn sub_line(s: &tools::Sub, w: usize, now: i64) -> Line<'static> {
         duration(Duration::from_secs(s.secs(now)))
     );
     let desc = clip(&s.desc, w.saturating_sub(2 + rest.width()).max(4));
-    let st = Style::new().fg(color);
+    let st = color.fg();
     let rest_st = if s.status() == Status::Done {
-        st.dim()
+        color.recede(0.4).fg()
     } else {
         st
     };
     Line::from(vec![
-        Span::styled(SUB_MARK, st),
-        Span::styled(desc, Style::new().fg(color).bold()),
+        Span::styled(sub_mark(), st),
+        Span::styled(desc, st.bold()),
         Span::styled(rest, rest_st),
     ])
 }
@@ -460,14 +481,20 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                 out.push(sub_line(s, c.w, c.now));
                 for ch in &s.children {
                     let (glyph, st) = if ch.failed {
-                        ("  ✕ ", Style::new().fg(Color::Red).dim())
+                        (
+                            format!("  {} ", icon(Icon::Cross)),
+                            th::ERROR.recede(0.3).fg(),
+                        )
                     } else {
-                        ("  ⏺ ", Style::new().fg(Color::Yellow).dim())
+                        (
+                            format!("  {} ", icon(Icon::Tool)),
+                            th::WARNING.recede(0.45).fg(),
+                        )
                     };
                     let text = clip(&ch.text, c.w.saturating_sub(4));
                     out.push(Line::from(vec![
                         Span::styled(glyph, st),
-                        Span::styled(text, Style::new().dark_gray()),
+                        Span::styled(text, th::MUTED.fg()),
                     ]));
                 }
             } else if regular(e)
@@ -489,13 +516,19 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
         } else {
             String::new()
         };
-        let text = clip(&summary(&names), c.w.saturating_sub(2 + failure.width()));
+        // Something runs in the group: its sentence is in the present tense and its bullet waves.
+        let running = growing && c.live.is_some();
+        let text = clip(
+            &summary_in(&names, running),
+            c.w.saturating_sub(2 + failure.width()),
+        );
         let (verb, rest) = text.split_once(' ').unwrap_or((&text, ""));
+        let bullet = if running { wave(c.tick) } else { th::DIM };
         let mut spans = vec![
-            Span::styled(GROUP_MARK, Style::new().fg(Color::Magenta).dim()),
-            Span::styled(verb.to_string(), Style::new().bold()),
-            Span::styled(format!(" {rest}"), Style::new().dark_gray()),
-            Span::styled(failure, Style::new().fg(Color::Red)),
+            Span::styled(group_mark(), bullet.fg()),
+            Span::styled(verb.to_string(), th::SECONDARY.fg().bold()),
+            Span::styled(format!(" {rest}"), th::MUTED.fg()),
+            Span::styled(failure, th::ERROR.fg()),
         ];
         // The group still being written says what the agent does this moment.
         let detail = c
@@ -507,14 +540,14 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
         let room = c.w.saturating_sub(used);
         match detail {
             Some(d) if d.width() + hint.width() <= room => {
-                spans.push(Span::styled(d, Style::new().dark_gray()));
-                spans.push(Span::styled(hint, Style::new().dark_gray().dim()));
+                spans.push(Span::styled(d, th::MUTED.fg()));
+                spans.push(Span::styled(hint, th::DIM.fg()));
             }
             Some(d) if room >= 12 => {
-                spans.push(Span::styled(clip(&d, room), Style::new().dark_gray()));
+                spans.push(Span::styled(clip(&d, room), th::MUTED.fg()));
             }
             None if hint.width() <= room => {
-                spans.push(Span::styled(hint, Style::new().dark_gray().dim()));
+                spans.push(Span::styled(hint, th::DIM.fg()));
             }
             _ => {}
         }
@@ -540,9 +573,12 @@ fn thought_line(d: Duration) -> Line<'static> {
         duration(d)
     };
     Line::from(vec![
-        Span::styled("◆ ", Style::new().fg(Color::Magenta).dim()),
-        Span::styled("Thought", Style::new().bold()),
-        Span::styled(format!(" for {t}"), Style::new().dark_gray()),
+        Span::styled(
+            format!("{} ", icon(Icon::Bullet)),
+            th::ACCENT.recede(0.5).fg(),
+        ),
+        Span::styled("Thought", th::MUTED.fg().bold()),
+        Span::styled(format!(" for {t}"), th::MUTED.fg()),
     ])
 }
 
@@ -579,7 +615,7 @@ fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
     let from = out.len();
     out.push(Line::styled(
         format!("Worked for {}", duration(Duration::from_secs(secs as u64))),
-        Style::new().dark_gray().dim(),
+        th::MUTED.fg().bold(),
     ));
     indent(out, from);
 }
@@ -688,7 +724,7 @@ fn doing(detail: &str) -> String {
 
 impl App {
     pub(super) fn spinner(&self) -> &'static str {
-        SPIN[self.tick as usize % SPIN.len()]
+        icons::spinner(self.tick)
     }
 
     /// The agent is working on this thread (or the user just sent it something).
@@ -713,29 +749,51 @@ impl App {
         }
     }
 
-    /// What the agent does this moment, in a few words (`Running cargo test`, `Writing`,
-    /// `Thinking`): the status line above the prompt and the Rex status both say this.
+    /// What the agent does this moment, in a few words (`Running cargo test`, `Responding`,
+    /// `Thinking`, `Waiting for response`): the status line above the prompt and the Rex status
+    /// both say this.
     pub(super) fn doing_now(&self, id: &str) -> String {
         let act = self.act.get(id);
         match act.map(|a| (a.status.as_str(), a.detail.as_deref())) {
             Some(("tool", detail)) => doing(detail.unwrap_or("tool")),
-            Some(("writing", _)) => "Writing".into(),
+            Some(("writing", _)) => "Responding".into(),
+            Some(("compacting", _)) => "Compacting".into(),
+            Some(("retrying", detail)) => match detail {
+                Some(d) => format!("Retrying ({d})"),
+                None => "Retrying".into(),
+            },
             Some(("approval", _)) => "Waiting for approval".into(),
+            None if self.sent.contains_key(id) => "Waiting for response".into(),
             _ => "Thinking".into(),
         }
     }
 
-    /// `⠸ Thinking… 7.9s` left, `10s [stop]` right: the row above the prompt while a turn runs.
-    pub(super) fn activity_line(&self, w: usize) -> Option<Line<'static>> {
+    /// The tokens the turn has added to the context so far (ripd reports the context per message
+    /// of the agent, the sums only when a turn ends): `None` until there is something to show.
+    fn turn_tokens(&self, id: &str) -> Option<u64> {
+        let base = (*self.turn_base.get(id)?)?;
+        let now = self.usage.get(id)?.context_used;
+        Some(now.saturating_sub(base)).filter(|n| *n > 0)
+    }
+
+    /// `⠸ Thinking… 7.9s` left, `1m20s ⇣12.3k [stop]` right: the row above the prompt while a turn
+    /// runs. The second value says the row ends in a `[stop]` button (clickable: `Hit::Stop`).
+    pub(super) fn activity_line(&self, w: usize) -> Option<(Line<'static>, bool)> {
         let id = self.current.as_ref()?;
         let waiting = self
             .cur()
             .is_some_and(|t| t.state == State::AwaitingApproval)
             && !self.sent.contains_key(id);
         if waiting {
-            return Some(Line::styled(
-                format!("◆ {}", clip("Waiting for approval", w.saturating_sub(2))),
-                Style::new().fg(Color::Yellow),
+            return Some((
+                Line::from(vec![
+                    Span::styled(format!("{} ", icon(Icon::Bullet)), th::ACCENT.fg()),
+                    Span::styled(
+                        clip("Waiting for approval", w.saturating_sub(2)),
+                        th::WARNING.fg(),
+                    ),
+                ]),
+                false,
             ));
         }
         if !self.working(id) {
@@ -746,19 +804,20 @@ impl App {
         let since = act
             .map(|a| a.start)
             .or_else(|| self.sent.get(id).map(|s| s.at));
-        // How long this thinking has gone on, when we saw it begin.
+        // How long this thinking has gone on, when we saw it begin; a narrow screen has no room.
         let phase = self
             .live
             .get(id)
             .and_then(|l| l.since)
-            .filter(|_| label == "Thinking…")
+            .filter(|_| label == "Thinking…" && w >= 60)
             .map_or(String::new(), |s| {
                 format!(" {:.1}s", s.elapsed().as_secs_f32())
             });
-        let right = format!(
-            "{}[stop]",
-            since.map_or(String::new(), |s| format!("{} ", duration(s.elapsed())))
-        );
+        let time = since.map_or(String::new(), |s| format!("{} ", duration(s.elapsed())));
+        let tokens = self.turn_tokens(id).map_or(String::new(), |n| {
+            format!("{} {} ", icon(Icon::Tokens), fmt_tokens_short(n))
+        });
+        let right = format!("{time}{tokens}[stop]");
         let left_room = w.saturating_sub(2 + right.width() + 1);
         let label = clip(&label, left_room);
         let phase = if label.width() + phase.width() <= left_room {
@@ -768,18 +827,29 @@ impl App {
         };
         let used = 2 + label.width() + phase.width();
         let gap = w.saturating_sub(used + right.width());
-        let (time, stop) = right.split_at(right.len() - "[stop]".len());
-        Some(Line::from(vec![
-            Span::styled(
-                format!("{} ", self.spinner()),
-                Style::new().fg(Color::Cyan).bold(),
-            ),
-            Span::styled(label, Style::new().fg(Color::Cyan)),
-            Span::styled(phase, Style::new().dark_gray()),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(time.to_string(), Style::new().dark_gray()),
-            Span::styled(stop.to_string(), Style::new().dark_gray().bold()),
-        ]))
+        let stop = if self.hover == Some(Hit::Stop) {
+            th::ERROR.fg().bold()
+        } else {
+            th::MUTED.fg().bold()
+        };
+        // The command or file of a tool in its own colour, the verb muted.
+        let tool = act.is_some_and(|a| a.status == "tool");
+        let (verb, arg) = match label.split_once(' ') {
+            Some((v, a)) if tool => (format!("{v} "), a.to_string()),
+            _ => (label.clone(), String::new()),
+        };
+        Some((
+            Line::from(vec![
+                Span::styled(format!("{} ", self.spinner()), th::ACCENT.fg().bold()),
+                Span::styled(verb, th::SECONDARY.fg()),
+                Span::styled(arg, th::PATH.fg()),
+                Span::styled(phase, th::MUTED.fg()),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(format!("{time}{tokens}"), th::MUTED.fg()),
+                Span::styled("[stop]", stop),
+            ]),
+            true,
+        ))
     }
 
     /// The `h` lines of the transcript that are in view, `scroll` lines up from the bottom.
@@ -881,6 +951,7 @@ impl App {
             subs: &subs,
             now,
             live,
+            tick: self.tick,
         };
         run(
             &mut cache.lines,
@@ -925,15 +996,18 @@ impl App {
                 let skip = rows.len().saturating_sub(3);
                 for r in rows.into_iter().skip(skip) {
                     tail.push(Line::from(vec![
-                        Span::styled("│ ", Style::new().fg(Color::Magenta).dim()),
-                        Span::styled(r.to_string(), Style::new().dark_gray().italic()),
+                        Span::styled(
+                            format!("{} ", icon(Icon::Rail)),
+                            th::ACCENT.recede(0.55).fg(),
+                        ),
+                        Span::styled(r.to_string(), th::MUTED.fg().italic()),
                     ]));
                 }
             }
             indent(&mut tail, from);
         }
         if cache.lines.is_empty() && tail.is_empty() {
-            tail.push(Line::styled(" no messages yet", Style::new().dark_gray()));
+            tail.push(Line::styled(" no messages yet", th::MUTED.fg()));
         }
         let base = cache.lines.len();
         let total = base + tail.len();

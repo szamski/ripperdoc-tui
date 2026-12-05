@@ -2,9 +2,9 @@
 //! Approvals use the SDK's stdio control protocol (`--permission-prompt-tool stdio`): the CLI sends
 //! `control_request` / `can_use_tool` on stdout and waits for a `control_response` on stdin.
 
-use crate::hub::{Cmd, Hub, Msg, command_entry, image_data, tool_label};
+use crate::hub::{Cmd, Hub, Msg, Spent, command_entry, image_data, tool_label};
 use anyhow::{Context, Result, anyhow};
-use rip_proto::{AgentCommand, AgentCommands, Decision, EventKind, Provider, State, Thread};
+use rip_proto::{AgentCommand, AgentCommands, Decision, EventKind, Limit, Provider, State, Thread};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -106,8 +106,8 @@ async fn session(
     let mut confirmed = resume.is_none();
     // The user message of the turn in flight, to replay into a fresh session if resume fails.
     let mut sent = None;
-    // request_id -> tool input (an allow must echo it back as `updatedInput`)
-    let mut pending: HashMap<String, Value> = HashMap::new();
+    // request_id -> (tool name, tool input); an allow must echo the input back as `updatedInput`
+    let mut pending: HashMap<String, (String, Value)> = HashMap::new();
     // tool_use_ids the user already answered; the final `permission_denials` would repeat a deny.
     let mut decided: HashSet<String> = HashSet::new();
     // task_ids of the subagents started and not yet reported finished. A background one outlives
@@ -121,6 +121,10 @@ async fn session(
     // for a turn of its own after the current one, so a steer has to cut the turn short first.)
     let mut steer: Option<Msg> = None;
     let mut interrupts = 0;
+    // The model of the main agent (a subagent's calls are not its context), to pick its context
+    // window out of the per-model usage of a result; and whether the CLI is summarising.
+    let mut main_model: Option<String> = None;
+    let mut compacting = false;
 
     // Armed from the end of the last turn, not from the last byte: agents emit unrelated chatter.
     let mut deadline = Instant::now() + hub.idle;
@@ -160,11 +164,23 @@ async fn session(
                         hub.set_state(&t.id, State::Running)?;
                     }
                 }
-                Some(Cmd::Approval { request_id, decision }) => match pending.remove(&request_id) {
-                    Some(input) => {
+                Some(Cmd::Approval { request_id, decision, always, reason }) => match pending.remove(&request_id) {
+                    Some((tool, input)) => {
                         let body = match decision {
-                            Decision::Allow => json!({"behavior": "allow", "updatedInput": input}),
-                            Decision::Deny => json!({"behavior": "deny", "message": "Denied by the user"}),
+                            Decision::Allow => {
+                                if always {
+                                    let rule = rip_proto::rules::rule_for(&tool, &input);
+                                    match hub.add_rule(&t.project, &rule) {
+                                        Ok(()) => hub.emit(&t.id, EventKind::Info, json!({"message": format!("always allowed: {rule}")}))?,
+                                        Err(e) => hub.emit(&t.id, EventKind::Error, json!({"message": format!("could not save {rule}: {e}")}))?,
+                                    };
+                                }
+                                json!({"behavior": "allow", "updatedInput": input})
+                            }
+                            Decision::Deny => {
+                                let message = reason.map_or("Denied by the user".into(), |r| format!("Denied by the user: {r}"));
+                                json!({"behavior": "deny", "message": message})
+                            }
                         };
                         write(&mut stdin, &control_response(&request_id, Ok(body))).await?;
                         if pending.is_empty() {
@@ -199,8 +215,13 @@ async fn session(
                     Some("control_request") => {
                         let id = v["request_id"].as_str().unwrap_or_default().to_string();
                         let r = &v["request"];
-                        if r["subtype"] == "can_use_tool" {
-                            pending.insert(id.clone(), r["input"].clone());
+                        let tool = r["tool_name"].as_str().unwrap_or_default();
+                        if r["subtype"] == "can_use_tool" && hub.rule_allows(&t.project, tool, &r["input"]) {
+                            // Covered by a rule the user saved with "always allow": no question.
+                            let body = json!({"behavior": "allow", "updatedInput": r["input"]});
+                            write(&mut stdin, &control_response(&id, Ok(body))).await?;
+                        } else if r["subtype"] == "can_use_tool" {
+                            pending.insert(id.clone(), (tool.into(), r["input"].clone()));
                             decided.insert(r["tool_use_id"].as_str().unwrap_or_default().into());
                             hub.emit(&t.id, EventKind::ApprovalRequest, json!({
                                 "request_id": id,
@@ -229,10 +250,27 @@ async fn session(
                         Some("init") => {
                             if let Some(model) = v["model"].as_str() {
                                 hub.set_model(&t.id, model)?;
+                                main_model = Some(model.into());
                             }
                             cmds.init(&v);
                             cmds.publish(hub, &t.id)?;
                         }
+                        Some("status") => {
+                            // `status: null` ends the summarising `compacting` began.
+                            if v["status"] == "compacting" || compacting {
+                                compacting = v["status"] == "compacting";
+                                hub.set_activity(&t.id, if compacting { "compacting" } else { "thinking" }, None);
+                            }
+                        }
+                        Some("compact_boundary") => {
+                            compacting = false;
+                            hub.set_activity(&t.id, "thinking", None);
+                            let meta = &v["compact_metadata"];
+                            hub.emit(&t.id, EventKind::Info, json!({"message": format!(
+                                "conversation compacted ({}, from {} tokens)",
+                                meta["trigger"].as_str().unwrap_or("auto"), meta["pre_tokens"].as_u64().unwrap_or(0))}))?;
+                        }
+                        Some("api_retry") => hub.set_activity(&t.id, "retrying", Some(retry_note(&v))),
                         Some("commands_changed") => {
                             cmds.changed(&v);
                             cmds.publish(hub, &t.id)?;
@@ -244,7 +282,19 @@ async fn session(
                         }
                         _ => {}
                     },
+                    Some("rate_limit_event") => hub.set_limits(&limits_of(&v["rate_limit_info"]))?,
                     _ => {
+                        if v["type"] == "assistant"
+                            && v["parent_tool_use_id"].is_null()
+                            && let Some((model, used)) = context_of(&v["message"])
+                        {
+                            hub.set_context(&t.id, model, used)?;
+                            main_model = Some(model.into());
+                        }
+                        if v["type"] == "result" {
+                            let (spent, window) = spent_of(&v, main_model.as_deref());
+                            hub.add_spent(&t.id, &spent, window)?;
+                        }
                         // An interrupted turn ends with an error result (`terminal_reason:
                         // aborted_streaming`) that is the user's doing, not a failure.
                         let aborted = v["type"] == "result"
@@ -431,6 +481,86 @@ fn error_text(v: &Value) -> String {
     })
 }
 
+/// The model of an `assistant` message and the context its call had: the tokens it read (input,
+/// cache read, cache write; its own answer is not in it yet). `None` for a message without usage
+/// (the CLI's synthetic ones, `<synthetic>`).
+fn context_of(m: &Value) -> Option<(&str, u64)> {
+    let n = |k: &str| m["usage"][k].as_u64().unwrap_or(0);
+    let used = n("input_tokens") + n("cache_read_input_tokens") + n("cache_creation_input_tokens");
+    let model = m["model"].as_str().filter(|m| !m.starts_with('<'))?;
+    (used > 0).then_some((model, used))
+}
+
+/// What the turn a `result` ends cost, per model, and the context window of the main model.
+/// `model_usage_since_last_result` is the turn alone; `modelUsage` is what older CLIs have.
+// ponytail: if `modelUsage` is the session's total there, a long-lived process counts turns twice;
+// diff against the last total when a CLI without `model_usage_since_last_result` has to be supported.
+fn spent_of(v: &Value, main: Option<&str>) -> (Vec<Spent>, Option<u64>) {
+    let per_model = if v["model_usage_since_last_result"].is_object() {
+        &v["model_usage_since_last_result"]
+    } else {
+        &v["modelUsage"]
+    };
+    let Some(models) = per_model.as_object() else {
+        return (vec![], None);
+    };
+    let n = |m: &Value, k: &str| m[k].as_u64().unwrap_or(0);
+    let spent = models
+        .iter()
+        .map(|(model, m)| Spent {
+            model: model.clone(),
+            input: n(m, "inputTokens"),
+            output: n(m, "outputTokens"),
+            cache_read: n(m, "cacheReadInputTokens"),
+            cache_write: n(m, "cacheCreationInputTokens"),
+            cost_usd: m["costUSD"].as_f64().unwrap_or(0.0),
+        })
+        .collect();
+    let base = |m: &str| m.split('[').next().unwrap_or(m).to_string();
+    let window = main.and_then(|main| {
+        let (_, m) = models.iter().find(|(k, _)| base(k) == base(main))?;
+        m["contextWindow"].as_u64()
+    });
+    (spent, window)
+}
+
+/// The windows of a `rate_limit_event`'s `rate_limit_info`: `unifiedWindows` (`five_hour`,
+/// `seven_day`, ...; `utilization` is 0..1), or, without them, the one `rateLimitType` names.
+fn limits_of(info: &Value) -> Vec<Limit> {
+    let overage = info["isUsingOverage"] == true;
+    let window = |name: &str, w: &Value| {
+        Some(Limit {
+            provider: "claude".into(),
+            window: name.into(),
+            // Percent, without the float noise of x * 100.
+            used_pct: (w["utilization"].as_f64()? * 1e4).round() / 1e2,
+            resets_at: w["resetsAt"].as_i64()?,
+            status: w["status"].as_str().unwrap_or("allowed").into(),
+            overage,
+        })
+    };
+    match info["unifiedWindows"].as_object() {
+        Some(ws) if !ws.is_empty() => ws.iter().filter_map(|(k, w)| window(k, w)).collect(),
+        _ => info["rateLimitType"]
+            .as_str()
+            .and_then(|k| window(k, info))
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// `attempt 2/10 · rate_limit · in 4s`, from a `system/api_retry`.
+fn retry_note(v: &Value) -> String {
+    let n = |k: &str| v[k].as_u64().unwrap_or(0);
+    format!(
+        "attempt {}/{} · {} · in {}s",
+        n("attempt"),
+        n("max_retries"),
+        v["error"].as_str().unwrap_or("error"),
+        n("retry_delay_ms").div_ceil(1000)
+    )
+}
+
 /// `--include-partial-messages` `stream_event`: the Messages API stream of the turn. Only what the
 /// UI shows live goes out (deltas and the activity); the stored events still come from the
 /// complete `assistant` messages, which follow each block.
@@ -606,5 +736,90 @@ mod tests {
         );
         assert!(done.is_empty());
         assert!(m(r#"{"type":"system","subtype":"hook_started"}"#).is_empty());
+    }
+
+    // Lines of a recorded claude 2.1.337 turn (haiku-5-5, "reply ok"), without the session noise.
+    const ASSISTANT: &str = r#"{"type":"assistant","message":{"model":"claude-haiku-5-5","id":"msg_011","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":null,"usage":{"input_tokens":2,"cache_creation_input_tokens":92369,"cache_read_input_tokens":14270,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":92369},"output_tokens":4,"service_tier":"standard","inference_geo":"global","speed":"standard"}},"parent_tool_use_id":null}"#;
+    const RATE_LIMIT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1796427600,"rateLimitType":"five_hour","overageStatus":"rejected","overageDisabledReason":"org_level_disabled","isUsingOverage":false,"unifiedWindows":{"five_hour":{"utilization":0.75,"resetsAt":1796427600,"status":"allowed"},"seven_day":{"utilization":0.18,"resetsAt":1796810400,"status":"allowed"}}}}"#;
+    const RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.09309350000000001,"usage":{"input_tokens":2,"cache_creation_input_tokens":92369,"cache_read_input_tokens":14270,"output_tokens":4},"modelUsage":{"claude-haiku-5-5":{"inputTokens":2,"outputTokens":4,"cacheReadInputTokens":14270,"cacheCreationInputTokens":92369,"webSearchRequests":0,"costUSD":0.09309350000000001,"contextWindow":1000000,"maxOutputTokens":128000,"thinkingTokens":0,"canonicalModel":"claude-haiku-5-5","costBasis":"list"}},"permission_denials":[],"terminal_reason":"completed","model_usage_since_last_result":{"claude-haiku-5-5":{"inputTokens":2,"outputTokens":4,"cacheReadInputTokens":14270,"cacheCreationInputTokens":92369,"costUSD":0.09309350000000001,"contextWindow":1000000}}}"#;
+
+    fn json(s: &str) -> Value {
+        serde_json::from_str(s).unwrap()
+    }
+
+    #[test]
+    fn context_is_what_the_last_call_read() {
+        assert_eq!(
+            context_of(&json(ASSISTANT)["message"]),
+            Some(("claude-haiku-5-5", 2 + 92369 + 14270))
+        );
+        // The CLI's own error messages carry no usage.
+        let synthetic = json(r#"{"message":{"model":"<synthetic>","usage":{"input_tokens":0}}}"#);
+        assert_eq!(context_of(&synthetic["message"]), None);
+    }
+
+    #[test]
+    fn rate_limit_windows_in_percent_with_their_reset() {
+        let l = limits_of(&json(RATE_LIMIT)["rate_limit_info"]);
+        assert_eq!(l.len(), 2);
+        let five = l.iter().find(|l| l.window == "five_hour").unwrap();
+        assert_eq!(
+            (
+                five.provider.as_str(),
+                five.used_pct,
+                five.resets_at,
+                five.status.as_str(),
+                five.overage
+            ),
+            ("claude", 75.0, 1796427600, "allowed", false)
+        );
+        assert_eq!(
+            l.iter().find(|l| l.window == "seven_day").unwrap().used_pct,
+            18.0
+        );
+        // No unified windows (or a utilization of 0.57 that is 56.999... in floats): the one window named.
+        let l = limits_of(&json(
+            r#"{"status":"allowed_warning","resetsAt":5,"rateLimitType":"seven_day","utilization":0.57,"isUsingOverage":true}"#,
+        ));
+        assert_eq!(
+            (
+                l[0].window.as_str(),
+                l[0].used_pct,
+                l[0].status.as_str(),
+                l[0].overage
+            ),
+            ("seven_day", 57.0, "allowed_warning", true)
+        );
+        assert!(limits_of(&json(r#"{"status":"allowed"}"#)).is_empty());
+    }
+
+    #[test]
+    fn a_result_gives_the_cost_by_model_and_the_context_window() {
+        let (spent, window) = spent_of(&json(RESULT), Some("claude-haiku-5-5[1m]"));
+        assert_eq!(window, Some(1_000_000));
+        let [s] = &spent[..] else { panic!("one model") };
+        assert_eq!(
+            (
+                s.model.as_str(),
+                s.input,
+                s.output,
+                s.cache_read,
+                s.cache_write
+            ),
+            ("claude-haiku-5-5", 2, 4, 14270, 92369)
+        );
+        assert!((s.cost_usd - 0.0930935).abs() < 1e-9);
+        // Another model than the main one's does not give the window; an empty turn costs nothing.
+        assert_eq!(spent_of(&json(RESULT), Some("claude-opus-5-5")).1, None);
+        let empty = json(r#"{"type":"result","model_usage_since_last_result":{}}"#);
+        assert!(spent_of(&empty, None).0.is_empty());
+    }
+
+    #[test]
+    fn a_retry_says_how_far_it_is() {
+        let v = json(
+            r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":3500,"error_status":429,"error":"rate_limit"}"#,
+        );
+        assert_eq!(retry_note(&v), "attempt 2/10 · rate_limit · in 4s");
     }
 }

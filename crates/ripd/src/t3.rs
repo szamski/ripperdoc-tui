@@ -332,6 +332,17 @@ fn iso_ms(s: &str) -> Option<i64> {
 /// `log` is the thread's user and agent text, ending with the message being sent (already stored,
 /// so it is cut here and appended below the history). Returns the text and how many turns fit.
 pub fn with_history(title: &str, log: &[(EventKind, String)], text: &str) -> (String, usize) {
+    history(
+        &format!(
+            "This thread was imported from T3 Code (\"{title}\") and its agent session could not be resumed."
+        ),
+        log,
+        text,
+    )
+}
+
+/// `with_history` with its own account (`what`) of why the agent has to be told the conversation.
+pub fn history(what: &str, log: &[(EventKind, String)], text: &str) -> (String, usize) {
     let upto = log
         .iter()
         .rposition(|(k, _)| *k == EventKind::UserMsg)
@@ -369,7 +380,7 @@ pub fn with_history(title: &str, log: &[(EventKind, String)], text: &str) -> (St
     kept.reverse();
     (
         format!(
-            "[ripd] This thread was imported from T3 Code (\"{title}\") and its agent session could not be resumed. \
+            "[ripd] {what} \
              Earlier conversation, oldest first{omitted}:\n\n{}\n\n[end of earlier conversation] Reply only to this new message:\n\n{text}",
             kept.join("\n\n")
         ),

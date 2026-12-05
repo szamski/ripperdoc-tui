@@ -136,11 +136,41 @@ duration, and exits when the OWNER pid is gone (or on `q`).
 Settings (`F2` or `/settings`) is a layer over the current screen with the keys of `$RIPPERDOC_HOME/config` that the TUI acts on:
 `tools` (collapsed|open), `anim` (on|off; `RIPPERDOC_NO_ANIM` still wins), `color` (auto|truecolor|256), `mouse` (on|off),
 `scroll_lines` (1-10, default 3), `follow_up` (queue|steer: what Enter does while the agent works), `permission_mode` and `agent`
-(claude|grok) for new threads, and `auto_title` (on|off). `↑↓`/`jk` move, `Space`/`Enter`/`→` change a row (`←` back), `d` resets it,
+(claude|grok) for new threads, `auto_title` and `snapshots` (on|off). `↑↓`/`jk` move, `Space`/`Enter`/`→` change a row (`←` back), `d` resets it,
 `/` filters, `Esc` closes. A change takes effect at once and is saved; an invalid value in the file counts as the default. Only
-`auto_title` is read by ripd, so it goes through `config.get` (all keys of ripd's whitelist with their values) and
+`auto_title` and `snapshots` are read by ripd, so they go through `config.get` (all keys of ripd's whitelist with their values) and
 `config.set {key, value}` (refused unless the key is whitelisted and the value allowed), also for a `--remote` client; the other
 keys stay in the config of the machine the TUI runs on.
+
+## Search, undo and fork (ripd methods, `rip search|snapshots|fork`)
+
+`search {query, cwd?, limit?}` answers `[{thread_id, title, cwd, snippet, ts, score, seq, role}]`: one hit per thread (its best
+message, `role` user|agent, `seq` its event), best thread first, at most `limit` (default 20, max 200). Every word has to match (whole
+words, case and accents ignored, the last one as a prefix); `snippet` wraps the match in `«»`; `score` is higher for a better BM25
+match; `cwd` keeps threads whose cwd or project is that directory or inside it. Only `user_msg` and `agent_text` events are indexed
+(an ACP agent's chunks one by one). The index is an FTS5 table in `$RIPPERDOC_HOME/search.db`, a cache of the event log: it is updated
+with every event, and a missing, damaged or other-version file is deleted and built again from the log at the next start (or search).
+
+Before every turn (and when a steer starts one) and after it ends ripd snapshots the thread's cwd into a hidden git repository,
+`$RIPPERDOC_HOME/snapshots/<dir name>-<hash of the cwd>` (`--git-dir` with the cwd as `--work-tree`; only `add -A` and `write-tree`
+write to it, never the project's own `.git`, index, branches or stash; `.gitignore` decides what is in; untracked files over 2 MB
+and the ripd home itself are left out; a cwd that is `/`, `$HOME` or has over 50000 files is skipped). A snapshot is a git tree id,
+kept in the `snapshots` table of `ripd.db` (not as events, so older clients never see a new kind). A *turn* is the number (from 1)
+of a `user_msg` of the thread. `snapshots.list {thread}` answers `[{id, kind: "turn"|"restore", turn, before, after, ts}]`
+(`after` is null until the turn ends); `snapshots.diff {thread, turn}` answers `{turn, files: [{path, status: A|M|D}], diff,
+truncated}` (unified diff, 1 MiB at most; a running turn is compared with the work tree as it is); `snapshots.restore {thread,
+turn | tree, force?}` puts back the files the agent changed since before `turn` (or since `tree`) and leaves the user's edits to other
+files alone. It first snapshots the current state (`safety`); files edited outside the agent after its last turn that it would overwrite
+come back as `conflicts` with `restored: false` and nothing touched, unless `force`. Answer: `{restored, conflicts, files, safety}`;
+`restore {thread, tree: safety}` undoes it. A busy thread is refused. The agent is not told about a restore. `config` key `snapshots`
+(on|off, default on) switches it all off; nothing prunes the hidden repositories.
+
+`thread.fork {thread, turn?, worktree?}` answers the new `Thread`: the conversation up to the end of `turn` (default: all of it; its
+`user_msg`, `agent_text`, `tool_call` and `tool_result` events are copied into the new thread's own log), the same provider, cwd
+and project, title `<title> (fork)`. No agent can continue its old session at an earlier point, so the new agent starts a new session
+and its first message carries the history as context, the way an imported T3 thread's does (and again if its session cannot be
+resumed later). `worktree: true` adds a git worktree on `rip/<id8>` made from the HEAD of the source cwd's repository; uncommitted
+files of the source are not carried over.
 
 ## Completion
 

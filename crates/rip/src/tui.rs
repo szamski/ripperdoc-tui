@@ -8,6 +8,7 @@ mod activity;
 mod attach;
 pub(crate) mod chat;
 mod complete;
+mod icons;
 pub(crate) mod logo;
 mod md;
 mod settings;
@@ -18,6 +19,7 @@ mod tests;
 mod tests_complete;
 #[cfg(test)]
 mod tests_md;
+mod theme;
 mod tools;
 pub(crate) mod ui;
 
@@ -28,10 +30,10 @@ use ratatui::{
     DefaultTerminal,
     crossterm::{
         event::{
-            self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
-            EnableMouseCapture, Event as Term, KeyCode, KeyEvent, KeyEventKind, KeyModifiers,
-            KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
-            PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+            self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
+            EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, Event as Term, KeyCode,
+            KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton,
+            MouseEvent, MouseEventKind, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
         },
         execute,
         terminal::supports_keyboard_enhancement,
@@ -39,8 +41,8 @@ use ratatui::{
     layout::{Position, Rect},
 };
 use rip_proto::{
-    Activity, AgentCommands, DaemonState, Decision, Event, EventKind, Provider, QueueState, Role,
-    State, T3Imported, T3Thread, Thread,
+    Activity, AgentCommands, DaemonState, Decision, Event, EventKind, Limit, Provider, QueueState,
+    Role, State, T3Imported, T3Thread, Thread, Usage,
     orch::{CoordinatorParams, ProviderChoice},
     pending_approvals,
 };
@@ -89,7 +91,7 @@ fn init(mouse: bool) -> DefaultTerminal {
     let term = ratatui::init();
     // Keep the title the terminal had (pushed on its title stack) to put it back at the end.
     print_now("\x1b[22;0t");
-    let _ = execute!(std::io::stdout(), EnableBracketedPaste);
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
     if mouse {
         let _ = execute!(std::io::stdout(), EnableMouseCapture);
     }
@@ -126,7 +128,8 @@ fn restore() {
     let _ = execute!(
         std::io::stdout(),
         DisableMouseCapture,
-        DisableBracketedPaste
+        DisableBracketedPaste,
+        DisableFocusChange
     );
     print_now("\x1b[23;0t\x1b]7501;state=clear\x1b\\");
     ratatui::restore();
@@ -213,12 +216,30 @@ enum Hit {
     Input,
     Allow,
     Deny,
+    /// The `[stop]` of the status line above the prompt.
+    Stop,
+    /// Allow and remember the rule (asks first).
+    Always,
+    /// Deny and say why (asks for the reason first).
+    Why,
+    /// Send what `Choice` asks about, or turn it down.
+    Confirm,
+    Cancel,
     /// The `[×]` of the settings layer.
     SettingsClose,
     /// A row of the settings layer (position among the visible ones).
     SettingsRow(usize),
     /// One of the pending approvals listed above the prompt.
     Approval(usize),
+}
+
+/// An approval answer in the making: the one that needs more than a key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Choice {
+    /// The rule that will be saved is on screen, waiting for a yes.
+    Always,
+    /// The prompt takes the reason for the deny.
+    Reason,
 }
 
 /// Net -> UI messages; `epoch` tells a stale transcript stream from the current one.
@@ -234,6 +255,10 @@ enum Msg {
     Delta(u64, String, String, String),
     /// What a thread is doing now, `None` once its turn is over.
     Activity(String, Option<Box<Activity>>),
+    /// What a thread has used, whole, whenever it changes.
+    Usage(String, Box<Usage>),
+    /// The rate-limit windows of every provider, whole, whenever they change.
+    Limits(Vec<Limit>),
     /// The queue of a thread, whole, whenever it changes.
     Queue(u64, String, QueueState),
     /// The slash commands, skills and MCP servers of a thread's agent, whole, when they change.
@@ -307,6 +332,17 @@ fn activity(m: rip_proto::Rpc) -> Option<Msg> {
     Some(Msg::Activity(p["thread"].as_str()?.into(), a.map(Box::new)))
 }
 
+fn usage(m: rip_proto::Rpc) -> Option<Msg> {
+    let p = m.params?;
+    let u = serde_json::from_value(p["usage"].clone()).ok()?;
+    Some(Msg::Usage(p["thread"].as_str()?.into(), Box::new(u)))
+}
+
+fn limits(m: rip_proto::Rpc) -> Option<Msg> {
+    let l = serde_json::from_value(m.params?["limits"].clone()).ok()?;
+    Some(Msg::Limits(l))
+}
+
 fn delta(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
     let p = m.params?;
     let s = |k: &str| p[k].as_str().map(String::from);
@@ -343,6 +379,8 @@ fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
                     Some("thread") => decode(m, "thread").map(|t| Msg::Thread(Box::new(t))),
                     Some("daemon") => decode(m, "daemon").map(Msg::Daemon),
                     Some("activity") => activity(m),
+                    Some("usage") => usage(m),
+                    Some("limits") => limits(m),
                     _ => None,
                 };
                 if let Some(msg) = msg
@@ -418,6 +456,14 @@ struct App {
     live: HashMap<String, chat::Live>,
     /// What each running thread is doing, as ripd last said.
     act: HashMap<String, chat::Act>,
+    /// What each thread has used, as ripd last said, and the rate-limit windows of the providers.
+    usage: HashMap<String, Usage>,
+    limits: Vec<Limit>,
+    /// The context a running thread had when its turn began (`None`: not told yet), for the
+    /// tokens the turn has added since.
+    turn_base: HashMap<String, Option<u64>>,
+    /// Show the energy estimate of a thread (setting `eco`).
+    eco: bool,
     /// The message just sent to a thread, until ripd has stored it.
     sent: HashMap<String, chat::Sent>,
     /// The transcript of a thread as lines, per width.
@@ -430,6 +476,8 @@ struct App {
     answered: HashSet<(String, u64)>,
     /// Index into the open thread's pending approvals.
     req: usize,
+    /// Set while the chosen approval is answered with a rule or a reason.
+    choice: Option<Choice>,
     connected: bool,
     screen: Screen,
     /// The thread of the thread view; may be missing from `threads` for a moment after creation.
@@ -501,7 +549,12 @@ struct App {
     /// `t3.list` of `cwd`: what the import overlay shows.
     t3: Vec<T3Thread>,
     anim: bool,
-    truecolor: bool,
+    /// The terminal window has the keyboard focus (the prompt is dimmed without it).
+    focus: bool,
+    /// What is under the pointer, by the hitboxes of the last frame.
+    hover: Option<Hit>,
+    /// The logo frame last drawn (see `logo::frame`): a new one asks for a redraw.
+    glitch: u32,
     /// Seconds since start, set before each draw; fixed at 0 without animation.
     t: f32,
     dirty: bool,
@@ -522,12 +575,17 @@ impl App {
             events: Default::default(),
             live: Default::default(),
             act: Default::default(),
+            usage: Default::default(),
+            limits: vec![],
+            turn_base: Default::default(),
+            eco: true,
             sent: Default::default(),
             chat: Default::default(),
             job: None,
             tick: 0,
             answered: Default::default(),
             req: 0,
+            choice: None,
             connected: true,
             screen: Screen::Home,
             current: None,
@@ -569,7 +627,9 @@ impl App {
             branch: None,
             t3: vec![],
             anim: !no_anim(),
-            truecolor: logo::truecolor(),
+            focus: true,
+            hover: None,
+            glitch: 0,
             t: 0.0,
             dirty: true,
             tx,
@@ -601,13 +661,20 @@ impl App {
             }
             // The logo and the work spinners move; everywhere else a frame is drawn for an event.
             let moving = self.moving();
+            if moving {
+                // At rest the logo does not change: only a step of a glitch is worth a frame.
+                let g = logo::frame(start.elapsed().as_secs_f32());
+                if g != self.glitch {
+                    (self.glitch, self.dirty) = (g, true);
+                }
+            }
             if self.spinning() {
                 let t = (start.elapsed().as_millis() / 100) as u64;
                 if t != self.tick {
                     (self.tick, self.dirty) = (t, true);
                 }
             }
-            if moving || self.dirty {
+            if self.dirty {
                 self.t = if self.anim {
                     start.elapsed().as_secs_f32()
                 } else {
@@ -642,9 +709,16 @@ impl App {
                         self.key(k);
                         self.dirty = true;
                     }
-                    // Motion reports (mouse capture sends them all) change nothing.
-                    Term::Mouse(m)
-                        if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_)) => {}
+                    // Motion reports (mouse capture sends them all) only move the hover.
+                    Term::Mouse(m) if m.kind == MouseEventKind::Moved => {
+                        let h = self.hit_at(Position::new(m.column, m.row));
+                        if h != self.hover {
+                            (self.hover, self.dirty) = (h, true);
+                        }
+                    }
+                    Term::Mouse(m) if matches!(m.kind, MouseEventKind::Drag(_)) => {}
+                    Term::FocusGained => (self.focus, self.dirty) = (true, true),
+                    Term::FocusLost => (self.focus, self.dirty) = (false, true),
                     Term::Mouse(m) => {
                         self.mouse_event(m);
                         self.dirty = true;
@@ -896,6 +970,7 @@ impl App {
         self.input.clear();
         self.scroll = 0;
         self.req = 0;
+        self.choice = None;
         self.phase = activity::Phase::Idle;
         self.status.clear();
         self.subscribe();
@@ -926,12 +1001,14 @@ impl App {
                 self.drain = None;
                 // ripd tells the activity of every running thread again right after this.
                 self.act.clear();
+                self.turn_base.clear();
                 self.threads = tree(list.clone());
                 self.raw = list;
             }
             Msg::Thread(t) => {
                 if !matches!(t.state, State::Running | State::AwaitingApproval) {
                     self.act.remove(&t.id);
+                    self.turn_base.remove(&t.id);
                 }
                 self.upsert(*t);
             }
@@ -944,11 +1021,22 @@ impl App {
                     detail: a.detail,
                     start,
                 };
-                self.act.insert(id, act);
+                if self.act.insert(id.clone(), act).is_none() {
+                    let base = self.usage.get(&id).map(|u| u.context_used);
+                    self.turn_base.insert(id, base);
+                }
             }
             Msg::Activity(id, None) => {
                 self.act.remove(&id);
+                self.turn_base.remove(&id);
             }
+            Msg::Usage(id, u) => {
+                if let Some(b) = self.turn_base.get_mut(&id) {
+                    b.get_or_insert(u.context_used);
+                }
+                self.usage.insert(id, *u);
+            }
+            Msg::Limits(l) => self.limits = l,
             Msg::Delta(g, thread, kind, text)
                 if self.sub.as_ref().is_some_and(|s| s.epoch == g) =>
             {
@@ -1016,6 +1104,56 @@ impl App {
     fn chosen(&self) -> Option<&Event> {
         let p = self.pending();
         p.get(self.req.min(p.len().saturating_sub(1))).copied()
+    }
+
+    /// The answer in the making, dropped once its request is gone (answered elsewhere, turn over).
+    fn choice_now(&mut self) -> Option<Choice> {
+        if self.chosen().is_none() {
+            self.choice = None;
+        }
+        self.choice
+    }
+
+    /// Always allow and a reason need the Claude adapter; other agents keep their own options.
+    fn rich_approvals(&self) -> bool {
+        matches!(
+            self.cur().map(|t| &t.provider),
+            Some(Provider::Claude { .. })
+        )
+    }
+
+    /// The rule "always allow" would save for the chosen request.
+    fn rule(&self) -> Option<String> {
+        let tc = &self.chosen()?.payload["tool_call"];
+        Some(rip_proto::rules::rule_for(
+            tc["title"].as_str().unwrap_or_default(),
+            &tc["rawInput"],
+        ))
+    }
+
+    /// Start `c` for the chosen request (a reason is typed in the prompt, which is empty now).
+    fn open_choice(&mut self, c: Choice) {
+        if self.chosen().is_some() && self.rich_approvals() {
+            self.choice = Some(c);
+        }
+    }
+
+    /// Enter / the confirm button of a choice.
+    fn confirm_choice(&mut self) {
+        match self.choice_now() {
+            Some(Choice::Always) => self.answer_with(Decision::Allow, true, None),
+            Some(Choice::Reason) => {
+                let why = self.input.trim().to_string();
+                self.answer_with(Decision::Deny, false, Some(why).filter(|w| !w.is_empty()));
+            }
+            None => {}
+        }
+    }
+
+    fn cancel_choice(&mut self) {
+        if self.choice.take() == Some(Choice::Reason) {
+            self.input.clear();
+        }
     }
 
     /// What names a thread: T3 title, program, first prompt, worktree branch, directory.
@@ -1141,6 +1279,9 @@ impl App {
 
     /// What the prompt's last word asks to complete, for the open thread (or Home).
     fn popup(&mut self) -> Option<complete::Popup> {
+        if self.choice == Some(Choice::Reason) {
+            return None;
+        }
         let thread = self
             .current
             .as_ref()
@@ -1426,15 +1567,18 @@ impl App {
         }
     }
 
+    /// What a click at `at` would hit: the topmost area of the last frame.
+    fn hit_at(&self, at: Position) -> Option<Hit> {
+        let hits = self.hits.borrow();
+        hits.iter()
+            .rev()
+            .find(|(r, _)| r.contains(at))
+            .map(|(_, h)| *h)
+    }
+
     fn click(&mut self, at: Position) {
         self.seen();
-        let hit = {
-            let hits = self.hits.borrow();
-            hits.iter()
-                .rev()
-                .find(|(r, _)| r.contains(at))
-                .map(|(_, h)| *h)
-        };
+        let hit = self.hit_at(at);
         match hit {
             None => {}
             Some(Hit::Menu(i)) => {
@@ -1467,6 +1611,8 @@ impl App {
             }
             Some(Hit::Tools) => self.toggle_tools(),
             Some(Hit::Mode) => self.cycle_mode(),
+            Some(Hit::Stop) if self.stoppable() => self.interrupt(),
+            Some(Hit::Stop) => {}
             // The prompt always has the keyboard; in a thread a click on it also goes to the tail.
             Some(Hit::Input) => {
                 self.armed = false;
@@ -1476,6 +1622,10 @@ impl App {
             }
             Some(Hit::Allow) => self.answer(Decision::Allow),
             Some(Hit::Deny) => self.answer(Decision::Deny),
+            Some(Hit::Always) => self.open_choice(Choice::Always),
+            Some(Hit::Why) => self.open_choice(Choice::Reason),
+            Some(Hit::Confirm) => self.confirm_choice(),
+            Some(Hit::Cancel) => self.cancel_choice(),
             Some(Hit::Approval(i)) => self.req = i,
             Some(Hit::SettingsClose) => self.overlay = None,
             Some(Hit::SettingsRow(i)) => {
@@ -1588,6 +1738,19 @@ impl App {
     }
 
     fn thread_key(&mut self, k: KeyEvent) {
+        match (self.choice_now(), k.code) {
+            (None, _) => {}
+            (Some(_), KeyCode::Esc) | (Some(Choice::Always), KeyCode::Char('n')) => {
+                return self.cancel_choice();
+            }
+            (Some(Choice::Reason), KeyCode::Enter) => return self.confirm_choice(),
+            (Some(Choice::Reason), _) => return self.type_into_input(k),
+            (Some(Choice::Always), KeyCode::Enter | KeyCode::Char('y' | 'A')) => {
+                return self.confirm_choice();
+            }
+            // Nothing else answers or scrolls while the rule is up for a yes.
+            (Some(Choice::Always), _) => return,
+        }
         let h = self.view_h.saturating_sub(1).max(1);
         // Alt+arrows scroll even with text in the prompt (which has no cursor to move).
         let alt = k.modifiers.contains(KeyModifiers::ALT);
@@ -1609,6 +1772,16 @@ impl App {
             KeyCode::Down if self.input.is_empty() || alt => self.scroll_by(false),
             KeyCode::Enter if paused && self.input.is_empty() && self.attached.is_empty() => {
                 self.resume_queue()
+            }
+            // Shift is the longer way: a remembered rule, a reason for the deny.
+            KeyCode::Char(c @ ('A' | 'D'))
+                if self.input.is_empty() && self.chosen().is_some() && self.rich_approvals() =>
+            {
+                self.open_choice(if c == 'A' {
+                    Choice::Always
+                } else {
+                    Choice::Reason
+                });
             }
             KeyCode::Char(c @ ('a' | 'd')) if self.input.is_empty() && self.chosen().is_some() => {
                 self.answer(if c == 'a' {
@@ -1705,6 +1878,11 @@ impl App {
     }
 
     fn answer(&mut self, decision: Decision) {
+        self.answer_with(decision, false, None);
+    }
+
+    /// Answer the chosen request; `always` saves its rule (allow), `reason` goes to the agent (deny).
+    fn answer_with(&mut self, decision: Decision, always: bool, reason: Option<String>) {
         let (Some(id), Some((seq, rid))) = (
             self.current.clone(),
             self.chosen().map(|e| {
@@ -1719,10 +1897,19 @@ impl App {
         ) else {
             return;
         };
-        let p = json!({"thread": id, "request_id": rid, "decision": decision});
+        let mut p = json!({"thread": id, "request_id": rid, "decision": decision});
+        if always {
+            p["always"] = json!(true);
+        }
+        if let Some(r) = reason {
+            p["reason"] = json!(r);
+        }
         if self.call("approval.respond", p).is_some() {
             self.answered.insert((id, seq));
             self.status.clear();
+            if self.choice.take() == Some(Choice::Reason) {
+                self.input.clear();
+            }
         }
     }
 
@@ -1813,13 +2000,8 @@ impl App {
         match key {
             "tools" => self.tools_open = v == "open",
             "anim" => self.anim = v == "on" && !no_anim(),
-            "color" => {
-                self.truecolor = match v {
-                    "truecolor" => true,
-                    "256" => false,
-                    _ => logo::truecolor(),
-                }
-            }
+            "color" => theme::set_mode(v),
+            "icons" => icons::choose(v),
             "mouse" => {
                 self.mouse_sync |= self.mouse != (v == "on");
                 self.mouse = v == "on";
@@ -1828,6 +2010,7 @@ impl App {
             "follow_up" => self.steer = v == "steer",
             "permission_mode" => self.mode = v.into(),
             "agent" => self.claude = v != "grok",
+            "eco" => self.eco = v == "on",
             _ => {}
         }
     }

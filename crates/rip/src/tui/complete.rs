@@ -3,14 +3,17 @@
 //! `@` after whitespace (files of the thread's directory, MCP servers). The popup is drawn above
 //! the prompt; `State` keeps the selection and what was dismissed, `popup` ranks.
 
-use super::ui::clip;
+use super::{
+    icons::{Icon, icon},
+    theme as th,
+    ui::clip,
+};
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::Rect,
-    style::{Color, Style},
     text::{Line, Span},
-    widgets::{Block, Clear, Paragraph},
+    widgets::{Block, BorderType, Clear, Paragraph},
 };
 use rip_proto::{AgentCommand, AgentCommands};
 use std::{
@@ -602,9 +605,11 @@ pub fn draw(f: &mut Frame, input: Rect, p: Option<&Popup>) {
         Kind::File => " files ",
     };
     let block = Block::bordered()
-        .border_style(Style::new().fg(Color::Cyan))
-        .title(Span::styled(title, Style::new().fg(Color::Cyan).bold()));
+        .border_type(BorderType::Rounded)
+        .border_style(th::BORDER_FOCUS.fg())
+        .title(Span::styled(title, th::ACCENT.fg().bold()));
     f.render_widget(Clear, area);
+    th::wash(f.buffer_mut(), area);
     let w = area.width as usize - 2;
     let rows = (h - 2) as usize;
     let first = (p.sel + 1).saturating_sub(rows);
@@ -646,13 +651,16 @@ fn row(e: &Entry, on: bool, w: usize, path: bool, col: usize) -> Line<'static> {
     };
     let pad = " ".repeat(room.saturating_sub(left + detail.width()));
     if on {
-        let s = Style::new().fg(Color::Cyan).bg(Color::Indexed(236)).bold();
-        Line::from(vec![Span::styled(format!("▸ {label}{detail}{pad}"), s)])
+        let s = th::ACCENT.on(th::HILITE).bold();
+        Line::from(vec![Span::styled(
+            format!("{} {label}{detail}{pad}", icon(Icon::Select)),
+            s,
+        )])
     } else {
         Line::from(vec![
             Span::raw("  "),
-            Span::styled(label, Style::new().fg(Color::Cyan)),
-            Span::styled(detail, Style::new().dark_gray()),
+            Span::styled(label, th::TEXT.fg()),
+            Span::styled(detail, th::MUTED.fg()),
         ])
     }
 }
@@ -1083,11 +1091,11 @@ mod tests {
             let rows = rows_of(&p, w, 24, 20);
             // Eight rows plus the frame, ending right above the input (row 20).
             assert!(
-                rows[10].starts_with('┌') && rows[10].contains("commands"),
+                rows[10].starts_with('╭') && rows[10].contains("commands"),
                 "{rows:#?}"
             );
-            assert!(rows[19].starts_with('└'));
-            assert!(rows[11].starts_with("│▸ /command-number-0"), "{}", rows[11]);
+            assert!(rows[19].starts_with('╰'));
+            assert!(rows[11].starts_with("│❯ /command-number-0"), "{}", rows[11]);
             assert!(rows[12].starts_with("│  /command-number-1"));
             assert!(rows[9].is_empty() && rows[20].is_empty());
             for r in &rows {
@@ -1113,14 +1121,14 @@ mod tests {
         assert_eq!(p.sel, 10);
         let rows = rows_of(&p, 60, 24, 20);
         assert!(
-            rows.iter().any(|r| r.starts_with("│▸ /command-number-10")),
+            rows.iter().any(|r| r.starts_with("│❯ /command-number-10")),
             "{rows:#?}"
         );
         assert!(!rows.iter().any(|r| r.contains("command-number-0 ")));
         // Only 4 rows above the input: a frame and two rows.
         let rows = rows_of(&p, 60, 8, 4);
         assert!(
-            rows[0].starts_with('┌') && rows[3].starts_with('└'),
+            rows[0].starts_with('╭') && rows[3].starts_with('╰'),
             "{rows:#?}"
         );
         // No room at all: nothing drawn.

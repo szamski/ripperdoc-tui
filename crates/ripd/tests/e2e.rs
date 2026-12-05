@@ -501,6 +501,85 @@ fn claude_approval_idle_resume_and_fallback() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+// Claude fake that asks to run `cargo test -p xN` each turn and keeps the answer it got.
+const FAKE_CLAUDE_BASH: &str = r#"#!/bin/sh
+echo '{"type":"system","subtype":"init","session_id":"c1"}'
+n=0
+while read l; do
+  n=$((n+1))
+  echo '{"type":"control_request","request_id":"r'$n'","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"cargo test -p x'$n'"},"tool_use_id":"tu'$n'"}}'
+  read resp
+  echo "$resp" >> "$PWD/responses"
+  echo '{"type":"assistant","session_id":"c1","message":{"content":[{"type":"text","text":"done"}]}}'
+  echo '{"type":"result","is_error":false,"session_id":"c1"}'
+done
+"#;
+
+#[test]
+fn deny_reason_reaches_the_agent_and_always_allow_skips_the_next_questions() {
+    let home: PathBuf = std::env::temp_dir().join(format!("ripd-e2e-rules-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    script(&home.join("bin"), "claude", FAKE_CLAUDE_BASH);
+    let path = format!(
+        "{}:{}",
+        home.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let _daemon = start_env(&home, &[("PATH", path)]);
+    let mut c = Client::connect(&home);
+    let t = c.call(
+        "thread.create",
+        json!({"provider": {"claude": {"permission_mode": "default"}}, "cwd": home, "prompt": "go"}),
+    );
+    let id = t["id"].as_str().unwrap().to_string();
+    // Answers the one approval of a turn with `extra` fields, then waits for the turn to end.
+    let turn = |from: u64, rid: &'static str, decision: &'static str, extra: Value| {
+        let tid = id.clone();
+        Client::connect(&home).collect(from, &id, move |c, ev| {
+            if ev["kind"] == "approval_request" {
+                assert_eq!(ev["payload"]["request_id"], rid);
+                let mut p = json!({"thread": tid, "request_id": rid, "decision": decision});
+                p.as_object_mut()
+                    .unwrap()
+                    .extend(extra.as_object().unwrap().clone());
+                c.call("approval.respond", p);
+            }
+            is_state(ev, "idle")
+        })
+    };
+    let all = turn(1, "r1", "deny", json!({"reason": "  use\nnextest  "}));
+    assert!(all.iter().any(|e| is_state(e, "awaiting_approval")));
+    c.call("thread.send", json!({"thread": id, "text": "again"}));
+    let more = turn(last_seq(&all) + 1, "r2", "allow", json!({"always": true}));
+    assert!(
+        more.iter().any(|e| e["kind"] == "info"
+            && e["payload"]["message"] == "always allowed: Bash(cargo test:*)"),
+        "{more:?}"
+    );
+    // A later request the rule covers is allowed without asking: the thread never waits.
+    c.call("thread.send", json!({"thread": id, "text": "third"}));
+    let last = turn(last_seq(&more) + 1, "none", "allow", json!({}));
+    assert!(
+        last.iter()
+            .all(|e| e["kind"] != "approval_request" && !is_state(e, "awaiting_approval")),
+        "{last:?}"
+    );
+    let got = std::fs::read_to_string(home.join("responses")).unwrap();
+    let got: Vec<&str> = got.lines().collect();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(
+        got[0].contains(r#""behavior":"deny""#)
+            && got[0].contains("Denied by the user: use nextest"),
+        "{got:?}"
+    );
+    assert!(
+        got[1].contains(r#""behavior":"allow""#) && got[2].contains(r#""behavior":"allow""#),
+        "{got:?}"
+    );
+    drop(c);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
 fn short_home(name: &str) -> PathBuf {
     let home = std::env::temp_dir().join(format!("rd-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&home);

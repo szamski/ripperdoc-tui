@@ -176,9 +176,10 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// A run of tool calls as a sentence: `Explored 2 files, ran 3 commands, edited 1 file`. Tools it
-/// does not know by name are `used N tools`.
-pub(super) fn summary(names: &[String]) -> String {
+/// A run of tool calls as a sentence: `Explored 2 files, ran 3 commands, edited 1 file`, or while
+/// one runs (`present`) `Exploring 2 files, running 3 commands, editing 1 file`. Tools it does not
+/// know by name are `used N tools`.
+pub(super) fn summary_in(names: &[String], present: bool) -> String {
     let mut n = [0usize; 7];
     for name in names {
         let i = match name.as_str() {
@@ -202,14 +203,19 @@ pub(super) fn summary(names: &[String]) -> String {
     .map(|(c, one, many)| count(*c, one, many))
     .collect();
     let mut parts = vec![];
+    let tense = |past: &'static str, now: &'static str| if present { now } else { past };
     if !explored.is_empty() {
-        parts.push(format!("explored {}", explored.join(", ")));
+        parts.push(format!(
+            "{} {}",
+            tense("explored", "exploring"),
+            explored.join(", ")
+        ));
     }
     for (c, verb, one, many) in [
-        (n[3], "ran", "command", "commands"),
-        (n[4], "edited", "file", "files"),
-        (n[5], "wrote", "file", "files"),
-        (n[6], "used", "tool", "tools"),
+        (n[3], tense("ran", "running"), "command", "commands"),
+        (n[4], tense("edited", "editing"), "file", "files"),
+        (n[5], tense("wrote", "writing"), "file", "files"),
+        (n[6], tense("used", "using"), "tool", "tools"),
     ] {
         if c > 0 {
             parts.push(format!("{verb} {}", count(c, one, many)));
@@ -253,7 +259,8 @@ mod tests {
 
     #[test]
     fn tools_are_told_as_a_sentence() {
-        let v = |n: &[&str]| summary(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let v =
+            |n: &[&str]| summary_in(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>(), false);
         assert_eq!(
             v(&["Read", "Grep", "Bash", "Bash", "Bash", "Edit"]),
             "Explored 1 file, 1 search, ran 3 commands, edited 1 file"
@@ -262,6 +269,14 @@ mod tests {
         assert_eq!(v(&["WebFetch", "WebSearch"]), "Explored 1 search, 1 fetch");
         assert_eq!(v(&["mcp__x__y", "TodoWrite"]), "Used 2 tools");
         assert_eq!(v(&["Bash"]), "Ran 1 command");
+        // While something runs the sentence is in the present tense.
+        let now =
+            |n: &[&str]| summary_in(&n.iter().map(|s| s.to_string()).collect::<Vec<_>>(), true);
+        assert_eq!(
+            now(&["Read", "Read", "Grep", "Bash", "Edit", "Write"]),
+            "Exploring 2 files, 1 search, running 1 command, editing 1 file, writing 1 file"
+        );
+        assert_eq!(now(&["mcp__x__y"]), "Using 1 tool");
     }
 
     #[test]

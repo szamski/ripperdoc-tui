@@ -1,8 +1,9 @@
 //! Markdown: every element at 45 columns (a phone) and at 100, as literal rows.
 
 use super::md::render;
+use super::theme as th;
 use ratatui::{
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::Line,
 };
 
@@ -45,7 +46,7 @@ fn headings_and_inline_styles() {
     }
     let l = render(src, 45);
     let h = style_of(&l, "Title");
-    assert!(h.add_modifier.contains(Modifier::BOLD) && h.fg == Some(Color::Cyan));
+    assert!(h.add_modifier.contains(Modifier::BOLD) && h.fg == Some(th::ACCENT.color()));
     assert!(h.add_modifier.contains(Modifier::UNDERLINED));
     assert!(style_of(&l, "bold").add_modifier.contains(Modifier::BOLD));
     assert!(
@@ -200,9 +201,9 @@ fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
     // Keywords, strings and comments get colours; the text itself is untouched.
     let l = render("```rust\nfn x() { \"s\" } // c\n```", 100);
     let fg = |t: &str| style_of(&l, t).fg;
-    assert_eq!(fg("fn"), Some(Color::Indexed(176)));
-    assert_eq!(fg("\"s\""), Some(Color::Indexed(114)));
-    assert_eq!(fg("// c"), Some(Color::Indexed(244)));
+    assert_eq!(fg("fn"), Some(th::ERROR.blend(th::TEXT, 0.2).color()));
+    assert_eq!(fg("\"s\""), Some(th::OK.color()));
+    assert_eq!(fg("// c"), Some(th::MUTED.color()));
     assert!(style_of(&l, "fn").bg.is_some());
     // No language: no label row.
     assert_eq!(rows("```\nplain\n```", 45), [" plain"]);
@@ -215,10 +216,10 @@ fn every_language_has_its_comments_strings_and_keywords() {
         style_of(&l, text).fg
     };
     let (kw, st, cm, num) = (
-        Some(Color::Indexed(176)),
-        Some(Color::Indexed(114)),
-        Some(Color::Indexed(244)),
-        Some(Color::Indexed(179)),
+        Some(th::ERROR.blend(th::TEXT, 0.2).color()),
+        Some(th::OK.color()),
+        Some(th::MUTED.color()),
+        Some(th::PATH.color()),
     );
     assert_eq!(fg("swift", "let x = \"a\" // c", "let"), kw);
     assert_eq!(fg("ts", "const s = `t`; /* c */", "const"), kw);
@@ -234,7 +235,7 @@ fn every_language_has_its_comments_strings_and_keywords() {
     let l = render("```rust\nfn f<'a>(c: char) { 'x' }\n```", 100);
     assert_eq!(
         style_of(&l, " f<'a>(c: char) { ").fg,
-        Some(Color::Indexed(252))
+        Some(th::SECONDARY.color())
     );
     assert_eq!(style_of(&l, "'x'").fg, st);
     // A block comment goes on over lines.
@@ -243,7 +244,7 @@ fn every_language_has_its_comments_strings_and_keywords() {
     assert_eq!(style_of(&l, "two */").fg, cm);
     // Unknown languages are left as they are.
     let l = render("```cobol\nIF X\n```", 100);
-    assert_eq!(style_of(&l, "IF X").fg, Some(Color::Indexed(252)));
+    assert_eq!(style_of(&l, "IF X").fg, Some(th::SECONDARY.color()));
 }
 
 #[test]

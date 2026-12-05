@@ -1,4 +1,4 @@
-use super::logo::{self, Glitch, Rng, neon_rgb, paint};
+use super::logo::{neon_rgb, paint};
 use super::ui::{clip, fit, short_path, wrap};
 use super::*;
 use ratatui::{Terminal, backend::TestBackend, style::Color, style::Style};
@@ -19,7 +19,6 @@ fn app() -> (App, UnixListener) {
     std::fs::remove_file(&path).unwrap();
     let mut a = App::new(conn);
     a.anim = false;
-    a.truecolor = true;
     a.branch = Some("main".into());
     a.cwd = "/usr/local/src/ripperdoc-tui".into();
     // Never the developer's own config or clipboard images.
@@ -123,12 +122,14 @@ fn home_renders_at_all_sizes() {
         }
         // Whatever the width, no row may be wider than the screen (the buffer is exact), and the
         // input box has to be there.
-        assert!(text.contains('┌') && text.contains('┘'), "{w}x{h}\n{text}");
+        assert!(text.contains('╭') && text.contains('╯'), "{w}x{h}\n{text}");
     }
-    // The wide logo needs room; narrower screens get RIPPER over DOC, then the spaced title.
-    assert!(render(&mut a, 160, 40).contains("██▀███   ██▓ ██▓███   ██▓███"));
-    assert!(render(&mut a, 45, 30).contains("▓█████▄  ▒█████"));
-    assert!(render(&mut a, 30, 20).contains("╶┤ R I P P E R D O C ├╴"));
+    // The block logo needs room; smaller screens get half blocks, then plain text.
+    let first = |w, h| logo::rows(w, h)[0].trim().to_string();
+    assert!(render(&mut a, 160, 40).contains(&first(120, 40)));
+    assert!(render(&mut a, 80, 24).contains(&first(80, 24)));
+    assert_ne!(first(120, 40), first(80, 24));
+    assert!(render(&mut a, 45, 30).contains("RIPPERDOC"));
     assert!(render(&mut a, 22, 20).contains("RIPPERDOC"));
 }
 
@@ -182,7 +183,7 @@ fn thread_view_renders_at_all_sizes() {
             "claude",
             "⎇ rip/x",
             "approvals 1/1",
-            "❱ hello there",
+            "❯ hello there",
             "reply text",
             "⏺ Bash  ls -la",
             "↳ total 0",
@@ -192,7 +193,7 @@ fn thread_view_renders_at_all_sizes() {
         ] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
-        assert!(text.contains('┌'), "{w}x{h}: no input box\n{text}");
+        assert!(text.contains('╭'), "{w}x{h}: no input box\n{text}");
     }
 }
 
@@ -367,24 +368,7 @@ fn the_screen_only_moves_on_home() {
 }
 
 #[test]
-fn glitch_is_deterministic_and_short() {
-    for tick in 0..400 {
-        assert_eq!(Glitch::at(tick, 6), Glitch::at(tick, 6));
-    }
-    assert!(!Glitch::at(0, 6).active(), "quiet on the first frame");
-    let active = (0..400).filter(|&t| Glitch::at(t, 6).active()).count();
-    assert!((1..100).contains(&active), "{active} glitchy ticks of 400");
-    let seq = |seed| {
-        let mut r = Rng::new(seed);
-        (0..8).map(|_| r.next()).collect::<Vec<_>>()
-    };
-    assert_eq!(seq(7), seq(7));
-    assert_ne!(seq(7), seq(8));
-    assert_ne!(seq(0), seq(1));
-}
-
-#[test]
-fn gradient_moves_with_time_and_falls_back_to_256_colours() {
+fn the_rx_home_gradient_moves_with_time_and_falls_back_to_256_colours() {
     assert_ne!(neon_rgb(5, 0, 0.0), neon_rgb(5, 0, 0.9));
     assert_ne!(neon_rgb(0, 0, 0.0), neon_rgb(30, 0, 0.0));
     assert!(matches!(paint(neon_rgb(1, 1, 0.0), true), Color::Rgb(..)));
@@ -392,34 +376,6 @@ fn gradient_moves_with_time_and_falls_back_to_256_colours() {
         paint(neon_rgb(1, 1, 0.0), false),
         Color::Indexed(16..=231)
     ));
-    let rows = logo::rows(160, 40);
-    let at = |t| format!("{:?}", logo::lines(&rows, 160, t, false, true));
-    assert_ne!(at(0.0), at(0.5));
-    assert_eq!(at(0.5), at(0.5));
-}
-
-#[test]
-fn logo_variants_have_one_width_and_pick_by_size() {
-    let width_of = |rows: &[String]| {
-        let w = rows[0].chars().count();
-        for r in rows {
-            assert_eq!(r.chars().count(), w, "{r:?}");
-        }
-        w
-    };
-    // wide: 10 art rows and the circuit line, 73 columns.
-    let wide = logo::rows(120, 40);
-    assert_eq!((wide.len(), width_of(&wide)), (11, 73));
-    // stack: RIPPER over DOC, 21 rows and the circuit line.
-    let stack = logo::rows(60, 30);
-    assert_eq!((stack.len(), width_of(&stack)), (21, 47));
-    // phone: RIP / PER / DOC, the 5 solid rows of each.
-    let phone = logo::rows(45, 30);
-    assert_eq!((phone.len(), width_of(&phone)), (15, 26));
-    // mini one-liner, then plain text.
-    let mini = logo::rows(30, 20);
-    assert_eq!((mini.len(), width_of(&mini)), (1, logo::MINI_W as usize));
-    assert_eq!(logo::rows(20, 10), ["RIPPERDOC"]);
 }
 
 #[test]
@@ -459,8 +415,8 @@ fn wrap_breaks_at_words_and_splits_long_ones() {
     assert_eq!(rows("aaa bbb ccc", 7, ""), ["aaa bbb", "ccc"]);
     assert_eq!(rows("abcdefghij", 4, ""), ["abcd", "efgh", "ij"]);
     assert_eq!(
-        rows("one two\n\n    code here", 9, "❱ "),
-        ["❱ one two", "  ", "     code", "     here"]
+        rows("one two\n\n    code here", 9, "❯ "),
+        ["❯ one two", "  ", "     code", "     here"]
     );
 }
 
@@ -511,12 +467,12 @@ fn the_prompt_grows_with_its_text_up_to_six_rows() {
     let (mut a, _l) = app();
     a.input = "one\ntwo\nthree".into();
     let text = render(&mut a, 40, 24);
-    for want in ["❱ one", "  two", "  three"] {
+    for want in ["❯ one", "  two", "  three"] {
         assert!(text.contains(want), "{text}");
     }
     let boxed = |t: &str| {
         t.lines()
-            .filter(|l| l.contains('┌') || l.contains('└'))
+            .filter(|l| l.contains('╭') || l.contains('╰'))
             .count()
     };
     // The card of the logo and the prompt.
@@ -683,7 +639,7 @@ fn a_thread_shows_its_mode_and_attachments_in_the_transcript() {
     for (w, h) in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, w, h);
         for want in [
-            "❱ what is this?",
+            "❯ what is this?",
             "[img: red.png]",
             "[file: x.bin]",
             "claude · default · plan",
@@ -862,7 +818,7 @@ fn the_work_indicator_sits_right_above_the_prompt() {
         });
         let at = at.unwrap_or_else(|| panic!("{w}: no indicator\n{text}"));
         assert!(
-            rows[at + 1].contains('┌'),
+            rows[at + 1].contains('╭'),
             "{w}: the prompt box is not next\n{text}"
         );
     }
@@ -879,7 +835,7 @@ fn the_work_indicator_sits_right_above_the_prompt() {
     a.act.insert(id.into(), working("writing", None, 3));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("Writing…") && text.contains("3s [stop]"),
+        text.contains("Responding…") && text.contains("3s [stop]"),
         "{text}"
     );
     // A long command gives way to the time, which stays.
@@ -952,6 +908,181 @@ fn activity_notifications_set_and_clear_the_status() {
     assert!(a.act.is_empty());
 }
 
+fn limit(window: &str, pct: f64, ends_in: i64, status: &str, overage: bool) -> rip_proto::Limit {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    rip_proto::Limit {
+        provider: "claude".into(),
+        window: window.into(),
+        used_pct: pct,
+        resets_at: now + ends_in,
+        status: status.into(),
+        overage,
+    }
+}
+
+#[test]
+fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
+    let (mut a, _l) = app();
+    let id = "dd44dd44-1";
+    open(&mut a, id, State::Running);
+    // The context before the turn, then a turn that adds to it.
+    let usage = |context: u64, eco: Option<rip_proto::Eco>| {
+        Msg::Usage(
+            id.into(),
+            Box::new(rip_proto::Usage {
+                provider: "claude".into(),
+                cost_usd: 0.42,
+                context_used: context,
+                context_window: Some(256_000),
+                eco,
+                ..Default::default()
+            }),
+        )
+    };
+    let eco = rip_proto::Eco {
+        wh_min: 2.0,
+        wh_max: 4.0,
+        ..Default::default()
+    };
+    a.net(usage(46_000, Some(eco)));
+    a.net(Msg::Activity(
+        id.into(),
+        Some(Box::new(Activity {
+            status: "tool".into(),
+            detail: Some("Bash: cargo test".into()),
+            since: 1_000,
+            now: 5_000,
+        })),
+    ));
+    a.net(usage(58_300, Some(eco)));
+    a.net(Msg::Limits(vec![
+        limit("five_hour", 75.0, 4350, "allowed", false),
+        limit("seven_day", 18.0, 200_000, "allowed", false),
+        // Over already: never shown.
+        limit("seven_day_opus", 99.0, -10, "allowed", false),
+    ]));
+    let wide = render(&mut a, 120, 40);
+    let head = wide.lines().next().unwrap();
+    for want in [
+        "58K / 256K",
+        "5h ▓▓▓░ 75% ↻1h12m · 7d 18% · $0.42 · ~3.0 Wh",
+    ] {
+        assert!(head.contains(want), "{want}\n{wide}");
+    }
+    assert!(!wide.contains("opus") && !wide.contains("limit"), "{wide}");
+    // The tokens the turn has added to the context.
+    assert!(
+        wide.contains("⇣ 12.3k") || wide.contains("⇣12.3k"),
+        "{wide}"
+    );
+    // Without the estimate switch the energy goes; a model it has no figures for has none anyway.
+    a.eco = false;
+    assert!(!render(&mut a, 120, 40).contains("Wh"));
+    a.eco = true;
+    a.net(usage(58_300, None));
+    assert!(!render(&mut a, 120, 40).contains("Wh"));
+    // Narrower: less, and at 45 columns only the 5-hour percentage.
+    let mid = render(&mut a, 80, 30);
+    assert!(
+        mid.lines()
+            .next()
+            .unwrap()
+            .contains("5h 75% ↻1h12m · 7d 18% · $0.42"),
+        "{mid}"
+    );
+    let narrow = render(&mut a, 45, 30);
+    let head = narrow.lines().next().unwrap();
+    assert!(
+        head.contains("5h 75%") && !head.contains("7d") && !head.contains('$'),
+        "{narrow}"
+    );
+    // From 80% the chip is warm; a window the provider refuses, or overage, warns in words.
+    a.net(Msg::Limits(vec![limit(
+        "five_hour",
+        92.0,
+        600,
+        "allowed_warning",
+        false,
+    )]));
+    assert!(render(&mut a, 120, 40).contains("near limit"));
+    a.net(Msg::Limits(vec![limit(
+        "five_hour",
+        100.0,
+        600,
+        "rejected",
+        true,
+    )]));
+    assert!(render(&mut a, 120, 40).contains("limit reached"));
+    a.net(Msg::Limits(vec![limit(
+        "five_hour",
+        30.0,
+        600,
+        "allowed",
+        true,
+    )]));
+    assert!(render(&mut a, 120, 40).contains("overage"));
+    // Another provider's windows are not this thread's.
+    let mut other = limit("five_hour", 99.0, 600, "rejected", false);
+    other.provider = "grok".into();
+    a.net(Msg::Limits(vec![other]));
+    let text = render(&mut a, 120, 40);
+    assert!(
+        !text.contains("99%") && !text.contains("limit reached"),
+        "{text}"
+    );
+    // The end of the turn forgets its baseline.
+    a.net(Msg::Activity(id.into(), None));
+    assert!(a.turn_base.is_empty());
+}
+
+#[test]
+fn home_names_itself_at_the_right_of_the_header_and_tips_the_prompt_triggers() {
+    let (mut a, _l) = app();
+    for (w, name) in [(120, true), (60, true), (59, false), (45, false)] {
+        let text = render(&mut a, w, 30);
+        let head = text.lines().next().unwrap();
+        assert_eq!(head.trim_end().ends_with("ripperdoc"), name, "{w}\n{text}");
+        if w >= 60 {
+            assert!(
+                text.contains("Tip: / commands   $ skills   @ files"),
+                "{w}\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn compacting_and_retrying_are_told_in_the_status_line() {
+    let (mut a, _l) = app();
+    let id = "ee55ee55-1";
+    open(&mut a, id, State::Running);
+    let say = |a: &mut App, status: &str, detail: Option<&str>| {
+        a.net(Msg::Activity(
+            id.into(),
+            Some(Box::new(Activity {
+                status: status.into(),
+                detail: detail.map(String::from),
+                since: 1_000,
+                now: 3_000,
+            })),
+        ));
+        render(a, 100, 20)
+    };
+    assert!(say(&mut a, "compacting", None).contains("Compacting…"));
+    let text = say(
+        &mut a,
+        "retrying",
+        Some("attempt 2/10 · rate_limit · in 4s"),
+    );
+    assert!(
+        text.contains("Retrying (attempt 2/10 · rate_limit · in 4s)…"),
+        "{text}"
+    );
+}
+
 #[test]
 fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
     let (mut a, _l) = app();
@@ -963,9 +1094,9 @@ fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
     assert!(a.job.is_some() && a.input.is_empty());
     for w in [40, 45, 100] {
         let text = render(&mut a, w, 20);
-        assert!(text.contains("❱ hello there"), "{w}\n{text}");
+        assert!(text.contains("❯ hello there"), "{w}\n{text}");
         assert!(
-            text.contains("⠋ Thinking…") && text.contains("0s [stop]"),
+            text.contains("⠋ Waiting for response…") && text.contains("0s [stop]"),
             "{w}\n{text}"
         );
     }
@@ -977,7 +1108,7 @@ fn enter_shows_the_message_and_the_spinner_before_the_call_is_made() {
         ev(id, 1, EventKind::UserMsg, json!({"text": "hello there"})),
     ));
     let text = render(&mut a, 45, 20);
-    assert_eq!(text.matches("❱ hello there").count(), 1, "{text}");
+    assert_eq!(text.matches("❯ hello there").count(), 1, "{text}");
     // A send that fails gives the text back and no spinner is left.
     a.sent.insert(
         id.into(),
@@ -1079,17 +1210,17 @@ fn thinking_is_one_dim_line_with_the_last_words() {
     // A thin bar in front of the last words, at most three rows of them.
     let row = rows
         .iter()
-        .find(|r| r.starts_with("   │ ") && r.ends_with("and the final conclusion"))
+        .find(|r| r.starts_with("   ┃ ") && r.ends_with("and the final conclusion"))
         .unwrap_or_else(|| panic!("no thinking line\n{text}"));
     assert!(row.chars().count() <= 45, "{row}");
-    assert!(rows.iter().filter(|r| r.starts_with("   │ ")).count() <= 3);
+    assert!(rows.iter().filter(|r| r.starts_with("   ┃ ")).count() <= 3);
     assert!(!text.contains("very first idea"), "{text}");
     assert_eq!(text.matches("Thinking…").count(), 1, "{text}");
     // The text starts: the bar is gone and the thought is one line with its time.
     a.net(Msg::Delta(epoch, id.into(), "text".into(), "Answer".into()));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("Answer") && !rows_of(&text).iter().any(|r| r.starts_with("   │ ")),
+        text.contains("Answer") && !rows_of(&text).iter().any(|r| r.starts_with("   ┃ ")),
         "{text}"
     );
     assert!(text.contains("◆ Thought for 0."), "{text}");
@@ -1168,7 +1299,7 @@ fn the_transcript_is_formatted_markdown_at_45_and_100_columns() {
     let wide = render(&mut a, 100, 40);
     let rows = rows_of(&wide);
     for want in [
-        "❱ explain",
+        "❯ explain",
         "⏺ Bash  ls -la",
         "  ↳ total 8 (+3 lines)",
         "Result",
@@ -1442,7 +1573,7 @@ fn a_steering_message_is_marked_in_the_transcript() {
     ));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("❱ go left") && text.contains("❱ ↪ go right"),
+        text.contains("❯ go left") && text.contains("❯ ↪ go right"),
         "{text}"
     );
 }
@@ -1464,7 +1595,7 @@ fn the_queue_shows_above_the_prompt_and_a_held_one_says_how_to_go_on() {
     );
     let rows = rows_of(&text);
     let at = rows.iter().position(|r| r.contains("queued (2)")).unwrap();
-    assert!(rows[at + 1].contains('┌'), "right above the prompt: {text}");
+    assert!(rows[at + 1].contains('╭'), "right above the prompt: {text}");
     // A long first message is cut to the row, without the hint.
     a.net(Msg::Queue(
         epoch,
@@ -1476,7 +1607,7 @@ fn the_queue_shows_above_the_prompt_and_a_held_one_says_how_to_go_on() {
     ));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("queued (1): a very long message that ca…"),
+        text.contains("queued (1): a very long message that can…"),
         "{text}"
     );
     a.net(Msg::Queue(epoch, id.into(), queued(&["x", "y"], true)));
@@ -1668,7 +1799,7 @@ fn tool_calls_between_messages_are_one_line_and_ctrl_t_opens_them() {
     // Worked together as one tool group indented under the message.
     assert!(rows.iter().any(|r| r.starts_with("    ◈ Ran")), "{text}");
     assert!(
-        text.contains("all done") && text.contains("❱ fix it"),
+        text.contains("all done") && text.contains("❯ fix it"),
         "{text}"
     );
     // At 45 columns the failure still shows; the sentence is cut.
@@ -1741,7 +1872,9 @@ fn the_group_being_written_shows_the_tool_in_use() {
         .insert(id.into(), working("tool", Some("Bash: cargo test"), 5));
     let text = render(&mut a, 100, 20);
     assert!(
-        text.contains("◈ Explored 1 file, ran 2 commands, edited 1 file · now: Bash cargo test"),
+        text.contains(
+            "◈ Exploring 1 file, running 2 commands, editing 1 file · now: Bash cargo test"
+        ),
         "{text}"
     );
     // The turn is over: names again.
@@ -1873,7 +2006,7 @@ fn a_subagent_is_one_line_with_its_tools_and_time_and_a_counter_above_the_prompt
         .position(|r| *r == " ⧉ 1 agent running")
         .expect(&text);
     assert!(
-        rows[at + 1].contains("┌"),
+        rows[at + 1].contains("╭"),
         "the counter sits right above the prompt: {text}"
     );
     // Done: the counter goes, the time is the agent's own.
@@ -2054,6 +2187,67 @@ fn click_on(a: &mut App, text: &str, needle: &str) {
         .unwrap_or_else(|| panic!("no {needle:?} on\n{text}"));
     let col = line[..line.find(needle).unwrap()].chars().count();
     click_at(a, col as u16, row as u16);
+}
+
+#[test]
+fn the_stop_button_follows_the_hover_and_a_click_on_it_interrupts() {
+    let (mut a, l) = app();
+    let calls = answering(l, json!({}));
+    let id = "6600ff66-7";
+    open(&mut a, id, State::Running);
+    a.act.insert(id.into(), working("thinking", None, 5));
+    let text = render(&mut a, 100, 20);
+    let (y, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("[stop]"))
+        .expect("the work row");
+    let x = line[..line.find("[stop]").unwrap()].chars().count() as u16;
+    // The hit that hover and click share, then the click: it stops the turn.
+    assert_eq!(a.hit_at(Position::new(x + 2, y as u16)), Some(Hit::Stop));
+    click_at(&mut a, x + 2, y as u16);
+    assert_eq!(
+        calls.try_recv().unwrap(),
+        ("thread.interrupt".into(), json!({"thread": id}))
+    );
+    // Not while the agent is idle: the button is gone.
+    a.upsert(thread(id, State::Idle));
+    a.act.remove(id);
+    assert!(!render(&mut a, 100, 20).contains("[stop]"));
+}
+
+#[test]
+fn the_scrollbar_is_dark_at_the_end_and_shows_where_a_scrolled_transcript_is() {
+    let (mut a, _l) = app();
+    let id = "6600ff66-8";
+    open(&mut a, id, State::Idle);
+    let mut evs = vec![];
+    for i in 0..40 {
+        evs.push(ev(
+            id,
+            i + 1,
+            EventKind::UserMsg,
+            json!({"text": format!("message {i}")}),
+        ));
+    }
+    a.events.insert(id.into(), evs);
+    let (w, h) = (60u16, 20u16);
+    let thumb = |a: &mut App| {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..h)
+            .filter(|y| buf[(w - 1, *y)].symbol() == "█")
+            .map(|y| (y, buf[(w - 1, y)].fg))
+            .collect::<Vec<_>>()
+    };
+    let at_end = thumb(&mut a);
+    assert!(!at_end.is_empty(), "a thumb for a long transcript");
+    assert!(at_end.iter().all(|(_, c)| *c == theme::BORDER.color()));
+    a.scroll = 10;
+    let up = thumb(&mut a);
+    assert!(up.iter().all(|(_, c)| *c == theme::MUTED.color()));
+    assert!(up[0].0 < at_end[0].0, "the thumb moves up with the view");
 }
 
 /// A transcript subscription that needs no network, so that opening a thread stays offline.
@@ -2254,6 +2448,162 @@ fn approval_buttons_answer_and_a_row_picks_the_request() {
     assert_eq!(params["decision"], "deny");
 }
 
+/// `n` Bash approval requests `r1..` for the thread, the open one at the front.
+fn bash_requests(a: &mut App, id: &str, cmds: &[&str]) {
+    let evs = cmds
+        .iter()
+        .enumerate()
+        .map(|(i, cmd)| {
+            ev(
+                id,
+                i as u64 + 1,
+                EventKind::ApprovalRequest,
+                json!({"request_id": format!("r{}", i + 1), "tool_call": {"title": "Bash", "rawInput": {"command": cmd}}}),
+            )
+        })
+        .collect();
+    a.events.insert(id.into(), evs);
+}
+
+#[test]
+fn always_allow_shows_the_rule_before_it_is_saved() {
+    let (mut a, l) = app();
+    let rx = answering(l, json!({}));
+    let id = "7025aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    bash_requests(&mut a, id, &["cargo test -p ripd", "a && b"]);
+    // The choices fit the phone, whole words from 80 columns.
+    for (w, h) in [(40, 20), (45, 24), (80, 24)] {
+        let text = render(&mut a, w, h);
+        assert!(
+            text.contains("∞ ") && text.contains("✎ "),
+            "{w}x{h}\n{text}"
+        );
+    }
+    let text = render(&mut a, 80, 24);
+    assert!(
+        text.contains("∞ always A") && text.contains("✎ reason D"),
+        "{text}"
+    );
+    // Shift+a asks first: the rule is on screen and nothing has been sent.
+    a.key(key(KeyCode::Char('A')));
+    let text = render(&mut a, 45, 24);
+    assert!(
+        text.contains("always allow?") && text.contains("Bash(cargo test:*)"),
+        "{text}"
+    );
+    assert!(rx.try_recv().is_err());
+    // Anything but a yes leaves it: Esc cancels, other keys do nothing.
+    a.key(key(KeyCode::Char('x')));
+    a.key(key(KeyCode::Esc));
+    assert!(a.choice.is_none() && rx.try_recv().is_err());
+    // The button asks too, and the yes button sends it.
+    let text = render(&mut a, 45, 24);
+    click_on(&mut a, &text, "∞");
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains("Bash(cargo test:*)"), "{text}");
+    click_on(&mut a, &text, "✓");
+    let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(method, "approval.respond");
+    assert_eq!(params["request_id"], "r1");
+    assert_eq!(params["decision"], "allow");
+    assert_eq!(params["always"], true);
+    // A compound command gets its exact text as the rule, however long.
+    a.key(key(KeyCode::Char('A')));
+    a.key(key(KeyCode::Enter));
+    let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        (&params["request_id"], &params["always"]),
+        (&json!("r2"), &json!(true))
+    );
+    assert!(a.choice.is_none());
+}
+
+#[test]
+fn a_long_rule_is_wrapped_and_a_plain_allow_asks_nothing() {
+    let (mut a, l) = app();
+    let rx = answering(l, json!({}));
+    let id = "7026aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    bash_requests(
+        &mut a,
+        id,
+        &["echo one && echo two && echo three && echo four"],
+    );
+    a.key(key(KeyCode::Char('A')));
+    let text = render(&mut a, 45, 24);
+    // Over two rows at 45 columns, nothing is cut.
+    assert!(
+        text.contains("Bash(echo one && echo two && echo three") && text.contains("&& echo four)"),
+        "{text}"
+    );
+    a.key(key(KeyCode::Esc));
+    // `a` stays a one-key answer without rule or reason.
+    a.key(key(KeyCode::Char('a')));
+    let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(params.get("always").is_none() && params.get("reason").is_none());
+}
+
+#[test]
+fn deny_with_a_reason_types_it_in_the_prompt() {
+    let (mut a, l) = app();
+    let rx = answering(l, json!({}));
+    let id = "7027aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    bash_requests(&mut a, id, &["rm -rf build", "ls"]);
+    a.key(key(KeyCode::Char('D')));
+    let text = render(&mut a, 45, 24);
+    assert!(
+        text.contains("deny, say why") && text.contains("rm -rf build"),
+        "{text}"
+    );
+    // Letters that are answers elsewhere are text now, and the prompt shows them.
+    for c in "not a; use dd".chars() {
+        a.key(key(KeyCode::Char(c)));
+    }
+    let text = render(&mut a, 45, 24);
+    assert!(text.contains("❯ not a; use dd"), "{text}");
+    assert!(rx.try_recv().is_err());
+    a.key(key(KeyCode::Enter));
+    let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(params["request_id"], "r1");
+    assert_eq!(params["decision"], "deny");
+    assert_eq!(params["reason"], "not a; use dd");
+    assert!(a.input.is_empty() && a.choice.is_none());
+    // Esc backs out and takes the half-typed reason with it; an empty one is a plain deny.
+    a.key(key(KeyCode::Char('D')));
+    a.key(key(KeyCode::Char('x')));
+    a.key(key(KeyCode::Esc));
+    assert!(a.input.is_empty() && a.choice.is_none() && rx.try_recv().is_err());
+    let text = render(&mut a, 45, 24);
+    click_on(&mut a, &text, "✎");
+    let text = render(&mut a, 45, 24);
+    click_on(&mut a, &text, "↵");
+    let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(params["request_id"], "r2");
+    assert_eq!(params["decision"], "deny");
+    assert!(params.get("reason").is_none());
+}
+
+#[test]
+fn only_claude_threads_offer_a_rule_or_a_reason() {
+    let (mut a, _l) = app();
+    let id = "7028aa11-1";
+    open(&mut a, id, State::AwaitingApproval);
+    a.threads[0].provider = Provider::Acp {
+        command: vec!["grok".into()],
+    };
+    bash_requests(&mut a, id, &["ls"]);
+    let text = render(&mut a, 80, 24);
+    assert!(
+        text.contains("✓ allow a") && !text.contains('∞') && !text.contains('✎'),
+        "{text}"
+    );
+    a.key(key(KeyCode::Char('A')));
+    a.key(key(KeyCode::Char('D')));
+    assert!(a.choice.is_none());
+}
+
 /// A turn of a user message, thinking, three tools, an answer and its end, 36 s after the start.
 fn turn(id: &str) -> Vec<Event> {
     let t0 = 1_780_000_000_000;
@@ -2296,8 +2646,8 @@ fn a_finished_turn_is_a_band_a_thought_a_sentence_and_worked_for() {
             .unwrap_or_else(|| panic!("{s}\n{text}"))
     };
     // The band: padded to the width inside the margins, the time at its right end.
-    let band = rows[at("❱ fix it")];
-    assert!(band.starts_with("   ❱ fix it"), "{band:?}");
+    let band = rows[at("❯ fix it")];
+    assert!(band.starts_with("   ❯ fix it"), "{band:?}");
     let time = &band[band.len() - 5..];
     assert!(
         time.as_bytes()[2] == b':' && time.chars().filter(char::is_ascii_digit).count() == 4,
@@ -2311,7 +2661,7 @@ fn a_finished_turn_is_a_band_a_thought_a_sentence_and_worked_for() {
         at("Worked for 36s"),
     );
     assert!(
-        at("❱ fix it") < th && th < tools && tools < done && done < worked,
+        at("❯ fix it") < th && th < tools && tools < done && done < worked,
         "{text}"
     );
     assert_eq!(rows[th], "    ◆ Thought for 0.0s");
@@ -2325,9 +2675,9 @@ fn a_finished_turn_is_a_band_a_thought_a_sentence_and_worked_for() {
     let text = render(&mut a, 45, 24);
     let band = rows_of(&text)
         .into_iter()
-        .find(|r| r.contains("❱ fix it"))
+        .find(|r| r.contains("❯ fix it"))
         .unwrap();
-    assert_eq!(band, "  ❱ fix it", "{text}");
+    assert_eq!(band, "  ❯ fix it", "{text}");
     assert!(text.contains("Worked for 36s"), "{text}");
     assert!(text.contains("◈ Explored 1 file, ran 2 commands"), "{text}");
 }
@@ -2337,7 +2687,7 @@ fn the_prompt_box_carries_its_caption_and_the_footer_drops_hints_that_do_not_fit
     let (mut a, _l) = app();
     open(&mut a, "1201aa11-1", State::Idle);
     let text = render(&mut a, 120, 24);
-    assert!(text.contains("─ claude · default · default ─┘"), "{text}");
+    assert!(text.contains("─ claude · default · default ─╯"), "{text}");
     assert!(
         text.contains(
             "Esc:home │ Ctrl+t:tools │ Ctrl+g:mouse:on │ Shift+Tab:mode │ Ctrl+r:threads │ ↑↓:scroll │ Ctrl+q:quit"
@@ -2345,7 +2695,7 @@ fn the_prompt_box_carries_its_caption_and_the_footer_drops_hints_that_do_not_fit
         "{text}"
     );
     let text = render(&mut a, 45, 24);
-    assert!(text.contains("─ claude · default · default ─┘"), "{text}");
+    assert!(text.contains("─ claude · default · default ─╯"), "{text}");
     let foot = rows_of(&text).pop().unwrap();
     assert_eq!(foot, " Esc:home │ Ctrl+t:tools │ Ctrl+g:mouse:on", "{text}");
     // A running turn: stopping and steering come first.
@@ -2380,7 +2730,7 @@ fn the_header_names_the_branch_and_the_folder() {
     // The folder shrinks to fit a phone, the branch stays.
     let text = render(&mut a, 45, 24);
     assert!(
-        rows_of(&text)[0].starts_with(" ⎇ main /u/l/src/ripperdoc-tui"),
+        rows_of(&text)[0].starts_with(" ⎇ main /u/l/s/ripperdoc-tui"),
         "{text}"
     );
 }
@@ -2396,18 +2746,24 @@ fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_the
             rows[0].starts_with(if w >= 60 { "  ⎇ main " } else { " ⎇ main " }),
             "{w}x{h}\n{text}"
         );
+        // The name at the left of the card's first row, the version at its right end.
+        let title = rows
+            .iter()
+            .find(|r| r.contains("│") && r.contains("RipperDoc"))
+            .expect("title");
         assert!(
-            text.contains(&format!("ripperdoc {}", env!("CARGO_PKG_VERSION"))),
+            title.find(env!("CARGO_PKG_VERSION")) > title.find("RipperDoc")
+                && title.trim_end().ends_with('│'),
             "{w}x{h}\n{text}"
         );
         assert!(text.contains("Tip: "), "{w}x{h}\n{text}");
         assert!(
-            text.contains("─ claude · default · default ─┘"),
+            text.contains("─ claude · default · default ─╯"),
             "{w}x{h}\n{text}"
         );
         // The card: two boxes on screen, it and the prompt.
         assert_eq!(
-            rows.iter().filter(|r| r.contains('┌')).count(),
+            rows.iter().filter(|r| r.contains('╭')).count(),
             2,
             "{w}x{h}\n{text}"
         );
@@ -2434,8 +2790,9 @@ fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_the
         assert!(geo.card.x + geo.card.width <= w && geo.card.width <= 84);
     }
     // Wide screens and tall ones get the whole logo in the card.
-    assert!(render(&mut a, 120, 40).contains("██▀███   ██▓ ██▓███   ██▓███"));
-    assert!(render(&mut a, 80, 30).contains("██▀███   ██▓ ██▓███   ██▓███"));
+    let block = logo::rows(120, 40)[0].trim().to_string();
+    assert!(render(&mut a, 120, 40).contains(&block));
+    assert!(render(&mut a, 80, 30).contains(&block));
 }
 
 #[test]
@@ -2600,4 +2957,180 @@ fn an_answered_approval_keeps_its_line_and_says_how_it_went() {
         let text = render(&mut a, 120, 36);
         assert!(rows_of(&text).contains(&line), "{text}");
     }
+}
+
+/// Not a test: `RIP_SHOTS_DIR=dir cargo test shots -- --ignored` writes each scene as the cells of
+/// a screen (`[char, fg, bg, bold, dim, italic]` per cell) for a script that draws them as an image.
+#[test]
+#[ignore]
+fn shots() {
+    let Some(dir) = std::env::var_os("RIP_SHOTS_DIR") else {
+        return;
+    };
+    theme::set_mode("truecolor");
+    let hex = |c: Color| match c {
+        Color::Rgb(r, g, b) => Value::String(format!("#{r:02x}{g:02x}{b:02x}")),
+        _ => Value::Null,
+    };
+    let dump = |a: &mut App, w: u16, h: u16, name: &str| {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        let rows: Vec<Vec<Value>> = (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| {
+                        let c = &buf[(x, y)];
+                        let m = c.modifier;
+                        json!([
+                            c.symbol(),
+                            hex(c.fg),
+                            hex(c.bg),
+                            i32::from(m.contains(ratatui::style::Modifier::BOLD)),
+                            i32::from(m.contains(ratatui::style::Modifier::DIM)),
+                            i32::from(m.contains(ratatui::style::Modifier::ITALIC))
+                        ])
+                    })
+                    .collect()
+            })
+            .collect();
+        let path = std::path::Path::new(&dir).join(format!("{name}-{w}.json"));
+        std::fs::write(path, serde_json::to_string(&rows).unwrap()).unwrap();
+    };
+    for (w, h) in [(120, 40), (45, 30)] {
+        let (mut a, _l) = app();
+        a.t3 = vec![t3("a", None, true)];
+        a.default_model = Some("claude-opus-4-7".into());
+        a.menu = 1;
+        a.hover = Some(Hit::Menu(2));
+        dump(&mut a, w, h, "home");
+        let (mut a, _l) = app();
+        a.default_model = Some("claude-opus-4-7".into());
+        a.anim = true;
+        a.t = 1.85;
+        dump(&mut a, w, h, "home-glitch");
+
+        // A finished turn, then the next one running.
+        let (mut a, _l) = app();
+        a.default_model = Some("claude-opus-4-7".into());
+        let id = "1200aa11-1";
+        open(&mut a, id, State::Running);
+        let mut evs = turn(id);
+        evs[7] = ev(
+            id,
+            8,
+            EventKind::AgentText,
+            json!({"text": "All done. The **fix** is in `src/lib.rs`:\n\n- changed `a - b` to `a + b`\n- `cargo test` passes now\n\n```rust\nfn add(a: i32, b: i32) -> i32 { a + b }\n```"}),
+        );
+        evs.extend([
+            evt(
+                id,
+                10,
+                1_780_000_100_000,
+                EventKind::UserMsg,
+                json!({"text": "now run the whole suite and fix whatever breaks"}),
+            ),
+            call(id, 11, "Read", "src/lib.rs"),
+            result(id, 12, 11, "x", false),
+            call(id, 13, "Bash", "cargo test"),
+        ]);
+        a.events.insert(id.into(), evs);
+        a.act
+            .insert(id.into(), working("tool", Some("Bash: cargo test"), 80));
+        a.live.entry(id.into()).or_default().push(
+            "thinking",
+            "The suite takes a minute, so I will wait for the result before touching anything else.",
+        );
+        a.tick = 3;
+        a.net(Msg::Usage(
+            id.into(),
+            Box::new(rip_proto::Usage {
+                provider: "claude".into(),
+                cost_usd: 0.42,
+                context_used: 46_000,
+                context_window: Some(256_000),
+                eco: Some(rip_proto::Eco {
+                    wh_min: 2.0,
+                    wh_max: 4.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ));
+        a.act.clear();
+        a.net(Msg::Activity(
+            id.into(),
+            Some(Box::new(Activity {
+                status: "tool".into(),
+                detail: Some("Bash: cargo test".into()),
+                since: 1_000,
+                now: 81_000,
+            })),
+        ));
+        a.net(Msg::Usage(
+            id.into(),
+            Box::new(rip_proto::Usage {
+                provider: "claude".into(),
+                cost_usd: 0.42,
+                context_used: 58_300,
+                context_window: Some(256_000),
+                eco: Some(rip_proto::Eco {
+                    wh_min: 2.0,
+                    wh_max: 4.0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        ));
+        a.net(Msg::Limits(vec![
+            limit("five_hour", 75.0, 4350, "allowed", false),
+            limit("seven_day", 18.0, 200_000, "allowed", false),
+        ]));
+        dump(&mut a, w, h, "thread-running");
+        a.hover = Some(Hit::Stop);
+        a.scroll = 4;
+        dump(&mut a, w, h, "thread-scrolled");
+
+        let (mut a, _l) = app();
+        let id = "1201aa11-1";
+        open(&mut a, id, State::Idle);
+        a.events.insert(id.into(), turn(id));
+        a.focus = false;
+        dump(&mut a, w, h, "thread-idle-unfocused");
+
+        let (mut a, _l) = app();
+        let id = "1202aa11-1";
+        open(&mut a, id, State::AwaitingApproval);
+        a.events.insert(
+            id.into(),
+            vec![
+                ev(id, 1, EventKind::UserMsg, json!({"text": "remove the target dir"})),
+                ev(
+                    id,
+                    2,
+                    EventKind::ApprovalRequest,
+                    json!({"request_id": "r", "tool_call": {"title": "Bash", "rawInput": {"command": "rm -rf target"}},
+                           "options": [{"name": "Allow"}, {"name": "Deny"}]}),
+                ),
+                ev(
+                    id,
+                    3,
+                    EventKind::ApprovalRequest,
+                    json!({"request_id": "r2", "tool_call": {"title": "Bash", "rawInput": {"command": "cargo test --workspace"}},
+                           "options": [{"name": "Allow"}, {"name": "Deny"}]}),
+                ),
+            ],
+        );
+        dump(&mut a, w, h, "thread-approval");
+
+        let (mut a, _l) = app();
+        // (`open_settings` asks ripd, which nobody answers here.)
+        let values = settings::ROWS
+            .iter()
+            .map(|r| r.default.to_string())
+            .collect();
+        a.overlay = Some(Overlay::Settings(settings::Settings::new(values)));
+        dump(&mut a, w, h, "settings");
+    }
+    theme::set_mode("auto");
 }

@@ -1,5 +1,6 @@
 mod acp;
 mod claude;
+mod eco;
 mod hub;
 mod orch;
 mod t3;
@@ -8,9 +9,10 @@ mod ws;
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, ConfigSetParams, ConfigureParams, CreateParams, DaemonState, QueueRemoveParams,
-    ReloadParams, Rpc, SendParams, SubscribeParams, T3ImportParams, T3ListParams, Thread,
-    ThreadParams, home_dir,
+    ApprovalParams, ConfigSetParams, ConfigureParams, CreateParams, DaemonState, ForkParams,
+    QueueRemoveParams, ReloadParams, Rpc, SearchParams, SendParams, SnapshotRestoreParams,
+    SnapshotTurnParams, SubscribeParams, T3ImportParams, T3ListParams, Thread, ThreadParams,
+    home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
     socket_path,
 };
@@ -70,6 +72,11 @@ async fn main() -> Result<()> {
     };
     let _ = std::fs::remove_file(&sock);
     let hub = Hub::open(&home.join("ripd.db"))?;
+    // Snapshots older than a month go (the rows and the objects), in the background.
+    tokio::spawn({
+        let hub = hub.clone();
+        async move { hub.prune_snapshots().await }
+    });
     let listener = UnixListener::bind(&sock)?;
     eprintln!("ripd listening on {}", sock.display());
     if let Some((l, token)) = ws_listener {
@@ -247,6 +254,19 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         }
         "daemon.status" => daemon_status(hub, &hub.daemon_state().borrow().clone()),
         "thread.list" => serde_json::to_value(hub.threads()?)?,
+        "thread.fork" => serde_json::to_value(hub.fork(parse::<ForkParams>(params)?).await?)?,
+        "search" => serde_json::to_value(hub.search(parse::<SearchParams>(params)?)?)?,
+        "snapshots.list" => {
+            serde_json::to_value(hub.snapshots_list(&parse::<ThreadParams>(params)?.thread)?)?
+        }
+        "snapshots.diff" => {
+            let p: SnapshotTurnParams = parse(params)?;
+            serde_json::to_value(hub.snapshots_diff(&p.thread, p.turn).await?)?
+        }
+        "snapshots.restore" => serde_json::to_value(
+            hub.snapshots_restore(parse::<SnapshotRestoreParams>(params)?)
+                .await?,
+        )?,
         "t3.list" => serde_json::to_value(hub.t3_list(parse::<T3ListParams>(params)?.cwd).await?)?,
         "t3.import" => {
             serde_json::to_value(hub.t3_import(parse::<T3ImportParams>(params)?).await?)?
@@ -257,7 +277,8 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         }
         "approval.respond" => {
             let p: ApprovalParams = parse(params)?;
-            hub.approve(&p.thread, p.request_id, p.decision).await?;
+            hub.approve(&p.thread, p.request_id, p.decision, p.always, p.reason)
+                .await?;
             json!({})
         }
         _ => bail!("unknown method: {method}"),
@@ -276,7 +297,12 @@ async fn forward_threads(
     let mut state: watch::Receiver<DaemonState> = hub.daemon_state();
     // Subscribed before the snapshot, so an activity change in between is seen twice, not never.
     let mut eph = hub.watch_eph();
-    for a in hub.activities() {
+    for a in hub
+        .activities()
+        .into_iter()
+        .chain(hub.usage_ephs())
+        .chain(hub.limits_snapshot())
+    {
         if out
             .send(Rpc::notification(a.method, a.params))
             .await
@@ -297,9 +323,10 @@ async fn forward_threads(
     loop {
         let batch = tokio::select! {
             _ = out.closed() => return,
-            // Deltas are only for the thread's own stream; a missed activity is corrected by the next.
+            // Deltas are only for the thread's own stream; a missed activity (or usage, or limits)
+            // is corrected by the next.
             e = eph.recv() => match e {
-                Ok(e) if e.method == "activity" => {
+                Ok(e) if matches!(e.method, "activity" | "usage" | "limits") => {
                     if out.send(Rpc::notification(e.method, e.params)).await.is_err() {
                         return;
                     }
@@ -351,6 +378,7 @@ async fn forward(hub: Arc<Hub>, out: mpsc::Sender<Rpc>, p: SubscribeParams) {
         .filter(|a| a.thread == p.thread)
         .chain(hub.queue_eph(&p.thread))
         .chain(hub.commands_eph(&p.thread))
+        .chain(hub.usage_eph(&p.thread))
     {
         if out
             .send(Rpc::notification(a.method, a.params))

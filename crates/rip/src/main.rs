@@ -1,4 +1,5 @@
 mod conn;
+mod find;
 mod gt;
 mod mcp;
 mod orch;
@@ -86,6 +87,31 @@ enum Cli {
         #[arg(long)]
         json: bool,
     },
+    /// Search the messages of all threads (every word, the last one as a prefix); best first.
+    Search {
+        query: String,
+        /// Only threads working in this directory or below it.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+        /// Print ripd's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fork a thread: a new thread with its conversation, up to the end of --turn (default: all).
+    /// Prints the new thread's id.
+    Fork {
+        thread: String,
+        #[arg(long)]
+        turn: Option<u64>,
+        /// Give the fork a git worktree of its own.
+        #[arg(long)]
+        worktree: bool,
+    },
+    /// Snapshots of a thread's working tree around its turns, and undo.
+    #[command(subcommand)]
+    Snapshots(find::SnapshotCmd),
     /// Replay a thread's events from --from (inclusive), then follow live. Ctrl-C to stop.
     Tail {
         thread: String,
@@ -347,6 +373,18 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        Cli::Search {
+            query,
+            cwd,
+            limit,
+            json,
+        } => find::search(&query, cwd, limit, json),
+        Cli::Fork {
+            thread,
+            turn,
+            worktree,
+        } => find::fork(&thread, turn, worktree),
+        Cli::Snapshots(cmd) => find::snapshots(cmd),
         Cli::Tail { thread, from, json } => {
             let mut c = Conn::open()?;
             let id = c.resolve(&thread)?;

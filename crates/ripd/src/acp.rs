@@ -1,7 +1,7 @@
 //! Agent Client Protocol adapter (https://agentclientprotocol.com): JSON-RPC over the agent's stdio.
 //! Vendor extension methods (e.g. Grok's `_x.ai/*`) are ignored.
 
-use crate::hub::{Cmd, Hub, Msg, command_entry, image_data, tool_label};
+use crate::hub::{Cmd, Hub, Msg, Spent, command_entry, image_data, tool_label};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{AgentCommands, Decision, EventKind, Provider, Rpc, State, Thread};
 use serde_json::{Value, json};
@@ -222,7 +222,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                         steer = Some(m);
                     }
                 }
-                Some(Cmd::Approval { request_id, decision }) => match pending.remove(&request_id) {
+                Some(Cmd::Approval { request_id, decision, .. }) => match pending.remove(&request_id) {
                     Some((id, options)) => {
                         write(&mut stdin, &Rpc::ok(id, outcome(&options, decision))).await?;
                         if pending.is_empty() {
@@ -264,6 +264,17 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     (Some(method), Some(id)) => {
                         write(&mut stdin, &Rpc::err(id, -32601, format!("{method} is not supported"))).await?;
                     }
+                    // The usage of a finished turn (`isReplay` ones were counted when they happened).
+                    (Some("_x.ai/session/update"), None) => {
+                        let params = m.params.unwrap_or_default();
+                        let u = &params["update"];
+                        if u["sessionUpdate"] == "turn_completed"
+                            && params["sessionId"] == session_id.as_str()
+                            && params["_meta"]["isReplay"] != true
+                        {
+                            hub.add_spent(&t.id, &spent_of(&u["usage"], t.model.as_deref()), None)?;
+                        }
+                    }
                     (Some("_x.ai/session_notification"), None) => {
                         let params = m.params.unwrap_or_default();
                         if let Some(p) = subagent_event(&params["update"], &mut children) {
@@ -283,6 +294,13 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                             continue;
                         }
                         if commands_update(hub, &t.id, u)? {
+                            continue;
+                        }
+                        // The context of the main agent: tokens in it and its window.
+                        if u["sessionUpdate"] == "usage_update" {
+                            if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64()) {
+                                hub.set_window(&t.id, used, size)?;
+                            }
                             continue;
                         }
                         if is_spawn(u) {
@@ -481,6 +499,29 @@ fn subagent_event(u: &Value, children: &mut HashSet<String>) -> Option<Value> {
     }
 }
 
+/// The `usage` of Grok's `turn_completed`, per model (else the total, under the thread's model).
+/// Its `inputTokens` is the whole prompt, the cached part included; cost is in ticks of 1e-10 USD.
+// Codex: not installed here, nothing verified; codex-acp forwards only `usage_update` (context
+// size), its rate limits and token counts do not reach an ACP client.
+fn spent_of(u: &Value, model: Option<&str>) -> Vec<Spent> {
+    let one = |model: &str, m: &Value| {
+        let n = |k: &str| m[k].as_u64().unwrap_or(0);
+        Spent {
+            model: model.into(),
+            input: n("inputTokens").saturating_sub(n("cachedReadTokens")),
+            output: n("outputTokens"),
+            cache_read: n("cachedReadTokens"),
+            cache_write: n("cacheCreationTokens"),
+            cost_usd: m["costUsdTicks"].as_f64().unwrap_or(0.0) / 1e10,
+        }
+    };
+    match u["modelUsage"].as_object().filter(|m| !m.is_empty()) {
+        Some(models) => models.iter().map(|(k, m)| one(k, m)).collect(),
+        None if u.is_object() => vec![one(model.unwrap_or("unknown"), u)],
+        None => vec![],
+    }
+}
+
 fn is_spawn(u: &Value) -> bool {
     u["_meta"]["x.ai/tool"]["kind"] == "task"
 }
@@ -538,4 +579,35 @@ fn outcome(options: &[Value], d: Decision) -> Value {
             || json!({"outcome": {"outcome": "cancelled"}}),
             |o| json!({"outcome": {"outcome": "selected", "optionId": o["optionId"]}}),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // `usage` of a recorded grok 1.0.100 `turn_completed`.
+    const USAGE: &str = r#"{"inputTokens":36720,"outputTokens":33,"totalTokens":36753,"cachedReadTokens":2176,"cacheCreationTokens":0,"reasoningTokens":32,"modelCalls":1,"apiDurationMs":3678,"costUsdTicks":703740000,"modelUsage":{"grok-4.7-build":{"inputTokens":36720,"outputTokens":33,"totalTokens":36753,"cachedReadTokens":2176,"cacheCreationTokens":0,"reasoningTokens":32,"modelCalls":1,"apiDurationMs":3678,"costUsdTicks":703740000}},"numTurns":1}"#;
+
+    #[test]
+    fn grok_turn_usage_is_tokens_without_the_cache_and_ticks_as_dollars() {
+        let u: Value = serde_json::from_str(USAGE).unwrap();
+        let spent = spent_of(&u, None);
+        let [s] = &spent[..] else { panic!("one model") };
+        assert_eq!(
+            (
+                s.model.as_str(),
+                s.input,
+                s.output,
+                s.cache_read,
+                s.cache_write
+            ),
+            ("grok-4.7-build", 36720 - 2176, 33, 2176, 0)
+        );
+        assert!((s.cost_usd - 0.070374).abs() < 1e-12);
+        // Without the per-model part the total is the thread's model; without usage, nothing.
+        let mut total = u.clone();
+        total.as_object_mut().unwrap().remove("modelUsage");
+        assert_eq!(spent_of(&total, Some("grok-x"))[0].model, "grok-x");
+        assert!(spent_of(&Value::Null, None).is_empty());
+    }
 }

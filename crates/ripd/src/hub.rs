@@ -21,6 +21,12 @@ use std::{
 };
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
+mod usage;
+pub use usage::Spent;
+mod fork;
+mod search;
+mod snapshot;
+
 /// A message on its way to an agent: the user's text and the files already copied for it.
 #[derive(Clone)]
 pub struct Msg {
@@ -174,6 +180,10 @@ pub enum Cmd {
     Approval {
         request_id: String,
         decision: Decision,
+        /// Allow, and remember the rule for the project (claude).
+        always: bool,
+        /// Deny, and tell the agent why (claude).
+        reason: Option<String>,
     },
 }
 
@@ -206,6 +216,14 @@ pub struct Hub {
     eph: broadcast::Sender<Eph>,
     /// Threads in a turn and what they are doing; memory only, gone with the turn.
     activity: Mutex<HashMap<String, Act>>,
+    /// Full-text index of the messages, a cache of the event log (`search.db`).
+    search: Mutex<search::Index>,
+    /// `(thread, turn)` of turns whose end state still has to be snapshotted.
+    snap: mpsc::UnboundedSender<(String, u64)>,
+    /// How many of those are not done; a restore waits for them.
+    snap_pending: AtomicUsize,
+    /// One git operation on the hidden snapshot repositories at a time (they share index files).
+    snap_lock: tokio::sync::Mutex<()>,
 }
 
 fn now_ms() -> i64 {
@@ -429,10 +447,35 @@ impl Hub {
              -- Threads whose queue waits for the user: an interrupt or a failed turn put them here.
              CREATE TABLE IF NOT EXISTS queue_paused (thread TEXT PRIMARY KEY);
              -- What the thread's agent said it can run (`AgentCommands` as JSON).
-             CREATE TABLE IF NOT EXISTS commands (thread TEXT PRIMARY KEY, data TEXT NOT NULL);",
+             CREATE TABLE IF NOT EXISTS commands (thread TEXT PRIMARY KEY, data TEXT NOT NULL);
+             -- What the thread has used (`Usage` as JSON).
+             CREATE TABLE IF NOT EXISTS usage (thread TEXT PRIMARY KEY, data TEXT NOT NULL);
+             -- Rate-limit windows per provider (`resets_at` in unix seconds); ended ones are deleted.
+             CREATE TABLE IF NOT EXISTS limits (
+                 provider TEXT NOT NULL, window TEXT NOT NULL, used_pct REAL NOT NULL,
+                 resets_at INTEGER NOT NULL, status TEXT NOT NULL, overage INTEGER NOT NULL,
+                 PRIMARY KEY (provider, window)
+             );
+             -- \"Always allow\" answers: `rip_proto::rules` rules per project (a thread's `project`).
+             CREATE TABLE IF NOT EXISTS rules (
+                 project TEXT NOT NULL, rule TEXT NOT NULL, PRIMARY KEY (project, rule)
+             ) WITHOUT ROWID;
+             -- Work tree (git tree ids in the hidden snapshot repository) before and after each turn
+             -- (`kind` turn, `turn` = number of its user message), and around each restore.
+             CREATE TABLE IF NOT EXISTS snapshots (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT, thread TEXT NOT NULL, kind TEXT NOT NULL,
+                 turn INTEGER, before TEXT NOT NULL, after TEXT, ts INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS snapshots_thread ON snapshots (thread);
+             -- Forked threads: `seed` while their agent has not been told the copied history yet.
+             CREATE TABLE IF NOT EXISTS forks (
+                 thread TEXT PRIMARY KEY, source TEXT NOT NULL, turn INTEGER NOT NULL, seed INTEGER NOT NULL
+             );",
         )?;
         db.execute_batch(orch::SCHEMA)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
+        let (snap, mut snaps) = mpsc::unbounded_channel::<(String, u64)>();
+        let search = search::Index::open(&path.with_file_name("search.db"), &db);
         let hub = Arc::new(Self {
             db: Mutex::new(db),
             live: Default::default(),
@@ -460,6 +503,17 @@ impl Hub {
             changes: broadcast::channel(256).0,
             eph: broadcast::channel(1024).0,
             activity: Default::default(),
+            search: Mutex::new(search),
+            snap,
+            snap_pending: AtomicUsize::new(0),
+            snap_lock: Default::default(),
+        });
+        let snapper = hub.clone();
+        tokio::spawn(async move {
+            while let Some((id, turn)) = snaps.recv().await {
+                snapper.snapshot_after(&id, turn).await;
+                snapper.snap_pending.fetch_sub(1, Ordering::SeqCst);
+            }
         });
         let waker = hub.clone();
         tokio::spawn(async move {
@@ -618,6 +672,7 @@ impl Hub {
                 ev.payload.to_string()
             ],
         )?;
+        self.index_event(db, &ev);
         let _ = self.sender(thread).send(ev.clone());
         Ok(ev)
     }
@@ -669,6 +724,9 @@ impl Hub {
             self.worker_done(db, &t, program, unit, ev.seq, state == State::Failed)?;
         }
         tx.commit()?;
+        if turn_ended {
+            self.snap_after(db, id);
+        }
         t.updated_at = ev.ts;
         self.track_activity(id, was, state);
         let _ = self.changes.send(t.clone());
@@ -842,6 +900,28 @@ impl Hub {
         Ok(())
     }
 
+    /// Remember an "always allow" rule for a project.
+    pub fn add_rule(&self, project: &str, rule: &str) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "INSERT OR IGNORE INTO rules (project, rule) VALUES (?1, ?2)",
+            params![project, rule],
+        )?;
+        Ok(())
+    }
+
+    /// Whether a saved rule of the project covers this tool request.
+    pub fn rule_allows(&self, project: &str, tool: &str, input: &Value) -> bool {
+        let db = self.db.lock().unwrap();
+        let Ok(mut q) = db.prepare("SELECT rule FROM rules WHERE project = ?1") else {
+            return false;
+        };
+        let Ok(rows) = q.query_map([project], |r| r.get::<_, String>(0)) else {
+            return false;
+        };
+        rows.flatten()
+            .any(|rule| rip_proto::rules::rule_matches(&rule, tool, input))
+    }
+
     /// The stored commands as a subscriber that just arrived should see them.
     pub fn commands_eph(&self, id: &str) -> Option<Eph> {
         let db = self.db.lock().unwrap();
@@ -999,6 +1079,7 @@ impl Hub {
 
     fn arm_seed_locked(&self, db: &Connection, id: &str) -> Result<()> {
         db.execute("UPDATE t3_imports SET seed = 1 WHERE thread = ?1", [id])?;
+        db.execute("UPDATE forks SET seed = 1 WHERE thread = ?1", [id])?;
         Ok(())
     }
 
@@ -1012,6 +1093,25 @@ impl Hub {
     /// T3 history gets it once, in front of its next message; everything else passes through.
     pub fn seeded(&self, id: &str, text: String) -> Result<String> {
         let db = self.db.lock().unwrap();
+        // A fork's agent has not heard the conversation it was forked from.
+        if db.execute(
+            "UPDATE forks SET seed = 0 WHERE thread = ?1 AND seed = 1",
+            [id],
+        )? > 0
+        {
+            let (text, n) = t3::history(
+                "This thread was forked from another thread, and its agent has not seen that conversation.",
+                &Self::text_log(&db, id)?,
+                &text,
+            );
+            self.append(
+                &db,
+                id,
+                EventKind::Info,
+                json!({"message": format!("The conversation before the fork ({n} turns) was added to this message as context")}),
+            )?;
+            return Ok(text);
+        }
         if db.execute(
             "UPDATE t3_imports SET seed = 0 WHERE thread = ?1 AND seed = 1",
             [id],
@@ -1023,23 +1123,7 @@ impl Hub {
             .imported_from
             .map(|i| i.title)
             .unwrap_or_default();
-        let mut st = db.prepare(
-            "SELECT kind, payload FROM events
-              WHERE thread = ?1 AND kind IN ('user_msg', 'agent_text') ORDER BY seq",
-        )?;
-        let log = st
-            .query_map([id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?
-            .map(|r| {
-                let (kind, payload) = r?;
-                let text = serde_json::from_str::<Value>(&payload)?["text"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_string();
-                Ok((serde_json::from_value(Value::String(kind))?, text))
-            })
-            .collect::<Result<Vec<(EventKind, String)>>>()?;
+        let log = Self::text_log(&db, id)?;
         let (text, n) = t3::with_history(&title, &log, &text);
         self.append(
             &db,
@@ -1048,6 +1132,26 @@ impl Hub {
             json!({"message": format!("T3 history ({n} turns) was added to this message as context")}),
         )?;
         Ok(text)
+    }
+
+    /// What the user and the agent said in a thread, oldest first.
+    fn text_log(db: &Connection, id: &str) -> Result<Vec<(EventKind, String)>> {
+        let mut st = db.prepare(
+            "SELECT kind, payload FROM events
+              WHERE thread = ?1 AND kind IN ('user_msg', 'agent_text') ORDER BY seq",
+        )?;
+        st.query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?
+        .map(|r| {
+            let (kind, payload) = r?;
+            let text = serde_json::from_str::<Value>(&payload)?["text"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            Ok((serde_json::from_value(Value::String(kind))?, text))
+        })
+        .collect()
     }
 
     /// Check-and-set under one lock, so two concurrent sends cannot both start a turn.
@@ -1184,6 +1288,8 @@ impl Hub {
         mode: SendMode,
         from_queue: Option<i64>,
     ) -> Result<bool> {
+        // Before any lock, and before the agent can touch a file: git may take a while.
+        let snap = self.snap_before(id, mode == SendMode::Steer).await;
         // `agents` is held across begin_turn so `retire` cannot slip between "turn started" and
         // "agent found": it either sees Running and keeps the agent, or removes it before we look.
         // The drain flag is read under it too, so no turn starts once a reload has seen "quiet".
@@ -1212,6 +1318,7 @@ impl Hub {
                             payload["attachments"] = json!(m.files);
                         }
                         self.append(&db, id, EventKind::UserMsg, payload)?;
+                        self.snap_recorded(&db, id, snap.as_deref());
                         (tx, Cmd::Steer(m))
                     }
                     // Behind a delivery that is about to happen the order is kept too.
@@ -1222,10 +1329,10 @@ impl Hub {
                         }
                         return Ok(true);
                     }
-                    _ => return self.start_turn(&mut agents, &db, id, m, None),
+                    _ => return self.start_turn(&mut agents, &db, id, m, (None, snap.as_deref())),
                 }
             } else {
-                return self.start_turn(&mut agents, &db, id, m, from_queue);
+                return self.start_turn(&mut agents, &db, id, m, (from_queue, snap.as_deref()));
             }
         };
         self.deliver(id, tx, cmd).await?;
@@ -1240,9 +1347,10 @@ impl Hub {
         db: &Connection,
         id: &str,
         m: Msg,
-        from_queue: Option<i64>,
+        (from_queue, snap): (Option<i64>, Option<&str>),
     ) -> Result<bool> {
         let (t, titled) = self.begin_turn(db, id, &m)?;
+        self.snap_recorded(db, id, snap);
         if titled {
             self.auto_title(id.into(), m.text.clone());
         }
@@ -1718,7 +1826,14 @@ impl Hub {
         quiet
     }
 
-    pub async fn approve(&self, id: &str, request_id: String, decision: Decision) -> Result<()> {
+    pub async fn approve(
+        &self,
+        id: &str,
+        request_id: String,
+        decision: Decision,
+        always: bool,
+        reason: Option<String>,
+    ) -> Result<()> {
         if self.thread(id)?.state != State::AwaitingApproval {
             bail!("thread has no pending approval");
         }
@@ -1729,9 +1844,16 @@ impl Hub {
             .get(id)
             .cloned()
             .ok_or_else(|| anyhow!("agent is not running"))?;
+        // One line the agent reads as its own tool result: no layout, bounded.
+        let reason = reason
+            .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|r| !r.is_empty())
+            .map(|r| r.chars().take(500).collect());
         tx.send(Cmd::Approval {
             request_id,
             decision,
+            always,
+            reason,
         })
         .await
         .map_err(|_| anyhow!("agent exited"))
@@ -2195,5 +2317,28 @@ mod tests {
         assert_eq!(sniff_image(b"RIFF\0\0\0\0WEBPVP8 "), Some("image/webp"));
         assert_eq!(sniff_image(b"RIFF\0\0\0\0WAVEfmt "), None);
         assert_eq!(sniff_image(b"just text"), None);
+    }
+
+    #[tokio::test]
+    async fn always_allow_rules_are_saved_per_project_and_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("ripd-rules-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("ripd.db");
+        let cmd = |c: &str| json!({ "command": c });
+        {
+            let hub = Hub::open(&db).unwrap();
+            assert!(!hub.rule_allows("/p", "Bash", &cmd("cargo test")));
+            let rule = rip_proto::rules::rule_for("Bash", &cmd("cargo test -p ripd"));
+            hub.add_rule("/p", &rule).unwrap();
+            // Saving it twice is harmless.
+            hub.add_rule("/p", &rule).unwrap();
+            assert!(hub.rule_allows("/p", "Bash", &cmd("cargo test --all")));
+            assert!(!hub.rule_allows("/p", "Bash", &cmd("cargo test; rm x")));
+            assert!(!hub.rule_allows("/p", "Bash", &cmd("cargo publish")));
+            assert!(!hub.rule_allows("/other", "Bash", &cmd("cargo test")));
+        }
+        let hub = Hub::open(&db).unwrap();
+        assert!(hub.rule_allows("/p", "Bash", &cmd("cargo test")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

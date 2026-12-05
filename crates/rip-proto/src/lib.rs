@@ -1,6 +1,7 @@
 //! Domain types and JSON-RPC 2.0 messages shared by `ripd` and `rip`.
 
 pub mod orch;
+pub mod rules;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -119,9 +120,11 @@ pub enum EventKind {
 /// `Running`/`AwaitingApproval` and tells clients with `activity` notifications.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
-    /// `thinking`, `writing`, `tool` or `approval`.
+    /// `thinking`, `writing`, `tool`, `approval`, `compacting` (the agent is summarising the
+    /// conversation) or `retrying` (an API call failed and is tried again).
     pub status: String,
-    /// For `tool`: the tool and a short hint, e.g. `Bash: cargo test`.
+    /// For `tool`: the tool and a short hint, e.g. `Bash: cargo test`. For `retrying`: `attempt 2/10
+    /// · rate_limit · in 4s`.
     #[serde(default)]
     pub detail: Option<String>,
     /// Unix milliseconds the turn started.
@@ -129,6 +132,74 @@ pub struct Activity {
     /// Unix milliseconds on ripd's clock when this was sent, so a client with another clock can
     /// still tell how long the turn has run (`now - since`).
     pub now: i64,
+}
+
+/// Range of the energy, carbon and water the output tokens of a thread cost (EcoLogits method; the
+/// architectures of the models are estimates, hence min..max). Watt-hours, grams CO2eq, millilitres.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Eco {
+    pub wh_min: f64,
+    pub wh_max: f64,
+    pub gco2_min: f64,
+    pub gco2_max: f64,
+    pub ml_min: f64,
+    pub ml_max: f64,
+}
+
+impl Eco {
+    pub fn add(&mut self, o: &Eco) {
+        self.wh_min += o.wh_min;
+        self.wh_max += o.wh_max;
+        self.gco2_min += o.gco2_min;
+        self.gco2_max += o.gco2_max;
+        self.ml_min += o.ml_min;
+        self.ml_max += o.ml_max;
+    }
+}
+
+/// What a thread has used, summed over its turns (`usage` notification of `threads.subscribe` and
+/// of `events.subscribe`: `{thread, usage}`; stored per thread). Tokens count what the agent
+/// reports for the turns of this thread, `cache_read`/`cache_write` apart from `input`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Usage {
+    /// `claude`, or the name of the ACP agent's program (`grok`).
+    pub provider: String,
+    /// The model of the main agent, as it names it.
+    #[serde(default)]
+    pub model: Option<String>,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    /// What the agent reports as the cost at list prices: for a subscription, an API equivalent,
+    /// not a bill.
+    pub cost_usd: f64,
+    /// The context of the last call of the main agent (input, cache read and cache write tokens).
+    pub context_used: u64,
+    /// The model's context window, once the agent has said it (Claude: after the first turn).
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    /// `None` for a model the method has no estimate for.
+    #[serde(default)]
+    pub eco: Option<Eco>,
+}
+
+/// One rate-limit window of a provider (`limits` notification of `threads.subscribe`:
+/// `{limits: [Limit]}`, all windows that have not ended, replaced whole on each change).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Limit {
+    /// `claude`.
+    pub provider: String,
+    /// `five_hour`, `seven_day`, ...
+    pub window: String,
+    /// 0..100.
+    pub used_pct: f64,
+    /// Unix seconds.
+    pub resets_at: i64,
+    /// `allowed`, `allowed_warning` or `rejected`, as the provider says.
+    pub status: String,
+    /// Extra usage (beyond the plan) is being used.
+    pub overage: bool,
 }
 
 /// Append-only; `seq` starts at 1 and is gap-free per thread.
@@ -449,6 +520,13 @@ pub struct ApprovalParams {
     pub thread: ThreadId,
     pub request_id: String,
     pub decision: Decision,
+    /// Allow only (claude): also save [`rules::rule_for`] the request for the thread's project, so
+    /// later requests it covers are allowed without asking.
+    #[serde(default)]
+    pub always: bool,
+    /// Deny only (claude): why, so the agent can adapt.
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 /// `t3.list`: threads of the T3 Code project whose directory is `cwd` or contains it.
@@ -491,6 +569,106 @@ pub struct T3Imported {
     pub already_imported: bool,
 }
 
+/// `search`: full-text search over the user and agent messages of all threads, best thread first.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SearchParams {
+    pub query: String,
+    /// Only threads whose cwd or project is this directory or inside it.
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// At most this many threads (default 20, at most 200).
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// One thread's best match. `snippet` wraps the matched words in `«` and `»`; `score` is higher
+/// for a better match; `seq` and `role` (`user` or `agent`) locate the message in the thread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    pub thread_id: ThreadId,
+    pub title: Option<String>,
+    pub cwd: String,
+    pub snippet: String,
+    pub ts: i64,
+    pub score: f64,
+    pub seq: u64,
+    pub role: String,
+}
+
+/// `snapshots.diff`; `turn` is the 1-based number of a user message of the thread.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SnapshotTurnParams {
+    pub thread: ThreadId,
+    pub turn: u64,
+}
+
+/// `snapshots.restore`: the files go back to how they were before `turn`, or to `tree` (the
+/// `safety` of an earlier restore, which undoes it); exactly one of them.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SnapshotRestoreParams {
+    pub thread: ThreadId,
+    #[serde(default)]
+    pub turn: Option<u64>,
+    #[serde(default)]
+    pub tree: Option<String>,
+    /// Overwrite files that were changed outside the agent since its last turn.
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// One entry of `snapshots.list`. A `turn` entry has the working tree (a git tree id) before the
+/// turn and, once it ended, after it; a `restore` entry has the state before the restore (what
+/// `snapshots.restore {tree}` takes to undo it) and the state it restored.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    pub id: u64,
+    /// `turn` or `restore`.
+    pub kind: String,
+    pub turn: Option<u64>,
+    pub before: String,
+    pub after: Option<String>,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotFile {
+    pub path: String,
+    /// `A`dded, `M`odified or `D`eleted by the turn.
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotDiff {
+    pub turn: u64,
+    pub files: Vec<SnapshotFile>,
+    /// Unified diff of all of them (cut at 1 MiB, then `truncated`).
+    pub diff: String,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotRestored {
+    pub restored: bool,
+    /// Files changed outside the agent that the restore would have overwritten; when not empty
+    /// and not `force`d nothing was touched.
+    pub conflicts: Vec<String>,
+    /// Files the restore changed.
+    pub files: Vec<SnapshotFile>,
+    /// The state just before the restore, to undo it with `snapshots.restore {tree}`.
+    pub safety: String,
+}
+
+/// `thread.fork`: a new thread that starts from this thread's conversation up to the end of
+/// `turn` (all of it by default), in a new git worktree when `worktree`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ForkParams {
+    pub thread: ThreadId,
+    #[serde(default)]
+    pub turn: Option<u64>,
+    #[serde(default)]
+    pub worktree: bool,
+}
+
 // ---- paths ----------------------------------------------------------------------
 
 /// `$RIPPERDOC_HOME`, else `$XDG_DATA_HOME/ripperdoc`, else `~/.local/share/ripperdoc`
@@ -517,7 +695,13 @@ pub fn config_value(home: &Path, key: &str) -> Option<String> {
 
 /// The keys ripd reads from the config and lets a client change (`config.get` / `config.set`):
 /// (key, default, allowed values). Everything else in the file belongs to the TUI.
-pub const CONFIG_KEYS: [(&str, &str, &[&str]); 1] = [("auto_title", "on", &["on", "off"])];
+pub const CONFIG_KEYS: [(&str, &str, &[&str]); 3] = [
+    ("auto_title", "on", &["on", "off"]),
+    // Snapshots of the working tree around each turn (`snapshots.*`, undo).
+    ("snapshots", "on", &["on", "off"]),
+    // Electricity mix of the eco estimate: the provider's own (any unknown name), or an average.
+    ("eco_mix", "auto", &["auto", "USA", "WOR", "POL"]),
+];
 
 /// Whether `config.set` may store `value` under `key`.
 pub fn config_check(key: &str, value: &str) -> Result<(), String> {

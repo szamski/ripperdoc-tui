@@ -40,7 +40,6 @@ fn app() -> (App, Seen) {
     });
     let mut a = App::new(conn);
     a.anim = false;
-    a.truecolor = true;
     a.cwd = "/usr/local/src/ripperdoc-tui".into();
     a.home = std::env::temp_dir().join(format!("rs-home-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&a.home);
@@ -172,7 +171,7 @@ fn keys_on_the_model() {
     s.key(k(KeyCode::Char('j')));
     assert!(matches!(s.key(k(KeyCode::Char(' '))), Outcome::Set("color", v) if v == "truecolor"));
     assert!(matches!(s.key(k(KeyCode::Enter)), Outcome::Set(_, v) if v == "256"));
-    assert!(matches!(s.key(k(KeyCode::Right)), Outcome::Set(_, v) if v == "auto"));
+    assert!(matches!(s.key(k(KeyCode::Right)), Outcome::Set(_, v) if v == "16"));
     assert!(matches!(s.key(k(KeyCode::Left)), Outcome::Set(_, v) if v == "256"));
     // d puts the default back, and says nothing when it already is.
     assert!(matches!(s.key(k(KeyCode::Char('d'))), Outcome::Set("color", v) if v == "auto"));
@@ -252,9 +251,19 @@ fn each_setting_acts_and_is_kept_in_the_config() {
 
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Right);
-    assert!(a.truecolor && saved(&a, "color").as_deref() == Some("truecolor"));
+    assert!(
+        theme::mode() == theme::Mode::True && saved(&a, "color").as_deref() == Some("truecolor")
+    );
     press(&mut a, KeyCode::Right);
-    assert!(!a.truecolor && saved(&a, "color").as_deref() == Some("256"));
+    assert!(
+        theme::mode() == theme::Mode::Palette256 && saved(&a, "color").as_deref() == Some("256")
+    );
+    theme::set_mode("auto");
+
+    // The icons row sets the icons, saved like the others (only the row's model is pressed here:
+    // the set is global, and the other tests draw with it).
+    press(&mut a, KeyCode::Down);
+    assert!(saved(&a, "icons").is_none());
 
     press(&mut a, KeyCode::Down);
     a.mouse_sync = false;
@@ -302,7 +311,8 @@ fn what_was_kept_is_loaded_at_the_next_start() {
     )
     .unwrap();
     a.load_settings();
-    assert!(a.tools_open && !a.anim && !a.truecolor && !a.mouse);
+    assert!(a.tools_open && !a.anim && theme::mode() == theme::Mode::Palette256 && !a.mouse);
+    theme::set_mode("auto");
     assert_eq!(
         (a.scroll_lines, a.steer, a.mode.as_str(), a.claude),
         (9, true, "auto", false)
@@ -390,24 +400,30 @@ fn layer_over_a_thread_at_100x30() {
     let out = render(&mut a, 100, 30);
     // The thread stays visible above and below the layer, which is centred and 76 wide.
     assert!(out[0].starts_with("  /p/proj") && out[0].ends_with("Fix the build"));
-    assert!(out[27].contains("│ ❱ message"), "{}", out[27]);
+    assert!(out.iter().any(|r| r.contains("│ ❯ message")), "{out:#?}");
+    let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let pad = " ".repeat(12);
     let want = [
         "╭ Settings ─────────────────────────────────────────────────────────── [×] ╮",
-        "│ / to search                                                          4/9 │",
+        "│ / to search                                                         5/13 │",
         "│ ── Appearance ────────────────────────────────────────────────────────── │",
-        "│ ‣ Tool call density ········································ collapsed › │",
-        "│ ‣ Animated logo ··················································· on › │",
-        "│ ‣ Color mode ···················································· auto › │",
+        "│   Tool call density ········································ collapsed › │",
+        "│   Animated logo ··················································· on › │",
+        "│   Color mode ···················································· auto › │",
+        "│   Icons ······················································ unicode › │",
         "│ ── Mouse ─────────────────────────────────────────────────────────────── │",
-        "│ ‣ Capture mouse ··················································· on › │",
-        "│ ‣ Scroll lines ····················································· 3 › │",
+        "│ ❯ Capture mouse ··················································· on › │",
+        "│   Scroll lines ····················································· 3 › │",
         "│ ── Editor & Input ────────────────────────────────────────────────────── │",
-        "│ ‣ Follow-up while working ······································ queue › │",
-        "│ ‣ Permission mode (new) ······································ default › │",
-        "│ ‣ Agent (new threads) ········································· claude › │",
+        "│   Follow-up while working ······································ queue › │",
+        "│   Permission mode (new) ······································ default › │",
+        "│   Agent (new threads) ········································· claude › │",
         "│ ── Threads ───────────────────────────────────────────────────────────── │",
-        "│ ‣ Auto title ····················································· off › │",
+        "│   Auto title ····················································· off › │",
+        "│   Snapshots ······················································· on › │",
+        "│ ── Usage ─────────────────────────────────────────────────────────────── │",
+        "│   Eco estimate ···················································· on › │",
+        "│   Electricity mix ··············································· auto › │",
         "│                                                                          │",
         "│ Wheel scrolls the transcript. Off lets you select text freely. Also      │",
         "│ ctrl+g.                                                                  │",
@@ -415,7 +431,9 @@ fn layer_over_a_thread_at_100x30() {
         "╰──────────────────────────────────────────────────────────────────────────╯",
     ];
     for (i, line) in want.iter().enumerate() {
-        assert_eq!(out[5 + i], format!("{pad}{line}"), "row {i}");
+        // (The thread's own text may show beside the layer, the prompt below its last row.)
+        let got: String = out[top + i].chars().skip(pad.len()).collect();
+        assert!(got.starts_with(line), "row {i}: {got:?}");
     }
 }
 
@@ -425,22 +443,27 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     goto(&mut a, "agent");
     // 45 columns: the layer takes the whole width, the long names and values still fit.
     let out = render(&mut a, 45, 24);
+    let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let want = [
         "╭ Settings ──────────────────────────── [×] ╮",
-        "│ / to search                           8/9 │",
+        "│ / to search                          9/13 │",
         "│ ── Appearance ─────────────────────────── │",
-        "│ ‣ Tool call density ········· collapsed › │",
-        "│ ‣ Animated logo ···················· on › │",
-        "│ ‣ Color mode ····················· auto › │",
+        "│   Tool call density ········· collapsed › │",
+        "│   Animated logo ···················· on › │",
+        "│   Color mode ····················· auto › │",
+        "│   Icons ······················· unicode › │",
         "│ ── Mouse ──────────────────────────────── │",
-        "│ ‣ Capture mouse ···················· on › │",
-        "│ ‣ Scroll lines ······················ 3 › │",
+        "│   Capture mouse ···················· on › │",
+        "│   Scroll lines ······················ 3 › │",
         "│ ── Editor & Input ─────────────────────── │",
-        "│ ‣ Follow-up while working ······· queue › │",
-        "│ ‣ Permission mode (new) ······· default › │",
-        "│ ‣ Agent (new threads) ·········· claude › │",
+        "│   Follow-up while working ······· queue › │",
+        "│   Permission mode (new) ······· default › │",
+        "│ ❯ Agent (new threads) ·········· claude › │",
         "│ ── Threads ────────────────────────────── │",
-        "│ ‣ Auto title ······················ off › │",
+        "│   Auto title ······················ off › │",
+        "│   Snapshots ························ on › │",
+        "│ ── Usage ──────────────────────────────── │",
+        "│   Eco estimate ····················· on › │",
         "│                                           │",
         "│ Who answers in a new thread. ctrl+p on    │",
         "│ Home picks one for this session only.     │",
@@ -448,17 +471,17 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
         "╰───────────────────────────────────────────╯",
     ];
     for (i, line) in want.iter().enumerate() {
-        assert_eq!(out[2 + i], *line, "row {i}");
+        assert_eq!(out[top + i], *line, "row {i}");
     }
     // Twelve rows: the list scrolls to keep the selected row, and the search line shows where.
     let want = [
         "╭ Settings ──────────────────────────── [×] ╮",
-        "│ / to search                           8/9 │",
-        "│ ‣ Scroll lines ······················ 3 › │",
+        "│ / to search                          9/13 │",
+        "│   Scroll lines ······················ 3 › │",
         "│ ── Editor & Input ─────────────────────── │",
-        "│ ‣ Follow-up while working ······· queue › │",
-        "│ ‣ Permission mode (new) ······· default › │",
-        "│ ‣ Agent (new threads) ·········· claude › │",
+        "│   Follow-up while working ······· queue › │",
+        "│   Permission mode (new) ······· default › │",
+        "│ ❯ Agent (new threads) ·········· claude › │",
         "│                                           │",
         "│ Who answers in a new thread. ctrl+p on    │",
         "│ Home picks one for this session only.     │",

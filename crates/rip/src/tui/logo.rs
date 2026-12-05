@@ -1,181 +1,76 @@
-//! The RIPPERDOC logo of the home screen: a neon gradient that drifts with time plus a periodic
-//! glitch. Colour and glitch are pure functions of (position, time), so tests can pin them down.
+//! The RIPPERDOC logo of the home screen: the italic `#`-grid wordmark in the brand yellow, in
+//! three sizes (block 7 rows, half-block 4 rows, plain text) and a glitch that every 6 seconds
+//! shifts two rows and shows a cyan and a magenta ghost for a fifth of a second, twice. Colours and
+//! glitch are pure functions of time, so tests can pin them down.
 //!
-//! The face is the 10-row `ART` (RIPPER and DOC side by side). Smaller variants cut it at fixed
-//! columns: RIPPER over DOC, or RIP / PER / DOC on a phone using only the solid top rows. To
-//! swap the art, replace `ART` and the split columns.
+//! `neon_rgb`, `paint` and `truecolor` are the gradient of the rx-home panel, which keeps it.
 
+use super::theme::{self as th, Rgb};
 use ratatui::{
-    style::{Color, Style},
+    style::Color,
     text::{Line, Span},
 };
 
-/// The face, verbatim (row 0 starts with a space on purpose).
-const ART: [&str; 10] = [
-    " ██▀███   ██▓ ██▓███   ██▓███  ▓█████  ██▀███  ▓█████▄  ▒█████   ▄████▄",
-    "▓██ ▒ ██▒▓██▒▓██░  ██▒▓██░  ██▒▓█   ▀ ▓██ ▒ ██▒▒██▀ ██▌▒██▒  ██▒▒██▀ ▀█",
-    "▓██ ░▄█ ▒▒██▒▓██░ ██▓▒▓██░ ██▓▒▒███   ▓██ ░▄█ ▒░██   █▌▒██░  ██▒▒▓█    ▄",
-    "▒██▀▀█▄  ░██░▒██▄█▓▒ ▒▒██▄█▓▒ ▒▒▓█  ▄ ▒██▀▀█▄  ░▓█▄   ▌▒██   ██░▒▓▓▄ ▄██▒",
-    "░██▓ ▒██▒░██░▒██▒ ░  ░▒██▒ ░  ░░▒████▒░██▓ ▒██▒░▒████▓ ░ ████▓▒░▒ ▓███▀ ░",
-    "░ ▒▓ ░▒▓░░▓  ▒▓▒░ ░  ░▒▓▒░ ░  ░░░ ▒░ ░░ ▒▓ ░▒▓░ ▒▒▓  ▒ ░ ▒░▒░▒░ ░ ░▒ ▒  ░",
-    "  ░▒ ░ ▒░ ▒ ░░▒ ░     ░▒ ░      ░ ░  ░  ░▒ ░ ▒░ ░ ▒  ▒   ░ ▒ ▒░   ░  ▒",
-    "  ░░   ░  ▒ ░░░       ░░          ░     ░░   ░  ░ ░  ░ ░ ░ ░ ▒  ░",
-    "   ░      ░                       ░  ░   ░        ░        ░ ░  ░ ░",
-    "                                                ░               ░",
+/// The block wordmark, 7 rows.
+const BLOCK: [&str; 7] = [
+    "    ████  █████ ████  ████  █████ ████  ████   ███   ████",
+    "   ██ ██   █   ██ ██ ██ ██ ██    ██ ██ ██ ██ ██ ██ ██    ",
+    "   ██ ██   █   ██ ██ ██ ██ ██    ██ ██ ██ ██ ██ ██ ██    ",
+    "  ████    █   ████  ████  ████  ████  ██ ██ ██ ██ ██     ",
+    "  ███     █   ██    ██    ██    ███   ██ ██ ██ ██ ██     ",
+    " ██ █    █   ██    ██    ██    ██ █  ██ ██ ██ ██ ██      ",
+    " ██  █ █████ ██    ██    █████ ██  █ ████   ███   ████   ",
 ];
-/// Column where DOC starts (its D). Everything before it is RIPPER.
-const SPLIT_DOC: usize = 47;
-/// Column where PER starts (RIP is before it). Used by the phone variant only.
-const SPLIT_PER: usize = 21;
-/// Solid rows of each word on the phone; the drip below them is dropped.
-const PHONE_ROWS: usize = 5;
+/// The same in half blocks, 4 rows.
+const HALF: [&str; 4] = [
+    "  ▄█▀██  ▀█▀▀▀▄█▀██ ▄█▀██ ▄█▀▀▀▀▄█▀██ ▄█▀██ ▄▄▀██ ▄▄▀▀▀▀",
+    " ▄██▄▀▀  ▄▀  ▄██▄▀▀▄██▄▀▀▄██▄  ▄██▄▀▀▄█▀▄█▀▄█▀▄█▀▄█▀    ",
+    "▄█▀█    ▄▀  ▄█▀   ▄█▀   ▄█▀   ▄█▀█  ▄█▀▄█▀▄█▀▄█▀▄█▀     ",
+    "▀▀  ▀ ▀▀▀▀▀ ▀▀    ▀▀    ▀▀▀▀▀ ▀▀  ▀ ▀▀▀▀   ▀▀▀   ▀▀▀▀   ",
+];
+/// Columns of the art (57) plus one of margin.
+pub const ART_W: u16 = 58;
+/// The heights (of the screen) from which the block and the half-block variants are used.
+const BLOCK_H: u16 = 28;
+const HALF_H: u16 = 22;
 
-/// Columns each variant needs: the art width (or its widest part) plus one margin column.
-pub const WIDE_W: u16 = 74;
-pub const STACK_W: u16 = 48;
-pub const PHONE_W: u16 = 27;
-pub const MINI_W: u16 = 23;
-const NOISE: [char; 4] = ['█', '▓', '▒', '░'];
-
-fn width(s: &str) -> usize {
-    s.chars().count()
-}
-
-/// A circuit trace of exactly `w` columns (at least 10).
-fn circuit(w: usize) -> String {
-    format!("╶─┤·├{}┤·├─╴", "─".repeat(w - 10))
-}
-
-/// Columns `from..to` of each row, right-trimmed, all padded to the widest of them.
-fn cut(rows: &[Vec<char>], from: usize, to: usize) -> Vec<String> {
-    let parts: Vec<String> = rows
-        .iter()
-        .map(|r| {
-            let n = r.len();
-            r[from.min(n)..to.min(n)]
-                .iter()
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
-        .collect();
-    let w = parts.iter().map(|p| width(p)).max().unwrap_or(0);
-    parts.iter().map(|p| format!("{p:<w$}")).collect()
-}
-
-/// A block of equal-width rows centred in `w` columns.
-fn centre(block: Vec<String>, w: usize) -> Vec<String> {
-    let bw = block.first().map_or(0, |r| width(r));
-    let pad = w.saturating_sub(bw) / 2;
-    block
-        .iter()
-        .map(|r| format!("{:pad$}{r:<rest$}", "", rest = w - pad))
-        .collect()
-}
-
-/// The largest variant that fits, in order: the whole art, RIPPER over DOC, RIP / PER / DOC,
-/// a spaced one-line title, or plain text. Every row of a variant has the same width.
+/// The largest variant that fits `w` columns and `h` rows: block, half blocks, plain text. Every
+/// row of a variant has the same width.
 pub fn rows(w: u16, h: u16) -> Vec<String> {
-    let art: Vec<Vec<char>> = ART.iter().map(|r| r.chars().collect()).collect();
-    if w >= WIDE_W && h >= 23 {
-        let mut r = cut(&art, 0, usize::MAX);
-        r.push(circuit(width(&r[0])));
-        r
-    } else if w >= STACK_W && h >= 26 {
-        let top = cut(&art, 0, SPLIT_DOC);
-        let tw = width(&top[0]);
-        let mut r = top;
-        r.extend(centre(cut(&art, SPLIT_DOC, usize::MAX), tw));
-        r.push(circuit(tw));
-        r
-    } else if w >= PHONE_W && h >= 25 {
-        let solid = &art[..PHONE_ROWS];
-        let words = [
-            cut(solid, 0, SPLIT_PER),
-            cut(solid, SPLIT_PER, SPLIT_DOC),
-            cut(solid, SPLIT_DOC, usize::MAX),
-        ];
-        let pw = words.iter().map(|b| width(&b[0])).max().unwrap_or(0);
-        words.into_iter().flat_map(|b| centre(b, pw)).collect()
-    } else if w >= MINI_W && h >= 12 {
-        vec!["╶┤ R I P P E R D O C ├╴".into()]
+    let art: &[&str] = if w >= ART_W && h >= BLOCK_H {
+        &BLOCK
+    } else if w >= ART_W && h >= HALF_H {
+        &HALF
     } else {
-        vec!["RIPPERDOC".into()]
-    }
+        return vec!["RIPPERDOC".into()];
+    };
+    let width = art.iter().map(|r| r.chars().count()).max().unwrap_or(0);
+    art.iter().map(|r| format!("{r:<width$}")).collect()
 }
 
-/// xorshift64*: deterministic, no dependency.
-pub struct Rng(u64);
+/// Seconds in a glitch cycle, and the two bursts in it: `(start, length)`.
+const CYCLE: f32 = 6.0;
+const BURSTS: [(f32, f32); 2] = [(1.80, 0.23), (4.70, 0.13)];
+/// A burst is 4 frames: the logo only moves, at 17 to 30 frames per second, while it glitches.
+const FRAMES: usize = 4;
+/// How far the two shifted rows move, per burst and frame.
+const SHIFT_A: [[i32; FRAMES]; 2] = [[2, -1, 1, 0], [-2, 1, 0, 0]];
+const SHIFT_B: [[i32; FRAMES]; 2] = [[-1, 2, 0, 0], [1, 0, 0, 0]];
+/// How far the ghosts are from the letters, per frame (0: none).
+const GHOST: [i32; FRAMES] = [1, 2, 1, 0];
 
-impl Rng {
-    pub fn new(seed: u64) -> Self {
-        // Odd, spread over all bits: nearby seeds must not give nearby streams, and 0 is a fixed point.
-        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
-    }
-
-    pub fn next(&mut self) -> u64 {
-        self.0 ^= self.0 >> 12;
-        self.0 ^= self.0 << 25;
-        self.0 ^= self.0 >> 27;
-        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-
-    pub fn below(&mut self, n: u64) -> u64 {
-        (self.next() >> 32) % n
-    }
+/// `(burst, frame)` while a burst is on at second `t`.
+fn burst(t: f32) -> Option<(usize, usize)> {
+    let c = t.rem_euclid(CYCLE);
+    BURSTS.iter().enumerate().find_map(|(i, (s, d))| {
+        (c >= *s && c < s + d).then(|| (i, (((c - s) / d) * FRAMES as f32) as usize % FRAMES))
+    })
 }
 
-/// What the glitch does at one animation tick (20 per second). Quiet most of the time; every
-/// 3.5 s a burst of 3 to 6 ticks shifts some lines sideways, swaps some cells for `█▓▒░` and
-/// flickers the colours.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Glitch {
-    shifts: Vec<i32>,
-    noise: u64,
-    pub dim: bool,
-}
-
-impl Glitch {
-    pub fn at(tick: u64, rows: usize) -> Self {
-        const PERIOD: u64 = 70;
-        // Offset so that the first burst comes a moment after start, not on the first frame.
-        let (burst, off) = ((tick + 30) / PERIOD, (tick + 30) % PERIOD);
-        let len = 3 + Rng::new(burst).below(4);
-        if off >= len {
-            return Self::default();
-        }
-        let mut r = Rng::new(burst * PERIOD + off + 1);
-        let shifts = (0..rows)
-            .map(|_| {
-                if r.below(3) == 0 {
-                    r.below(7) as i32 - 3
-                } else {
-                    0
-                }
-            })
-            .collect();
-        Self {
-            shifts,
-            noise: r.next() | 1,
-            dim: off == len - 1 || r.below(6) == 0,
-        }
-    }
-
-    pub fn active(&self) -> bool {
-        self.noise != 0
-    }
-
-    fn shift(&self, y: usize) -> i32 {
-        self.shifts.get(y).copied().unwrap_or(0)
-    }
-
-    fn noisy(&self, x: usize, y: usize) -> Option<char> {
-        if !self.active() {
-            return None;
-        }
-        let mut r = Rng::new(self.noise ^ ((y as u64) << 32 | x as u64));
-        (r.below(100) < 7).then(|| NOISE[r.below(4) as usize])
-    }
+/// What the logo looks like at second `t`, as a number: 0 at rest, else one per burst frame. The
+/// screen only needs a new frame when it changes.
+pub fn frame(t: f32) -> u32 {
+    burst(t).map_or(0, |(b, f)| (b * FRAMES + f + 1) as u32)
 }
 
 /// Magenta -> cyan, moving diagonally with time like a shader.
@@ -199,45 +94,121 @@ pub fn truecolor() -> bool {
     std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit"))
 }
 
-/// The logo centred in `width` columns, painted for time `t` (seconds). `anim` off gives the
-/// static gradient without glitch.
-pub fn lines(
-    rows: &[String],
-    width: u16,
-    t: f32,
-    anim: bool,
-    truecolor: bool,
-) -> Vec<Line<'static>> {
+/// The logo centred in `width` columns, painted for second `t`. `anim` off gives the static logo.
+pub fn lines(rows: &[String], width: u16, t: f32, anim: bool) -> Vec<Line<'static>> {
     let logo_w = rows.iter().map(|r| r.chars().count()).max().unwrap_or(0);
-    let g = if anim {
-        Glitch::at((t * 20.0) as u64, rows.len())
-    } else {
-        Glitch::default()
-    };
     let base = (width as usize).saturating_sub(logo_w) / 2;
+    let g = burst(t).filter(|_| anim);
+    let n = rows.len();
+    let main = if n == 1 {
+        th::BRAND.fg().bold()
+    } else {
+        th::BRAND.fg()
+    };
     rows.iter()
         .enumerate()
         .map(|(y, row)| {
-            let pad = (base as i32 + g.shift(y)).max(0) as usize;
-            let mut spans = vec![Span::raw(" ".repeat(pad))];
-            for (x, c) in row.chars().enumerate() {
-                if c == ' ' {
-                    spans.push(Span::raw(" "));
-                    continue;
+            let Some((b, f)) = g else {
+                return Line::from(vec![
+                    Span::raw(" ".repeat(base)),
+                    Span::styled(row.clone(), main),
+                ]);
+            };
+            let shift = if y == (2 * n + 3) / 7 {
+                SHIFT_A[b][f]
+            } else if y == (4 * n + 3) / 7 {
+                SHIFT_B[b][f]
+            } else {
+                0
+            };
+            // The first burst throws cyan to the left and magenta to the right, the second the
+            // other way round.
+            let d = if b == 0 { GHOST[f] } else { -GHOST[f] };
+            let chars: Vec<char> = row.chars().collect();
+            let at = |x: i32| {
+                usize::try_from(x)
+                    .ok()
+                    .and_then(|i| chars.get(i))
+                    .copied()
+                    .filter(|c| *c != ' ')
+            };
+            let lead = base.min(4);
+            let mut spans = vec![Span::raw(" ".repeat(base - lead))];
+            for x in -(lead as i32)..(logo_w as i32 + 4) {
+                if base as i32 + x >= i32::from(width) {
+                    break;
                 }
-                let (r, gr, b) = neon_rgb(x, y, t);
-                let rgb = if g.dim {
-                    (r / 3, gr / 3, b / 3)
+                let c = x - shift;
+                let (ch, color): (char, Rgb) = if let Some(ch) = at(c) {
+                    (ch, th::BRAND)
+                } else if let (true, Some(ch)) = (d != 0, at(c + d)) {
+                    (ch, th::ACCENT)
+                } else if let (true, Some(ch)) = (d != 0, at(c - d)) {
+                    (ch, th::ERROR)
                 } else {
-                    (r, gr, b)
+                    (' ', th::BRAND)
                 };
-                let c = g.noisy(x, y).unwrap_or(c);
-                spans.push(Span::styled(
-                    c.to_string(),
-                    Style::new().fg(paint(rgb, truecolor)),
-                ));
+                spans.push(Span::styled(ch.to_string(), color.fg()));
             }
             Line::from(spans)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn variants_have_one_width_and_pick_by_size() {
+        for (w, h, n) in [(120, 40, 7), (80, 24, 4), (45, 30, 1), (30, 12, 1)] {
+            let r = rows(w, h);
+            assert_eq!(r.len(), n, "{w}x{h}");
+            let width = r[0].chars().count();
+            assert!(r.iter().all(|x| x.chars().count() == width), "{w}x{h}");
+            assert!(width <= w as usize, "{w}x{h}: {width} columns");
+        }
+        assert_eq!(BLOCK.iter().map(|r| r.chars().count()).max(), Some(57));
+        assert_eq!(HALF.iter().map(|r| r.chars().count()).max(), Some(56));
+    }
+
+    #[test]
+    fn the_glitch_bursts_twice_per_cycle_and_is_quiet_between() {
+        assert_eq!(frame(0.0), 0);
+        assert_eq!(frame(1.0), 0);
+        assert!(frame(1.85) > 0 && frame(4.75) > 0);
+        assert_eq!(frame(3.0), 0);
+        assert_eq!(frame(6.0 + 1.85), frame(1.85), "the cycle repeats");
+        let busy = (0..600).filter(|i| frame(*i as f32 * 0.01) > 0).count();
+        assert!((30..40).contains(&busy), "{busy} of 600 hundredths");
+    }
+
+    #[test]
+    fn at_rest_the_logo_is_plain_brand_yellow_and_a_burst_shows_the_ghosts() {
+        let r = rows(120, 40);
+        let text = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let rest = lines(&r, 120, 0.5, true);
+        assert!(rest.iter().all(|l| l.spans.len() == 2));
+        let burst = lines(&r, 120, 1.85, true);
+        // Yellow letters, a cyan ghost and a magenta one: three colours (whatever the terminal's
+        // palette, so the global mode of the settings tests cannot matter).
+        let mut colours: Vec<_> = burst
+            .iter()
+            .flat_map(|l| l.spans.iter().filter_map(|s| s.style.fg))
+            .collect();
+        colours.sort_by_key(|c| format!("{c:?}"));
+        colours.dedup();
+        assert!(colours.len() >= 3, "{colours:?}");
+        assert_ne!(text(&burst[2]), text(&rest[2]));
+        // Animations off: the same logo whatever the time.
+        assert_eq!(
+            format!("{:?}", lines(&r, 120, 1.85, false)),
+            format!("{:?}", lines(&r, 120, 0.5, false))
+        );
+    }
 }

@@ -6,13 +6,15 @@
 
 use super::{
     Hit,
+    icons::{Icon, icon},
+    theme::{self as th, Rgb},
     ui::{clip, hints, wrap},
 };
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Paragraph},
 };
@@ -47,7 +49,7 @@ impl Row {
 
 const ON_OFF: &[&str] = &["on", "off"];
 
-pub const ROWS: [Row; 9] = [
+pub const ROWS: [Row; 13] = [
     Row {
         section: "Appearance",
         key: "tools",
@@ -62,15 +64,23 @@ pub const ROWS: [Row; 9] = [
         name: "Animated logo",
         kind: Kind::Choice(ON_OFF),
         default: "on",
-        tip: "Moving gradient and glitch of the Home logo. RIPPERDOC_NO_ANIM=1 overrides.",
+        tip: "The glitch of the Home logo. RIPPERDOC_NO_ANIM=1 overrides.",
     },
     Row {
         section: "Appearance",
         key: "color",
         name: "Color mode",
-        kind: Kind::Choice(&["auto", "truecolor", "256"]),
+        kind: Kind::Choice(&["auto", "truecolor", "256", "16"]),
         default: "auto",
-        tip: "auto reads COLORTERM; pick 256 if the logo gradient looks off.",
+        tip: "auto reads COLORTERM; pick 256 or 16 if the colours look off.",
+    },
+    Row {
+        section: "Appearance",
+        key: "icons",
+        name: "Icons",
+        kind: Kind::Choice(&["unicode", "nerd", "ascii"]),
+        default: "unicode",
+        tip: "nerd needs a Nerd Font; ascii for plain terminals. RIP_ICONS overrides.",
     },
     Row {
         section: "Mouse",
@@ -119,6 +129,30 @@ pub const ROWS: [Row; 9] = [
         kind: Kind::Choice(ON_OFF),
         default: "on",
         tip: "ripd titles a new thread from its first message (a short claude call).",
+    },
+    Row {
+        section: "Threads",
+        key: "snapshots",
+        name: "Snapshots",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "ripd snapshots the working tree around each turn, so a turn can be undone.",
+    },
+    Row {
+        section: "Usage",
+        key: "eco",
+        name: "Eco estimate",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "Energy estimate (~3 Wh) in the header, where the model is known.",
+    },
+    Row {
+        section: "Usage",
+        key: "eco_mix",
+        name: "Electricity mix",
+        kind: Kind::Choice(&["auto", "USA", "WOR", "POL"]),
+        default: "auto",
+        tip: "Grid the estimate assumes: the provider's own, USA, world average or Poland.",
     },
 ];
 
@@ -248,43 +282,45 @@ impl Settings {
 #[cfg(test)]
 mod tests;
 
-const NEON: Color = Color::Cyan;
-
 /// The widest the layer gets; on a narrower terminal it takes the whole width.
 const WIDE: u16 = 76;
 
-fn value_color(v: &str) -> Color {
+fn value_color(v: &str) -> Rgb {
     match v {
-        "on" => Color::Green,
-        "off" => Color::DarkGray,
-        _ => NEON,
+        "on" => th::OK,
+        "off" => th::MUTED,
+        _ => th::ACCENT,
     }
 }
 
 /// ` ‣ Name ·········· value › ` in `w` columns; the name gives way when the line is too short.
-/// The picked row is lifted off the list by a dark background and cyan, bold text.
+/// The picked row is lifted off the list by a lighter background and cyan, bold text.
 fn row_line(r: &Row, value: &str, on: bool, w: usize) -> Line<'static> {
     let tail = value.chars().count() + 3;
     let name = clip(r.name, w.saturating_sub(3 + tail + 3).max(1));
     let gap = w.saturating_sub(3 + name.chars().count() + tail);
     let dots = format!(" {} ", "·".repeat(gap.saturating_sub(2)));
-    let neon = Style::new().fg(NEON);
+    let neon = th::ACCENT.fg();
+    let mark = if on { neon } else { th::MUTED.fg() };
     let line = Line::from(vec![
-        Span::styled(" ‣ ", neon),
-        Span::styled(name, if on { neon.bold() } else { Style::new() }),
-        Span::styled(dots, Style::new().dark_gray()),
+        Span::styled(
+            format!(" {} ", if on { icon(Icon::Select) } else { " ".into() }),
+            mark,
+        ),
+        Span::styled(name, if on { neon.bold() } else { th::TEXT.fg() }),
+        Span::styled(dots, th::DIM.fg()),
         Span::styled(
             value.to_string(),
-            Style::new().fg(value_color(value)).add_modifier(if on {
+            value_color(value).fg().add_modifier(if on {
                 Modifier::BOLD
             } else {
                 Modifier::empty()
             }),
         ),
-        Span::styled(" › ", Style::new().dark_gray()),
+        Span::styled(" › ", mark),
     ]);
     if on {
-        line.style(Style::new().bg(Color::Indexed(236)))
+        line.style(Style::new().bg(th::HILITE.bg_color()))
     } else {
         line
     }
@@ -293,9 +329,9 @@ fn row_line(r: &Row, value: &str, on: bool, w: usize) -> Line<'static> {
 fn heading(name: &str, w: usize) -> Line<'static> {
     let rule = w.saturating_sub(name.chars().count() + 6);
     Line::from(vec![
-        Span::styled(" ── ", Style::new().dark_gray()),
-        Span::styled(name.to_string(), Style::new().fg(Color::Magenta).bold()),
-        Span::styled(format!(" {}", "─".repeat(rule)), Style::new().dark_gray()),
+        Span::styled(" ── ", th::BORDER.fg()),
+        Span::styled(name.to_string(), th::MUTED.fg().bold()),
+        Span::styled(format!(" {}", "─".repeat(rule)), th::BORDER.fg()),
     ])
 }
 
@@ -303,8 +339,7 @@ fn heading(name: &str, w: usize) -> Line<'static> {
 /// does not jump while filtering; on a short terminal the list scrolls.
 pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect, Hit)>>) {
     let screen = f.area();
-    f.buffer_mut()
-        .set_style(screen, Style::new().add_modifier(Modifier::DIM));
+    th::fade(f.buffer_mut(), screen, 0.55);
     let sections = ROWS.iter().fold((0, ""), |(n, last), r| {
         (n + usize::from(r.section != last), r.section)
     });
@@ -318,14 +353,12 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         h,
     );
     f.render_widget(Clear, layer);
+    th::wash(f.buffer_mut(), layer);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(NEON))
-        .title(Line::styled(
-            " Settings ",
-            Style::new().fg(Color::Magenta).bold(),
-        ))
-        .title(Line::styled(" [×] ", Style::new().dark_gray()).right_aligned());
+        .border_style(th::BORDER_FOCUS.fg())
+        .title(Line::styled(" Settings ", th::TEXT.fg().bold()))
+        .title(Line::styled(" [×] ", th::MUTED.fg()).right_aligned());
     let inner = block.inner(layer);
     f.render_widget(block, layer);
     // The ` [×] ` in the top border (right-aligned inside the corner).
@@ -355,17 +388,17 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
     let n = s.filter.chars().count();
     let shown: String = s.filter.chars().skip(n.saturating_sub(room)).collect();
     let field = if s.filter.is_empty() && !s.typing {
-        Span::styled(" to search", Style::new().dark_gray())
+        Span::styled(" to search", th::MUTED.fg())
     } else {
         Span::raw(format!(" {shown}"))
     };
     let used = 2 + field.width();
     f.render_widget(
         Line::from(vec![
-            Span::styled(" /", Style::new().fg(NEON).bold()),
+            Span::styled(" /", th::ACCENT.fg().bold()),
             field,
             Span::raw(" ".repeat(iw.saturating_sub(used + count.chars().count()))),
-            Span::styled(count, Style::new().dark_gray()),
+            Span::styled(count, th::MUTED.fg()),
         ]),
         search_a,
     );
@@ -390,10 +423,7 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         lines.push(row_line(r, &s.values[i], pos == sel, iw));
     }
     if lines.is_empty() {
-        lines.push(Line::styled(
-            " no matching settings",
-            Style::new().dark_gray(),
-        ));
+        lines.push(Line::styled(" no matching settings", th::MUTED.fg()));
     }
     let rows = list_a.height as usize;
     let mut first = (at + 1).saturating_sub(rows);
@@ -417,7 +447,7 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
 
     if let Some(&i) = vis.get(sel) {
         let mut tip = vec![];
-        let style = Style::new().dark_gray().add_modifier(Modifier::ITALIC);
+        let style = th::MUTED.fg().add_modifier(Modifier::ITALIC);
         wrap(&mut tip, ROWS[i].tip, iw - 1, style, " ");
         tip.truncate(2);
         f.render_widget(
@@ -450,7 +480,7 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
                     .collect::<Vec<_>>(),
             )
         } else {
-            Line::styled(format!(" {}", clip(status, iw - 1)), Style::new().red())
+            Line::styled(format!(" {}", clip(status, iw - 1)), th::ERROR.fg())
         },
         hint_a,
     );

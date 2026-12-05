@@ -68,7 +68,7 @@ fn config_set_round_trip_and_whitelist() {
 
     assert_eq!(
         call(&mut c, 1, "config.get", Value::Null).unwrap(),
-        json!({"auto_title": "on"})
+        json!({"auto_title": "on", "snapshots": "on", "eco_mix": "auto"})
     );
     call(
         &mut c,
@@ -79,10 +79,24 @@ fn config_set_round_trip_and_whitelist() {
     .unwrap();
     assert_eq!(
         call(&mut c, 3, "config.get", Value::Null).unwrap(),
-        json!({"auto_title": "off"})
+        json!({"auto_title": "off", "snapshots": "on", "eco_mix": "auto"})
     );
     let file = std::fs::read_to_string(home.join("config")).unwrap();
     assert_eq!(file, "mouse=off\nauto_title=off\n");
+    // The electricity mix of the eco estimate is one of the daemon's keys too.
+    call(
+        &mut c,
+        4,
+        "config.set",
+        json!({"key": "eco_mix", "value": "POL"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&mut c, 5, "config.get", Value::Null).unwrap()["eco_mix"],
+        "POL"
+    );
+    let file = std::fs::read_to_string(home.join("config")).unwrap();
+    assert_eq!(file, "mouse=off\nauto_title=off\neco_mix=POL\n");
 
     // Not whitelisted, or not an allowed value, or not even strings: refused, file untouched.
     for (i, p) in [
