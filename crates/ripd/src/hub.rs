@@ -5,13 +5,13 @@ use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{
     Activity, AgentCommands, Attached, Attachment, CreateParams, DaemonState, Decision, Event,
     EventKind, ImportedFrom, Provider, QueueState, Queued, Role, SendMode, State, T3ImportParams,
-    T3Imported, T3Thread, Thread, Worktree,
+    T3Imported, T3Thread, Thread, Worktree, ask,
     orch::{CoordinatorParams, DelegateParams, Delegated, Op, OrchCall, ProviderChoice},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -22,10 +22,16 @@ use std::{
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 mod usage;
+pub use switch::agents_installed;
+use switch::valid_mode;
 pub use usage::Spent;
 mod fork;
+mod life;
+mod routines;
+pub use routines::Hook;
 mod search;
 mod snapshot;
+mod switch;
 
 /// A message on its way to an agent: the user's text and the files already copied for it.
 #[derive(Clone)]
@@ -185,6 +191,11 @@ pub enum Cmd {
         /// Deny, and tell the agent why (claude).
         reason: Option<String>,
     },
+    /// The answers to an `AskUserQuestion` request (claude), already checked by `Hub::answer`.
+    Answer {
+        request_id: String,
+        answers: Vec<Vec<String>>,
+    },
 }
 
 /// Largest file a message may carry.
@@ -224,6 +235,11 @@ pub struct Hub {
     snap_pending: AtomicUsize,
     /// One git operation on the hidden snapshot repositories at a time (they share index files).
     snap_lock: tokio::sync::Mutex<()>,
+    /// Agent-created threads whose turn just ended (`failed`?): their creator is told (`life`).
+    done: mpsc::UnboundedSender<(String, bool)>,
+    /// When (ms) agent `from` wrote to thread `to` in the last hour: the ping-pong guard of
+    /// `relay_text`. Memory only: a restart gives a fresh hour.
+    relays: Mutex<HashMap<(String, String), VecDeque<i64>>>,
 }
 
 fn now_ms() -> i64 {
@@ -470,12 +486,16 @@ impl Hub {
              -- Forked threads: `seed` while their agent has not been told the copied history yet.
              CREATE TABLE IF NOT EXISTS forks (
                  thread TEXT PRIMARY KEY, source TEXT NOT NULL, turn INTEGER NOT NULL, seed INTEGER NOT NULL
-             );",
+             );
+             -- Threads that changed agent: the new one has not been told the conversation yet.
+             CREATE TABLE IF NOT EXISTS reseed (thread TEXT PRIMARY KEY, from_agent TEXT NOT NULL);",
         )?;
         db.execute_batch(orch::SCHEMA)?;
+        db.execute_batch(routines::SCHEMA)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
         let (snap, mut snaps) = mpsc::unbounded_channel::<(String, u64)>();
         let search = search::Index::open(&path.with_file_name("search.db"), &db);
+        let (done, done_rx) = mpsc::unbounded_channel::<(String, bool)>();
         let hub = Arc::new(Self {
             db: Mutex::new(db),
             live: Default::default(),
@@ -503,11 +523,14 @@ impl Hub {
             changes: broadcast::channel(256).0,
             eph: broadcast::channel(1024).0,
             activity: Default::default(),
+            relays: Default::default(),
             search: Mutex::new(search),
             snap,
             snap_pending: AtomicUsize::new(0),
             snap_lock: Default::default(),
+            done,
         });
+        hub.spawn_lifecycle(done_rx);
         let snapper = hub.clone();
         tokio::spawn(async move {
             while let Some((id, turn)) = snaps.recv().await {
@@ -726,10 +749,16 @@ impl Hub {
         tx.commit()?;
         if turn_ended {
             self.snap_after(db, id);
+            if t.created_by.is_some() {
+                let _ = self.done.send((id.into(), state == State::Failed));
+            }
         }
         t.updated_at = ev.ts;
         self.track_activity(id, was, state);
-        let _ = self.changes.send(t.clone());
+        // Each client is told by `changes`; with none attached nobody sees it, so ripd says so.
+        if self.changes.send(t.clone()).is_err() {
+            self.notify(&t, was);
+        }
         if turn_ended && state == State::Failed {
             // A queue behind a failure waits for the user instead of piling more turns on it.
             self.pause_queue(db, id, false)?;
@@ -776,6 +805,31 @@ impl Hub {
             Some(&format!("{}:{seq}", t.id)),
         )?;
         Ok(())
+    }
+
+    /// A background thread (no `threads.subscribe` client, so no TUI to notify on its own) needs
+    /// the user or ended a turn: say it with a system notification, per the config's `notify*`
+    /// keys. One per state change, so one per approval or question; workers report to their
+    /// coordinator, not to the user.
+    fn notify(&self, t: &Thread, was: State) {
+        use rip_proto::notify;
+        // `RIPPERDOC_NO_NOTIFY` is the switch; a daemon started by `cargo test` (cargo sets
+        // `CARGO_MANIFEST_DIR` for what it runs, and children inherit it) or a unit test is a
+        // harness whose threads end with nobody attached, and must not pop up notifications.
+        let off = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0");
+        if cfg!(test)
+            || off("RIPPERDOC_NO_NOTIFY")
+            || std::env::var_os("CARGO_MANIFEST_DIR").is_some()
+            || matches!(t.role, Role::Worker { .. })
+        {
+            return;
+        }
+        let cfg = notify::Cfg::read(&self.home);
+        if let Some(kind) = notify::kind_of(was, t.state)
+            && notify::decide(&cfg, kind, false)
+        {
+            notify::system(&notify::notice(kind, &rx_window(t), &cfg));
+        }
     }
 
     /// The activity follows the state: a new turn starts at `thinking`, an approval pauses it and
@@ -1093,6 +1147,34 @@ impl Hub {
     /// T3 history gets it once, in front of its next message; everything else passes through.
     pub fn seeded(&self, id: &str, text: String) -> Result<String> {
         let db = self.db.lock().unwrap();
+        // A thread that changed agent: the new one has not heard the conversation.
+        let from: Option<String> = db
+            .query_row(
+                "SELECT from_agent FROM reseed WHERE thread = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(from) = from {
+            db.execute("DELETE FROM reseed WHERE thread = ?1", [id])?;
+            // Its copy of an older history (fork, T3) is part of the log told here.
+            db.execute("UPDATE forks SET seed = 0 WHERE thread = ?1", [id])?;
+            db.execute("UPDATE t3_imports SET seed = 0 WHERE thread = ?1", [id])?;
+            let (text, n) = t3::history(
+                &format!(
+                    "This thread continues with a different agent (it was {from} before), which has not seen the conversation."
+                ),
+                &Self::text_log(&db, id)?,
+                &text,
+            );
+            self.append(
+                &db,
+                id,
+                EventKind::Info,
+                json!({"message": format!("The conversation so far ({n} turns) was added to this message as context")}),
+            )?;
+            return Ok(text);
+        }
         // A fork's agent has not heard the conversation it was forked from.
         if db.execute(
             "UPDATE forks SET seed = 0 WHERE thread = ?1 AND seed = 1",
@@ -1161,6 +1243,11 @@ impl Hub {
         if matches!(t.state, State::Running | State::AwaitingApproval) {
             bail!("thread is busy ({:?})", t.state);
         }
+        // A turn on an archived thread brings it back to the main list (the state change below
+        // announces it).
+        if t.archived_at.take().is_some() {
+            save(db, &t)?;
+        }
         // Whoever starts a turn is driving the thread again: a paused queue runs on after it.
         if db.execute("DELETE FROM queue_paused WHERE thread = ?1", [id])? > 0 {
             self.queue_notify(db, id);
@@ -1187,9 +1274,36 @@ impl Hub {
         if matches!(&p.provider, Provider::Acp { command } if command.is_empty()) {
             bail!("acp provider needs a command");
         }
+        // Argv of `claude`, and `create` is reachable from agents (MCP `thread_create`).
+        if let Provider::Claude {
+            permission_mode,
+            model,
+            effort,
+        } = &p.provider
+        {
+            if model.as_deref().is_some_and(|m| !switch::valid_model(m)) {
+                bail!("invalid model");
+            }
+            if effort
+                .as_deref()
+                .is_some_and(|e| !rip_proto::CLAUDE_EFFORTS.contains(&e))
+            {
+                bail!(
+                    "effort must be one of {}",
+                    rip_proto::CLAUDE_EFFORTS.join(", ")
+                );
+            }
+            if permission_mode
+                .as_deref()
+                .is_some_and(|m| !switch::valid_mode(m))
+            {
+                bail!("invalid permission mode");
+            }
+        }
         if !Path::new(&p.cwd).is_dir() {
             bail!("cwd is not a directory: {}", p.cwd);
         }
+        let created_by = self.spawn_guard(p.parent.as_deref())?;
         let id = uuid::Uuid::new_v4().to_string();
         let (cwd, worktree) = match p.worktree {
             Some(w) => {
@@ -1215,6 +1329,8 @@ impl Hub {
             title: None,
             model: None,
             updated_at: 0,
+            archived_at: None,
+            created_by,
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
         if let Some(prompt) = p.prompt {
@@ -1666,17 +1782,35 @@ impl Hub {
 
     /// `thread.configure`: the claude permission mode for the next turn on.
     pub fn configure(&self, id: &str, mode: Option<String>) -> Result<Thread> {
-        if mode.as_ref().is_some_and(|m| {
-            m.is_empty() || m.len() > 32 || !m.chars().all(|c| c.is_ascii_alphanumeric())
-        }) {
+        if mode.as_ref().is_some_and(|m| !valid_mode(m)) {
             bail!("invalid permission mode");
         }
         let db = self.db.lock().unwrap();
         let mut t = load(&db, id)?;
-        let Provider::Claude { permission_mode } = &mut t.provider else {
-            bail!("this agent has no permission modes");
-        };
-        *permission_mode = mode.clone();
+        match &mut t.provider {
+            Provider::Claude {
+                permission_mode, ..
+            } => *permission_mode = mode.clone(),
+            // An ACP agent is either asked about everything or told `--always-approve`.
+            Provider::Acp { command } => {
+                let full = match mode.as_deref() {
+                    Some(rip_proto::FULL_ACCESS) => true,
+                    None | Some("default") => false,
+                    Some(m) => {
+                        bail!("this agent has only the modes default and full-access, not {m}")
+                    }
+                };
+                command.retain(|a| a != "--always-approve");
+                if full {
+                    // `grok agent [options] stdio`: options go in front of the subcommand.
+                    let at = command
+                        .iter()
+                        .position(|a| a == "stdio")
+                        .unwrap_or(command.len());
+                    command.insert(at, "--always-approve".into());
+                }
+            }
+        }
         save(&db, &t)?;
         // Only the process in flight keeps the old mode, and the next send replaces it.
         self.reconfigured.lock().unwrap().insert(id.into());
@@ -1859,6 +1993,49 @@ impl Hub {
         .map_err(|_| anyhow!("agent exited"))
     }
 
+    /// `approval.answer`: answer the `AskUserQuestion` request `request_id`. The answers are
+    /// checked against the request as stored, so a bad one comes back to the client as an error
+    /// and the question stays open.
+    pub async fn answer(
+        &self,
+        id: &str,
+        request_id: String,
+        answers: Vec<Vec<String>>,
+    ) -> Result<()> {
+        if self.thread(id)?.state != State::AwaitingApproval {
+            bail!("thread has no pending question");
+        }
+        let stored: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload FROM events WHERE thread = ?1 AND kind = 'approval_request'
+             AND json_extract(payload, '$.request_id') = ?2 ORDER BY seq DESC LIMIT 1",
+                params![id, request_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let req: Value =
+            serde_json::from_str(&stored.ok_or_else(|| anyhow!("unknown request {request_id}"))?)?;
+        let qs = ask::parse(&req["questions"])
+            .ok_or_else(|| anyhow!("request {request_id} is not a question"))?;
+        ask::answer_input(&req["tool_call"]["rawInput"], &qs, &answers).map_err(|e| anyhow!(e))?;
+        let tx = self
+            .agents
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("agent is not running"))?;
+        tx.send(Cmd::Answer {
+            request_id,
+            answers,
+        })
+        .await
+        .map_err(|_| anyhow!("agent exited"))
+    }
+
     fn spawn(self: &Arc<Self>, t: Thread) -> mpsc::Sender<Cmd> {
         let (tx, rx) = mpsc::channel(8);
         // Weak: a sender kept here would stop the agent from seeing "every sender dropped", which
@@ -2011,6 +2188,8 @@ impl Hub {
             title: title_of(&f.title),
             model: None,
             updated_at: 0,
+            archived_at: None,
+            created_by: None,
         };
         let resumable = t.provider_session.is_some();
         // Dated like the conversation, so the thread list shows when it was last active, not when
@@ -2054,7 +2233,8 @@ impl Hub {
 
     /// The MCP server an agent gets: `rip mcp` bound to its thread. A coordinator gets all the
     /// orchestrator tools and nothing else (the `bool` asks for strict config); a plain thread gets
-    /// `reload` only, next to whatever MCP servers the user has. Workers get none.
+    /// the thread tools (create, send, read, list) and `reload` (in the ripperdoc repository),
+    /// next to whatever MCP servers the user has. Workers get none.
     pub fn mcp_server(&self, t: &Thread) -> Option<(String, Vec<String>, bool)> {
         let coordinator = match t.role {
             Role::Coordinator { .. } => true,
@@ -2066,14 +2246,18 @@ impl Hub {
             .to_vec();
         args.push(rip_proto::socket_path().display().to_string());
         if !coordinator {
-            args.push("--reload-only".into());
+            args.push("--plain".into());
         }
         Some((self.rip_bin.display().to_string(), args, coordinator))
     }
 
     fn provider(choice: ProviderChoice, permission_mode: Option<String>) -> Provider {
         match choice {
-            ProviderChoice::Claude => Provider::Claude { permission_mode },
+            ProviderChoice::Claude => Provider::Claude {
+                permission_mode,
+                model: None,
+                effort: None,
+            },
             ProviderChoice::Grok => Provider::Acp {
                 command: ["grok", "agent", "stdio"].map(String::from).to_vec(),
             },
@@ -2101,6 +2285,8 @@ impl Hub {
             title: None,
             model: None,
             updated_at: 0,
+            archived_at: None,
+            created_by: None,
         };
         let prompt = {
             let db = self.db.lock().unwrap();
@@ -2232,6 +2418,8 @@ impl Hub {
                 title: None,
                 model: None,
                 updated_at: 0,
+                archived_at: None,
+                created_by: None,
             };
             orch::unit_insert(
                 &db,

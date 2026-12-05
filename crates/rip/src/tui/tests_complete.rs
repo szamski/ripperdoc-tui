@@ -28,6 +28,8 @@ fn thread(id: &str, cwd: &str, state: State) -> Thread {
         project: "/p".into(),
         provider: Provider::Claude {
             permission_mode: None,
+            model: None,
+            effort: None,
         },
         cwd: cwd.into(),
         state,
@@ -38,6 +40,8 @@ fn thread(id: &str, cwd: &str, state: State) -> Thread {
         title: None,
         model: None,
         updated_at: 0,
+        archived_at: None,
+        created_by: None,
     }
 }
 

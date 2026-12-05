@@ -65,7 +65,7 @@ fn live_limits(db: &Connection) -> Result<Vec<Limit>> {
 }
 
 /// `claude`, or the program of an ACP agent (`grok`).
-fn provider_label(p: &Provider) -> String {
+pub(super) fn provider_label(p: &Provider) -> String {
     match p {
         Provider::Claude { .. } => "claude".into(),
         Provider::Acp { command } => Path::new(&command[0])
@@ -76,7 +76,7 @@ fn provider_label(p: &Provider) -> String {
 
 impl Hub {
     /// Change the usage of `id` with `f`; stored, and subscribers hear of a change (never of a repeat).
-    fn update_usage(&self, id: &str, f: impl FnOnce(&mut Usage)) -> Result<()> {
+    pub(super) fn update_usage(&self, id: &str, f: impl FnOnce(&mut Usage)) -> Result<()> {
         let db = self.db.lock().unwrap();
         let old = match stored_usage(&db, id)? {
             Some(u) => u,
@@ -216,6 +216,7 @@ mod tests {
                 cwd: dir.to_string_lossy().into(),
                 prompt: None,
                 worktree: None,
+                parent: None,
             })
             .await
             .unwrap();

@@ -1,19 +1,23 @@
 mod acp;
 mod claude;
 mod eco;
+mod hook;
 mod hub;
+mod limit;
 mod orch;
+mod sched;
 mod t3;
 mod ws;
 
 use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
-    ApprovalParams, ConfigSetParams, ConfigureParams, CreateParams, DaemonState, ForkParams,
-    QueueRemoveParams, ReloadParams, Rpc, SearchParams, SendParams, SnapshotRestoreParams,
-    SnapshotTurnParams, SubscribeParams, T3ImportParams, T3ListParams, Thread, ThreadParams,
-    home_dir,
+    AnswerParams, ApprovalParams, ConfigSetParams, ConfigureParams, CreateParams, DaemonState,
+    ForkParams, QueueRemoveParams, ReloadParams, Rpc, SearchParams, SendParams,
+    SnapshotRestoreParams, SnapshotTurnParams, SubscribeParams, T3ImportParams, T3ListParams,
+    Thread, ThreadParams, home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
+    routine::{RoutineEnable, RoutineId, RoutineImport},
     socket_path,
 };
 use serde_json::{Value, json};
@@ -79,6 +83,8 @@ async fn main() -> Result<()> {
     });
     let listener = UnixListener::bind(&sock)?;
     eprintln!("ripd listening on {}", sock.display());
+    // Routines and the resume of threads that a usage limit stopped.
+    hub.start_scheduler();
     if let Some((l, token)) = ws_listener {
         eprintln!(
             "ripd websocket on ws://{} (token: {})",
@@ -219,7 +225,11 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         "thread.create" => serde_json::to_value(hub.create(parse::<CreateParams>(params)?).await?)?,
         "thread.send" => {
             let p: SendParams = parse(params)?;
-            let queued = hub.send(&p.thread, p.text, p.attachments, p.mode).await?;
+            let text = match &p.from {
+                Some(from) => hub.relay_text(from, &p.thread, &p.text)?,
+                None => p.text,
+            };
+            let queued = hub.send(&p.thread, text, p.attachments, p.mode).await?;
             json!({"queued": queued})
         }
         "thread.interrupt" => {
@@ -241,6 +251,11 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             let p: ConfigureParams = parse(params)?;
             serde_json::to_value(hub.configure(&p.thread, p.permission_mode)?)?
         }
+        "thread.switch" => serde_json::to_value(
+            hub.switch(parse::<rip_proto::SwitchParams>(params)?)
+                .await?,
+        )?,
+        "agents.installed" => hub::agents_installed(),
         "config.get" => hub.config_get(),
         "config.set" => {
             let p: ConfigSetParams = parse(params)?;
@@ -254,6 +269,16 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         }
         "daemon.status" => daemon_status(hub, &hub.daemon_state().borrow().clone()),
         "thread.list" => serde_json::to_value(hub.threads()?)?,
+        "thread.archive" => {
+            serde_json::to_value(hub.archive(&parse::<ThreadParams>(params)?.thread)?)?
+        }
+        "thread.unarchive" => {
+            serde_json::to_value(hub.unarchive(&parse::<ThreadParams>(params)?.thread)?)?
+        }
+        "thread.delete" => {
+            serde_json::to_value(hub.delete(&parse::<ThreadParams>(params)?.thread).await?)?
+        }
+        "thread.result" => hub.result(&parse::<ThreadParams>(params)?.thread)?,
         "thread.fork" => serde_json::to_value(hub.fork(parse::<ForkParams>(params)?).await?)?,
         "search" => serde_json::to_value(hub.search(parse::<SearchParams>(params)?)?)?,
         "snapshots.list" => {
@@ -271,6 +296,19 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         "t3.import" => {
             serde_json::to_value(hub.t3_import(parse::<T3ImportParams>(params)?).await?)?
         }
+        "routine.add" => serde_json::to_value(hub.routine_add(parse(params)?)?)?,
+        "routine.list" => serde_json::to_value(hub.routine_list()?)?,
+        "routine.remove" => {
+            hub.routine_remove(&parse::<RoutineId>(params)?.id)?;
+            json!({})
+        }
+        "routine.enable" => {
+            let p: RoutineEnable = parse(params)?;
+            serde_json::to_value(hub.routine_enable(&p.id, p.enabled)?)?
+        }
+        "routine.edit" => serde_json::to_value(hub.routine_edit(parse(params)?)?)?,
+        "routine.run" => hub.routine_run_now(&parse::<RoutineId>(params)?.id).await?,
+        "routine.import_t3" => hub.routine_import_t3(&parse::<RoutineImport>(params)?.path)?,
         "orch" => hub.orch(parse::<OrchCall>(params)?).await?,
         "orch.coordinator" => {
             serde_json::to_value(hub.coordinator(parse::<CoordinatorParams>(params)?).await?)?
@@ -279,6 +317,11 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             let p: ApprovalParams = parse(params)?;
             hub.approve(&p.thread, p.request_id, p.decision, p.always, p.reason)
                 .await?;
+            json!({})
+        }
+        "approval.answer" => {
+            let p: AnswerParams = parse(params)?;
+            hub.answer(&p.thread, p.request_id, p.answers).await?;
             json!({})
         }
         _ => bail!("unknown method: {method}"),
@@ -326,7 +369,7 @@ async fn forward_threads(
             // Deltas are only for the thread's own stream; a missed activity (or usage, or limits)
             // is corrected by the next.
             e = eph.recv() => match e {
-                Ok(e) if matches!(e.method, "activity" | "usage" | "limits") => {
+                Ok(e) if matches!(e.method, "activity" | "usage" | "limits" | "thread_removed") => {
                     if out.send(Rpc::notification(e.method, e.params)).await.is_err() {
                         return;
                     }
@@ -379,6 +422,7 @@ async fn forward(hub: Arc<Hub>, out: mpsc::Sender<Rpc>, p: SubscribeParams) {
         .chain(hub.queue_eph(&p.thread))
         .chain(hub.commands_eph(&p.thread))
         .chain(hub.usage_eph(&p.thread))
+        .chain(hub.resume_eph_for(&p.thread))
     {
         if out
             .send(Rpc::notification(a.method, a.params))

@@ -106,6 +106,8 @@ fn thread(state: State, title: Option<&str>) -> Thread {
         project: "/p".into(),
         provider: Provider::Claude {
             permission_mode: None,
+            model: None,
+            effort: None,
         },
         cwd: "/p/proj".into(),
         state,
@@ -116,6 +118,8 @@ fn thread(state: State, title: Option<&str>) -> Thread {
         title: title.map(String::from),
         model: None,
         updated_at: 0,
+        archived_at: None,
+        created_by: None,
     }
 }
 
@@ -145,9 +149,9 @@ fn choices_wrap_and_numbers_stop_at_their_ends() {
         .collect();
     assert_eq!(
         seq,
-        ["acceptEdits", "auto", "plan", "default", "acceptEdits"]
+        ["acceptEdits", "auto", "plan", "full-access", "default"]
     );
-    assert!(matches!(s.step(mode, -1), Outcome::Set("permission_mode", v) if v == "default"));
+    assert!(matches!(s.step(mode, -1), Outcome::Set("permission_mode", v) if v == "full-access"));
     assert!(matches!(s.step(mode, -1), Outcome::Set(_, v) if v == "plan"));
 
     let n = index("scroll_lines");
@@ -234,8 +238,12 @@ fn settings_open_from_the_prompt_and_f2_and_close_with_esc() {
     assert_eq!(a.input, "/settingsx");
 }
 
+/// The colour mode is global: the tests that set it and read it back take turns.
+static THEME: Mutex<()> = Mutex::new(());
+
 #[test]
 fn each_setting_acts_and_is_kept_in_the_config() {
+    let _theme = THEME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut a, _) = app();
     a.screen = Screen::Thread;
     a.anim = true;
@@ -286,8 +294,8 @@ fn each_setting_acts_and_is_kept_in_the_config() {
 
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Left);
-    assert_eq!(a.mode, "plan");
-    assert_eq!(saved(&a, "permission_mode").as_deref(), Some("plan"));
+    assert_eq!(a.mode, "full-access");
+    assert_eq!(saved(&a, "permission_mode").as_deref(), Some("full-access"));
 
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Enter);
@@ -302,6 +310,7 @@ fn each_setting_acts_and_is_kept_in_the_config() {
 
 #[test]
 fn what_was_kept_is_loaded_at_the_next_start() {
+    let _theme = THEME.lock().unwrap_or_else(|e| e.into_inner());
     let (mut a, _) = app();
     std::fs::create_dir_all(&a.home).unwrap();
     std::fs::write(
@@ -391,13 +400,13 @@ fn every_tip_fits_two_lines_at_45_columns() {
 }
 
 #[test]
-fn layer_over_a_thread_at_100x30() {
+fn layer_over_a_thread_at_100x32() {
     let (mut a, _) = app();
     a.screen = Screen::Thread;
     a.current = Some("thread-0001".into());
     a.threads = vec![thread(State::Idle, Some("Fix the build"))];
     goto(&mut a, "mouse");
-    let out = render(&mut a, 100, 30);
+    let out = render(&mut a, 100, 40);
     // The thread stays visible above and below the layer, which is centred and 76 wide.
     assert!(out[0].starts_with("  /p/proj") && out[0].ends_with("Fix the build"));
     assert!(out.iter().any(|r| r.contains("│ ❯ message")), "{out:#?}");
@@ -405,7 +414,7 @@ fn layer_over_a_thread_at_100x30() {
     let pad = " ".repeat(12);
     let want = [
         "╭ Settings ─────────────────────────────────────────────────────────── [×] ╮",
-        "│ / to search                                                         5/13 │",
+        "│ / to search                                                         5/20 │",
         "│ ── Appearance ────────────────────────────────────────────────────────── │",
         "│   Tool call density ········································ collapsed › │",
         "│   Animated logo ··················································· on › │",
@@ -420,7 +429,15 @@ fn layer_over_a_thread_at_100x30() {
         "│   Agent (new threads) ········································· claude › │",
         "│ ── Threads ───────────────────────────────────────────────────────────── │",
         "│   Auto title ····················································· off › │",
+        "│   Resume after limit ·············································· on › │",
         "│   Snapshots ······················································· on › │",
+        "│   Auto-archive (days) ·············································· 7 › │",
+        "│ ── Notifications ─────────────────────────────────────────────────────── │",
+        "│   Notifications ··················································· on › │",
+        "│   Sound ··························································· on › │",
+        "│   When it needs you ··············································· on › │",
+        "│   When a turn ends ················································ on › │",
+        "│   When it fails ··················································· on › │",
         "│ ── Usage ─────────────────────────────────────────────────────────────── │",
         "│   Eco estimate ···················································· on › │",
         "│   Electricity mix ··············································· auto › │",
@@ -442,11 +459,11 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     let (mut a, _) = app();
     goto(&mut a, "agent");
     // 45 columns: the layer takes the whole width, the long names and values still fit.
-    let out = render(&mut a, 45, 24);
+    let out = render(&mut a, 45, 36);
     let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let want = [
         "╭ Settings ──────────────────────────── [×] ╮",
-        "│ / to search                          9/13 │",
+        "│ / to search                          9/20 │",
         "│ ── Appearance ─────────────────────────── │",
         "│   Tool call density ········· collapsed › │",
         "│   Animated logo ···················· on › │",
@@ -461,9 +478,18 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
         "│ ❯ Agent (new threads) ·········· claude › │",
         "│ ── Threads ────────────────────────────── │",
         "│   Auto title ······················ off › │",
+        "│   Resume after limit ··············· on › │",
         "│   Snapshots ························ on › │",
+        "│   Auto-archive (days) ··············· 7 › │",
+        "│ ── Notifications ──────────────────────── │",
+        "│   Notifications ···················· on › │",
+        "│   Sound ···························· on › │",
+        "│   When it needs you ················ on › │",
+        "│   When a turn ends ················· on › │",
+        "│   When it fails ···················· on › │",
         "│ ── Usage ──────────────────────────────── │",
         "│   Eco estimate ····················· on › │",
+        "│   Electricity mix ················ auto › │",
         "│                                           │",
         "│ Who answers in a new thread. ctrl+p on    │",
         "│ Home picks one for this session only.     │",
@@ -476,7 +502,7 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     // Twelve rows: the list scrolls to keep the selected row, and the search line shows where.
     let want = [
         "╭ Settings ──────────────────────────── [×] ╮",
-        "│ / to search                          9/13 │",
+        "│ / to search                          9/20 │",
         "│   Scroll lines ······················ 3 › │",
         "│ ── Editor & Input ─────────────────────── │",
         "│   Follow-up while working ······· queue › │",
@@ -500,7 +526,7 @@ fn clicks_select_a_row_and_the_cross_closes_the_layer() {
         let x = out[y].find(text).unwrap();
         Position::new(out[y][..x].chars().count() as u16, y as u16)
     };
-    let out = render(&mut a, 100, 30);
+    let out = render(&mut a, 100, 32);
     a.click(at(&out, "Scroll lines"));
     let Some(Overlay::Settings(s)) = &a.overlay else {
         panic!("closed by a row click")
@@ -509,7 +535,7 @@ fn clicks_select_a_row_and_the_cross_closes_the_layer() {
     // Nothing of the screen below answers while the layer is up.
     a.click(Position::new(0, 29));
     assert!(a.overlay.is_some());
-    let out = render(&mut a, 100, 30);
+    let out = render(&mut a, 100, 32);
     a.click(at(&out, "[×]"));
     assert!(a.overlay.is_none());
 }

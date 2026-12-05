@@ -80,7 +80,7 @@ pub fn token() -> Result<String> {
 }
 
 /// Constant time for equal lengths; the token's length is not a secret.
-fn token_eq(a: &[u8], b: &[u8]) -> bool {
+pub fn token_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -110,6 +110,10 @@ pub async fn accept_loop(hub: Arc<Hub>, listener: tokio::net::TcpListener, token
 }
 
 async fn serve(hub: Arc<Hub>, stream: TcpStream, peer: SocketAddr, token: Arc<str>) {
+    // A plain `POST /hook/<routine>` is a webhook, not a WebSocket handshake.
+    if crate::hook::is_post(&stream).await {
+        return crate::hook::serve(&hub, stream, &token).await;
+    }
     let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         if authorized(req, &token) {
             return Ok(resp);

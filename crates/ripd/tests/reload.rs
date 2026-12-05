@@ -363,7 +363,7 @@ fn configure_changes_the_mode_from_the_next_turn() {
     until_idle(&home, &id, 3);
     assert_eq!(lines(home.join("a/claude.args")).len(), 2);
 
-    // An agent without modes says so.
+    // An agent with two modes only says so.
     let acp = script(&home, "acp.sh", FAKE_ACP);
     let g = c.call(
         "thread.create",
@@ -375,7 +375,10 @@ fn configure_changes_the_mode_from_the_next_turn() {
             json!({"thread": g["id"], "permission_mode": "plan"}),
         )
         .unwrap_err();
-    assert!(err.contains("no permission modes"), "{err}");
+    assert!(
+        err.contains("only the modes default and full-access"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }
 

@@ -3,8 +3,11 @@
 //! `control_request` / `can_use_tool` on stdout and waits for a `control_response` on stdin.
 
 use crate::hub::{Cmd, Hub, Msg, Spent, command_entry, image_data, tool_label};
+use crate::limit;
 use anyhow::{Context, Result, anyhow};
-use rip_proto::{AgentCommand, AgentCommands, Decision, EventKind, Limit, Provider, State, Thread};
+use rip_proto::{
+    AgentCommand, AgentCommands, Decision, EventKind, Limit, Provider, State, Thread, ask,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -57,7 +60,12 @@ async fn session(
     resume: Option<String>,
     carry: Option<Msg>,
 ) -> Result<Exit> {
-    let Provider::Claude { permission_mode } = &t.provider else {
+    let Provider::Claude {
+        permission_mode,
+        model,
+        effort,
+    } = &t.provider
+    else {
         unreachable!()
     };
     // --verbose is mandatory with -p + stream-json output.
@@ -74,7 +82,19 @@ async fn session(
         "stdio",
     ]);
     if let Some(mode) = permission_mode {
+        // `full-access` is how the TUI names the CLI's `bypassPermissions`.
+        let mode = if mode == rip_proto::FULL_ACCESS {
+            "bypassPermissions"
+        } else {
+            mode.as_str()
+        };
         cmd.args(["--permission-mode", mode]);
+    }
+    if let Some(model) = model {
+        cmd.args(["--model", model]);
+    }
+    if let Some(effort) = effort {
+        cmd.args(["--effort", effort]);
     }
     // A coordinator gets ripd's own tools and nothing else; they are pre-approved so a turn driven
     // by a wake message never stalls on a prompt nobody is there to answer. A plain thread gets
@@ -164,6 +184,37 @@ async fn session(
                         hub.set_state(&t.id, State::Running)?;
                     }
                 }
+                Some(Cmd::Answer { request_id, answers }) => match pending.remove(&request_id) {
+                    Some((tool, input)) if tool == ask::TOOL => {
+                        let done = ask::parse(&input["questions"])
+                            .ok_or_else(|| "malformed questions".to_string())
+                            .and_then(|qs| Ok((ask::answer_input(&input, &qs, &answers)?, ask::summary(&qs, &answers))));
+                        let body = match done {
+                            Ok((updated, summary)) => {
+                                hub.emit(&t.id, EventKind::Info, json!({"message": format!("answered: {summary}")}))?;
+                                json!({"behavior": "allow", "updatedInput": updated})
+                            }
+                            // `Hub::answer` checked the shape already; the agent must not hang if that raced.
+                            Err(e) => {
+                                hub.emit(&t.id, EventKind::Error, json!({"message": format!("could not use the answers: {e}")}))?;
+                                json!({"behavior": "deny", "message": "The answers could not be used"})
+                            }
+                        };
+                        write(&mut stdin, &control_response(&request_id, Ok(body))).await?;
+                        if pending.is_empty() {
+                            hub.set_state(&t.id, State::Running)?;
+                        }
+                    }
+                    Some(other) => {
+                        pending.insert(request_id.clone(), other);
+                        hub.emit(&t.id, EventKind::Error, json!({"message": format!("request {request_id} is not a question")}))?;
+                    }
+                    None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
+                },
+                // An allow has nothing to say to a question (no answers): it stays open for `Answer`.
+                Some(Cmd::Approval { request_id, decision: Decision::Allow, .. }) if pending.get(&request_id).is_some_and(|(tool, _)| tool == ask::TOOL) => {
+                    hub.emit(&t.id, EventKind::Error, json!({"message": "this is a question: answer it, or deny to skip it"}))?;
+                }
                 Some(Cmd::Approval { request_id, decision, always, reason }) => match pending.remove(&request_id) {
                     Some((tool, input)) => {
                         let body = match decision {
@@ -216,21 +267,27 @@ async fn session(
                         let id = v["request_id"].as_str().unwrap_or_default().to_string();
                         let r = &v["request"];
                         let tool = r["tool_name"].as_str().unwrap_or_default();
-                        if r["subtype"] == "can_use_tool" && hub.rule_allows(&t.project, tool, &r["input"]) {
+                        // A question has no rule that could answer it.
+                        if r["subtype"] == "can_use_tool" && tool != ask::TOOL && hub.rule_allows(&t.project, tool, &r["input"]) {
                             // Covered by a rule the user saved with "always allow": no question.
                             let body = json!({"behavior": "allow", "updatedInput": r["input"]});
                             write(&mut stdin, &control_response(&id, Ok(body))).await?;
                         } else if r["subtype"] == "can_use_tool" {
                             pending.insert(id.clone(), (tool.into(), r["input"].clone()));
                             decided.insert(r["tool_use_id"].as_str().unwrap_or_default().into());
-                            hub.emit(&t.id, EventKind::ApprovalRequest, json!({
+                            let mut req = json!({
                                 "request_id": id,
                                 "tool_call": {"toolCallId": r["tool_use_id"], "title": r["tool_name"], "rawInput": r["input"]},
                                 "options": [
                                     {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
                                     {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
                                 ],
-                            }))?;
+                            });
+                            // `AskUserQuestion`: the same request, with the questions for a client to show.
+                            if tool == ask::TOOL && ask::parse(&r["input"]["questions"]).is_some() {
+                                req["questions"] = r["input"]["questions"].clone();
+                            }
+                            hub.emit(&t.id, EventKind::ApprovalRequest, req)?;
                             hub.set_state(&t.id, State::AwaitingApproval)?;
                         } else {
                             // Anything else would block the CLI forever waiting for an answer.
@@ -323,6 +380,12 @@ async fn session(
                                 hub.emit(&t.id, EventKind::Info, json!({"message": "interrupted"}))?;
                                 hub.set_state(&t.id, State::Idle)?;
                             } else {
+                                // A turn that a usage limit stopped is continued when it resets.
+                                if v["is_error"] == true
+                                    && let Some(reset) = limit::reset_in_result(&v).or_else(|| hub.rejected_reset())
+                                {
+                                    hub.limit_hit(&t.id, reset)?;
+                                }
                                 hub.set_state(&t.id, if v["is_error"] == true { State::Failed } else { State::Idle })?;
                             }
                         }
@@ -529,13 +592,18 @@ fn spent_of(v: &Value, main: Option<&str>) -> (Vec<Spent>, Option<u64>) {
 fn limits_of(info: &Value) -> Vec<Limit> {
     let overage = info["isUsingOverage"] == true;
     let window = |name: &str, w: &Value| {
+        let status = w["status"].as_str().unwrap_or("allowed");
+        // A rejection need not say how much is used: it is all of it.
+        let used = w["utilization"]
+            .as_f64()
+            .or((status == "rejected").then_some(1.0))?;
         Some(Limit {
             provider: "claude".into(),
             window: name.into(),
             // Percent, without the float noise of x * 100.
-            used_pct: (w["utilization"].as_f64()? * 1e4).round() / 1e2,
+            used_pct: (used * 1e4).round() / 1e2,
             resets_at: w["resetsAt"].as_i64()?,
-            status: w["status"].as_str().unwrap_or("allowed").into(),
+            status: status.into(),
             overage,
         })
     };
@@ -791,6 +859,19 @@ mod tests {
             ("seven_day", 57.0, "allowed_warning", true)
         );
         assert!(limits_of(&json(r#"{"status":"allowed"}"#)).is_empty());
+        // The SDK's rejection (docs: `status`, `resetsAt`, `rateLimitType`; utilization optional).
+        let l = limits_of(&json(
+            r#"{"status":"rejected","resetsAt":1796427600,"rateLimitType":"five_hour","overageStatus":"rejected"}"#,
+        ));
+        assert_eq!(
+            (
+                l[0].window.as_str(),
+                l[0].used_pct,
+                l[0].status.as_str(),
+                l[0].resets_at
+            ),
+            ("five_hour", 100.0, "rejected", 1796427600)
+        );
     }
 
     #[test]

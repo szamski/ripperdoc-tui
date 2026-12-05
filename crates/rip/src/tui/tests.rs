@@ -48,6 +48,8 @@ fn thread(id: &str, state: State) -> Thread {
         project: "/p".into(),
         provider: Provider::Claude {
             permission_mode: None,
+            model: None,
+            effort: None,
         },
         cwd: "/p/proj".into(),
         state,
@@ -58,6 +60,8 @@ fn thread(id: &str, state: State) -> Thread {
         title: None,
         model: None,
         updated_at: 0,
+        archived_at: None,
+        created_by: None,
     }
 }
 
@@ -308,7 +312,7 @@ fn picker_filters_and_keeps_selection_on_a_row() {
     for c in "oth".chars() {
         p = a.picker_key(p, key(KeyCode::Char(c))).unwrap();
     }
-    assert_eq!(a.picked(&p.filter).len(), 1);
+    assert_eq!(a.picked_in(&p).len(), 1);
     p.sel = 1;
     let p = a.picker_key(p, key(KeyCode::Down)).unwrap();
     assert_eq!(p.sel, 0);
@@ -577,11 +581,21 @@ fn shift_tab_walks_the_modes_and_the_caption_shows_them() {
     let (mut a, _l) = app();
     let tab = KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT);
     let mut seen = vec![a.mode.clone()];
-    for _ in 0..4 {
+    for _ in 0..5 {
         a.key(tab);
         seen.push(a.mode.clone());
     }
-    assert_eq!(seen, ["default", "acceptEdits", "auto", "plan", "default"]);
+    assert_eq!(
+        seen,
+        [
+            "default",
+            "acceptEdits",
+            "auto",
+            "plan",
+            "full-access",
+            "default"
+        ]
+    );
     a.key(tab);
     for size in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, size.0, size.1);
@@ -613,6 +627,8 @@ fn a_thread_shows_its_mode_and_attachments_in_the_transcript() {
     a.upsert(Thread {
         provider: Provider::Claude {
             permission_mode: Some("plan".into()),
+            model: None,
+            effort: None,
         },
         ..thread(id, State::Idle)
     });
@@ -1897,6 +1913,8 @@ fn the_caption_names_the_model() {
     let mut t = thread(id, State::Idle);
     t.provider = Provider::Claude {
         permission_mode: Some("auto".into()),
+        model: None,
+        effort: None,
     };
     t.model = Some("claude-haiku-5-5".into());
     a.upsert(t);
@@ -2189,6 +2207,252 @@ fn click_on(a: &mut App, text: &str, needle: &str) {
     click_at(a, col as u16, row as u16);
 }
 
+fn claude_in(mode: &str) -> Provider {
+    Provider::Claude {
+        permission_mode: Some(mode.into()),
+        model: None,
+        effort: None,
+    }
+}
+
+fn grok_thread(id: &str, full: bool) -> Thread {
+    Thread {
+        provider: if full {
+            crate::conn::grok_full_access()
+        } else {
+            grok()
+        },
+        ..thread(id, State::Idle)
+    }
+}
+
+#[test]
+fn full_access_has_its_own_colour_and_a_caption_that_survives_a_narrow_screen() {
+    assert_eq!(ui::mode_color("full-access"), theme::ERROR);
+    for m in ["default", "acceptEdits", "auto", "plan"] {
+        assert_ne!(ui::mode_color(m), theme::ERROR, "{m}");
+    }
+
+    // Home: the mode of the next thread, for claude and for grok (which has two modes).
+    let (mut a, _l) = app();
+    a.mode = "full-access".into();
+    for size in [(40, 20), (45, 24), (80, 24)] {
+        let text = render(&mut a, size.0, size.1);
+        assert!(text.contains("claude · default · full-access"), "{text}");
+    }
+    assert!(
+        matches!(a.provider(), Provider::Claude { permission_mode: Some(m), .. } if m == "full-access")
+    );
+    a.claude = false;
+    assert!(render(&mut a, 40, 20).contains("grok · full-access"));
+    assert!(a.provider().full_access());
+    a.mode = "plan".into();
+    assert!(render(&mut a, 40, 20).contains("grok · acp"));
+    assert!(!a.provider().full_access());
+
+    // A thread: the effort a thread was given is in the caption, and gives way before the mode does.
+    let (mut a, _l) = app();
+    let id = "1a1a1a1a-1";
+    open(&mut a, id, State::Idle);
+    a.upsert(Thread {
+        provider: Provider::Claude {
+            permission_mode: Some("bypassPermissions".into()),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+        },
+        ..thread(id, State::Idle)
+    });
+    let text = render(&mut a, 100, 24);
+    assert!(
+        text.contains("claude · opus · high · full-access"),
+        "{text}"
+    );
+    assert!(render(&mut a, 45, 24).contains("claude · opus · high · full-access"));
+    for width in [40, 36] {
+        let text = render(&mut a, width, 24);
+        assert!(text.contains("full-access"), "{width}: {text}");
+        assert!(!text.contains("high"), "{width}: {text}");
+    }
+    // The model the agent reports wins over the one that was asked for.
+    a.upsert(Thread {
+        model: Some("claude-sonnet-5-5".into()),
+        provider: claude_in("plan"),
+        ..thread(id, State::Idle)
+    });
+    assert!(render(&mut a, 80, 24).contains("claude · sonnet-5.5 · plan"));
+}
+
+#[test]
+fn grok_in_a_thread_toggles_between_asking_and_full_access() {
+    let (mut a, l) = app();
+    let rx = answering(l, json!({}));
+    let id = "2b2b2b2b-1";
+    open(&mut a, id, State::Idle);
+    a.upsert(grok_thread(id, false));
+    let text = render(&mut a, 60, 24);
+    assert!(text.contains("grok · acp"), "{text}");
+    a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        (method.as_str(), &params["permission_mode"]),
+        ("thread.configure", &json!("full-access"))
+    );
+    a.upsert(grok_thread(id, true));
+    let text = render(&mut a, 60, 24);
+    assert!(text.contains("grok · full-access"), "{text}");
+    a.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT));
+    let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(params["permission_mode"], "default");
+}
+
+/// What `ctrl+p` shows, at the sizes a phone and a laptop give.
+#[test]
+fn the_agent_layer_lists_agents_models_and_efforts_at_any_width() {
+    let (mut a, l) = app();
+    let _calls = answering(l, json!({"claude": true, "grok": true}));
+    let id = "3c3c3c3c-1";
+    open(&mut a, id, State::Idle);
+    a.key(ctrl('p'));
+    assert!(matches!(a.overlay, Some(Overlay::Model(_))));
+    for (w, h) in [(45, 24), (80, 24), (160, 40)] {
+        let text = render(&mut a, w, h);
+        for want in [
+            "Agent & model",
+            "[claude]",
+            "grok",
+            "Model",
+            "[default]",
+            "opus",
+            "sonnet",
+            "haiku",
+            "Effort",
+            "low",
+            "medium",
+            "high",
+            "max",
+            "[ Switch ]",
+            "Same session continues",
+        ] {
+            assert!(text.contains(want), "{w}x{h}: {want} missing in\n{text}");
+        }
+        // Nothing runs off the screen: every row fits, including the effort row of 45 columns.
+        assert!(
+            text.lines().all(|l| l.chars().count() <= w as usize),
+            "{text}"
+        );
+    }
+    // Wide enough for the whole of every row; 40 columns clip the effort row but keep the choice.
+    let text = render(&mut a, 45, 24);
+    assert!(
+        text.contains("[default] low medium high xhigh max"),
+        "{text}"
+    );
+    // 40 columns: a long row starts late, so the chosen option is always in view.
+    for k in [KeyCode::Down, KeyCode::Down, KeyCode::Left] {
+        a.key(key(k));
+    }
+    let text = render(&mut a, 40, 20);
+    assert!(text.contains("[max]") && text.contains("‹"), "{text}");
+    assert!(text.lines().all(|l| l.chars().count() <= 40), "{text}");
+    a.key(key(KeyCode::Esc));
+    assert!(a.overlay.is_none());
+}
+
+#[test]
+fn the_agent_layer_picks_with_keys_and_clicks_and_switches_the_thread() {
+    let (mut a, l) = app();
+    let calls = answering(l, json!({"claude": true, "grok": true}));
+    let id = "4d4d4d4d-1";
+    open(&mut a, id, State::Idle);
+    // A click on the agent and model in the caption opens it; the mode is another button.
+    let text = render(&mut a, 60, 24);
+    click_on(&mut a, &text, "claude · default");
+    assert!(matches!(a.overlay, Some(Overlay::Model(_))), "{text}");
+    assert_eq!(
+        calls.recv_timeout(Duration::from_secs(2)).unwrap().0,
+        "agents.installed"
+    );
+
+    // ↓ to Model, → twice: opus, sonnet; ↓ to Effort, ← once: wraps to max.
+    for k in [
+        KeyCode::Down,
+        KeyCode::Right,
+        KeyCode::Right,
+        KeyCode::Down,
+        KeyCode::Left,
+    ] {
+        a.key(key(k));
+    }
+    let text = render(&mut a, 60, 24);
+    assert!(
+        text.contains("[sonnet]") && text.contains("[max]"),
+        "{text}"
+    );
+    a.key(key(KeyCode::Enter));
+    let (method, params) = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(method, "thread.switch");
+    assert_eq!(params["thread"], id);
+    assert_eq!(
+        (&params["provider"], &params["model"], &params["effort"]),
+        (&json!("claude"), &json!("sonnet"), &json!("max"))
+    );
+    assert!(a.overlay.is_none());
+
+    // Clicks pick an option and the button sends: grok, which has no model or effort of its own.
+    a.key(ctrl('p'));
+    calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    let text = render(&mut a, 60, 24);
+    click_on(&mut a, &text, "grok");
+    let text = render(&mut a, 60, 24);
+    assert!(
+        text.contains("[grok]") && text.contains("New session;"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Nothing") || text.contains("[default]"),
+        "{text}"
+    );
+    click_on(&mut a, &text, "[ Switch ]");
+    let (_, params) = calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        (&params["provider"], &params["model"], &params["effort"]),
+        (&json!("grok"), &json!(null), &json!(null))
+    );
+}
+
+#[test]
+fn the_agent_layer_waits_for_the_turn_and_closes_on_no_change() {
+    let (mut a, l) = app();
+    let calls = answering(l, json!({"claude": true, "grok": false}));
+    let id = "5e5e5e5e-1";
+    open(&mut a, id, State::Running);
+    a.key(ctrl('p'));
+    // grok is not installed: not offered.
+    let text = render(&mut a, 60, 24);
+    assert!(text.contains("A turn is running"), "{text}");
+    assert!(!text.contains("grok"), "{text}");
+    a.key(key(KeyCode::Down));
+    a.key(key(KeyCode::Right));
+    a.key(key(KeyCode::Enter));
+    assert!(matches!(a.overlay, Some(Overlay::Model(_))));
+    assert!(a.status.contains("stop it"), "{}", a.status);
+    calls.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        calls.recv_timeout(Duration::from_millis(300)).is_err(),
+        "nothing was sent"
+    );
+    // Idle again, and nothing changed (back on default): Enter just closes it.
+    a.upsert(thread(id, State::Idle));
+    a.sent.clear();
+    a.key(key(KeyCode::Left));
+    a.key(key(KeyCode::Enter));
+    assert!(a.overlay.is_none());
+    assert!(
+        calls.recv_timeout(Duration::from_millis(300)).is_err(),
+        "nothing was sent"
+    );
+}
+
 #[test]
 fn the_stop_button_follows_the_hover_and_a_click_on_it_interrupts() {
     let (mut a, l) = app();
@@ -2379,11 +2643,15 @@ fn clicking_the_caption_cycles_the_permission_mode() {
     let rx = answering(l, json!({}));
     let id = "7022aa11-1";
     open(&mut a, id, State::Idle);
+    a.upsert(Thread {
+        provider: claude_in("plan"),
+        ..thread(id, State::Idle)
+    });
     let text = render(&mut a, 45, 24);
-    click_on(&mut a, &text, "claude · default");
+    click_on(&mut a, &text, "plan");
     let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(method, "thread.configure");
-    assert_eq!(params["permission_mode"], "acceptEdits");
+    assert_eq!(params["permission_mode"], "full-access");
 }
 
 #[test]
@@ -3131,6 +3399,114 @@ fn shots() {
             .collect();
         a.overlay = Some(Overlay::Settings(settings::Settings::new(values)));
         dump(&mut a, w, h, "settings");
+
+        // Stage 19: the agent and model layer, a question card, the project-grouped list with
+        // and without the archived tab, and a thread waiting for a usage limit to reset.
+        let (mut a, l) = app();
+        let _calls = answering(l, json!({"claude": true, "grok": true}));
+        a.default_model = Some("claude-opus-4-7".into());
+        open(&mut a, "3c3c3c3c-1", State::Idle);
+        a.key(ctrl('p'));
+        dump(&mut a, w, h, "model-layer");
+
+        let (mut a, _l) = app();
+        let id = "a5c0de01-1";
+        open(&mut a, id, State::AwaitingApproval);
+        let qs = json!([
+            {"question": "How should I format the output of the report?", "header": "Format",
+             "multiSelect": false, "options": [
+                {"label": "Summary", "description": "Brief overview of the key points only"},
+                {"label": "Detailed", "description": "Full explanation with examples and every edge case"},
+                {"label": "Table", "description": "Rows and columns"}]},
+            {"question": "Which sections?", "header": "Sections", "multiSelect": true, "options": [
+                {"label": "Intro", "description": "Opening"}, {"label": "Outro", "description": "Closing"}]}
+        ]);
+        a.events.insert(
+            id.into(),
+            vec![
+                ev(
+                    id,
+                    1,
+                    EventKind::UserMsg,
+                    json!({"text": "write the report"}),
+                ),
+                ev(
+                    id,
+                    2,
+                    EventKind::ApprovalRequest,
+                    json!({"request_id": "r", "tool_call": {"title": "AskUserQuestion",
+                           "rawInput": {"questions": qs.clone()}}, "options": [], "questions": qs}),
+                ),
+            ],
+        );
+        dump(&mut a, w, h, "question-card");
+
+        let (mut a, _l) = app();
+        let at = |id: &str, project: &str, title: &str, archived: Option<i64>| Thread {
+            project: project.into(),
+            cwd: project.into(),
+            title: Some(title.into()),
+            archived_at: archived,
+            ..thread(id, State::Idle)
+        };
+        for t in [
+            at("aaaa0001-1", "/w/alpha", "fix the flaky test", None),
+            at("bbbb0001-1", "/w/beta", "write the release notes", None),
+            at("aaaa0002-1", "/w/alpha", "bump the dependencies", None),
+            at("bbbb0002-1", "/w/beta", "old spike, archived", Some(1)),
+        ] {
+            a.upsert(t);
+        }
+        a.overlay = Some(Overlay::Picker(Picker::default()));
+        dump(&mut a, w, h, "thread-list");
+        a.overlay = Some(Overlay::Picker(Picker {
+            archived: true,
+            ..Picker::default()
+        }));
+        dump(&mut a, w, h, "thread-list-archived");
+
+        let (mut a, _l) = app();
+        let id = "7700ff77-5";
+        let epoch = open(&mut a, id, State::Failed);
+        a.events.insert(
+            id.into(),
+            vec![
+                ev(
+                    id,
+                    1,
+                    EventKind::UserMsg,
+                    json!({"text": "refactor the parser"}),
+                ),
+                ev(
+                    id,
+                    2,
+                    EventKind::Error,
+                    json!({"message": "You've hit your limit · resets 14:40"}),
+                ),
+            ],
+        );
+        a.net(Msg::Resume(epoch, id.into(), Some(1_796_427_600), true));
+        dump(&mut a, w, h, "limit-resume");
     }
     theme::set_mode("auto");
+}
+
+#[test]
+fn a_thread_a_usage_limit_stopped_says_when_it_resumes() {
+    let (mut a, _l) = app();
+    let id = "7700ff77-5";
+    let epoch = open(&mut a, id, State::Failed);
+    let reset = 1_796_427_600;
+    let at = super::chat::clock(reset * 1000).unwrap();
+    a.net(Msg::Resume(epoch, id.into(), Some(reset), true));
+    let text = render(&mut a, 60, 20);
+    assert!(text.contains(&format!("limit — resumes at {at}")), "{text}");
+    // ripd will not continue it by itself.
+    a.net(Msg::Resume(epoch, id.into(), Some(reset), false));
+    assert!(render(&mut a, 60, 20).contains(&format!("limit — resets at {at}")));
+    // Another stream's message is ignored; the end of the wait clears the row.
+    a.net(Msg::Resume(epoch + 1, id.into(), None, true));
+    assert!(render(&mut a, 60, 20).contains("limit —"));
+    a.net(Msg::Resume(epoch, id.into(), None, true));
+    assert!(!render(&mut a, 60, 20).contains("limit —"));
 }

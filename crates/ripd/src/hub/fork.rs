@@ -45,6 +45,8 @@ impl Hub {
             title: src.title.as_ref().map(|t| format!("{t} (fork)")),
             model: None,
             updated_at: 0,
+            archived_at: None,
+            created_by: None,
         };
         let db = self.db.lock().unwrap();
         let tx = db.unchecked_transaction()?;

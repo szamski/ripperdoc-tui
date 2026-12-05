@@ -231,6 +231,8 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     }
                     None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
                 },
+                // ACP has no AskUserQuestion: `Hub::answer` finds no question among its requests.
+                Some(Cmd::Answer { .. }) => {}
                 None => {
                     let _ = child.kill().await;
                     return Ok(());
@@ -257,6 +259,11 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                         let p = m.params.unwrap_or_default();
                         let request_id = id.as_str().map_or_else(|| id.to_string(), String::from);
                         let options = p["options"].as_array().cloned().unwrap_or_default();
+                        if t.provider.full_access() {
+                            // Full access: the agent is not to wait for anybody (it may ask even with `--always-approve`).
+                            write(&mut stdin, &Rpc::ok(id, outcome(&options, Decision::Allow))).await?;
+                            continue;
+                        }
                         pending.insert(request_id.clone(), (id, options));
                         hub.emit(&t.id, EventKind::ApprovalRequest, json!({"request_id": request_id, "tool_call": p["toolCall"], "options": p["options"]}))?;
                         hub.set_state(&t.id, State::AwaitingApproval)?;

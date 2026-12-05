@@ -59,6 +59,15 @@ pub fn grok() -> Provider {
     }
 }
 
+/// `grok` that never asks (`--always-approve`, an option of `agent`, so before `stdio`).
+pub fn grok_full_access() -> Provider {
+    Provider::Acp {
+        command: ["grok", "agent", "--always-approve", "stdio"]
+            .map(String::from)
+            .to_vec(),
+    }
+}
+
 /// Like tmux starting its server: detached, output to `ripd.log` in the ripperdoc home.
 fn start_daemon() -> Result<()> {
     let home = home_dir();

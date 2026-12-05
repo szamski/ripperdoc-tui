@@ -1,10 +1,12 @@
 mod conn;
 mod find;
 mod gt;
+mod life;
 mod mcp;
 mod orch;
 mod reload;
 mod resume;
+mod routine;
 mod rxhome;
 mod tui;
 
@@ -55,6 +57,9 @@ enum Cli {
     /// Manage threads.
     #[command(subcommand)]
     Thread(ThreadCmd),
+    /// Agent tasks that ripd starts on a schedule or from a webhook.
+    #[command(subcommand)]
+    Routine(routine::RoutineCmd),
     /// Send a message to an idle thread.
     Send {
         thread: String,
@@ -80,12 +85,27 @@ enum Cli {
         #[arg(long, requires = "timeout")]
         force: bool,
     },
-    /// List threads.
+    /// List threads (archived ones only with --archived).
     Ls {
-        /// Print a JSON array, newest first: [{id,title,cwd,state,agent,updated_at}] (updated_at
-        /// in unix milliseconds). Read by contrib/rex/ripperdoc.lua.
+        /// Print a JSON array, newest first: [{id,title,cwd,state,agent,updated_at,archived}]
+        /// (updated_at in unix milliseconds). Read by contrib/rex/ripperdoc.lua.
         #[arg(long)]
         json: bool,
+        /// Include archived threads.
+        #[arg(long)]
+        archived: bool,
+    },
+    /// Hide a thread from the lists; `rip unarchive`, or a message sent to it, brings it back.
+    /// ripd also archives threads that have been idle and finished for `auto_archive_days`.
+    Archive { thread: String },
+    /// Bring an archived thread back to the lists.
+    Unarchive { thread: String },
+    /// Delete a thread with its history, and the git worktree ripd made for it (refused while that
+    /// has uncommitted changes). Asks first, unless --yes.
+    Rm {
+        thread: String,
+        #[arg(long, short)]
+        yes: bool,
     },
     /// Search the messages of all threads (every word, the last one as a prefix); best first.
     Search {
@@ -123,15 +143,16 @@ enum Cli {
     },
     /// The orchestrator bookkeeping of the Orchestrate playbook (drop-in for the `orch` CLI).
     Orch(orch::OrchArgs),
-    /// MCP server (stdio) with the coordinator tools; ripd injects it into coordinator threads.
+    /// MCP server (stdio) bound to a thread: the thread tools, `reload` in the ripperdoc repository
+    /// and, unless --plain, the coordinator tools; ripd injects it into the threads' agents.
     Mcp {
         #[arg(long)]
         thread: String,
         #[arg(long)]
         socket: Option<PathBuf>,
-        /// Serve only `reload` (what plain threads get).
-        #[arg(long)]
-        reload_only: bool,
+        /// A plain thread: no coordinator tools (what ripd gives every thread but coordinators).
+        #[arg(long, alias = "reload-only")]
+        plain: bool,
     },
     /// Status pane of the `rx` shell wrapper: the window's commands, live (`rx --home` in Rust).
     RxHome {
@@ -281,12 +302,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cli::Import(ImportCmd::T3 { all, list, ids }) => import_t3(all, list, ids),
+        Cli::Routine(cmd) => routine::run(cmd),
         Cli::Orch(a) => std::process::exit(orch::exit_code(a)),
         Cli::Mcp {
             thread,
             socket,
-            reload_only,
-        } => mcp::run(&thread, socket.as_deref(), reload_only),
+            plain,
+        } => mcp::run(&thread, socket.as_deref(), plain),
         Cli::Reload {
             build,
             no_build,
@@ -314,7 +336,11 @@ fn main() -> Result<()> {
             command,
         }) => {
             let provider = match provider {
-                Prov::Claude => Provider::Claude { permission_mode },
+                Prov::Claude => Provider::Claude {
+                    permission_mode,
+                    model: None,
+                    effort: None,
+                },
                 Prov::Grok => conn::grok(),
                 Prov::Acp => Provider::Acp { command },
             };
@@ -345,9 +371,13 @@ fn main() -> Result<()> {
             )?;
             Ok(())
         }
-        Cli::Ls { json } => {
+        Cli::Archive { thread } => life::archive(&thread, true),
+        Cli::Unarchive { thread } => life::archive(&thread, false),
+        Cli::Rm { thread, yes } => life::rm(&thread, yes),
+        Cli::Ls { json, archived } => {
             let mut threads: Vec<Thread> =
                 serde_json::from_value(Conn::open()?.call("thread.list", json!({}))?)?;
+            threads.retain(|t| archived || t.archived_at.is_none());
             if json {
                 threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
                 let rows: Vec<_> = threads.iter().map(ls_json_row).collect();
@@ -360,13 +390,18 @@ fn main() -> Result<()> {
                     Provider::Acp { command } => format!("acp:{}", command.join(" ")),
                 };
                 println!(
-                    "{}  {:<17} {}  {}{}{}",
+                    "{}  {:<17} {}  {}{}{}{}",
                     &t.id[..8],
                     serde_json::to_value(t.state)?.as_str().unwrap_or("?"),
                     t.cwd,
                     provider,
                     t.worktree
                         .map_or(String::new(), |w| format!("  worktree:{}", w.branch)),
+                    if t.archived_at.is_some() {
+                        "  archived"
+                    } else {
+                        ""
+                    },
                     t.imported_from
                         .map_or(String::new(), |i| format!("  {}:\"{}\"", i.source, i.title))
                 );
@@ -556,6 +591,7 @@ fn ls_json_row(t: &Thread) -> serde_json::Value {
             Provider::Acp { .. } => "acp",
         },
         "updated_at": t.updated_at,
+        "archived": t.archived_at.is_some(),
     })
 }
 

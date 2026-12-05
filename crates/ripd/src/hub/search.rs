@@ -183,6 +183,20 @@ impl Index {
         }
     }
 
+    /// Forget a deleted thread.
+    pub fn remove(&mut self, thread: &str) {
+        for sql in [
+            "DELETE FROM search WHERE thread = ?1",
+            "DELETE FROM idx WHERE thread = ?1",
+        ] {
+            if self.db.execute(sql, [thread]).is_err() {
+                self.dirty = true;
+            }
+        }
+        self.mark.remove(thread);
+        self.meta.remove(thread);
+    }
+
     /// Best matches first, at most `limit * 20` rows (see `Hub::search`).
     fn query(&self, fts: &str, cwd: Option<&str>, rows: u32) -> rusqlite::Result<Vec<SearchHit>> {
         let mut st = self.db.prepare(

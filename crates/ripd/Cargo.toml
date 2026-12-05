@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = "1.0.105"
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+libc = "0.2.191"
 rip-proto = { version = "0.1.0", path = "../rip-proto" }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 serde = "1.0.229"

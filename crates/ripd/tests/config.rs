@@ -68,7 +68,7 @@ fn config_set_round_trip_and_whitelist() {
 
     assert_eq!(
         call(&mut c, 1, "config.get", Value::Null).unwrap(),
-        json!({"auto_title": "on", "snapshots": "on", "eco_mix": "auto"})
+        json!({"auto_title": "on", "snapshots": "on", "eco_mix": "auto", "auto_archive_days": "7", "auto_resume": "on"})
     );
     call(
         &mut c,
@@ -79,7 +79,7 @@ fn config_set_round_trip_and_whitelist() {
     .unwrap();
     assert_eq!(
         call(&mut c, 3, "config.get", Value::Null).unwrap(),
-        json!({"auto_title": "off", "snapshots": "on", "eco_mix": "auto"})
+        json!({"auto_title": "off", "snapshots": "on", "eco_mix": "auto", "auto_archive_days": "7", "auto_resume": "on"})
     );
     let file = std::fs::read_to_string(home.join("config")).unwrap();
     assert_eq!(file, "mouse=off\nauto_title=off\n");

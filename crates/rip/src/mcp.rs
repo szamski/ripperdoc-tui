@@ -1,20 +1,25 @@
-//! `rip mcp --thread <id>`: the coordinator's tools over MCP (stdio, one JSON message per line).
-//! ripd injects it into coordinator threads. Every tool is one `Op` of `rip orch`, run with the
-//! thread id so ripd resolves the program, and its text reuses the `rip orch` formatters.
+//! `rip mcp --thread <id>`: ripd's tools over MCP (stdio, one JSON message per line), injected
+//! into every thread but workers. All of them get the thread tools (`thread_create`, `thread_send`,
+//! `thread_read`, `thread_list`: plain RPCs of ripd, made on behalf of this thread) and, in the
+//! ripperdoc repository, `reload`. A coordinator also gets the orchestrator tools: each is one `Op`
+//! of `rip orch`, run with the thread id so ripd resolves the program, and its text reuses the
+//! `rip orch` formatters.
 
 use crate::{conn::Conn, orch::*, reload};
 use anyhow::Result;
-use rip_proto::orch::*;
+use rip_proto::{Provider, Thread, orch::*};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 /// Versions this server speaks (the stateful handshake); a client asking for another gets the first.
 const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 
-const INSTRUCTIONS: &str = "Tools of the ripd orchestrator. delegate starts a worker thread from a complete brief (all eight fields are required; an incomplete brief is refused). Workers report on their own: when they finish, an inbox entry appears and you receive one '[ripd] inbox: N new' message. Read entries with inbox_drain; use unit_set, ledger_record, ledger_check, gate_open and standing for bookkeeping.";
+const THREAD_INSTRUCTIONS: &str = "thread_create starts another agent thread from a prompt (optionally in its own git worktree); when that thread finishes a turn you receive a '[ripd] thread <id> ... finished' message with its last answer. thread_send writes to a thread (its text arrives headed with your id, so it can answer); thread_read shows a thread's state and last answer; thread_list lists threads. A thread cannot message itself, may send another at most 20 messages an hour, and threads made by agents nest at most 3 deep.";
+
+const COORDINATOR_INSTRUCTIONS: &str = "Tools of the ripd orchestrator. delegate starts a worker thread from a complete brief (all eight fields are required; an incomplete brief is refused). Workers report on their own: when they finish, an inbox entry appears and you receive one '[ripd] inbox: N new' message. Read entries with inbox_drain; use unit_set, ledger_record, ledger_check, gate_open and standing for bookkeeping.";
 
 const RELOAD_INSTRUCTIONS: &str = "reload builds ripperdoc from the repository you work in (cargo install of ripd and rip over the running binaries) and restarts the ripd daemon in place once every running turn, including this one, has ended. Call it as the last step of your turn. If the build fails you get the compiler output and nothing restarts; call it again after fixing. Pass build=false to restart ripd without building.";
 
@@ -22,7 +27,50 @@ fn text_field(desc: &str) -> Value {
     json!({"type": "string", "description": desc})
 }
 
-fn tools() -> Value {
+/// The tools of every thread: ripd's thread RPCs, called on behalf of this one.
+fn thread_tools() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "thread_create",
+            "description": "Start another agent thread with a prompt and return its id. Its working directory defaults to yours. You get a message here when it finishes a turn.",
+            "inputSchema": {"type": "object", "properties": {
+                "prompt": text_field("The first message of the new thread; it must be self-contained."),
+                "cwd": text_field("Working directory (default: yours)."),
+                "provider": {"type": "string", "enum": ["claude", "grok"], "description": "Default claude."},
+                "model": text_field("Claude model (opus, sonnet, haiku or a full name); default: the CLI's own. Claude only."),
+                "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Claude effort level; default: the CLI's own. Claude only."},
+                "worktree": {"type": "boolean", "description": "Run it in its own git worktree on branch rip/<short id> (default false); cwd must be inside a git repository."},
+            }, "required": ["prompt"]}
+        }),
+        json!({
+            "name": "thread_send",
+            "description": "Send a message to another thread (not to yourself). A busy thread takes it after its current turn.",
+            "inputSchema": {"type": "object", "properties": {
+                "thread": text_field("Thread id or a unique prefix."),
+                "text": text_field("The message."),
+            }, "required": ["thread", "text"]}
+        }),
+        json!({
+            "name": "thread_read",
+            "description": "A thread's state and its last answer (for one in a turn, what it has said so far).",
+            "inputSchema": {"type": "object", "properties": {
+                "thread": text_field("Thread id or a unique prefix."),
+            }, "required": ["thread"]}
+        }),
+        json!({
+            "name": "thread_list",
+            "description": "Threads, newest first: id, state, title, directory. Archived ones only with archived=true.",
+            "inputSchema": {"type": "object", "properties": {
+                "cwd": text_field("Only threads working in this directory or below it."),
+                "state": {"type": "string", "enum": ["idle", "running", "awaiting_approval", "failed"]},
+                "archived": {"type": "boolean", "description": "Include archived threads."},
+                "limit": {"type": "integer", "description": "Default 30."},
+            }}
+        }),
+    ]
+}
+
+fn coordinator_tools() -> Vec<Value> {
     let brief_fields = [
         ("goal", "One sentence: the outcome."),
         ("scope", "Files, areas and boundaries the worker may touch."),
@@ -40,7 +88,7 @@ fn tools() -> Value {
         .iter()
         .map(|(k, d)| ((*k).into(), text_field(d)))
         .collect();
-    json!([
+    let tools = json!([
         {
             "name": "delegate",
             "description": "Start a worker thread for one unit of work. Refused when any brief field is empty.",
@@ -103,8 +151,8 @@ fn tools() -> Value {
             "description": "Standing orders pasted into every worker brief. With `line`, adds one; without, lists them.",
             "inputSchema": {"type": "object", "properties": {"line": {"type": "string"}}}
         },
-        reload_tool()
-    ])
+    ]);
+    tools.as_array().cloned().unwrap_or_default()
 }
 
 fn reload_tool() -> Value {
@@ -186,8 +234,48 @@ struct Server<'a> {
     thread: &'a str,
     socket: Option<&'a Path>,
     client: Option<Client>,
-    /// Plain threads: `reload` and nothing else.
-    reload_only: bool,
+    /// A plain thread: no orchestrator tools.
+    plain: bool,
+    /// The thread works in the ripperdoc repository (or `RIPPERDOC_REPO` says where it is).
+    reload: bool,
+}
+
+fn arg_str<'a>(a: &'a serde_json::Map<String, Value>, k: &str) -> Result<&'a str, String> {
+    a.get(k)
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("{k} is required"))
+}
+
+/// A long answer is cut here (characters); `thread_read` is for reading, not for archiving.
+const READ_MAX: usize = 20_000;
+
+fn read_text(v: &Value) -> String {
+    let s = |k: &str| v[k].as_str().unwrap_or_default();
+    let mut out = format!(
+        "thread {}\nstate: {}{}\ntitle: {}\ncwd: {}\n",
+        s("id"),
+        s("state"),
+        if v["archived"] == true {
+            " (archived)"
+        } else {
+            ""
+        },
+        s("title"),
+        s("cwd"),
+    );
+    if let Some(p) = v["created_by"].as_str() {
+        out += &format!("created by: {p}\n");
+    }
+    let result = s("result");
+    out += "\nlast answer:\n";
+    if result.chars().count() > READ_MAX {
+        out += &result.chars().take(READ_MAX).collect::<String>();
+        out += "\n[cut]";
+    } else {
+        out += result;
+    }
+    out
 }
 
 impl Server<'_> {
@@ -208,6 +296,163 @@ impl Server<'_> {
             self.client = None;
         }
         r
+    }
+
+    fn conn(&self) -> Result<Conn> {
+        match self.socket {
+            Some(s) => Conn::open_at(s),
+            None => Conn::open(),
+        }
+    }
+
+    /// The thread tools: ripd's RPCs on behalf of this thread (`parent`/`from` carry its id, and
+    /// ripd refuses a self-message and too deep a chain of agent-made threads).
+    fn threads(&self, name: &str, a: &serde_json::Map<String, Value>) -> Result<String, String> {
+        let err = |e: anyhow::Error| format!("{e:#}");
+        let mut c = self.conn().map_err(err)?;
+        match name {
+            "thread_create" => {
+                let prompt = arg_str(a, "prompt")?;
+                let dir = std::env::current_dir().map_err(|e| e.to_string())?;
+                let cwd: PathBuf = match a
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty())
+                {
+                    Some(p) => dir.join(p),
+                    None => dir,
+                };
+                let opt = |k: &str| {
+                    a.get(k)
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                };
+                let (model, effort) = (opt("model"), opt("effort"));
+                let provider = match a.get("provider").and_then(Value::as_str) {
+                    None | Some("claude") => Provider::Claude {
+                        permission_mode: None,
+                        model,
+                        effort,
+                    },
+                    Some("grok") if model.is_some() || effort.is_some() => {
+                        return Err("model and effort are for claude only".into());
+                    }
+                    Some("grok") => crate::conn::grok(),
+                    Some(o) => return Err(format!("unknown provider: {o} (claude or grok)")),
+                };
+                let worktree = a
+                    .get("worktree")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    .then(|| json!({"name": null}));
+                let t = c
+                    .call(
+                        "thread.create",
+                        json!({"provider": provider, "cwd": cwd, "prompt": prompt,
+                            "worktree": worktree, "parent": self.thread}),
+                    )
+                    .map_err(err)?;
+                Ok(format!(
+                    "created thread {}{}; you get a message here when it finishes a turn (thread_read shows where it stands)",
+                    t["id"].as_str().unwrap_or_default(),
+                    t["worktree"]["path"]
+                        .as_str()
+                        .map_or(String::new(), |p| format!(" in worktree {p}")),
+                ))
+            }
+            "thread_send" => {
+                let (to, text) = (arg_str(a, "thread")?, arg_str(a, "text")?);
+                let id = c.resolve(to).map_err(err)?;
+                let r = c
+                    .call(
+                        "thread.send",
+                        json!({"thread": id, "text": text, "from": self.thread}),
+                    )
+                    .map_err(err)?;
+                Ok(if r["queued"] == true {
+                    format!(
+                        "queued for thread {id}: it is busy and takes the message after its turn"
+                    )
+                } else {
+                    format!("sent to thread {id}")
+                })
+            }
+            "thread_read" => {
+                let id = c.resolve(arg_str(a, "thread")?).map_err(err)?;
+                Ok(read_text(
+                    &c.call("thread.result", json!({"thread": id}))
+                        .map_err(err)?,
+                ))
+            }
+            "thread_list" => {
+                let mut rows: Vec<Thread> = c.threads().map_err(err)?;
+                let all = a.get("archived").and_then(Value::as_bool) == Some(true);
+                let want = a.get("state").and_then(Value::as_str);
+                let under = a
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|c| !c.is_empty());
+                let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
+                rows.retain(|t| {
+                    (all || t.archived_at.is_none())
+                        && want.is_none_or(|w| serde_json::to_value(t.state).is_ok_and(|s| s == w))
+                        && under.is_none_or(|u| Path::new(&t.cwd).starts_with(u))
+                });
+                rows.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+                if rows.is_empty() {
+                    return Ok("(no threads)".into());
+                }
+                Ok(rows
+                    .iter()
+                    .take(limit)
+                    .map(|t| {
+                        let row = crate::ls_json_row(t);
+                        format!(
+                            "{}  {:<17} {}  ({}){}{}",
+                            t.id,
+                            row["state"].as_str().unwrap_or("?"),
+                            row["title"].as_str().unwrap_or_default(),
+                            t.cwd,
+                            if t.archived_at.is_some() {
+                                "  archived"
+                            } else {
+                                ""
+                            },
+                            t.created_by
+                                .as_ref()
+                                .map_or(String::new(), |p| format!("  from {p}")),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            _ => Err(format!("unknown tool: {name}")),
+        }
+    }
+
+    fn tool_list(&self) -> Value {
+        let mut tools = if self.plain {
+            vec![]
+        } else {
+            coordinator_tools()
+        };
+        tools.extend(thread_tools());
+        if self.reload {
+            tools.push(reload_tool());
+        }
+        json!({"tools": tools})
+    }
+
+    fn instructions(&self) -> String {
+        let mut text = vec![THREAD_INSTRUCTIONS];
+        if !self.plain {
+            text.insert(0, COORDINATOR_INSTRUCTIONS);
+        }
+        if self.reload {
+            text.push(RELOAD_INSTRUCTIONS);
+        }
+        text.join(" ")
     }
 
     /// Build in this process (the thread's directory), then ask ripd to restart after its turns.
@@ -240,7 +485,9 @@ impl Server<'_> {
         let args = params["arguments"].as_object().cloned().unwrap_or_default();
         let result = if name == "reload" {
             self.reload(&args)
-        } else if self.reload_only {
+        } else if name.starts_with("thread_") {
+            self.threads(name, &args)
+        } else if self.plain {
             Err(format!("unknown tool: {name}"))
         } else {
             op(name, args).map_err(|e| e.to_string()).and_then(|op| {
@@ -268,12 +515,11 @@ impl Server<'_> {
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": if self.reload_only { RELOAD_INSTRUCTIONS } else { INSTRUCTIONS },
+                    "instructions": self.instructions(),
                 })
             }
             "ping" => json!({}),
-            "tools/list" if self.reload_only => json!({"tools": [reload_tool()]}),
-            "tools/list" => json!({"tools": tools()}),
+            "tools/list" => self.tool_list(),
             "tools/call" => self.tool(params),
             other => {
                 return Some(json!({"jsonrpc": "2.0", "id": id,
@@ -284,12 +530,16 @@ impl Server<'_> {
     }
 }
 
-pub fn run(thread: &str, socket: Option<&Path>, reload_only: bool) -> Result<()> {
+pub fn run(thread: &str, socket: Option<&Path>, plain: bool) -> Result<()> {
+    let reload = std::env::current_dir()
+        .ok()
+        .is_some_and(|d| reload::find_repo(&d).is_ok_and(|r| r.is_some()));
     let mut server = Server {
         thread,
         socket,
         client: None,
-        reload_only,
+        plain,
+        reload,
     };
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -344,35 +594,45 @@ mod tests {
         assert!(op("nope", args(json!({}))).is_err());
     }
 
+    fn names(r: &Value) -> Vec<&str> {
+        r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect()
+    }
+
     #[test]
     fn handshake_and_list() {
         let mut s = Server {
             thread: "t",
             socket: None,
             client: None,
-            reload_only: false,
+            plain: false,
+            reload: false,
         };
         let r = s
             .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-06-18"}}))
             .unwrap();
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
-        let r = s
-            .handle(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
-            .unwrap();
-        assert_eq!(r["result"]["tools"].as_array().unwrap().len(), 9);
-        s.reload_only = true;
-        let r = s
-            .handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
-            .unwrap();
-        let names: Vec<&str> = r["result"]["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|t| t["name"].as_str())
-            .collect();
-        assert_eq!(names, ["reload"]);
-        // The coordinator tools are not reachable by name either.
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let coordinator = s.handle(&list).unwrap();
+        // Eight orchestrator tools and the four thread tools; no reload outside the repository.
+        assert_eq!(names(&coordinator).len(), 12);
+        assert!(!names(&coordinator).contains(&"reload"));
+        s.plain = true;
+        let r = s.handle(&list).unwrap();
+        assert_eq!(
+            names(&r),
+            ["thread_create", "thread_send", "thread_read", "thread_list"]
+        );
+        // `reload` only where the thread works in the ripperdoc repository.
+        s.reload = true;
+        let r = s.handle(&list).unwrap();
+        assert_eq!(names(&r).last(), Some(&"reload"));
+        // The coordinator tools are not reachable by name for a plain thread.
         let r = s.tool(&json!({"name": "delegate", "arguments": {}}));
         assert_eq!(r["isError"], true);
         assert!(

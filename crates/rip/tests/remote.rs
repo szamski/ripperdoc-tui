@@ -63,6 +63,8 @@ fn remote_cli_and_worktree() {
                 "user.email=t@t",
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
             ])
             .args(args)
             .output()

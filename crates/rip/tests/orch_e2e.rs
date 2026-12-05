@@ -258,7 +258,7 @@ fn delegate_report_wake_and_restart() {
             .as_array()
             .unwrap()
             .len(),
-        9
+        13
     );
 
     // A brief with a missing field is refused: no unit, no worker thread.
@@ -350,6 +350,8 @@ fn delegate_report_wake_and_restart() {
                 "user.email=t@t",
                 "-c",
                 "commit.gpgsign=false",
+                "-c",
+                "tag.gpgsign=false",
             ])
             .args(args)
             .output()

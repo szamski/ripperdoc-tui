@@ -132,8 +132,10 @@ pub(super) fn fmt_tokens_short(n: u64) -> String {
 }
 
 /// The colour of a permission mode in the caption of the prompt.
-fn mode_color(mode: &str) -> Rgb {
+pub(super) fn mode_color(mode: &str) -> Rgb {
     match mode {
+        // Nothing is asked: not a colour to get used to.
+        "full-access" => th::ERROR,
         "acceptEdits" => th::ACCENT,
         "auto" => th::WARNING,
         "plan" => th::OK,
@@ -168,11 +170,23 @@ impl App {
     fn mode_clickable(&self) -> bool {
         match self.screen {
             Screen::Home => self.claude,
-            Screen::Thread => matches!(
-                self.cur().map(|t| &t.provider),
-                Some(Provider::Claude { .. })
-            ),
+            // grok has two modes: asking about everything, and full access.
+            Screen::Thread => self.cur().is_some(),
         }
+    }
+
+    /// The caption of a thread's prompt: the mode (last part) cycles it, the agent, model and
+    /// effort before it open the agent layer.
+    fn hit_thread_caption(&self, input: Rect, caption: &str) {
+        let at = caption_rect(input, caption);
+        let Some((_, mode)) = caption.rsplit_once(" · ") else {
+            return self.hit(at, Hit::Mode);
+        };
+        // ` head · mode `: the mode and the space after it are the right end of the rect.
+        let m = (mode.width() as u16).min(at.width.saturating_sub(1));
+        let split = at.right().saturating_sub(1 + m).max(at.x);
+        self.hit(Rect::new(at.x, at.y, split - at.x, 1), Hit::Model);
+        self.hit(Rect::new(split, at.y, at.right() - split, 1), Hit::Mode);
     }
 
     /// Make `r` clickable for this frame.
@@ -196,6 +210,16 @@ impl App {
             self.pop = None;
             super::settings::draw(f, &s, &self.status, &self.hits);
             self.overlay = Some(Overlay::Settings(s));
+            return;
+        }
+        // So is the agent layer, over the thread it switches.
+        if let Some(Overlay::Model(p)) = self.overlay.take_if(|o| matches!(o, Overlay::Model(_))) {
+            self.draw_thread(f);
+            self.hits.borrow_mut().clear();
+            self.pop = None;
+            let t = self.threads.iter().find(|t| t.id == p.thread);
+            super::model::draw(f, &p, t, self.busy(&p.thread), &self.status, &self.hits);
+            self.overlay = Some(Overlay::Model(p));
             return;
         }
         if self.overlay.is_some() {
@@ -401,6 +425,8 @@ impl App {
                 .as_deref()
                 .map_or("default".into(), short_model);
             format!("claude · {model} · {}", self.mode)
+        } else if self.mode == rip_proto::FULL_ACCESS {
+            "grok · full-access".into()
         } else {
             "grok · acp".into()
         };
@@ -757,34 +783,70 @@ impl App {
     }
 
     /// `claude · acceptEdits` for a thread (Home has its own for the next one).
-    fn thread_mode(&self) -> String {
-        match self.cur().map(|t| &t.provider) {
-            Some(Provider::Claude { permission_mode }) => {
-                // Before its first turn a thread has no model of its own: it will get the default.
-                let model = self
-                    .cur()
-                    .and_then(|t| t.model.as_ref())
+    /// Claude's also says its effort when one was chosen. In `max` columns the mode is the last
+    /// thing to go: the effort goes first, then the model.
+    fn thread_mode(&self, max: usize) -> String {
+        let Some(t) = self.cur() else {
+            return String::new();
+        };
+        let name = provider_name(&t.provider);
+        let (model, effort, mode) = match &t.provider {
+            Provider::Claude {
+                permission_mode,
+                model,
+                effort,
+            } => {
+                // Before its first turn a thread has no model of its own: it will get the default
+                // (or the one picked).
+                let model = t
+                    .model
+                    .as_ref()
+                    .or(model.as_ref())
                     .or(self.default_model.as_ref())
                     .map_or("default".into(), |m| short_model(m));
-                format!(
-                    "claude · {model} · {}",
-                    permission_mode.as_deref().unwrap_or("default")
+                let mode = match permission_mode.as_deref() {
+                    Some("bypassPermissions") => rip_proto::FULL_ACCESS,
+                    m => m.unwrap_or("default"),
+                };
+                (Some(model), effort.clone(), mode)
+            }
+            p => {
+                // `grok · grok-4.7` says the name twice.
+                let model = t
+                    .model
+                    .as_deref()
+                    .map(|m| m.strip_prefix(&format!("{name}-")).unwrap_or(m).to_string());
+                (
+                    model,
+                    None,
+                    if p.full_access() {
+                        rip_proto::FULL_ACCESS
+                    } else {
+                        "acp"
+                    },
                 )
             }
-            Some(p @ Provider::Acp { .. }) => {
-                let name = provider_name(p);
-                // `grok · grok-4.7` says the name twice.
-                let model = self
-                    .cur()
-                    .and_then(|t| t.model.as_deref())
-                    .map(|m| m.strip_prefix(&format!("{name}-")).unwrap_or(m).to_string());
-                match model {
-                    Some(m) => format!("{name} · {m} · acp"),
-                    None => format!("{name} · acp"),
-                }
-            }
-            None => String::new(),
-        }
+        };
+        let join = |m: Option<&String>, e: Option<&String>| {
+            [
+                Some(name.as_str()),
+                m.map(String::as_str),
+                e.map(String::as_str),
+                Some(mode),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" · ")
+        };
+        [
+            join(model.as_ref(), effort.as_ref()),
+            join(model.as_ref(), None),
+            join(None, None),
+        ]
+        .into_iter()
+        .find(|c| c.width() <= max)
+        .unwrap_or_else(|| mode.to_string())
     }
 
     // ---- thread view -------------------------------------------------------------------
@@ -798,6 +860,11 @@ impl App {
             full.width.saturating_sub(2 * m),
             full.height,
         );
+        // A question takes the place of the approval bar, and as many rows as it needs of what the
+        // rest of the screen can spare.
+        let room = (area.height as usize).saturating_sub(12).max(5);
+        let card = self.card_now().map(|c| c.view(area.width as usize, room));
+        let asking = card.is_some();
         let choice = self.choice_now();
         let rich = self.rich_approvals();
         let pend: Vec<String> = self
@@ -838,7 +905,11 @@ impl App {
             Constraint::Length(u16::from(off_bottom)),
             Constraint::Length(u16::from(agents > 0)),
             Constraint::Length(u16::from(working.is_some())),
-            Constraint::Length(if pend.is_empty() { 0 } else { 1 + shown as u16 }),
+            Constraint::Length(match &card {
+                Some(c) => c.lines.len() as u16,
+                None if pend.is_empty() => 0,
+                None => 1 + shown as u16,
+            }),
             Constraint::Length(u16::from(queued.is_some())),
             Constraint::Length(u16::from(chips.is_some())),
             Constraint::Length(self.input_h(area.width)),
@@ -901,7 +972,14 @@ impl App {
             f.render_widget(line, queue_a);
         }
 
-        if !pend.is_empty() {
+        if let Some(v) = card {
+            f.buffer_mut().set_style(waiting, th::TEXT.on(th::BAND));
+            for (x, row, w, hit) in &v.hits {
+                let w = (*w).min(waiting.width.saturating_sub(*x));
+                self.hit(Rect::new(waiting.x + x, waiting.y + row, w, 1), *hit);
+            }
+            f.render_widget(Paragraph::new(v.lines), waiting);
+        } else if !pend.is_empty() {
             let w = waiting.width as usize;
             type Button = (&'static str, Hit, Rgb);
             let (allow, deny): (Button, Button) = (
@@ -1065,12 +1143,13 @@ impl App {
         if let Some(c) = chips {
             f.render_widget(c, chips_a);
         }
-        let caption = self.thread_mode();
+        let caption = self.thread_mode((input.width as usize).saturating_sub(5));
         self.draw_input(
             f,
             input,
             match (pend.is_empty(), choice, rich) {
                 (true, ..) => "message",
+                _ if asking => "answer the question above",
                 (_, Some(Choice::Always), _) => "y saves the rule · esc cancels",
                 (_, Some(Choice::Reason), _) => "why? enter sends · esc cancels",
                 (_, None, true) => "a allow · A always · d deny · D why",
@@ -1080,7 +1159,7 @@ impl App {
         );
         self.hit(input, Hit::Input);
         if self.mode_clickable() {
-            self.hit(caption_rect(input, &caption), Hit::Mode);
+            self.hit_thread_caption(input, &caption);
         }
         complete::draw(f, input, self.pop.as_ref());
 
@@ -1111,6 +1190,13 @@ impl App {
                     Choice::Always => vec![("y", "save"), ("Esc", "cancel")],
                     Choice::Reason => vec![("Enter", "send"), ("Esc", "cancel")],
                 }
+            } else if asking {
+                vec![
+                    ("↑↓", "move"),
+                    ("1-9", "pick"),
+                    ("Enter", "next"),
+                    ("Esc Esc", "skip"),
+                ]
             } else if !pend.is_empty() {
                 // The shift keys are on the bar and in the prompt already; the footer keeps them last.
                 let mut v = vec![
@@ -1153,7 +1239,20 @@ impl App {
 
     /// `≡ queued (2): first words…` above the prompt; a held queue says how to go on.
     fn queue_line(&self, w: usize) -> Option<Line<'static>> {
-        let q = self.queue.get(self.current.as_ref()?)?;
+        let id = self.current.as_ref()?;
+        // `⏸ limit — resumes at 14:40`: a failed turn that ripd will continue after the reset.
+        if let Some((reset, auto)) = self.limit_hold.get(id)
+            && self.cur().is_some_and(|t| t.state == State::Failed)
+        {
+            let at = super::chat::clock(reset * 1000).unwrap_or_default();
+            let text = format!(
+                "{} limit — {} at {at}",
+                icon(Icon::Paused),
+                if *auto { "resumes" } else { "resets" }
+            );
+            return Some(Line::styled(clip(&text, w), th::WARNING.fg().bold()));
+        }
+        let q = self.queue.get(id)?;
         let first = q.items.first()?;
         let n = q.items.len();
         let one = first.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1199,11 +1298,14 @@ impl App {
             .map(|x| x.branch.clone())
             .or_else(|| self.branch.clone().filter(|_| t.cwd == self.cwd));
         let label = self.label(t);
+        let from = t.created_by.as_deref().map_or(String::new(), |p| {
+            format!("↳ from {} · ", clip(&self.parent_label(p), 24))
+        });
         self.where_line(
             w,
             &t.cwd,
             branch.as_deref(),
-            &format!("{role}{label}"),
+            &format!("{from}{role}{label}"),
             self.context_chip()
                 .into_iter()
                 .chain(self.usage_chip(w))
@@ -1252,8 +1354,9 @@ impl App {
             Some(Overlay::Picker(p)) => {
                 self.draw_picker(f, p, head, body);
                 &[
-                    "type to filter · ↑↓ select · enter open · esc close",
-                    "↑↓ select · enter open · esc close",
+                    "type to filter · ↑↓ select · enter open · tab archived · ^a archive · ^d delete · esc close",
+                    "↑↓ select · enter open · tab archived · ^a archive · ^d delete · esc",
+                    "enter · tab archived · ^a · ^d · esc",
                     "enter open · esc close",
                 ]
             }
@@ -1272,9 +1375,22 @@ impl App {
                     "tab · enter start · esc",
                 ]
             }
-            Some(Overlay::Settings(_)) | None => &[],
+            Some(Overlay::Settings(_) | Overlay::Model(_)) | None => &[],
         };
-        let line = if self.status.is_empty() {
+        let ask = match &self.overlay {
+            Some(Overlay::Picker(Picker {
+                confirm: Some(id), ..
+            })) => self.threads.iter().find(|t| &t.id == id).map(|t| {
+                clip(
+                    &format!(" delete \"{}\" and its history? y / N", self.label(t)),
+                    w - 1,
+                )
+            }),
+            _ => None,
+        };
+        let line = if let Some(q) = ask {
+            Line::styled(q, th::WARNING.fg().bold())
+        } else if self.status.is_empty() {
             Line::styled(format!(" {}", fit(hints, w - 1)), th::MUTED.fg())
         } else {
             Line::styled(format!(" {}", clip(&self.status, w - 1)), th::ERROR.fg())
@@ -1284,8 +1400,18 @@ impl App {
 
     fn draw_picker(&self, f: &mut Frame, p: &Picker, head: Rect, body: Rect) {
         let w = body.width as usize;
-        let rows = self.picked(&p.filter);
-        f.render_widget(bar("Resume", &format!("{} threads", rows.len()), w), head);
+        let rows = self.picked_in(p);
+        let hidden = self
+            .threads
+            .iter()
+            .filter(|t| t.archived_at.is_some())
+            .count();
+        let count = match (p.archived, hidden) {
+            (_, 0) => format!("{} threads", rows.len()),
+            (true, _) => format!("{} threads · archived shown", rows.len()),
+            (false, n) => format!("{} threads · {n} archived (tab)", rows.len()),
+        };
+        f.render_widget(bar("Resume", &count, w), head);
         let [filter_a, list_a] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(body);
         let room = w.saturating_sub(3);
@@ -1309,16 +1435,28 @@ impl App {
         }
         let h = list_a.height as usize;
         let sel = p.sel.min(rows.len() - 1);
-        let first = (sel + 1).saturating_sub(h);
-        let lines: Vec<Line> = rows
-            .iter()
-            .enumerate()
+        // The rows of the list: a header where the project changes, then its threads.
+        let mut shown: Vec<(Option<usize>, Line)> = vec![];
+        for (i, t) in rows.iter().enumerate() {
+            if i == 0 || rows[i - 1].project != t.project {
+                let n = rows.iter().filter(|o| o.project == t.project).count();
+                shown.push((None, project_row(&t.project, n, w)));
+            }
+            shown.push((Some(i), self.picker_row(t, i == sel, w)));
+        }
+        let on = shown.iter().position(|(i, _)| *i == Some(sel)).unwrap_or(0);
+        let first = (on + 1).saturating_sub(h);
+        let lines: Vec<Line> = shown
+            .into_iter()
             .skip(first)
             .take(h)
-            .map(|(i, t)| {
-                let at = list_a.y + (i - first) as u16;
-                self.hit(Rect::new(list_a.x, at, list_a.width, 1), Hit::Pick(i));
-                self.picker_row(t, i == sel, w)
+            .enumerate()
+            .map(|(y, (i, line))| {
+                if let Some(i) = i {
+                    let at = list_a.y + y as u16;
+                    self.hit(Rect::new(list_a.x, at, list_a.width, 1), Hit::Pick(i));
+                }
+                line
             })
             .collect();
         f.render_widget(Paragraph::new(lines), list_a);
@@ -1332,16 +1470,29 @@ impl App {
         } else {
             glyph
         };
-        let role = match t.role {
-            Role::Plain => "",
-            Role::Coordinator { .. } => "C ",
-            Role::Worker { .. } => "  W ",
+        let role = match (&t.role, &t.created_by) {
+            (Role::Plain, Some(_)) => "↳ ",
+            (Role::Plain, None) => "",
+            (Role::Coordinator { .. }, _) => "C ",
+            (Role::Worker { .. }, _) => "  W ",
         };
         let last = Some(t.updated_at)
             .filter(|ts| *ts > 0)
             .or_else(|| self.events.get(&t.id).and_then(|e| e.last()).map(|e| e.ts));
+        // Wide terminals name the thread that made this one; narrow ones keep the arrow.
+        let from = t
+            .created_by
+            .as_deref()
+            .filter(|_| w >= 70)
+            .map(|p| format!(" ↳ from {}", clip(&self.parent_label(p), 24)))
+            .unwrap_or_default();
         let tail = format!(
-            "{}{}",
+            "{from}{}{}{}",
+            if t.archived_at.is_some() {
+                " archived"
+            } else {
+                ""
+            },
             if t.imported_from.is_some() { " t3" } else { "" },
             last.map_or(String::new(), |ts| format!(" {}", age(ts)))
         );
@@ -1572,6 +1723,33 @@ fn spread<'a>(mut left: Vec<Span<'a>>, right: Vec<Span<'a>>, w: usize) -> Line<'
     Line::from(left)
 }
 
+/// The header row of a project in the resume list: its folder, the rest of the path dim, and
+/// how many threads follow.
+fn project_row(project: &str, n: usize, w: usize) -> Line<'static> {
+    let name = project
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(project);
+    let count = format!(" ({n})");
+    let room = w.saturating_sub(count.chars().count() + 3);
+    let name = clip(name, room);
+    let dir = project
+        .trim_end_matches('/')
+        .strip_suffix(name.as_str())
+        .unwrap_or_default();
+    let left = name.chars().count() + count.chars().count() + 1;
+    Line::from(vec![
+        Span::styled(format!(" {name}"), th::ACCENT.fg().bold()),
+        Span::styled(count, th::MUTED.fg()),
+        Span::styled(
+            format!("  {}", clip(dir, w.saturating_sub(left + 2))),
+            th::DIM.fg(),
+        ),
+    ])
+}
+
 fn bar(title: &str, right: &str, w: usize) -> Line<'static> {
     let room = w.saturating_sub(title.chars().count() + 3);
     Line::from(vec![
@@ -1647,6 +1825,14 @@ pub(super) fn short_path(p: &str, max: usize) -> String {
 }
 
 pub(super) fn approval_what(p: &Value) -> String {
+    // A question: what is asked (the first one; `+2` for the others).
+    if let Some(qs) = p["questions"].as_array().filter(|q| !q.is_empty()) {
+        let first = flat(&qs[0]["question"]);
+        return match qs.len() {
+            1 => first,
+            n => format!("{first} (+{})", n - 1),
+        };
+    }
     let tc = &p["tool_call"];
     format!("{} {}", flat(&tc["title"]), brief(&tc["rawInput"])).replace('\n', " ")
 }

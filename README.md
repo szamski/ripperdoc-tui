@@ -30,7 +30,7 @@ an import) and how long ago it last did anything.
 | Home | arrows + Enter pick a menu entry, `ctrl+p` provider, `shift+tab` permission mode, `esc` clears the prompt and chips |
 | prompt | `shift+tab` permission mode, `/attach PATH`, `ctrl+v` paste a clipboard image (macOS), `ctrl+x` remove the last chip |
 | prompt, completion popup | `/` command, `$` skill, `@` file: `↑↓` or `ctrl+p`/`ctrl+n` move (the popup owns them while it is open), Tab or Enter accepts, `esc` closes it (and is not the first half of `esc` `esc`) |
-| thread | `esc` Home, `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
+| thread | `ctrl+p` agent, model and effort of the thread, `esc` Home, `[` `]` or arrows pick a pending approval, `a` allow, `d` deny (only while the prompt is empty) |
 | thread, scroll | arrows scroll 3 lines while the prompt is empty (`alt+↑/↓` always), PgUp/PgDn a page, `ctrl+u`/`ctrl+d` half a page, `End` or `ctrl+e` back to the tail; the wheel (and a finger drag, where the terminal turns it into the wheel) scrolls 3 lines per notch, in the overlays too |
 | thread, agent working | Enter queues the message, `ctrl+s` steers, `esc` `esc` or `ctrl+c` stops the turn, `ctrl+x` on an empty prompt takes the last queued message back, `/queue clear` all of them |
 | picker | type to filter, arrows, Enter opens |
@@ -42,7 +42,7 @@ title (23 columns) and plain text. Swapping the font means replacing the table.
 
 Clicks (with mouse capture on): a home menu row, a row of the picker or the import list (import: marks it, or opens one
 already imported), a tool-group (`◈`), opened tool-call (`⏺`) or subagent (`⧉`) line (folds or opens all of them, like `ctrl+t`),
-the `claude · model · mode` caption in the prompt's border (next permission mode), the `✓ allow` / `✕ deny` buttons and a row of
+the `claude · model · mode` caption in the prompt's border (the mode: next permission mode; the rest: the agent layer, in a thread), the `✓ allow` / `✕ deny` buttons and a row of
 the approval list, the prompt (in a thread: back to the tail), and in Settings the `[×]` (closes) and a row (selects it). The areas
 are recorded while drawing (`App::hits`), so a click always means what the last frame showed.
 
@@ -89,14 +89,55 @@ stream-json does not steer: a user message written during a turn is queued by th
 (verified live with claude 2.1.x), so steer is an interrupt followed by the message, with the thread staying `running`. ACP steer
 is `session/cancel` and a new `session/prompt`.
 
-## Permission mode (Claude)
+## Permission mode, agent, model and effort
 
-`shift+tab` walks `default` -> `acceptEdits` -> `auto` -> `plan`; the caption in the bottom border of the prompt box shows the agent, the model and the mode (`claude · opus-4.7 · plan`; the model is the one the
-agent reported, on Home the `model` of `~/.claude/settings.json`, read only; there is no model switching).
-On Home it is the mode of the next new thread and is remembered in `$RIPPERDOC_HOME/config` (`permission_mode=...`); in a thread
-it is sent with `thread.configure {thread, permission_mode}` and takes effect from the next turn: ripd restarts the claude
-process quietly with `--resume` when that turn begins (the turn in flight keeps its old mode). A grok thread shows `acp`: ACP has
-no such modes and `thread.configure` answers with an error.
+`shift+tab` walks `default` -> `acceptEdits` -> `auto` -> `plan` -> `full-access`. `full-access` is the mode where nothing is
+asked (the one T3 Code calls full access): Claude gets `--permission-mode bypassPermissions`, a grok (ACP) thread gets
+`--always-approve` (`grok agent --always-approve stdio`) and ripd also answers every `session/request_permission` itself.
+It is shown in the error colour, and it is the last thing to give way when the caption does not fit. A grok thread has two modes only (`acp`, meaning "asks", and
+`full-access`): `shift+tab` toggles them, and `thread.configure` refuses the others.
+
+The caption in the bottom border of the prompt box shows the agent, the model, the effort when one was chosen, and the mode
+(`claude · opus-4.7 · high · plan`; the model is the one the agent reported, else the one picked, on Home the `model` of
+`~/.claude/settings.json`, read only). Click the mode to cycle it, or the agent/model part to open the agent layer; `ctrl+p` in a
+thread opens it too (on Home `ctrl+p` still toggles claude/grok for the next thread).
+
+On Home the mode is the mode of the next new thread and is remembered in `$RIPPERDOC_HOME/config` (`permission_mode=...`, also a
+row of Settings, where `full-access` makes every new thread start in full access; a `rip routine` takes it too); in a thread it is sent with
+`thread.configure {thread, permission_mode}` and takes effect from the next turn: ripd restarts the agent process quietly with
+`--resume` when that turn begins (the turn in flight keeps its old mode).
+
+**Full access and questions.** Claude's `bypassPermissions` auto-approves tools, but not the ones that need a person:
+`AskUserQuestion` still goes to the permission prompt tool (`--permission-prompt-tool stdio`, which ripd uses), as does a
+recognised dangerous `rm`. That is Anthropic's documented behaviour ([Agent SDK permissions](https://code.claude.com/docs/en/agent-sdk/permissions):
+"tools that require user interaction ... fall through to the callback, even in `bypassPermissions`"), so `full-access` is
+passed to Claude as `bypassPermissions` and ripd needs no auto-allow of its own: a question in a full-access thread reaches the
+question card below. Not tested against a live Claude in this repository (the fake `claude` of the tests asks it the same way);
+if a CLI version stopped routing it, ripd would have to auto-allow everything but `AskUserQuestion` itself, with the permission
+mode `default`.
+
+### Switching agent, model and effort in a thread
+
+The agent layer (`ctrl+p` in a thread, or a click on the agent and model of the caption) has three rows: Agent (claude, grok:
+those installed, as ripd's `agents.installed` says), Model (`default`, `opus`, `sonnet`, `haiku`, `fable`) and Effort (`default`,
+`low`, `medium`, `high`, `xhigh`, `max`); `←→` change a row, `↑↓` move, Enter or `[ Switch ]` applies, Esc closes. The model
+and the effort are Claude's: grok runs with its own default model (`grok agent` has `--model`, not offered yet). It only works
+while the thread is idle: with a turn running the layer says so and sends nothing, so stop it first.
+
+`thread.switch {thread, provider: "claude"|"grok", model?, effort?, permission_mode?}` answers the changed `Thread`, stores
+the choice (`Provider::Claude {permission_mode, model, effort}`; a grok thread keeps its flags in its command) and writes an
+`info` event, `→ switched to claude · opus · high (from the next turn)`. Then:
+
+- Same agent: the session goes on. The next turn starts `claude ... --permission-mode M --model X --effort Y --resume <session>`.
+- Another agent: the thread keeps its id and its transcript, the new agent starts a new session (the old session id is
+  dropped), and its first message carries the conversation so far (user and agent text, the way a fork's or an imported T3
+  thread's history travels; stored in the `reseed` table until sent). Full access stays on across the switch; coming back to
+  Claude from grok otherwise gets the TUI's mode of new threads.
+- The `usage` of the thread follows the agent that spends (`provider` changes, the model and the context start over); the
+  token and cost totals stay the thread's, and the rate-limit windows are per provider anyway.
+
+`model` is an alias or a full model name (letters, digits and `._-[]`, never starting with `-`), `effort` one of claude's
+`--effort` levels (`low`, `medium`, `high`, `xhigh`, `max`).
 
 ## Tools, subagents and titles
 
@@ -202,6 +243,78 @@ path to the text and notes it in the thread (`this agent does not take images`).
 A phone cannot upload through the TUI: Rex mobile has no file picker for a terminal. `rex cp FILE :dir/` copies from a computer
 with the Rex CLI to the host (then attach the host path), and `rex open FILE` goes the other way (host to client).
 
+## Questions from the agent
+
+When Claude asks through `AskUserQuestion`, the approval bar is replaced by a card: one question at a time (header, text,
+numbered options with their descriptions, then an "Other" row that is a text field), all answers sent together at the end.
+`1`-`9` or `↑↓` + Enter choose (Space toggles in a multi-select, Enter goes on), typing starts "Other", `shift+tab` goes back,
+`esc` `esc` skips (the agent hears that the question was skipped). `approval.answer {thread, request_id, answers}` is the RPC
+behind it, so another client can answer too; Rex shows such a thread as blocked with `kind=question`. It works in every
+permission mode, `full-access` included (see above). ACP agents have no such tool.
+
+## Notifications
+
+A thread that needs you (an approval or a question), ends a turn or fails notifies you when the TUI window is not the one you
+are looking at. Settings has rows `notify`, `notify_sound`, `notify_needs`, `notify_done` and `notify_error`. Outside Rex it is
+a macOS notification (`osascript`, the Glass sound). Inside Rex the TUI sends none of its own: Rex already makes system
+notifications of the `blocked`, `idle` and `error` states the TUI reports (OSC 7501), so an OSC 777 on top would show each twice
+(and the sound is Rex's setting). ripd notifies the same way for a thread that nobody is subscribed to (a routine's run, a
+thread an agent made), always with `osascript`.
+
+## Resume after a usage limit
+
+A turn that failed on a usage limit is continued by ripd at the reset: it sends "Continue where you left off." once, when the
+reset time named by the CLI (or by the rejected rate-limit window) has passed. The thread shows `⏸ limit — resumes at 14:40`.
+Only a thread still where the limit left it is continued: not one you went on with, one waiting for an answer, an archived one
+(a message would bring it back) or one more than a day past the reset (ripd was down). The Settings row `auto_resume=off`
+keeps the waits and resumes nothing; switching it on again continues what is still worth it.
+
+## Routines
+
+Agent tasks on a schedule or from a webhook, kept by ripd in its database (`routine.*` methods, `rip routine ...`):
+
+```
+rip routine add --title "Daily review" --cwd ~/code/app --at 07:30 --days mon,tue,wed,thu,fri \
+  --model opus --permission-mode full-access "Review yesterday's commits"
+rip routine add --title "Once" --once 2026-12-24T09:00:00+01:00 "..."      # also --every 6h
+rip routine add --title "CI failed" --webhook --filter 'body.status equals failed' --dedupe '{{body.run_id}}' "..."
+rip routine ls | run-now ID | enable ID | disable ID | edit ID ... | rm ID | import-t3 PATH
+```
+
+Every run is a new thread titled `<title> · <date>` (`--continue THREAD` sends every run to one thread instead). The thread runs
+with the routine's agent (`--provider claude|grok`), `--model` (Claude only) and `--permission-mode`; `full-access` is
+`bypassPermissions` for Claude and `--always-approve` for grok. Schedules: `--at HH:MM` (local time of the host of ripd,
+optionally `--days`), `--every 90s|30m|6h|1d` (at least 60 s), `--once ISO` (with an offset), `--webhook`. A webhook is
+`POST /hook/<routine id>` on ripd's `--ws` listener, with the listener's token as `Authorization: Bearer <token>` (or `?token=`);
+the token never reaches the agent, and the routine's prompt can quote the request with `{{request}}`, `{{body.x}}` and
+`{{headers.x}}`. Filters (`equals`, `notEquals`, `startsWith`, `in a|b|c`, `exists`; all must match) and a dedupe key keep
+unwanted and repeated deliveries out. `rip routine import-t3 PATH` reads the scheduled tasks of a T3 Code `statev2.sqlite`
+(a path on the host of ripd) and adds them switched off, so nothing runs twice while T3 still runs them (T3's `full-access` runtime
+becomes `full-access`). Routines have no effort setting yet.
+
+## Archive and delete
+
+`rip archive|unarchive THREAD` and, in the resume list (`ctrl+r`), `ctrl+a` hide or bring back the selected thread, `Tab` shows
+the archived ones, `ctrl+d` then `y` deletes it (`rip rm THREAD [--yes]`). The list groups threads by project. An archived thread
+only disappears from the lists: the next turn on it (a message, a queued message, a wake) brings it back. A delete removes the
+thread's history and, for a worktree ripd made, the worktree (refused while it has uncommitted changes; the branch stays when it
+has unmerged commits). ripd archives finished (idle or failed, nothing queued) threads that had no activity for
+`auto_archive_days` (Settings, default 7, `0` = never), checked hourly; imported T3 threads are left alone.
+
+## Thread tools over MCP
+
+Every thread but a worker gets four tools from `rip mcp` (injected by ripd; coordinators have their orchestrator tools besides):
+
+- `thread_create {prompt, cwd?, provider?, model?, effort?, worktree?}` starts another thread (Claude by default; `model` and
+  `effort` are Claude's and are checked like `thread.switch` checks them). When it finishes a turn the creator gets a
+  `[ripd] thread <id> ... finished` message with the last answer.
+- `thread_send {thread, text}` writes to a thread (the text arrives headed with the sender's id, so it can answer; a busy thread
+  takes it after its turn). Guards: not to itself, and at most 20 messages an hour from one thread to another (a ping-pong of two
+  agents would otherwise spend the limits), with an error that says so.
+- `thread_read {thread}` shows the state and the last answer; `thread_list {state?, archived?}` lists threads.
+
+Threads made by agents nest at most 3 deep. All of them see all threads of the daemon (one user, one trust domain).
+
 ## Reload: change ripperdoc with ripperdoc
 
 `rip reload` (in the repository, or with `RIPPERDOC_REPO` set) runs `cargo install --locked --path crates/ripd` and
@@ -214,10 +327,11 @@ restart. `--no-build` only restarts, `--build` insists on building, `--timeout S
 restarted, the error is shown), `--force` restarts at the deadline anyway (the turns in flight are lost). `rip reload --remote`
 only restarts.
 
-Agents can do it themselves: plain threads get an MCP tool `reload` (via `rip mcp --reload-only`, added next to the user's own MCP servers, which still
-load), a coordinator has it among its tools, a worker does not. The tool builds in the
-thread's directory and returns the compiler output as an error if the build fails; on success it returns at once and ripd
-restarts after the calling turn has ended, so call it last.
+Agents can do it themselves: every thread but a worker gets the `rip mcp --thread <id>` server (added next to the user's own MCP
+servers, which still load) with the thread tools below, and `reload` besides when the thread works inside the ripperdoc
+repository (or `RIPPERDOC_REPO` is set). `--reload-only` is the old name of `--plain` (no coordinator tools) and still works.
+The tool builds in the thread's directory and returns the compiler output as an error if the build fails; on success it
+returns at once and ripd restarts after the calling turn has ended, so call it last.
 
 The TUI reloads itself when the `rip` file on disk is replaced (checked every 3 seconds and after a reconnect): it saves the open thread, the unsent
 text and the chips in `$RIPPERDOC_HOME/tui-state-<pid>.json`, restores the terminal and execs the new binary.

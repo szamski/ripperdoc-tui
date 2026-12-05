@@ -5,25 +5,31 @@
 //! `seq`. Both streams reconnect on their own, so a ripd restart only shows as "disconnected".
 
 mod activity;
+mod ask;
 mod attach;
 pub(crate) mod chat;
 mod complete;
 mod icons;
 pub(crate) mod logo;
 mod md;
+mod model;
 mod settings;
 mod state;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_ask;
+#[cfg(test)]
 mod tests_complete;
+#[cfg(test)]
+mod tests_life;
 #[cfg(test)]
 mod tests_md;
 mod theme;
 mod tools;
 pub(crate) mod ui;
 
-use crate::conn::{Closer, Conn, grok};
+use crate::conn::{Closer, Conn, grok, grok_full_access};
 use crate::resume;
 use anyhow::Result;
 use ratatui::{
@@ -168,12 +174,17 @@ enum Overlay {
     Import(Import),
     Orch(OrchForm),
     Settings(settings::Settings),
+    Model(model::Pick),
 }
 
 #[derive(Default)]
 struct Picker {
     filter: String,
     sel: usize,
+    /// Archived threads are listed too (tab).
+    archived: bool,
+    /// A delete waits for a yes (ctrl+d): the thread's id.
+    confirm: Option<String>,
 }
 
 /// `marked` holds T3 thread ids; the rows themselves are `App::t3`.
@@ -227,10 +238,20 @@ enum Hit {
     Cancel,
     /// The `[×]` of the settings layer.
     SettingsClose,
+    /// The agent and model in the caption of a thread's prompt.
+    Model,
+    /// An option (row, index) of the agent layer, and its `[ Switch ]`.
+    ModelOpt(usize, usize),
+    ModelApply,
     /// A row of the settings layer (position among the visible ones).
     SettingsRow(usize),
     /// One of the pending approvals listed above the prompt.
     Approval(usize),
+    /// An option row (or "Other", past the last option) of the question card.
+    AskOpt(usize),
+    /// The card's next / submit button, and its skip button.
+    AskNext,
+    AskSkip,
 }
 
 /// An approval answer in the making: the one that needs more than a key.
@@ -247,6 +268,8 @@ enum Msg {
     /// The whole thread list, on every (re)connect.
     Snapshot(Vec<Thread>),
     Thread(Box<Thread>),
+    /// A thread was deleted.
+    Removed(String),
     /// ripd is reloading, or just gave up on it.
     Daemon(DaemonState),
     Down,
@@ -263,6 +286,9 @@ enum Msg {
     Queue(u64, String, QueueState),
     /// The slash commands, skills and MCP servers of a thread's agent, whole, when they change.
     Commands(u64, String, AgentCommands),
+    /// A thread a usage limit stopped: when it resets (unix seconds; `None` once that is over) and
+    /// whether ripd continues it by itself.
+    Resume(u64, String, Option<i64>, bool),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -361,6 +387,16 @@ fn commands(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
     Some(Msg::Commands(epoch, p["thread"].as_str()?.into(), c))
 }
 
+fn resume(epoch: u64, m: rip_proto::Rpc) -> Option<Msg> {
+    let p = m.params?;
+    Some(Msg::Resume(
+        epoch,
+        p["thread"].as_str()?.into(),
+        p["reset_at"].as_i64(),
+        p["auto"].as_bool().unwrap_or(true),
+    ))
+}
+
 fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
     let down = tx.clone();
     Stream::spawn(
@@ -377,6 +413,9 @@ fn threads_stream(tx: mpsc::Sender<Msg>) -> Stream {
             while let Ok(Some(m)) = c.read() {
                 let msg = match m.method.as_deref() {
                     Some("thread") => decode(m, "thread").map(|t| Msg::Thread(Box::new(t))),
+                    Some("thread_removed") => m
+                        .params
+                        .and_then(|p| p["thread"].as_str().map(|t| Msg::Removed(t.into()))),
                     Some("daemon") => decode(m, "daemon").map(Msg::Daemon),
                     Some("activity") => activity(m),
                     Some("usage") => usage(m),
@@ -412,6 +451,7 @@ fn events_stream(tx: mpsc::Sender<Msg>, epoch: u64, thread: String, mut next: u6
                     Some("delta") => delta(epoch, m),
                     Some("queue") => queue(epoch, m),
                     Some("commands") => commands(epoch, m),
+                    Some("resume") => resume(epoch, m),
                     _ => decode::<Event>(m, "event").map(|ev| {
                         next = ev.seq + 1;
                         Msg::Event(epoch, ev)
@@ -478,6 +518,10 @@ struct App {
     req: usize,
     /// Set while the chosen approval is answered with a rule or a reason.
     choice: Option<Choice>,
+    /// The card of the chosen request when it is an `AskUserQuestion` (see `card_now`).
+    ask: Option<ask::Card>,
+    /// Notifications decided on, delivered by the main loop (`deliver`).
+    notices: Vec<rip_proto::notify::Notice>,
     connected: bool,
     screen: Screen,
     /// The thread of the thread view; may be missing from `threads` for a moment after creation.
@@ -512,6 +556,8 @@ struct App {
     bottom: usize,
     /// Queued messages per thread, as ripd last said (only the open thread's stream tells).
     queue: HashMap<String, QueueState>,
+    /// Threads waiting for a usage limit to reset: (reset in unix seconds, ripd continues them).
+    limit_hold: HashMap<String, (i64, bool)>,
     /// What each thread's agent offers (`/` and `$` completion), as ripd last said.
     agent_cmds: HashMap<String, AgentCommands>,
     /// Prompt completion: selection and listings, and the popup of the frame being drawn.
@@ -586,6 +632,8 @@ impl App {
             answered: Default::default(),
             req: 0,
             choice: None,
+            ask: None,
+            notices: vec![],
             connected: true,
             screen: Screen::Home,
             current: None,
@@ -604,6 +652,7 @@ impl App {
             anchor: Default::default(),
             bottom: 0,
             queue: Default::default(),
+            limit_hold: Default::default(),
             agent_cmds: Default::default(),
             comp: Default::default(),
             pop: None,
@@ -652,6 +701,9 @@ impl App {
             while let Ok(m) = self.rx.try_recv() {
                 self.net(m);
                 self.dirty = true;
+            }
+            for n in std::mem::take(&mut self.notices) {
+                Self::deliver(&n);
             }
             if self.exe_check || checked.elapsed() >= Duration::from_secs(3) {
                 (checked, self.exe_check) = (Instant::now(), false);
@@ -829,12 +881,13 @@ impl App {
                 let pending = self.pending();
                 let (raw, msg) = if t.state == State::AwaitingApproval || !pending.is_empty() {
                     let what = pending.first().map(|e| ui::approval_what(&e.payload));
-                    (
-                        Phase::Blocked,
-                        what.map_or("Waiting for approval".into(), |w| {
-                            format!("Waiting for approval: {w}")
-                        }),
-                    )
+                    let asks = pending.first().is_some_and(|e| Self::is_question(e));
+                    let (phase, lead) = if asks {
+                        (Phase::Asking, "Waiting for your answer")
+                    } else {
+                        (Phase::Blocked, "Waiting for approval")
+                    };
+                    (phase, what.map_or(lead.into(), |w| format!("{lead}: {w}")))
                 } else if self.busy(&t.id) {
                     (Phase::Working, self.doing_now(&t.id))
                 } else if t.state == State::Failed {
@@ -861,13 +914,13 @@ impl App {
             ),
         };
         let (phase, msg) = match (raw, self.phase) {
-            (Phase::Idle, Phase::Working | Phase::Blocked) if !self.interrupted => {
+            (Phase::Idle, Phase::Working | Phase::Blocked | Phase::Asking) if !self.interrupted => {
                 (Phase::Done, "finished".into())
             }
             (Phase::Idle, Phase::Done) => (Phase::Done, "finished".into()),
             _ => (raw, msg),
         };
-        if !matches!(phase, Phase::Working | Phase::Blocked) {
+        if !matches!(phase, Phase::Working | Phase::Blocked | Phase::Asking) {
             self.interrupted = false;
         }
         self.phase = phase;
@@ -940,6 +993,24 @@ impl App {
         self.threads = tree(self.raw.clone());
     }
 
+    /// A thread is gone (deleted here or elsewhere); the screen that showed it goes home.
+    fn forget(&mut self, id: &str) {
+        self.raw.retain(|t| t.id != id);
+        self.threads = tree(self.raw.clone());
+        self.events.remove(id);
+        self.live.remove(id);
+        self.act.remove(id);
+        self.usage.remove(id);
+        self.turn_base.remove(id);
+        self.sent.remove(id);
+        self.chat.remove(id);
+        self.queue.remove(id);
+        self.agent_cmds.remove(id);
+        if self.current.as_deref() == Some(id) {
+            self.go_home();
+        }
+    }
+
     /// Make the transcript stream follow the open thread, replaying only what the cache lacks.
     fn subscribe(&mut self) {
         let Some(id) = self.current.clone() else {
@@ -1010,8 +1081,10 @@ impl App {
                     self.act.remove(&t.id);
                     self.turn_base.remove(&t.id);
                 }
+                self.notify_change(&t);
                 self.upsert(*t);
             }
+            Msg::Removed(id) => self.forget(&id),
             Msg::Activity(id, Some(a)) => {
                 self.skew = local_ms() - a.now;
                 let ran = Duration::from_millis((a.now - a.since).max(0) as u64);
@@ -1051,6 +1124,15 @@ impl App {
                 self.agent_cmds.insert(thread, c);
             }
             Msg::Commands(..) => {}
+            Msg::Resume(g, thread, reset, auto)
+                if self.sub.as_ref().is_some_and(|s| s.epoch == g) =>
+            {
+                match reset {
+                    Some(r) => self.limit_hold.insert(thread, (r, auto)),
+                    None => self.limit_hold.remove(&thread),
+                };
+            }
+            Msg::Resume(..) => {}
             Msg::Daemon(d) => {
                 self.drain = d.draining.then_some(d.active_turns);
                 if let Some(e) = d.error.filter(|_| !d.draining) {
@@ -1085,6 +1167,100 @@ impl App {
                 }
             }
             Msg::Event(..) => {}
+        }
+    }
+
+    /// A thread changed state: if that needs the user (an approval, a question) or ends a turn,
+    /// and the window is not the one they are looking at, queue a notification. Settings are read
+    /// from the config file each time, so a change in Settings counts at once.
+    fn notify_change(&mut self, t: &Thread) {
+        use rip_proto::notify;
+        let Some(was) = self.raw.iter().find(|x| x.id == t.id).map(|x| x.state) else {
+            return;
+        };
+        if matches!(t.role, Role::Worker { .. }) {
+            return;
+        }
+        let cfg = notify::Cfg::read(&self.home);
+        if let Some(kind) = notify::kind_of(was, t.state)
+            && notify::decide(&cfg, kind, self.focus)
+        {
+            self.notices
+                .push(notify::notice(kind, &self.label(t), &cfg));
+        }
+    }
+
+    /// Show a notification with `osascript`. Inside Rex there is nothing to do: it notifies from
+    /// the status OSC 7501 already (blocked / idle / error), and a second one would be a duplicate.
+    fn deliver(n: &rip_proto::notify::Notice) {
+        use rip_proto::notify;
+        if !notify::in_rex(std::env::var("TERM_PROGRAM").ok().as_deref()) {
+            notify::system(n);
+        }
+    }
+
+    /// The request is an `AskUserQuestion`: it has `questions` to show as a card.
+    fn is_question(e: &Event) -> bool {
+        e.payload["questions"]
+            .as_array()
+            .is_some_and(|q| !q.is_empty())
+    }
+
+    /// The first request waiting is a question (what the terminal status says).
+    fn asking(&self) -> bool {
+        self.pending().first().is_some_and(|e| Self::is_question(e))
+    }
+
+    /// The card of the chosen request, made when it is a question and dropped when it is not (or
+    /// is gone: answered elsewhere, turn over).
+    fn card_now(&mut self) -> Option<&mut ask::Card> {
+        let want = self.chosen().and_then(|e| {
+            let qs = rip_proto::ask::parse(&e.payload["questions"])?;
+            Some((e.seq, qs))
+        });
+        match (want, self.current.clone()) {
+            (Some((seq, qs)), Some(thread)) => {
+                if !self
+                    .ask
+                    .as_ref()
+                    .is_some_and(|c| c.thread == thread && c.seq == seq)
+                {
+                    self.ask = Some(ask::Card::new(thread, seq, qs));
+                }
+            }
+            _ => self.ask = None,
+        }
+        self.ask.as_mut()
+    }
+
+    /// What the card asked of us: send the answers, or skip (a deny with a reason).
+    fn card_out(&mut self, out: ask::Out) {
+        match out {
+            ask::Out::Stay => {}
+            ask::Out::Skip => {
+                self.answer_with(Decision::Deny, false, Some("skipped the question".into()));
+            }
+            ask::Out::Submit(answers) => {
+                let (Some(id), Some((seq, rid))) = (
+                    self.current.clone(),
+                    self.chosen().map(|e| {
+                        (
+                            e.seq,
+                            e.payload["request_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_string(),
+                        )
+                    }),
+                ) else {
+                    return;
+                };
+                let p = json!({"thread": id, "request_id": rid, "answers": answers});
+                if self.call("approval.answer", p).is_some() {
+                    self.answered.insert((id, seq));
+                    self.status.clear();
+                }
+            }
         }
     }
 
@@ -1174,12 +1350,25 @@ impl App {
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 
+    /// How a thread that made another one is called; its short id when it is gone.
+    fn parent_label(&self, id: &str) -> String {
+        self.threads
+            .iter()
+            .find(|t| t.id == id)
+            .map_or_else(|| id[..8.min(id.len())].to_string(), |t| self.label(t))
+    }
+
     fn provider(&self) -> Provider {
         if self.claude {
             // Always explicit: the user's own default mode in claude's settings would win otherwise.
             Provider::Claude {
                 permission_mode: Some(self.mode.clone()),
+                model: None,
+                effort: None,
             }
+        } else if self.mode == rip_proto::FULL_ACCESS {
+            // The only mode grok has besides asking about everything.
+            grok_full_access()
         } else {
             grok()
         }
@@ -1222,6 +1411,16 @@ impl App {
         if k.code == KeyCode::F(2) {
             return self.open_settings();
         }
+        // A question owns the keyboard (what is typed is its "Other"); ctrl and alt keys still work.
+        if self.screen == Screen::Thread
+            && !k
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && let Some(c) = self.card_now()
+        {
+            let out = c.key(k);
+            return self.card_out(out);
+        }
         // The popup comes before everything below: Esc closes it (and is not the first half of
         // esc esc), ctrl+p / ctrl+n move in it.
         if self.complete_key(k) {
@@ -1259,6 +1458,7 @@ impl App {
                 KeyCode::Char('t') if self.screen == Screen::Thread => self.toggle_tools(),
                 KeyCode::Char('t') => self.open_import(),
                 KeyCode::Char('p') if self.screen == Screen::Home => self.claude = !self.claude,
+                KeyCode::Char('p') => self.open_model(),
                 KeyCode::Char('s') if self.screen == Screen::Thread => self.send_with(true),
                 KeyCode::Char('e') if self.screen == Screen::Thread => self.scroll = 0,
                 KeyCode::Char('u') if self.screen == Screen::Thread => {
@@ -1435,6 +1635,11 @@ impl App {
         if self.overlay.is_some() {
             return;
         }
+        if self.screen == Screen::Thread
+            && let Some(c) = self.card_now()
+        {
+            return c.paste(s);
+        }
         let s = s.replace("\r\n", "\n").replace('\r', "\n");
         let words = attach::tokens(s.trim());
         let files: Vec<PathBuf> = words
@@ -1541,7 +1746,7 @@ impl App {
         };
         match self.overlay.take() {
             Some(Overlay::Picker(mut p)) => {
-                let n = self.picked(&p.filter).len().saturating_sub(1);
+                let n = self.picked_in(&p).len().saturating_sub(1);
                 p.sel = if up {
                     p.sel.saturating_sub(STEP)
                 } else {
@@ -1589,7 +1794,7 @@ impl App {
             }
             Some(Hit::Pick(i)) => {
                 let id = match &self.overlay {
-                    Some(Overlay::Picker(p)) => self.picked(&p.filter).get(i).map(|t| t.id.clone()),
+                    Some(Overlay::Picker(p)) => self.picked_in(p).get(i).map(|t| t.id.clone()),
                     _ => None,
                 };
                 if let Some(id) = id {
@@ -1611,6 +1816,17 @@ impl App {
             }
             Some(Hit::Tools) => self.toggle_tools(),
             Some(Hit::Mode) => self.cycle_mode(),
+            Some(Hit::Model) => self.open_model(),
+            Some(Hit::ModelOpt(r, i)) => {
+                if let Some(Overlay::Model(p)) = &mut self.overlay {
+                    p.set(r, i);
+                }
+            }
+            Some(Hit::ModelApply) => {
+                if let Some(Overlay::Model(p)) = self.overlay.take() {
+                    self.overlay = self.apply_model(p).map(Overlay::Model);
+                }
+            }
             Some(Hit::Stop) if self.stoppable() => self.interrupt(),
             Some(Hit::Stop) => {}
             // The prompt always has the keyboard; in a thread a click on it also goes to the tail.
@@ -1627,6 +1843,12 @@ impl App {
             Some(Hit::Confirm) => self.confirm_choice(),
             Some(Hit::Cancel) => self.cancel_choice(),
             Some(Hit::Approval(i)) => self.req = i,
+            Some(h @ (Hit::AskOpt(_) | Hit::AskNext | Hit::AskSkip)) => {
+                if let Some(c) = self.card_now() {
+                    let out = c.click(h);
+                    self.card_out(out);
+                }
+            }
             Some(Hit::SettingsClose) => self.overlay = None,
             Some(Hit::SettingsRow(i)) => {
                 if let Some(Overlay::Settings(s)) = &mut self.overlay {
@@ -1656,10 +1878,14 @@ impl App {
             }
             Screen::Thread => {
                 let Some(t) = self.cur() else { return };
-                let Provider::Claude { permission_mode } = &t.provider else {
-                    return;
+                let next = match &t.provider {
+                    Provider::Claude {
+                        permission_mode, ..
+                    } => state::next_mode(permission_mode.as_deref().unwrap_or("default")),
+                    // grok: asks about everything, or never asks.
+                    p if p.full_access() => "default",
+                    _ => rip_proto::FULL_ACCESS,
                 };
-                let next = state::next_mode(permission_mode.as_deref().unwrap_or("default"));
                 let id = t.id.clone();
                 self.call(
                     "thread.configure",
@@ -1948,7 +2174,58 @@ impl App {
             Overlay::Import(i) => self.import_key(i, k).map(Overlay::Import),
             Overlay::Orch(f) => self.orch_key(f, k).map(Overlay::Orch),
             Overlay::Settings(s) => self.settings_key(s, k).map(Overlay::Settings),
+            Overlay::Model(p) => self.model_key(p, k).map(Overlay::Model),
         };
+    }
+
+    // ---- agent and model ---------------------------------------------------------------
+
+    /// ctrl+p in a thread: the layer that switches its agent, model and effort.
+    fn open_model(&mut self) {
+        let Some(t) = self.cur().cloned() else { return };
+        self.status.clear();
+        // ripd says which agents it can start; when it cannot be asked, both are offered.
+        let on = self.call("agents.installed", Value::Null);
+        let has = |a: &str| on.as_ref().is_none_or(|v| v[a].as_bool().unwrap_or(false));
+        self.status.clear();
+        self.overlay = Some(Overlay::Model(model::Pick::new(
+            &t,
+            (has("claude"), has("grok")),
+        )));
+    }
+
+    fn model_key(&mut self, mut p: model::Pick, k: KeyEvent) -> Option<model::Pick> {
+        match p.key(k) {
+            model::Act::Close => None,
+            model::Act::Apply => self.apply_model(p),
+            model::Act::Stay => Some(p),
+        }
+    }
+
+    /// Switch the thread (ripd refuses while a turn runs, and says so); `None` closes the layer.
+    fn apply_model(&mut self, p: model::Pick) -> Option<model::Pick> {
+        let t = self.threads.iter().find(|t| t.id == p.thread)?.clone();
+        if self.busy(&t.id) {
+            self.status = "a turn is running: stop it (ctrl+c), then switch".into();
+            return Some(p);
+        }
+        if p.same_as(&t) {
+            return None;
+        }
+        let (provider, model, effort) = p.choice();
+        let sent = self.call(
+            "thread.switch",
+            json!({"thread": t.id, "provider": provider, "model": model, "effort": effort, "permission_mode": self.mode}),
+        );
+        match sent {
+            Some(v) => {
+                if let Ok(t) = serde_json::from_value(v) {
+                    self.upsert(t);
+                }
+                None
+            }
+            None => Some(p),
+        }
     }
 
     // ---- settings ----------------------------------------------------------------------
@@ -2022,12 +2299,19 @@ impl App {
         }
     }
 
-    /// Threads whose label, provider, state, id or directory contain every word of `filter`.
-    fn picked(&self, filter: &str) -> Vec<&Thread> {
-        let words: Vec<String> = filter.split_whitespace().map(str::to_lowercase).collect();
-        self.threads
+    /// What the picker lists: the threads whose label, provider, state, id or directory contain
+    /// every word of the filter (archived ones only when asked for), grouped by project (groups in
+    /// the order their first thread appears, threads keeping their order inside a group, workers
+    /// under their coordinator).
+    fn picked_in(&self, p: &Picker) -> Vec<&Thread> {
+        let words: Vec<String> = p.filter.split_whitespace().map(str::to_lowercase).collect();
+        let mut rows: Vec<&Thread> = self
+            .threads
             .iter()
             .filter(|t| {
+                if t.archived_at.is_some() && !p.archived {
+                    return false;
+                }
                 let hay = format!(
                     "{} {} {} {}",
                     self.label(t),
@@ -2038,18 +2322,71 @@ impl App {
                 .to_lowercase();
                 words.iter().all(|w| hay.contains(w))
             })
-            .collect()
+            .collect();
+        let mut projects: Vec<&str> = vec![];
+        for t in &rows {
+            if !projects.contains(&t.project.as_str()) {
+                projects.push(&t.project);
+            }
+        }
+        rows.sort_by_key(|t| projects.iter().position(|p| *p == t.project));
+        rows
+    }
+
+    /// `thread.archive` / `thread.unarchive` on the selected thread.
+    fn archive_thread(&mut self, id: &str, on: bool) {
+        self.status.clear();
+        let method = if on {
+            "thread.archive"
+        } else {
+            "thread.unarchive"
+        };
+        if let Some(t) = self
+            .call(method, json!({"thread": id}))
+            .and_then(|v| serde_json::from_value::<Thread>(v).ok())
+        {
+            self.upsert(t);
+        }
+    }
+
+    /// `thread.delete`; a refusal (a turn in flight, a worktree with uncommitted changes) is the status.
+    fn delete_thread(&mut self, id: &str) {
+        self.status.clear();
+        if self.call("thread.delete", json!({"thread": id})).is_some() {
+            self.forget(id);
+        }
     }
 
     fn picker_key(&mut self, mut p: Picker, k: KeyEvent) -> Option<Picker> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        let n = self.picked(&p.filter).len();
+        // A delete waits for a y; any other key is a no.
+        if let Some(id) = p.confirm.take() {
+            if matches!(k.code, KeyCode::Char('y' | 'Y')) {
+                self.delete_thread(&id);
+                p.sel = p.sel.min(self.picked_in(&p).len().saturating_sub(1));
+            }
+            return Some(p);
+        }
+        let n = self.picked_in(&p).len();
         match k.code {
             KeyCode::Esc => return None,
             KeyCode::Char('r') if ctrl => return None,
             KeyCode::Char('u') if ctrl => p.filter.clear(),
+            KeyCode::Tab => p.archived = !p.archived,
+            KeyCode::Char('a') if ctrl => {
+                if let Some((id, on)) = self
+                    .picked_in(&p)
+                    .get(p.sel)
+                    .map(|t| (t.id.clone(), t.archived_at.is_none()))
+                {
+                    self.archive_thread(&id, on);
+                }
+            }
+            KeyCode::Char('d') if ctrl => {
+                p.confirm = self.picked_in(&p).get(p.sel).map(|t| t.id.clone());
+            }
             KeyCode::Enter => {
-                if let Some(id) = self.picked(&p.filter).get(p.sel).map(|t| t.id.clone()) {
+                if let Some(id) = self.picked_in(&p).get(p.sel).map(|t| t.id.clone()) {
                     self.open_thread(id);
                     return None;
                 }
@@ -2071,7 +2408,7 @@ impl App {
             _ => {}
         }
         // The list shrinks while typing; the selection must stay on a row.
-        p.sel = p.sel.min(self.picked(&p.filter).len().saturating_sub(1));
+        p.sel = p.sel.min(self.picked_in(&p).len().saturating_sub(1));
         Some(p)
     }
 

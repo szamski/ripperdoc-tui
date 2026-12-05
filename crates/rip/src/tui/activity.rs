@@ -1,6 +1,6 @@
 //! What the terminal is told about the open thread: its title (OSC 2) and its Rex program status
 //! (OSC 7501, <https://www.superlogical.com/rex/docs/build/program-status>): `idle`, `working`,
-//! `blocked` (with `kind=permission`), `done` (survives the process, until the user looks) and
+//! `blocked` (with `kind=permission`, or `question` for an AskUserQuestion), `done` (survives the process, until the user looks) and
 //! `error`. `title` and `msg` are base64 of UTF-8 without control characters.
 
 /// The last status told to Rex. `Done` is what an ended turn leaves until the user does something.
@@ -10,6 +10,8 @@ pub(super) enum Phase {
     Idle,
     Working,
     Blocked,
+    /// Blocked on a question the user must answer (`kind=question`).
+    Asking,
     Done,
     Error,
 }
@@ -19,7 +21,7 @@ impl Phase {
         match self {
             Self::Idle => "idle",
             Self::Working => "working",
-            Self::Blocked => "blocked",
+            Self::Blocked | Self::Asking => "blocked",
             Self::Done => "done",
             Self::Error => "error",
         }
@@ -63,8 +65,10 @@ fn clean(s: &str, max: usize) -> String {
 pub(super) fn osc(phase: Phase, app: &str, title: &str, msg: &str) -> String {
     let title = clean(title, 190);
     let mut s = format!("\x1b]2;{title}\x07\x1b]7501;state={}", phase.word());
-    if phase == Phase::Blocked {
-        s.push_str(":kind=permission");
+    match phase {
+        Phase::Blocked => s.push_str(":kind=permission"),
+        Phase::Asking => s.push_str(":kind=question"),
+        _ => {}
     }
     if !app.is_empty() {
         s.push_str(&format!(":app={app}"));
@@ -107,6 +111,10 @@ mod tests {
         assert_eq!(
             osc(Phase::Blocked, "grok", "t", "Bash rm x"),
             "\x1b]2;t\x07\x1b]7501;state=blocked:kind=permission:app=grok:title=dA==:msg=QmFzaCBybSB4\x1b\\"
+        );
+        assert_eq!(
+            osc(Phase::Asking, "claude-code", "t", "Which format?"),
+            "\x1b]2;t\x07\x1b]7501;state=blocked:kind=question:app=claude-code:title=dA==:msg=V2hpY2ggZm9ybWF0Pw==\x1b\\"
         );
         assert_eq!(
             osc(Phase::Idle, "", "", ""),

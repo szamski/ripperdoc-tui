@@ -49,7 +49,7 @@ impl Row {
 
 const ON_OFF: &[&str] = &["on", "off"];
 
-pub const ROWS: [Row; 13] = [
+pub const ROWS: [Row; 20] = [
     Row {
         section: "Appearance",
         key: "tools",
@@ -110,9 +110,9 @@ pub const ROWS: [Row; 13] = [
         section: "Editor & Input",
         key: "permission_mode",
         name: "Permission mode (new)",
-        kind: Kind::Choice(&["default", "acceptEdits", "auto", "plan"]),
+        kind: Kind::Choice(&["default", "acceptEdits", "auto", "plan", "full-access"]),
         default: "default",
-        tip: "Claude permission mode of new threads. shift+tab on Home changes it too.",
+        tip: "Mode of new threads; full-access never asks. shift+tab on Home too.",
     },
     Row {
         section: "Editor & Input",
@@ -132,11 +132,67 @@ pub const ROWS: [Row; 13] = [
     },
     Row {
         section: "Threads",
+        key: "auto_resume",
+        name: "Resume after limit",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "A turn that a usage limit stopped is continued by ripd when the limit resets.",
+    },
+    Row {
+        section: "Threads",
         key: "snapshots",
         name: "Snapshots",
         kind: Kind::Choice(ON_OFF),
         default: "on",
         tip: "ripd snapshots the working tree around each turn, so a turn can be undone.",
+    },
+    Row {
+        section: "Threads",
+        key: "auto_archive_days",
+        name: "Auto-archive (days)",
+        kind: Kind::Choice(&["0", "1", "3", "7", "14", "30", "90"]),
+        default: "7",
+        tip: "Finished threads idle this many days leave the resume list (0 = never).",
+    },
+    Row {
+        section: "Notifications",
+        key: "notify",
+        name: "Notifications",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "Notify when a thread needs you or ends a turn and the window is unfocused.",
+    },
+    Row {
+        section: "Notifications",
+        key: "notify_sound",
+        name: "Sound",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "The Glass sound. Not in Rex: it notifies itself.",
+    },
+    Row {
+        section: "Notifications",
+        key: "notify_needs",
+        name: "When it needs you",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "An approval or a question is waiting for an answer.",
+    },
+    Row {
+        section: "Notifications",
+        key: "notify_done",
+        name: "When a turn ends",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "The agent finished its turn.",
+    },
+    Row {
+        section: "Notifications",
+        key: "notify_error",
+        name: "When it fails",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "The turn ended with an error.",
     },
     Row {
         section: "Usage",

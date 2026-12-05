@@ -141,7 +141,7 @@ fn padded(mut spans: Vec<Span<'static>>, w: usize, bg: Style) -> Line<'static> {
 }
 
 /// `21:50` in local time for a unix-ms timestamp; nothing for an unknown one.
-fn clock(ts: i64) -> Option<String> {
+pub(super) fn clock(ts: i64) -> Option<String> {
     if ts <= 0 {
         return None;
     }
@@ -375,9 +375,15 @@ fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
         st = st.bold();
     }
     let from = out.len();
+    // An AskUserQuestion is a question: answered or skipped rather than allowed or denied.
+    let ask = ev.payload["questions"].is_array();
     wrap(
         out,
-        &format!("Approval: {}", approval_what(&ev.payload)),
+        &format!(
+            "{}: {}",
+            if ask { "Question" } else { "Approval" },
+            approval_what(&ev.payload)
+        ),
         c.w,
         st,
         "◆ ",
@@ -385,10 +391,11 @@ fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     let Some(allowed) = outcome(c.all, ev) else {
         return;
     };
-    let (text, color) = if allowed {
-        ("✓ allowed", th::OK)
-    } else {
-        ("✕ denied", th::ERROR)
+    let (text, color) = match (allowed, ask) {
+        (true, false) => ("✓ allowed", th::OK),
+        (false, false) => ("✕ denied", th::ERROR),
+        (true, true) => ("✓ answered", th::OK),
+        (false, true) => ("✕ skipped", th::ERROR),
     };
     let used = out[from..].last().map_or(0, Line::width);
     if used + 2 + text.width() <= c.w {
@@ -785,13 +792,15 @@ impl App {
             .is_some_and(|t| t.state == State::AwaitingApproval)
             && !self.sent.contains_key(id);
         if waiting {
+            let what = if self.asking() {
+                "Waiting for your answer"
+            } else {
+                "Waiting for approval"
+            };
             return Some((
                 Line::from(vec![
                     Span::styled(format!("{} ", icon(Icon::Bullet)), th::ACCENT.fg()),
-                    Span::styled(
-                        clip("Waiting for approval", w.saturating_sub(2)),
-                        th::WARNING.fg(),
-                    ),
+                    Span::styled(clip(what, w.saturating_sub(2)), th::WARNING.fg()),
                 ]),
                 false,
             ));

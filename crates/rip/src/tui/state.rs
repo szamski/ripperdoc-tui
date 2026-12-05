@@ -11,7 +11,7 @@ use std::{
 };
 
 /// `shift+tab` walks this ring.
-pub const MODES: [&str; 4] = ["default", "acceptEdits", "auto", "plan"];
+pub const MODES: [&str; 5] = ["default", "acceptEdits", "auto", "plan", "full-access"];
 
 pub fn next_mode(cur: &str) -> &'static str {
     let i = MODES.iter().position(|m| *m == cur);
@@ -164,11 +164,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn modes_cycle_through_the_four() {
+    fn modes_cycle_through_the_five() {
         assert_eq!(next_mode("default"), "acceptEdits");
         assert_eq!(next_mode("acceptEdits"), "auto");
         assert_eq!(next_mode("auto"), "plan");
-        assert_eq!(next_mode("plan"), "default");
+        assert_eq!(next_mode("plan"), "full-access");
+        assert_eq!(next_mode("full-access"), "default");
         assert_eq!(next_mode("bypassPermissions"), "default");
     }
 

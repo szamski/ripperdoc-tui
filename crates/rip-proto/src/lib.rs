@@ -1,6 +1,9 @@
 //! Domain types and JSON-RPC 2.0 messages shared by `ripd` and `rip`.
 
+pub mod ask;
+pub mod notify;
 pub mod orch;
+pub mod routine;
 pub mod rules;
 
 use serde::{Deserialize, Serialize};
@@ -19,10 +22,40 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
-    /// `claude -p` over stream-json. `permission_mode` is passed as `--permission-mode`.
-    Claude { permission_mode: Option<String> },
-    /// Any Agent Client Protocol agent started as `command` (speaks JSON-RPC on stdio).
+    /// `claude -p` over stream-json. `permission_mode` is passed as `--permission-mode`
+    /// (`full-access` as `bypassPermissions`); `model` and `effort` as `--model` and `--effort`.
+    Claude {
+        permission_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        effort: Option<String>,
+    },
+    /// Any Agent Client Protocol agent started as `command` (speaks JSON-RPC on stdio). A
+    /// `--always-approve` in it is the agent's own `full-access`.
     Acp { command: Vec<String> },
+}
+
+/// The permission mode that lets the agent do anything without asking.
+pub const FULL_ACCESS: &str = "full-access";
+/// What `--model` offers besides the CLI's own default (any full model name is accepted too).
+pub const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+/// `claude --effort` levels.
+pub const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+impl Provider {
+    /// The agent never asks (Claude: `bypassPermissions`; ACP: started with `--always-approve`).
+    pub fn full_access(&self) -> bool {
+        match self {
+            Provider::Claude {
+                permission_mode, ..
+            } => matches!(
+                permission_mode.as_deref(),
+                Some(FULL_ACCESS | "bypassPermissions")
+            ),
+            Provider::Acp { command } => command.iter().any(|a| a == "--always-approve"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +128,19 @@ pub struct Thread {
     /// Unix milliseconds of the thread's last event; ripd fills it in whenever it reads the thread.
     #[serde(default)]
     pub updated_at: i64,
+    /// Unix milliseconds when the thread was archived (by the user, or by ripd after
+    /// `auto_archive_days` of quiet); `None` while it is in the main list. Archived threads keep
+    /// everything and are restored by `thread.unarchive` or by the next message sent to them.
+    #[serde(default)]
+    pub archived_at: Option<i64>,
+    /// The thread whose agent created this one through its MCP tools (`thread_create`); the
+    /// chain of these is at most `MAX_SPAWN_DEPTH` long.
+    #[serde(default)]
+    pub created_by: Option<ThreadId>,
 }
+
+/// How many agent-created threads may hang below one another (a thread made by a person is depth 0).
+pub const MAX_SPAWN_DEPTH: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -352,6 +397,10 @@ pub struct CreateParams {
     /// Run the thread in a new git worktree; `Some("")`/`None` name means a short thread id.
     #[serde(default)]
     pub worktree: Option<WorktreeSpec>,
+    /// The thread whose agent asks for this one (the MCP `thread_create` tool); refused beyond
+    /// `MAX_SPAWN_DEPTH`.
+    #[serde(default)]
+    pub parent: Option<ThreadId>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -369,6 +418,10 @@ pub struct SendParams {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub mode: SendMode,
+    /// The thread whose agent sends this (the MCP `thread_send` tool): the text is headed with
+    /// who wrote it, and a thread cannot send to itself.
+    #[serde(default)]
+    pub from: Option<ThreadId>,
 }
 
 /// What `thread.send` does with a message for a thread that is in a turn.
@@ -469,10 +522,27 @@ impl Attached {
 }
 
 /// `thread.configure`: the claude `--permission-mode` from the thread's next turn on (`None` =
-/// the CLI's own default).
+/// the CLI's own default). An ACP agent takes `default` and `full-access` only.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ConfigureParams {
     pub thread: ThreadId,
+    pub permission_mode: Option<String>,
+}
+
+/// `thread.switch`: the idle thread continues with this agent, model and effort from its next
+/// turn on. The same provider keeps its session (`--resume`); another one starts a new session
+/// whose first message carries the conversation. `model` and `effort` are Claude's (`None` = the
+/// CLI's default); `permission_mode` is the mode a thread switching to Claude from another agent
+/// gets, unless it was in full access.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SwitchParams {
+    pub thread: ThreadId,
+    pub provider: orch::ProviderChoice,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
     pub permission_mode: Option<String>,
 }
 
@@ -527,6 +597,17 @@ pub struct ApprovalParams {
     /// Deny only (claude): why, so the agent can adapt.
     #[serde(default)]
     pub reason: Option<String>,
+}
+
+/// `approval.answer`: the answers to a pending `AskUserQuestion` request (an `approval_request`
+/// event with `questions`); declining to answer is `approval.respond` with `deny`.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AnswerParams {
+    pub thread: ThreadId,
+    pub request_id: String,
+    /// One entry per question, in order: the labels chosen (several only for a multi-select) or
+    /// the text typed for "Other". See [`ask::answer_input`].
+    pub answers: Vec<Vec<String>>,
 }
 
 /// `t3.list`: threads of the T3 Code project whose directory is `cwd` or contains it.
@@ -695,12 +776,20 @@ pub fn config_value(home: &Path, key: &str) -> Option<String> {
 
 /// The keys ripd reads from the config and lets a client change (`config.get` / `config.set`):
 /// (key, default, allowed values). Everything else in the file belongs to the TUI.
-pub const CONFIG_KEYS: [(&str, &str, &[&str]); 3] = [
+pub const CONFIG_KEYS: [(&str, &str, &[&str]); 5] = [
     ("auto_title", "on", &["on", "off"]),
     // Snapshots of the working tree around each turn (`snapshots.*`, undo).
     ("snapshots", "on", &["on", "off"]),
     // Electricity mix of the eco estimate: the provider's own (any unknown name), or an average.
     ("eco_mix", "auto", &["auto", "USA", "WOR", "POL"]),
+    // Days an idle, finished thread stays in the main list before ripd archives it; 0 = never.
+    (
+        "auto_archive_days",
+        "7",
+        &["0", "1", "3", "7", "14", "30", "90"],
+    ),
+    // A turn that failed on a usage limit gets "Continue where you left off." at the reset.
+    ("auto_resume", "on", &["on", "off"]),
 ];
 
 /// Whether `config.set` may store `value` under `key`.
