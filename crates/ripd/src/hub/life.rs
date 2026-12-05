@@ -4,7 +4,9 @@
 //! An archived thread is only hidden by the clients (`Thread::archived_at`): nothing else about it
 //! changes, and the next turn on it (a message, a queued message, a wake) brings it back. Delete
 //! removes the thread's rows and files and, when ripd made a git worktree for it, the worktree too,
-//! unless that has uncommitted work. Snapshots keep their own retention (30 days).
+//! unless that has uncommitted work (ignored files count) or commits no branch holds, or another
+//! thread works in it. The thread's snapshot rows go with it; the rest of the snapshots keep
+//! their own retention (30 days).
 
 use super::*;
 use rip_proto::MAX_SPAWN_DEPTH;
@@ -16,6 +18,45 @@ const AUTO_ARCHIVE_EVERY: Duration = Duration::from_secs(3600);
 const MAX_RELAYS_PER_HOUR: usize = 20;
 /// What a finished thread's report to its creator carries at most (characters).
 const REPORT_MAX: usize = 8000;
+
+/// Whether `cwd` is `dir` or below it (symlinks resolved when the paths exist).
+fn inside(cwd: &str, dir: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    Path::new(cwd).starts_with(dir) || real(Path::new(cwd)).starts_with(real(dir))
+}
+
+/// A delete refused only because the worktree holds git-ignored files; `force` removes them.
+#[derive(Debug)]
+pub struct NeedsForce(pub String);
+
+impl std::fmt::Display for NeedsForce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NeedsForce {}
+
+/// "N ignored files (target/, node_modules/, .env…)": the top-level entries of `paths`.
+fn ignored_summary(paths: &str) -> String {
+    let mut top: Vec<String> = vec![];
+    for l in paths.lines() {
+        let e = match l.split_once('/') {
+            Some((d, _)) => format!("{d}/"),
+            None => l.to_string(),
+        };
+        if !top.contains(&e) {
+            top.push(e);
+        }
+    }
+    let more = if top.len() > 3 { "…" } else { "" };
+    top.truncate(3);
+    format!(
+        "{} ignored files ({}{more})",
+        paths.lines().count(),
+        top.join(", ")
+    )
+}
 
 /// What `thread.delete` did besides removing the thread.
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
@@ -113,21 +154,39 @@ impl Hub {
 
     /// `thread.delete`: the thread, its events and everything ripd keeps for it; its worktree when
     /// ripd created one. Refused (nothing removed) for a thread in a turn, a coordinator (archive
-    /// it), and a worktree with uncommitted changes.
-    pub async fn delete(self: &Arc<Self>, id: &str) -> Result<Deleted> {
+    /// it), and a worktree with uncommitted or untracked files, with commits that no branch holds,
+    /// or in use by another thread. Git-ignored files alone are refused with `NeedsForce` (what
+    /// would go); `force` deletes them with the worktree.
+    pub async fn delete(self: &Arc<Self>, id: &str, force: bool) -> Result<Deleted> {
+        // Under `agents` (the lock `start_turn` holds), so no turn can begin between the check
+        // that the thread is quiet and the mark that keeps it so; the idle agent goes with it.
+        {
+            let mut agents = self.agents.lock().unwrap();
+            let db = self.db.lock().unwrap();
+            let t = load(&db, id)?;
+            if matches!(t.state, State::Running | State::AwaitingApproval) {
+                bail!("thread is running; interrupt it before deleting");
+            }
+            if matches!(t.role, Role::Coordinator { .. }) {
+                bail!("a coordinator holds its program's bookkeeping; archive it instead");
+            }
+            self.deleting.lock().unwrap().insert(id.into());
+            agents.remove(id);
+        }
+        let r = self.delete_marked(id, force).await;
+        self.deleting.lock().unwrap().remove(id);
+        r
+    }
+
+    async fn delete_marked(self: &Arc<Self>, id: &str, force: bool) -> Result<Deleted> {
         let t = self.thread(id)?;
-        if matches!(t.state, State::Running | State::AwaitingApproval) {
-            bail!("thread is running; interrupt it before deleting");
-        }
-        if matches!(t.role, Role::Coordinator { .. }) {
-            bail!("a coordinator holds its program's bookkeeping; archive it instead");
-        }
+        // Named while the directory still exists.
+        let snap_dir = self.snapshot_dir(&t.cwd);
         let (worktree, branch) = match &t.worktree {
-            Some(w) => self.remove_worktree(w).await?,
+            Some(w) => self.remove_worktree(id, w, force).await?,
             None => ("none".into(), "none".into()),
         };
-        // No agent process for a thread that is gone: dropping the sender makes it exit.
-        self.agents.lock().unwrap().remove(id);
+        let trees = self.snapshot_trees(&self.db.lock().unwrap(), id)?;
         {
             let db = self.db.lock().unwrap();
             let tx = db.unchecked_transaction()?;
@@ -139,12 +198,24 @@ impl Hub {
                 "commands",
                 "usage",
                 "forks",
+                "snapshots",
+                "reseed",
+                "limit_resume",
             ] {
                 tx.execute(&format!("DELETE FROM {table} WHERE thread = ?1"), [id])?;
             }
+            // A routine's run stays on record (it is what makes a run happen once); the thread is gone.
+            tx.execute(
+                "UPDATE routine_runs SET thread = NULL WHERE thread = ?1",
+                [id],
+            )?;
             tx.execute("DELETE FROM threads WHERE id = ?1", [id])?;
             tx.commit()?;
             self.search.lock().unwrap().remove(id);
+        }
+        if let Some(dir) = snap_dir {
+            self.forget_snapshots(dir, trees, worktree == "removed")
+                .await;
         }
         self.live.lock().unwrap().remove(id);
         self.activity.lock().unwrap().remove(id);
@@ -166,7 +237,12 @@ impl Hub {
     /// `(worktree, branch)` outcomes. Only a worktree under ripd's own `worktrees/` is ever
     /// touched, and never one with uncommitted or untracked files (`git worktree remove` without
     /// `--force` would refuse as well). The branch goes only when git calls it merged.
-    async fn remove_worktree(&self, w: &Worktree) -> Result<(String, String)> {
+    async fn remove_worktree(
+        &self,
+        id: &str,
+        w: &Worktree,
+        force: bool,
+    ) -> Result<(String, String)> {
         let path = Path::new(&w.path);
         if !path.starts_with(self.home.join("worktrees")) {
             bail!("worktree {} is not one ripd created; left alone", w.path);
@@ -176,16 +252,69 @@ impl Hub {
             let _ = git(repo, &["worktree", "prune"]).await;
             return Ok(("missing".into(), self.drop_branch(repo, &w.branch).await));
         }
-        let dirty = git(path, &["status", "--porcelain", "--untracked-files=all"])
-            .await
-            .map_err(|e| anyhow!("cannot tell whether worktree {} is clean: {e}", w.path))?;
-        if !dirty.is_empty() {
+        // A fork without a worktree of its own works in its source's.
+        let users: Vec<String> = self
+            .threads()?
+            .into_iter()
+            .filter(|o| o.id != id && inside(&o.cwd, path))
+            .map(|o| o.id.chars().take(8).collect())
+            .collect();
+        if !users.is_empty() {
             bail!(
-                "worktree {} has uncommitted changes ({} file(s)); nothing was deleted. Commit or discard them, or archive the thread instead",
-                w.path,
-                dirty.lines().count()
+                "thread {} also works in this worktree; nothing was deleted. Delete it first, or archive this one instead. Worktree: {}",
+                users.join(", "),
+                w.path
             );
         }
+        ensure_clean(path, &w.path).await?;
+        // Commits made with HEAD detached are on no branch once the worktree is gone.
+        if let Ok(head) = git(path, &["rev-parse", "-q", "--verify", "HEAD"]).await {
+            let held = git(
+                path,
+                &[
+                    "for-each-ref",
+                    "--count=1",
+                    "--format=%(refname)",
+                    "--contains",
+                    &head,
+                    "refs/heads",
+                    "refs/remotes",
+                    "refs/tags",
+                ],
+            )
+            .await
+            .map_err(|e| {
+                anyhow!(
+                    "cannot tell whether commits of worktree {} are kept: {e}",
+                    w.path
+                )
+            })?;
+            if held.is_empty() {
+                bail!(
+                    "commit {} is on no branch or tag; nothing was deleted. Run git branch <name> {} in it, or archive instead. Worktree: {}",
+                    &head[..head.len().min(12)],
+                    &head[..head.len().min(12)],
+                    w.path
+                );
+            }
+        }
+        // .env copies, local databases and build output are not in git: say what goes, and only
+        // with `force` take it along.
+        let ignored = git(
+            path,
+            &["ls-files", "--others", "--ignored", "--exclude-standard"],
+        )
+        .await
+        .map_err(|e| anyhow!("cannot list the ignored files of worktree {}: {e}", w.path))?;
+        if !ignored.is_empty() && !force {
+            return Err(
+                NeedsForce(format!("{} will be deleted", ignored_summary(&ignored))).into(),
+            );
+        }
+        // Checked again right before: git is slow, and the agent or the person may have written
+        // since. No `--force`: git itself refuses a worktree with modified or untracked files and
+        // takes ignored ones along, so what slips in after this check is still not lost.
+        ensure_clean(path, &w.path).await?;
         git(repo, &["worktree", "remove", &w.path])
             .await
             .map_err(|e| anyhow!("git worktree remove failed: {e}"))?;
@@ -232,7 +361,14 @@ impl Hub {
         let f = self
             .thread(from)
             .map_err(|_| anyhow!("no such sender thread: {from}"))?;
-        self.thread(to)?;
+        let t = self.thread(to)?;
+        // A message is a prompt: a thread may not steer one that works with more freedom than it
+        // has. Its own creator is exempt: ripd already hands that thread the child's report.
+        if t.provider.mode_rank() > f.provider.mode_rank() && f.created_by.as_deref() != Some(to) {
+            bail!(
+                "refused: thread {to} runs in a more permissive mode than thread {from}; a thread cannot message a broader one, report to the user instead"
+            );
+        }
         self.relay_slot(from, to, now_ms())?;
         let who = f
             .title
@@ -299,6 +435,20 @@ impl Hub {
     }
 }
 
+/// Nothing uncommitted or untracked (ignored files do not count) in the worktree at `path`.
+async fn ensure_clean(path: &Path, shown: &str) -> Result<()> {
+    let d = git(path, &["status", "--porcelain", "--untracked-files=all"])
+        .await
+        .map_err(|e| anyhow!("cannot tell whether worktree {shown} is clean: {e}"))?;
+    if !d.is_empty() {
+        bail!(
+            "{} uncommitted or untracked path(s); nothing was deleted. Commit or discard them, or archive instead. Worktree: {shown}",
+            d.lines().count()
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,6 +486,60 @@ mod tests {
         hub.relay_slot(&a, &b, 3_600_000).unwrap();
         // The guard sits in the path `thread.send` takes.
         assert!(hub.relay_text(&a, &b, "hi").unwrap().contains("hi"));
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_thread_being_deleted_starts_no_turn_and_one_that_stays_is_free_again() {
+        let home = std::env::temp_dir().join(format!("ripd-delrace-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let hub = Hub::open(&home.join("ripd.db")).unwrap();
+        let id = thread(&hub, &home).await;
+        hub.deleting.lock().unwrap().insert(id.clone());
+        let e = hub
+            .send(&id, "hi".into(), vec![], SendMode::Auto)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("being deleted"), "{e}");
+        assert_eq!(hub.thread(&id).unwrap().state, State::Idle);
+        // A finished delete leaves nothing marked.
+        hub.deleting.lock().unwrap().remove(&id);
+        hub.delete(&id, false).await.unwrap();
+        assert!(hub.deleting.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn parallel_creates_by_one_agent_cannot_all_pass_the_fan_out_guard() {
+        let home = std::env::temp_dir().join(format!("ripd-fan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let hub = Hub::open(&home.join("ripd.db")).unwrap();
+        let parent = thread(&hub, &home).await;
+        let make = || {
+            let (hub, cwd, parent) = (hub.clone(), home.display().to_string(), parent.clone());
+            tokio::spawn(async move {
+                hub.create(rip_proto::CreateParams {
+                    // An agent that never answers keeps its thread Running.
+                    provider: Provider::Acp {
+                        command: vec!["sleep".into(), "5".into()],
+                    },
+                    cwd,
+                    prompt: Some("go".into()),
+                    worktree: None,
+                    parent: Some(parent),
+                })
+                .await
+            })
+        };
+        let tasks: Vec<_> = (0..2 * crate::hub::MAX_LIVE_CHILDREN)
+            .map(|_| make())
+            .collect();
+        let mut made = 0;
+        for t in tasks {
+            made += t.await.unwrap().is_ok() as usize;
+        }
+        assert_eq!(made, crate::hub::MAX_LIVE_CHILDREN);
         std::fs::remove_dir_all(&home).unwrap();
     }
 
@@ -398,6 +602,63 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("running")
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_takes_every_per_thread_row_but_keeps_the_record_of_a_routine_run() {
+        let home = std::env::temp_dir().join(format!("ripd-del-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&home).unwrap();
+        let hub = Hub::open(&home.join("ripd.db")).unwrap();
+        let (gone, kept) = (thread(&hub, &home).await, thread(&hub, &home).await);
+        {
+            let db = hub.db.lock().unwrap();
+            for t in [&gone, &kept] {
+                db.execute(
+                    "INSERT INTO snapshots (thread, kind, turn, before, ts) VALUES (?1, 'turn', 1, 'x', 1)",
+                    [t],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO reseed (thread, from_agent) VALUES (?1, 'a')",
+                    [t],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO limit_resume (thread, reset_at) VALUES (?1, 1)",
+                    [t],
+                )
+                .unwrap();
+                db.execute(
+                    "INSERT INTO routine_runs (run_id, routine, thread, ts) VALUES (?1, 'r', ?2, 1)",
+                    [format!("r@{t}"), t.clone()],
+                )
+                .unwrap();
+            }
+        }
+        hub.delete(&gone, false).await.unwrap();
+        let count = |sql: &str, t: &str| -> i64 {
+            hub.db
+                .lock()
+                .unwrap()
+                .query_row(sql, [t], |r| r.get(0))
+                .unwrap()
+        };
+        for table in ["snapshots", "reseed", "limit_resume"] {
+            let sql = format!("SELECT COUNT(*) FROM {table} WHERE thread = ?1");
+            assert_eq!((count(&sql, &gone), count(&sql, &kept)), (0, 1), "{table}");
+        }
+        // The run stays (it is what makes a scheduled run happen once), without the thread.
+        let runs = "SELECT COUNT(*) FROM routine_runs WHERE run_id = ?1";
+        assert_eq!(count(runs, &format!("r@{gone}")), 1);
+        assert_eq!(
+            count("SELECT COUNT(*) FROM routine_runs WHERE thread = ?1", &gone),
+            0
+        );
+        assert_eq!(
+            count("SELECT COUNT(*) FROM routine_runs WHERE thread = ?1", &kept),
+            1
         );
         std::fs::remove_dir_all(&home).unwrap();
     }

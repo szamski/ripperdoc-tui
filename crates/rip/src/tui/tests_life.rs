@@ -236,7 +236,10 @@ fn ctrl_d_asks_and_only_a_y_deletes() {
     press(&mut a, KeyCode::Char('y'), KeyModifiers::NONE);
     assert_eq!(
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
-        ("thread.delete".into(), json!({"thread": "aaaa0001-1"}))
+        (
+            "thread.delete".into(),
+            json!({"thread": "aaaa0001-1", "force": false})
+        )
     );
     for w in SIZES {
         let text = render(&mut a, w, 24);
@@ -245,6 +248,63 @@ fn ctrl_d_asks_and_only_a_y_deletes() {
             "{w}:\n{text}"
         );
     }
+}
+
+#[test]
+fn a_worktree_with_ignored_files_asks_again_and_a_yes_forces_it() {
+    let (mut a, l) = app();
+    four(&mut a);
+    picker(&mut a);
+    // A fake ripd: the first delete needs `force`, the forced one goes through.
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let (s, _) = l.accept().unwrap();
+        let mut w = s.try_clone().unwrap();
+        for line in std::io::BufReader::new(s).lines().map_while(|l| l.ok()) {
+            let m: Value = serde_json::from_str(&line).unwrap();
+            let forced = m["params"]["force"] == json!(true);
+            let _ = tx.send((
+                m["method"].as_str().unwrap().to_string(),
+                m["params"].clone(),
+            ));
+            let reply = if forced {
+                json!({"jsonrpc": "2.0", "id": m["id"], "result": {"thread": "aaaa0001-1", "worktree": "removed", "branch": "kept"}})
+            } else {
+                json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": rip_proto::CODE_NEEDS_FORCE, "message": "812 ignored files (target/, node_modules/…) will be deleted"}})
+            };
+            let _ = writeln!(w, "{reply}");
+        }
+    });
+    ctrl(&mut a, 'd');
+    press(&mut a, KeyCode::Char('y'), KeyModifiers::NONE);
+    assert_eq!(
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .1,
+        json!({"thread": "aaaa0001-1", "force": false})
+    );
+    for w in SIZES {
+        let text = render(&mut a, w, 24);
+        assert!(
+            text.contains("812 ignored files") && text.contains("y / N"),
+            "{w}:\n{text}"
+        );
+    }
+    assert!(a.threads.iter().any(|t| t.id == "aaaa0001-1"));
+    // Anything but y keeps everything.
+    press(&mut a, KeyCode::Char('n'), KeyModifiers::NONE);
+    assert!(rx.try_recv().is_err());
+    assert!(a.threads.iter().any(|t| t.id == "aaaa0001-1"));
+    // Again, and this time the yes forces it.
+    ctrl(&mut a, 'd');
+    press(&mut a, KeyCode::Char('y'), KeyModifiers::NONE);
+    press(&mut a, KeyCode::Char('y'), KeyModifiers::NONE);
+    let sent: Vec<_> = rx.try_iter().collect();
+    assert_eq!(
+        sent.last().unwrap().1,
+        json!({"thread": "aaaa0001-1", "force": true})
+    );
+    assert!(!a.threads.iter().any(|t| t.id == "aaaa0001-1"));
 }
 
 #[test]

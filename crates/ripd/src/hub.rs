@@ -27,6 +27,7 @@ use switch::valid_mode;
 pub use usage::Spent;
 mod fork;
 mod life;
+pub use life::NeedsForce;
 mod routines;
 pub use routines::Hook;
 mod search;
@@ -201,6 +202,9 @@ pub enum Cmd {
 /// Largest file a message may carry.
 const MAX_ATTACHMENT: u64 = 20 * 1024 * 1024;
 
+/// Threads one agent may have at work at once among those it created (`thread_create`).
+const MAX_LIVE_CHILDREN: usize = 10;
+
 pub struct Hub {
     db: Mutex<Connection>,
     live: Mutex<HashMap<String, broadcast::Sender<Event>>>,
@@ -235,8 +239,19 @@ pub struct Hub {
     snap_pending: AtomicUsize,
     /// One git operation on the hidden snapshot repositories at a time (they share index files).
     snap_lock: tokio::sync::Mutex<()>,
+    /// Held while an agent-made thread is created and started, so `fan_out_guard` counts and the
+    /// new child is Running before the next create counts. ponytail: one global lock, per-parent if
+    /// creation ever gets slow.
+    spawn_lock: tokio::sync::Mutex<()>,
+    /// Threads `delete` is working on: no turn may start on them (`start_turn`).
+    deleting: Mutex<HashSet<String>>,
     /// Agent-created threads whose turn just ended (`failed`?): their creator is told (`life`).
     done: mpsc::UnboundedSender<(String, bool)>,
+    /// Agent-created threads that stopped for an approval or a question: their creator is told once
+    /// per turn (`asked` holds those told), because it would otherwise wait for a report that
+    /// cannot come before somebody answers.
+    ask: mpsc::UnboundedSender<String>,
+    asked: Mutex<HashSet<String>>,
     /// When (ms) agent `from` wrote to thread `to` in the last hour: the ping-pong guard of
     /// `relay_text`. Memory only: a restart gives a fresh hour.
     relays: Mutex<HashMap<(String, String), VecDeque<i64>>>,
@@ -283,6 +298,26 @@ fn short_hash(s: &str) -> String {
         (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
     });
     format!("{:08x}", h as u32)
+}
+
+/// An agent cannot hand a thread it makes (a child, a worker) more freedom than it has itself.
+fn no_escalation(parent: &Provider, child: &Provider) -> Result<()> {
+    let mode = |p: &Provider| match p {
+        Provider::Claude {
+            permission_mode: Some(m),
+            ..
+        } => m.clone(),
+        _ if p.full_access() => rip_proto::FULL_ACCESS.into(),
+        _ => "default".into(),
+    };
+    if child.mode_rank() > parent.mode_rank() {
+        bail!(
+            "refused: the new thread would run in mode {}, more permissive than {} of the thread that makes it; pass a mode no broader than its own",
+            mode(child),
+            mode(parent)
+        );
+    }
+    Ok(())
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -491,11 +526,12 @@ impl Hub {
              CREATE TABLE IF NOT EXISTS reseed (thread TEXT PRIMARY KEY, from_agent TEXT NOT NULL);",
         )?;
         db.execute_batch(orch::SCHEMA)?;
-        db.execute_batch(routines::SCHEMA)?;
+        routines::init(&db)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
         let (snap, mut snaps) = mpsc::unbounded_channel::<(String, u64)>();
         let search = search::Index::open(&path.with_file_name("search.db"), &db);
         let (done, done_rx) = mpsc::unbounded_channel::<(String, bool)>();
+        let (ask, mut asking) = mpsc::unbounded_channel::<String>();
         let hub = Arc::new(Self {
             db: Mutex::new(db),
             live: Default::default(),
@@ -528,9 +564,21 @@ impl Hub {
             snap,
             snap_pending: AtomicUsize::new(0),
             snap_lock: Default::default(),
+            spawn_lock: Default::default(),
+            deleting: Default::default(),
             done,
+            ask,
+            asked: Default::default(),
         });
         hub.spawn_lifecycle(done_rx);
+        let asker = hub.clone();
+        tokio::spawn(async move {
+            while let Some(id) = asking.recv().await {
+                if let Err(e) = asker.notify_creator_asking(&id).await {
+                    eprintln!("ripd: telling the creator of {id} it waits: {e:#}");
+                }
+            }
+        });
         let snapper = hub.clone();
         tokio::spawn(async move {
             while let Some((id, turn)) = snaps.recv().await {
@@ -749,9 +797,16 @@ impl Hub {
         tx.commit()?;
         if turn_ended {
             self.snap_after(db, id);
+            self.asked.lock().unwrap().remove(id);
             if t.created_by.is_some() {
                 let _ = self.done.send((id.into(), state == State::Failed));
             }
+        }
+        if state == State::AwaitingApproval
+            && t.created_by.is_some()
+            && self.asked.lock().unwrap().insert(id.into())
+        {
+            let _ = self.ask.send(id.into());
         }
         t.updated_at = ev.ts;
         self.track_activity(id, was, state);
@@ -774,6 +829,52 @@ impl Hub {
             let _ = self.wake.send(id.into());
         }
         Ok(())
+    }
+
+    /// An agent-created thread waits for an approval or an answer: tell its creator, which would
+    /// otherwise hear nothing until a turn that cannot end before the user acts. The message
+    /// goes the way of a finished turn's report (`life`).
+    async fn notify_creator_asking(self: &Arc<Self>, id: &str) -> Result<()> {
+        let (to, text) = {
+            let db = self.db.lock().unwrap();
+            let t = load(&db, id)?;
+            let Some(to) = t.created_by.clone() else {
+                return Ok(());
+            };
+            if t.state != State::AwaitingApproval || load(&db, &to).is_err() {
+                return Ok(());
+            }
+            let req: Option<String> = db
+                .query_row(
+                    "SELECT payload FROM events WHERE thread = ?1 AND kind = 'approval_request' ORDER BY seq DESC LIMIT 1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let req: Value = req
+                .and_then(|p| serde_json::from_str(&p).ok())
+                .unwrap_or_default();
+            let what = match req["questions"][0]["question"].as_str() {
+                Some(q) => format!(
+                    "has a question: {}",
+                    q.chars().take(2000).collect::<String>()
+                ),
+                None => format!(
+                    "needs approval: {}",
+                    tool_label(&req["tool_call"]["title"], &req["tool_call"]["rawInput"])
+                ),
+            };
+            let who = t.title.unwrap_or_default();
+            (
+                to,
+                format!(
+                    "[ripd] thread {id} ({who}) {what}\nIt is paused until the user answers it in ripd; carry on with other work or tell the user."
+                ),
+            )
+        };
+        self.send(&to, text, vec![], SendMode::Auto)
+            .await
+            .map(|_| ())
     }
 
     /// A worker's turn ended: push an inbox entry (done/failed, report = the agent's last message
@@ -974,6 +1075,42 @@ impl Hub {
         };
         rows.flatten()
             .any(|rule| rip_proto::rules::rule_matches(&rule, tool, input))
+    }
+
+    /// `rules.list`: every saved "always allow" rule, by project.
+    pub fn rules_list(&self) -> Result<Vec<rip_proto::rules::SavedRule>> {
+        let db = self.db.lock().unwrap();
+        let mut q = db.prepare("SELECT project, rule FROM rules ORDER BY project, rule")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| {
+            let (project, rule) = r?;
+            Ok(rip_proto::rules::SavedRule {
+                id: rip_proto::rules::rule_id(&project, &rule),
+                project,
+                rule,
+            })
+        })
+        .collect()
+    }
+
+    /// `rules.delete`: forget the rule `id` names (or the only one that id starts), so the next
+    /// matching request asks again.
+    pub fn rules_delete(&self, id: &str) -> Result<rip_proto::rules::SavedRule> {
+        let id = id.trim();
+        let mut hit = self.rules_list()?;
+        hit.retain(|r| !id.is_empty() && r.id.starts_with(id));
+        let [rule] = hit.as_slice() else {
+            bail!(if hit.is_empty() {
+                format!("no saved rule {id:?}")
+            } else {
+                format!("{id:?} names {} rules; use more of the id", hit.len())
+            });
+        };
+        self.db.lock().unwrap().execute(
+            "DELETE FROM rules WHERE project = ?1 AND rule = ?2",
+            params![rule.project, rule.rule],
+        )?;
+        Ok(rule.clone())
     }
 
     /// The stored commands as a subscriber that just arrived should see them.
@@ -1222,18 +1359,25 @@ impl Hub {
             "SELECT kind, payload FROM events
               WHERE thread = ?1 AND kind IN ('user_msg', 'agent_text') ORDER BY seq",
         )?;
-        st.query_map([id], |r| {
+        let mut log: Vec<(EventKind, String)> = vec![];
+        for r in st.query_map([id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?
-        .map(|r| {
+        })? {
             let (kind, payload) = r?;
-            let text = serde_json::from_str::<Value>(&payload)?["text"]
-                .as_str()
-                .unwrap_or_default()
-                .to_string();
-            Ok((serde_json::from_value(Value::String(kind))?, text))
-        })
-        .collect()
+            let payload = serde_json::from_str::<Value>(&payload)?;
+            let mut text = payload["text"].as_str().unwrap_or_default().to_string();
+            let kind: EventKind = serde_json::from_value(Value::String(kind))?;
+            // `t3::history` runs agent text that follows agent text together (chunks); a whole
+            // message after another (two turns, a steer) gets its paragraph break here.
+            if kind == EventKind::AgentText
+                && rip_proto::is_whole(&payload)
+                && log.last().is_some_and(|(k, _)| *k == EventKind::AgentText)
+            {
+                text.insert_str(0, "\n\n");
+            }
+            log.push((kind, text));
+        }
+        Ok(log)
     }
 
     /// Check-and-set under one lock, so two concurrent sends cannot both start a turn.
@@ -1270,6 +1414,25 @@ impl Hub {
         Ok((t, titled))
     }
 
+    /// An agent may have at most `MAX_LIVE_CHILDREN` threads it created at work (running, or
+    /// waiting for an answer) at once: `spawn_guard` bounds the depth, this bounds the breadth.
+    /// A thread made by a person is not limited.
+    fn fan_out_guard(&self, parent: Option<&str>) -> Result<()> {
+        let Some(p) = parent else { return Ok(()) };
+        let busy = self
+            .threads()?
+            .iter()
+            .filter(|t| t.created_by.as_deref() == Some(p) && t.archived_at.is_none())
+            .filter(|t| matches!(t.state, State::Running | State::AwaitingApproval))
+            .count();
+        if busy >= MAX_LIVE_CHILDREN {
+            bail!(
+                "this thread already has {busy} children at work (the limit is {MAX_LIVE_CHILDREN}); wait for their reports, or ask the user"
+            );
+        }
+        Ok(())
+    }
+
     pub async fn create(self: &Arc<Self>, p: CreateParams) -> Result<Thread> {
         if matches!(&p.provider, Provider::Acp { command } if command.is_empty()) {
             bail!("acp provider needs a command");
@@ -1304,6 +1467,35 @@ impl Hub {
             bail!("cwd is not a directory: {}", p.cwd);
         }
         let created_by = self.spawn_guard(p.parent.as_deref())?;
+        let _slot = match created_by {
+            Some(_) => Some(self.spawn_lock.lock().await),
+            None => None,
+        };
+        self.fan_out_guard(created_by.as_deref())?;
+        // An agent-made thread works like the thread that made it unless told otherwise: a child
+        // left at the defaults would stop at the first approval nobody is there to answer.
+        let mut provider = p.provider;
+        if let (
+            Some(parent),
+            Provider::Claude {
+                permission_mode,
+                model,
+                effort,
+            },
+        ) = (&created_by, &mut provider)
+            && let Provider::Claude {
+                permission_mode: pm,
+                model: pmodel,
+                effort: peffort,
+            } = self.thread(parent)?.provider
+        {
+            *permission_mode = permission_mode.take().or(pm);
+            *model = model.take().or(pmodel);
+            *effort = effort.take().or(peffort);
+        }
+        if let Some(parent) = &created_by {
+            no_escalation(&self.thread(parent)?.provider, &provider)?;
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let (cwd, worktree) = match p.worktree {
             Some(w) => {
@@ -1316,10 +1508,16 @@ impl Hub {
             }
             None => (p.cwd.clone(), None),
         };
+        // The "always allow" rules belong to the project the person works in: a thread an agent
+        // makes uses its creator's key, whatever cwd the agent picked.
+        let project = match &created_by {
+            Some(parent) => self.thread(parent)?.project,
+            None => p.cwd,
+        };
         let t = Thread {
             id,
-            project: p.cwd,
-            provider: p.provider,
+            project,
+            provider,
             cwd,
             state: State::Idle,
             provider_session: None,
@@ -1465,6 +1663,9 @@ impl Hub {
         m: Msg,
         (from_queue, snap): (Option<i64>, Option<&str>),
     ) -> Result<bool> {
+        if self.deleting.lock().unwrap().contains(id) {
+            bail!("thread is being deleted");
+        }
         let (t, titled) = self.begin_turn(db, id, &m)?;
         self.snap_recorded(db, id, snap);
         if titled {
@@ -2094,12 +2295,12 @@ impl Hub {
     }
 
     /// Reads happen on the blocking pool: T3's file is big and its pages may not be cached.
-    async fn t3_found(cwd: String) -> Result<Vec<t3::Found>> {
-        tokio::task::spawn_blocking(move || t3::list(&t3::db_path(), &cwd)).await?
+    async fn t3_found(cwd: String, all: bool) -> Result<Vec<t3::Found>> {
+        tokio::task::spawn_blocking(move || t3::list(&t3::db_path(), &cwd, all)).await?
     }
 
-    pub async fn t3_list(&self, cwd: String) -> Result<Vec<T3Thread>> {
-        let found = Self::t3_found(cwd).await?;
+    pub async fn t3_list(&self, cwd: String, all: bool) -> Result<Vec<T3Thread>> {
+        let found = Self::t3_found(cwd, all).await?;
         let db = self.db.lock().unwrap();
         found
             .into_iter()
@@ -2121,15 +2322,18 @@ impl Hub {
     /// Each T3 thread becomes a ripd thread once: its transcript is the event log, and the next
     /// send continues the agent's own session when there is one to resume.
     pub async fn t3_import(self: &Arc<Self>, p: T3ImportParams) -> Result<Vec<T3Imported>> {
-        let found = Self::t3_found(p.cwd.clone()).await?;
+        let found = Self::t3_found(p.cwd.clone(), p.all_projects).await?;
         let picked = p
             .t3_thread_ids
             .iter()
             .map(|id| {
-                found
-                    .iter()
-                    .find(|f| f.id == *id)
-                    .ok_or_else(|| anyhow!("no T3 thread {id} in a project of {}", p.cwd))
+                found.iter().find(|f| f.id == *id).ok_or_else(|| {
+                    if p.all_projects {
+                        anyhow!("no T3 thread {id}")
+                    } else {
+                        anyhow!("no T3 thread {id} in a project of {}", p.cwd)
+                    }
+                })
             })
             .collect::<Result<Vec<_>>>()?;
         let mut out = vec![];
@@ -2174,7 +2378,7 @@ impl Hub {
                     ProviderChoice::Claude
                 },
                 None,
-            ),
+            )?,
             cwd: f.cwd.clone(),
             state: State::Idle,
             provider_session: f.resume_id().map(String::from),
@@ -2251,8 +2455,13 @@ impl Hub {
         Some((self.rip_bin.display().to_string(), args, coordinator))
     }
 
-    fn provider(choice: ProviderChoice, permission_mode: Option<String>) -> Provider {
-        match choice {
+    /// The provider of a coordinator or worker thread. `permission_mode` is argv for `claude`,
+    /// and `delegate` is reachable from agents (MCP), so it is a word, never a flag.
+    fn provider(choice: ProviderChoice, permission_mode: Option<String>) -> Result<Provider> {
+        if permission_mode.as_deref().is_some_and(|m| !valid_mode(m)) {
+            bail!("invalid permission mode");
+        }
+        Ok(match choice {
             ProviderChoice::Claude => Provider::Claude {
                 permission_mode,
                 model: None,
@@ -2261,7 +2470,7 @@ impl Hub {
             ProviderChoice::Grok => Provider::Acp {
                 command: ["grok", "agent", "stdio"].map(String::from).to_vec(),
             },
-        }
+        })
     }
 
     /// `rip orch coordinator`: a thread that runs the program. One per program.
@@ -2273,7 +2482,7 @@ impl Hub {
         let t = Thread {
             id: uuid::Uuid::new_v4().to_string(),
             project: p.cwd.clone(),
-            provider: Self::provider(p.provider, p.permission_mode),
+            provider: Self::provider(p.provider, p.permission_mode)?,
             cwd: p.cwd,
             state: State::Idle,
             provider_session: None,
@@ -2363,14 +2572,19 @@ impl Hub {
                 missing.join(", ")
             )));
         }
+        let coordinator = self.thread(coord)?;
+        Self::provider(d.provider, d.permission_mode.clone())
+            .and_then(|worker| no_escalation(&coordinator.provider, &worker))
+            .map_err(|e| orch::user(format!("{e:#}")))?;
         let cwd = match d.cwd {
             Some(c) => c,
-            None => self.thread(coord)?.cwd,
+            None => coordinator.cwd,
         };
         if !Path::new(&cwd).is_dir() {
             return Err(orch::user(format!("cwd is not a directory: {cwd}")));
         }
-        let project = cwd.clone();
+        // Rules are keyed by the coordinator's project, not by a cwd the coordinator picked.
+        let project = coordinator.project.clone();
         // The unit is settled first so a refused delegation does not leave a worktree behind.
         let (cwd, worktree) = if d.worktree {
             let unit = {
@@ -2404,7 +2618,7 @@ impl Hub {
             let t = Thread {
                 id: uuid::Uuid::new_v4().to_string(),
                 project,
-                provider: Self::provider(d.provider, d.permission_mode),
+                provider: Self::provider(d.provider, d.permission_mode)?,
                 cwd,
                 state: State::Idle,
                 provider_session: None,
@@ -2527,6 +2741,33 @@ mod tests {
         }
         let hub = Hub::open(&db).unwrap();
         assert!(hub.rule_allows("/p", "Bash", &cmd("cargo test")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn saved_rules_can_be_listed_and_forgotten() {
+        let dir = std::env::temp_dir().join(format!("ripd-rules-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+        let cmd = |c: &str| json!({ "command": c });
+        for (project, c) in [("/p", "cargo test"), ("/p", "ls -la"), ("/q", "cargo test")] {
+            hub.add_rule(project, &rip_proto::rules::rule_for("Bash", &cmd(c)))
+                .unwrap();
+        }
+        let list = hub.rules_list().unwrap();
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().all(|r| r.id.len() == 8));
+        // Forget one by the start of its id: only that project's rule goes, and it asks again.
+        let gone = list.iter().find(|r| r.project == "/q").unwrap();
+        assert!(hub.rule_allows("/q", "Bash", &cmd("cargo test")));
+        assert_eq!(hub.rules_delete(&gone.id[..6]).unwrap(), *gone);
+        assert!(!hub.rule_allows("/q", "Bash", &cmd("cargo test")));
+        assert!(hub.rule_allows("/p", "Bash", &cmd("cargo test")));
+        assert_eq!(hub.rules_list().unwrap().len(), 2);
+        // Unknown, empty: refused, nothing is lost.
+        assert!(hub.rules_delete("zzzz").is_err());
+        assert!(hub.rules_delete("").is_err());
+        assert_eq!(hub.rules_list().unwrap().len(), 2);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

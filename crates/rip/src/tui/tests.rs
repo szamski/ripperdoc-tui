@@ -1492,14 +1492,24 @@ fn arrows_wheel_and_halves_scroll_and_a_row_says_where_you_are() {
     a.key(key(KeyCode::Up));
     let text = render(&mut a, 45, 24);
     assert!(text.contains(" ↓ ctrl+e bottom"), "{text}");
-    // With text in the prompt only alt+arrows scroll.
+    // With text in the prompt the arrows move its cursor; only alt+up/down scroll.
     a.input = "draft".into();
     a.key(key(KeyCode::Up));
-    assert_eq!(a.scroll, 3);
+    assert_eq!((a.scroll, a.cursor()), (3, 0));
     a.key(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     assert_eq!(a.scroll, 6);
     assert_eq!(a.input, "draft");
-    // End and ctrl+e both jump to the bottom.
+    // With text, End is the editor's; ctrl+End jumps to the bottom.
+    a.key(key(KeyCode::End));
+    assert_eq!((a.scroll, a.cursor()), (6, 5));
+    a.key(KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+    assert_eq!(a.scroll, 0);
+    // With an empty prompt Home / End are the top and the bottom, and so is ctrl+e.
+    a.input.clear();
+    a.key(key(KeyCode::Home));
+    assert_eq!(a.scroll, TOP);
+    render(&mut a, 45, 24);
+    assert!(a.scroll > 0 && a.scroll < TOP, "clamped by the draw");
     a.key(key(KeyCode::End));
     assert_eq!(a.scroll, 0);
     a.scroll = 9;
@@ -1652,9 +1662,16 @@ fn ctrl_x_unqueues_ctrl_c_and_esc_esc_stop_and_enter_resumes_a_held_queue() {
     a.key(ctrl('x'));
     assert_eq!(
         calls.try_recv().unwrap(),
-        ("queue.remove".into(), json!({"thread": id, "all": false}))
+        (
+            "queue.remove".into(),
+            json!({"thread": id, "all": false, "id": 2})
+        )
     );
     assert!(a.queue[id].items.is_empty());
+    // The queued message is back in the prompt to edit or send again.
+    assert_eq!((a.input.as_str(), a.cursor), ("two", 3));
+    a.input.clear();
+    a.cursor = 0;
     // Not on a prompt with text: that is chip removal / nothing.
     a.input = "typing".into();
     a.key(ctrl('x'));
@@ -2341,18 +2358,20 @@ fn the_agent_layer_lists_agents_models_and_efforts_at_any_width() {
             "{text}"
         );
     }
-    // Wide enough for the whole of every row; 40 columns clip the effort row but keep the choice.
+    // Wide enough for the whole of every row.
     let text = render(&mut a, 45, 24);
     assert!(
         text.contains("[default] low medium high xhigh max"),
         "{text}"
     );
-    // 40 columns: a long row starts late, so the chosen option is always in view.
+    // 40 columns: the row flows onto a second line, so every option stays in view, whichever is
+    // chosen.
     for k in [KeyCode::Down, KeyCode::Down, KeyCode::Left] {
         a.key(key(k));
     }
     let text = render(&mut a, 40, 20);
-    assert!(text.contains("[max]") && text.contains("‹"), "{text}");
+    assert!(text.contains("[max]") && text.contains("xhigh"), "{text}");
+    assert!(!text.contains('‹'), "{text}");
     assert!(text.lines().all(|l| l.chars().count() <= 40), "{text}");
     a.key(key(KeyCode::Esc));
     assert!(a.overlay.is_none());
@@ -2994,7 +3013,7 @@ fn the_header_names_the_branch_and_the_folder() {
         head.starts_with("  ⎇ main /usr/local/src/ripperdoc-tui"),
         "{head:?}"
     );
-    assert!(head.ends_with("Fix the tests"), "{head:?}");
+    assert!(head.contains("Fix the tests"), "{head:?}");
     // The folder shrinks to fit a phone, the branch stays.
     let text = render(&mut a, 45, 24);
     assert!(

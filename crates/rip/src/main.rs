@@ -7,6 +7,7 @@ mod orch;
 mod reload;
 mod resume;
 mod routine;
+mod rules;
 mod rxhome;
 mod tui;
 
@@ -46,8 +47,12 @@ enum Cli {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Print the token that remote clients need (read from this host's ripperdoc home).
-    Token,
+    /// Print the token that remote clients need (read from this host's ripperdoc home); `--hook`
+    /// prints the one for webhook senders (`POST /hook/<routine id>`), which opens nothing else.
+    Token {
+        #[arg(long)]
+        hook: bool,
+    },
     /// Git worktrees ripd created for threads.
     #[command(subcommand)]
     Worktree(WorktreeCmd),
@@ -60,6 +65,11 @@ enum Cli {
     /// Agent tasks that ripd starts on a schedule or from a webhook.
     #[command(subcommand)]
     Routine(routine::RoutineCmd),
+    /// The "always allow" rules ripd saved: list them, or forget one.
+    Rules {
+        #[command(subcommand)]
+        cmd: Option<rules::RulesCmd>,
+    },
     /// Send a message to an idle thread.
     Send {
         thread: String,
@@ -101,11 +111,14 @@ enum Cli {
     /// Bring an archived thread back to the lists.
     Unarchive { thread: String },
     /// Delete a thread with its history, and the git worktree ripd made for it (refused while that
-    /// has uncommitted changes). Asks first, unless --yes.
+    /// has uncommitted changes). Asks first, unless --yes. --force also deletes git-ignored files
+    /// of that worktree (target/, node_modules/ ...).
     Rm {
         thread: String,
         #[arg(long, short)]
         yes: bool,
+        #[arg(long)]
+        force: bool,
     },
     /// Search the messages of all threads (every word, the last one as a prefix); best first.
     Search {
@@ -183,8 +196,14 @@ enum ThreadCmd {
         #[arg(long)]
         cwd: Option<PathBuf>,
         /// claude only: passed to `claude --permission-mode`.
-        #[arg(long)]
+        #[arg(long, alias = "mode")]
         permission_mode: Option<String>,
+        /// claude only: the model of the first turn on (`claude --model`).
+        #[arg(long)]
+        model: Option<String>,
+        /// claude only: the effort of the first turn on (`claude --effort`).
+        #[arg(long)]
+        effort: Option<String>,
         prompt: Option<String>,
         /// Work in a new git worktree on branch rip/<name> (default: a short thread id); the
         /// name needs the `=` form: --worktree=NAME. cwd must be inside a git repository.
@@ -208,6 +227,10 @@ enum ImportCmd {
         /// Only list them.
         #[arg(long, conflicts_with = "ids")]
         list: bool,
+        /// Every T3 project and the threads without one ("No project"), not just the project of
+        /// the current directory (`--all-projects --all` brings in the whole history).
+        #[arg(long)]
+        all_projects: bool,
         /// Numbers from the list, or unique prefixes of T3 thread ids.
         ids: Vec<String>,
     },
@@ -267,7 +290,7 @@ fn main() -> Result<()> {
     {
         return rxhome::run(app, window, owner, log, *idle_exit); // local pane: ignores --remote
     }
-    let local_only = matches!(args.cmd, Some(Cli::Token | Cli::Daemon { .. }));
+    let local_only = matches!(args.cmd, Some(Cli::Token { .. } | Cli::Daemon { .. }));
     if let Some(url) = &args.remote {
         if local_only {
             bail!("this command works on the local ripperdoc home, not with --remote");
@@ -278,8 +301,12 @@ fn main() -> Result<()> {
         conn::set_remote(url, token)?;
     }
     match args.cmd.unwrap_or(Cli::Tui { thread: None }) {
-        Cli::Token => {
-            let path = rip_proto::token_path();
+        Cli::Token { hook } => {
+            let path = if hook {
+                rip_proto::hook_token_path()
+            } else {
+                rip_proto::token_path()
+            };
             let t = std::fs::read_to_string(&path).with_context(|| {
                 format!("reading {} (start ripd with --ws first)", path.display())
             })?;
@@ -301,8 +328,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Cli::Import(ImportCmd::T3 { all, list, ids }) => import_t3(all, list, ids),
+        Cli::Import(ImportCmd::T3 {
+            all,
+            list,
+            all_projects,
+            ids,
+        }) => import_t3(all, list, all_projects, ids),
         Cli::Routine(cmd) => routine::run(cmd),
+        Cli::Rules { cmd } => rules::run(cmd),
         Cli::Orch(a) => std::process::exit(orch::exit_code(a)),
         Cli::Mcp {
             thread,
@@ -331,6 +364,8 @@ fn main() -> Result<()> {
             provider,
             cwd,
             permission_mode,
+            model,
+            effort,
             prompt,
             worktree,
             command,
@@ -338,9 +373,12 @@ fn main() -> Result<()> {
             let provider = match provider {
                 Prov::Claude => Provider::Claude {
                     permission_mode,
-                    model: None,
-                    effort: None,
+                    model,
+                    effort,
                 },
+                Prov::Grok | Prov::Acp if model.is_some() || effort.is_some() => {
+                    bail!("--model and --effort are for claude only")
+                }
                 Prov::Grok => conn::grok(),
                 Prov::Acp => Provider::Acp { command },
             };
@@ -373,7 +411,7 @@ fn main() -> Result<()> {
         }
         Cli::Archive { thread } => life::archive(&thread, true),
         Cli::Unarchive { thread } => life::archive(&thread, false),
-        Cli::Rm { thread, yes } => life::rm(&thread, yes),
+        Cli::Rm { thread, yes, force } => life::rm(&thread, yes, force),
         Cli::Ls { json, archived } => {
             let mut threads: Vec<Thread> =
                 serde_json::from_value(Conn::open()?.call("thread.list", json!({}))?)?;
@@ -482,10 +520,12 @@ fn reload_cmd(build: Option<bool>, remote: bool, timeout: Option<u64>, force: bo
 }
 
 /// `rip import t3`. `all` imports everything not imported yet; with no ids and not `all` it lists.
-fn import_t3(all: bool, list: bool, ids: Vec<String>) -> Result<()> {
+fn import_t3(all: bool, list: bool, all_projects: bool, ids: Vec<String>) -> Result<()> {
     let mut c = Conn::open()?;
     let cwd = std::env::current_dir()?;
-    let found: Vec<T3Thread> = serde_json::from_value(c.call("t3.list", json!({"cwd": cwd}))?)?;
+    let found: Vec<T3Thread> = serde_json::from_value(
+        c.call("t3.list", json!({"cwd": cwd, "all_projects": all_projects}))?,
+    )?;
     let pick: Vec<&T3Thread> = if all {
         found
             .iter()
@@ -549,7 +589,7 @@ fn import_t3(all: bool, list: bool, ids: Vec<String>) -> Result<()> {
     }
     let done: Vec<T3Imported> = serde_json::from_value(c.call(
         "t3.import",
-        json!({"cwd": cwd, "t3_thread_ids": pick.iter().map(|t| &t.t3_thread_id).collect::<Vec<_>>()}),
+        json!({"cwd": cwd, "all_projects": all_projects, "t3_thread_ids": pick.iter().map(|t| &t.t3_thread_id).collect::<Vec<_>>()}),
     )?)?;
     for (d, t) in done.iter().zip(&pick) {
         println!(
@@ -635,5 +675,46 @@ fn render(ev: &Event) -> String {
         EventKind::Info => format!("\n[info] {}\n", s("message")),
         EventKind::Error => format!("\n[error] {}\n", s("message")),
         EventKind::Task => format!("\n[subagent {}] {}\n", s("status"), s("description")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_claude_thread_takes_its_model_effort_and_mode_on_the_command_line() {
+        let args = Args::try_parse_from([
+            "rip",
+            "thread",
+            "new",
+            "--provider",
+            "claude",
+            "--model",
+            "sonnet",
+            "--effort",
+            "high",
+            "--mode",
+            "full-access",
+            "go",
+        ])
+        .unwrap();
+        let Some(Cli::Thread(ThreadCmd::New {
+            model,
+            effort,
+            permission_mode,
+            ..
+        })) = args.cmd
+        else {
+            panic!("not thread new")
+        };
+        assert_eq!(
+            (
+                model.as_deref(),
+                effort.as_deref(),
+                permission_mode.as_deref()
+            ),
+            (Some("sonnet"), Some("high"), Some("full-access"))
+        );
     }
 }

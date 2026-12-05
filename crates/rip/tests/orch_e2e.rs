@@ -273,6 +273,16 @@ fn delegate_report_wake_and_restart() {
     assert_eq!(env.threads().len(), before);
     assert_eq!(env.orch(&["unit", "list"]), "(no units)");
 
+    // A coordinator in the default mode cannot hand a worker more freedom than its own.
+    let (is_error, text) = mcp.tool(
+        "delegate",
+        json!({"brief": brief("g"), "provider": "claude", "permission_mode": "bypassPermissions",
+               "cwd": env.home, "unit": "esc"}),
+    );
+    assert!(is_error && text.contains("more permissive"), "{text}");
+    assert_eq!(env.threads().len(), before);
+    assert_eq!(env.orch(&["unit", "list"]), "(no units)");
+
     for unit in ["w1", "w2"] {
         let (is_error, text) = mcp.tool(
             "delegate",

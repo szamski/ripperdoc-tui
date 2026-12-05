@@ -58,8 +58,10 @@ pub enum RoutineCmd {
         cwd: Option<PathBuf>,
         #[arg(long, value_enum)]
         provider: Option<Agent>,
+        /// An empty value ("") clears it.
         #[arg(long)]
         model: Option<String>,
+        /// An empty value ("") clears it.
         #[arg(long)]
         permission_mode: Option<String>,
         #[command(flatten)]
@@ -67,7 +69,13 @@ pub enum RoutineCmd {
     },
     /// Bring in the scheduled tasks of a T3 Code `statev2.sqlite` (a path on the host of ripd),
     /// switched off, so nothing runs twice while T3 still runs them. Each is imported once.
-    ImportT3 { path: PathBuf },
+    ImportT3 {
+        path: PathBuf,
+        /// The time zone T3 read its fixed times in (T3 does not store it; its server clock
+        /// decides). Given to every imported `--at` routine.
+        #[arg(long, default_value = "Europe/Warsaw")]
+        tz: String,
+    },
 }
 
 #[derive(Clone, ValueEnum)]
@@ -79,9 +87,13 @@ pub enum Agent {
 /// One of these says when (none on `edit`: the schedule stays).
 #[derive(Args)]
 pub struct When {
-    /// Every day (or on --days) at HH:MM, local time of the host of ripd.
+    /// Every day (or on --days) at HH:MM, in --tz (default: `routine_tz` of ripd's config, else
+    /// the local time of the host of ripd).
     #[arg(long, value_name = "HH:MM", group = "when")]
     at: Option<String>,
+    /// With --at: the time zone, an IANA name such as Europe/Warsaw.
+    #[arg(long, requires = "at")]
+    tz: Option<String>,
     /// With --at: weekdays, as 0-6 (0 = Sunday) or sun,mon,... separated by commas.
     #[arg(long, requires = "at", value_delimiter = ',')]
     days: Vec<String>,
@@ -117,6 +129,7 @@ impl When {
             Some(Schedule::FixedTime {
                 time_of_day: at.clone(),
                 weekdays: (!days.is_empty()).then_some(days),
+                tz: self.tz.clone(),
             })
         } else if let Some(every) = &self.every {
             Some(Schedule::Interval {
@@ -132,6 +145,7 @@ impl When {
                     .map(|f| filter(f))
                     .collect::<Result<_>>()?,
                 dedupe: self.dedupe.clone(),
+                dedupe_ttl: None,
             })
         } else {
             None
@@ -206,6 +220,7 @@ fn describe(r: &Routine) -> String {
         Schedule::FixedTime {
             time_of_day,
             weekdays,
+            ..
         } => {
             let days = weekdays.as_ref().map_or(String::new(), |d| {
                 format!(
@@ -224,7 +239,17 @@ fn describe(r: &Routine) -> String {
     }
 }
 
-/// `2026-12-07 07:45` in local time, `-` for none.
+/// Where a webhook's token is: `POST /hook/<id>` takes the webhook token, not the master one.
+fn hook_hint(rs: &[Routine]) {
+    if rs
+        .iter()
+        .any(|r| matches!(r.schedule, Schedule::Webhook { .. }))
+    {
+        println!("webhook auth: `rip token --hook` (Authorization: Bearer <token>, or ?token=)");
+    }
+}
+
+/// `2026-12-07 07:45` in the local time of this machine, `-` for none.
 fn local(t: Option<i64>) -> String {
     let Some(t) = t else { return "-".into() };
     let t = t as libc::time_t;
@@ -241,6 +266,19 @@ fn local(t: Option<i64>) -> String {
         tm.tm_hour,
         tm.tm_min
     )
+}
+
+/// The next run as ripd computed it, in the zone of the routine (`2026-12-07 08:00 +01:00
+/// [Europe/Warsaw]`), then in this machine's time when that differs.
+fn next(r: &Routine) -> String {
+    let here = local(r.next_run_at);
+    match (&r.next_in_tz, &r.tz) {
+        (Some(t), Some(z)) if z != "local" && !t.starts_with(&here) => {
+            format!("{t} [{z}] (here {here})")
+        }
+        (Some(t), Some(z)) if z != "local" => format!("{t} [{z}]"),
+        _ => here,
+    }
 }
 
 pub fn run(cmd: RoutineCmd) -> Result<()> {
@@ -268,7 +306,8 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
                     "thread_mode": if thread.is_some() { ThreadMode::Continue } else { ThreadMode::FreshSession },
                     "thread": thread, "enabled": !disabled}),
             )?)?;
-            println!("{}  {}  next {}", r.id, describe(&r), local(r.next_run_at));
+            println!("{}  {}  next {}", r.id, describe(&r), next(&r));
+            hook_hint(std::slice::from_ref(&r));
         }
         RoutineCmd::Ls { json } => {
             let all: Vec<Routine> = serde_json::from_value(c.call("routine.list", json!({}))?)?;
@@ -282,12 +321,15 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
                     if r.enabled { "on" } else { "off" },
                     r.title.chars().take(28).collect::<String>(),
                     describe(r),
-                    local(r.next_run_at),
+                    next(r),
                     local(r.last_run_at),
                     r.last_status.as_deref().unwrap_or(""),
                     r.run_count,
                     r.cwd
                 );
+            }
+            if !json {
+                hook_hint(&all);
             }
         }
         RoutineCmd::Rm { id } => {
@@ -321,10 +363,10 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
                     "provider": provider.map(|p| p.name()), "model": model, "permission_mode": permission_mode,
                     "schedule": when.schedule()?}),
             )?)?;
-            println!("{}  {}  next {}", r.id, describe(&r), local(r.next_run_at));
+            println!("{}  {}  next {}", r.id, describe(&r), next(&r));
         }
-        RoutineCmd::ImportT3 { path } => {
-            let out = c.call("routine.import_t3", json!({"path": path}))?;
+        RoutineCmd::ImportT3 { path, tz } => {
+            let out = c.call("routine.import_t3", json!({"path": path, "tz": tz}))?;
             for r in out["imported"].as_array().into_iter().flatten() {
                 println!(
                     "{}  {}  (off)",
@@ -350,7 +392,7 @@ fn set_enabled(c: &mut Conn, id: &str, enabled: bool) -> Result<()> {
     let r: Routine =
         serde_json::from_value(c.call("routine.enable", json!({"id": id, "enabled": enabled}))?)?;
     if enabled {
-        println!("{}  next {}", r.id, local(r.next_run_at));
+        println!("{}  next {}", r.id, next(&r));
     }
     Ok(())
 }

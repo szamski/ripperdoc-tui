@@ -283,14 +283,32 @@ rip routine ls | run-now ID | enable ID | disable ID | edit ID ... | rm ID | imp
 
 Every run is a new thread titled `<title> · <date>` (`--continue THREAD` sends every run to one thread instead). The thread runs
 with the routine's agent (`--provider claude|grok`), `--model` (Claude only) and `--permission-mode`; `full-access` is
-`bypassPermissions` for Claude and `--always-approve` for grok. Schedules: `--at HH:MM` (local time of the host of ripd,
-optionally `--days`), `--every 90s|30m|6h|1d` (at least 60 s), `--once ISO` (with an offset), `--webhook`. A webhook is
-`POST /hook/<routine id>` on ripd's `--ws` listener, with the listener's token as `Authorization: Bearer <token>` (or `?token=`);
-the token never reaches the agent, and the routine's prompt can quote the request with `{{request}}`, `{{body.x}}` and
-`{{headers.x}}`. Filters (`equals`, `notEquals`, `startsWith`, `in a|b|c`, `exists`; all must match) and a dedupe key keep
-unwanted and repeated deliveries out. `rip routine import-t3 PATH` reads the scheduled tasks of a T3 Code `statev2.sqlite`
-(a path on the host of ripd) and adds them switched off, so nothing runs twice while T3 still runs them (T3's `full-access` runtime
-becomes `full-access`). Routines have no effort setting yet.
+`bypassPermissions` for Claude and `--always-approve` for grok. Schedules: `--at HH:MM` (optionally `--days`; the time zone is
+`--tz Europe/Warsaw`, else `routine_tz=...` in ripd's config file, else the local time of the host of ripd, which on a server is
+usually UTC; zones come from the host's `/usr/share/zoneinfo`, DST included), `--every 90s|30m|6h|1d` (at least 60 s), `--once ISO`
+(with an offset), `--webhook`. `rip routine ls` shows each next run in the routine's zone and in yours. `edit --model ""` (or
+`--permission-mode ""`) clears the setting. A routine is switched on only when its `cwd` exists and its agent is on ripd's `PATH`.
+
+A webhook is `POST /hook/<routine id>` on ripd's `--ws` listener (a `Content-Length` or `chunked` body up to 1 MiB, 32 requests
+at a time, the answer comes once the run is created and the run survives a hung-up sender). Auth is the webhook token, a
+file of its own (`$RIPPERDOC_HOME/hook_token`, made with `ripd --ws`, printed by `rip token --hook`; `rip routine ls` points to it), as
+`Authorization: Bearer <token>`, or `?token=` for senders that cannot set headers (T3's cannot). It opens `/hook/*` only: the
+master token (`rip token`) is refused there, and the webhook token is refused by the WebSocket, so a CI secret never opens the whole
+RPC. ripd never logs a URL, but a reverse proxy or `tailscale serve` in front of it may, so use the header where you can. Delete
+`hook_token` to rotate it (restart ripd). The token never reaches the agent, and the routine's
+prompt can quote the request with `{{request}}`, `{{body.x}}` and `{{headers.x}}`. Filters (`equals`, `notEquals`, `startsWith`,
+`in a|b|c`, `exists`; all must match) and a dedupe key keep unwanted and repeated deliveries out (a request whose run could not be
+started does not use up its key).
+
+`rip routine import-t3 PATH [--tz Europe/Warsaw]` reads the scheduled tasks of a T3 Code `statev2.sqlite` (a path on the host of
+ripd) and adds them switched off, so nothing runs twice while T3 still runs them. T3's `full-access` runtime becomes `full-access`;
+`approval-required` becomes the default mode (an unattended run then waits for an answer: change it with `edit
+--permission-mode`); `coalesceWindowSeconds` becomes the dedupe window. A fixed time gets `--tz` (T3 does not store its zone; its
+server's clock decided). A webhook filter that cannot be read is replaced by one that matches nothing, with a note, and the
+routine cannot be enabled until `rip routine edit ID --webhook --filter ...` sets its filters again. A reasoning effort in T3's model
+selection (`effort` / `reasoningEffort` that `claude --effort` takes) is kept and used for Claude runs; T3's worktree setting is not
+imported (the importer sees no such field), so a routine's thread runs in its `cwd`. A `once` schedule in the past is refused when
+adding, enabling or editing, and run records older than 30 days are pruned.
 
 ## Archive and delete
 
@@ -383,7 +401,9 @@ tailscale serve --https=8443 off
 ## Import from T3 Code
 
 `rip import t3` lists the T3 Code threads of the project in the current directory (`--list` or no arguments);
-`rip import t3 2 <t3-id-prefix>` or `--all` imports them. Each T3 thread is imported once as a ripd thread with its
+`rip import t3 2 <t3-id-prefix>` or `--all` imports them; `--all-projects` takes every T3 project and the threads without
+a project ("No project") instead of one (`rip import t3 --all-projects --all` brings in the whole history; a thread already
+imported is not imported again). Each T3 thread is imported once as a ripd thread with its
 transcript as history, labelled with its T3 title in `rip ls`. The next `rip send` continues the agent's own
 session when it still exists (Claude `--resume`, ACP `session/load`); otherwise it starts a new session whose first
 message carries the earlier conversation. ripd reads `~/.t3/userdata/statev2.sqlite` (override: `RIPPERDOC_T3_DB`)

@@ -91,7 +91,8 @@ pub struct View<'a> {
 }
 
 /// Seconds left before an idle pane closes; `None` while a command runs. The idle time counts from
-/// the end of the last command, or from `born` (the start of the pane) when none ever ran. The pane
+/// the later of the start of the pane (`born`) and the end of the last command: a log left over from
+/// a window of the same name that closed long ago must not close the new pane at once. The pane
 /// closes when this goes below zero, i.e. when more than `idle` seconds have passed.
 pub fn idle_left(cmds: &[Cmd], now: i64, born: i64, idle: u64) -> Option<i64> {
     if cmds.iter().any(|c| c.end.is_none()) {
@@ -102,7 +103,7 @@ pub fn idle_left(cmds: &[Cmd], now: i64, born: i64, idle: u64) -> Option<i64> {
         .filter_map(|c| c.end)
         .map(|e| e.0)
         .max()
-        .unwrap_or(born);
+        .map_or(born, |e| e.max(born));
     Some(idle as i64 - (now - since))
 }
 
@@ -446,6 +447,9 @@ mod tests {
             cmd("2", 800, "b", Some((920, 1))),
         ];
         assert_eq!(idle_left(&done, 1000, 0, 900), Some(850));
+        // A stale log (last end long before the pane started) counts from the pane's start.
+        assert_eq!(idle_left(&done, 5000, 4990, 900), Some(890));
+        assert_eq!(idle_left(&done, 1000, 940, 900), Some(850));
         // Exactly SECS ago is still open; one more second closes it.
         assert_eq!(idle_left(&done, 1850, 0, 900), Some(0));
         assert_eq!(idle_left(&done, 1851, 0, 900), Some(-1));

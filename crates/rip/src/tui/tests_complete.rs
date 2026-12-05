@@ -127,10 +127,7 @@ fn ctrl_p_and_ctrl_n_move_the_selection_and_do_not_switch_the_provider_on_home()
         "ctrl+p/n belong to the popup"
     );
     assert_eq!(a.popup().unwrap().rows[0].label, "/attach");
-    // Without a popup ctrl+p is the provider switch again.
-    a.input.clear();
-    a.key(ctrl('p'));
-    assert!(!a.claude);
+    // Without a popup ctrl+p opens the layer of the next thread (`tests_r1`).
 }
 
 #[test]

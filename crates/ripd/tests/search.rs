@@ -137,3 +137,22 @@ fn the_index_follows_new_messages_and_is_rebuilt_from_the_event_log() {
         ]
     );
 }
+
+#[test]
+fn a_search_without_polish_letters_finds_them() {
+    let root = dir("search-pl");
+    let home = root.join("home");
+    let _d = start(&home);
+    let a = create(&home, &root.join("proj"));
+    turn(&home, &a, "zażółć gęślą jaźń, Łódź");
+    for q in ["zazolc", "ZAŻÓŁĆ", "lodz", "gesla"] {
+        let hits = search(&home, q, None);
+        assert_eq!(ids(&hits), [a.as_str()], "{q}: {hits:#?}");
+    }
+    // The snippet shows what was said, not what was indexed.
+    let hits = search(&home, "zazolc", None);
+    assert!(
+        hits[0]["snippet"].as_str().unwrap().contains("«zażółć»"),
+        "{hits:#?}"
+    );
+}

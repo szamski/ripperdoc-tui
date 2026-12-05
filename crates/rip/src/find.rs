@@ -123,10 +123,10 @@ pub fn snapshots(cmd: SnapshotCmd) -> Result<()> {
                 "snapshots.restore",
                 json!({"thread": id, "turn": turn, "tree": tree, "force": force}),
             )?)?;
+            for l in restore_notes(&r) {
+                eprintln!("{l}");
+            }
             if !r.restored {
-                for p in &r.conflicts {
-                    eprintln!("changed outside the agent: {p}");
-                }
                 bail!("nothing restored; --force overwrites those files");
             }
             for f in &r.files {
@@ -139,4 +139,42 @@ pub fn snapshots(cmd: SnapshotCmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What a restore did not cover (stderr): files changed outside the agent, nested repositories
+/// it left alone, and ripd's warnings (git-ignored and big files).
+fn restore_notes(r: &SnapshotRestored) -> Vec<String> {
+    let mut v: Vec<String> = r
+        .conflicts
+        .iter()
+        .map(|p| format!("changed outside the agent: {p}"))
+        .collect();
+    v.extend(r.skipped.iter().map(|p| format!("skipped: {p}")));
+    v.extend(r.warnings.iter().map(|w| format!("warning: {w}")));
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restore_prints_skipped_and_warnings() {
+        let r = SnapshotRestored {
+            restored: true,
+            conflicts: vec!["a.txt".into()],
+            files: vec![],
+            safety: "abc".into(),
+            skipped: vec!["vendor/lib".into()],
+            warnings: vec!["3 git-ignored files were not restored".into()],
+        };
+        assert_eq!(
+            restore_notes(&r),
+            [
+                "changed outside the agent: a.txt",
+                "skipped: vendor/lib",
+                "warning: 3 git-ignored files were not restored"
+            ]
+        );
+    }
 }

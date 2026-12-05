@@ -231,6 +231,72 @@ fn websocket_token_and_stream() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
+/// The server pings, and drops a client that stays silent past the limit (here 900 ms) while one
+/// that keeps reading (so answers its pings) stays.
+#[test]
+fn the_server_pings_and_drops_a_client_that_went_silent() {
+    let home = home("wsdead");
+    let port = free_port();
+    std::fs::write(home.join("config"), "auto_title=off\n").unwrap();
+    let sock = home.join("ripd.sock");
+    let _d = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_ripd"))
+            .env("RIPPERDOC_HOME", &home)
+            .env("RIPPERDOC_WS", format!("127.0.0.1:{port}"))
+            .env("RIPPERDOC_WS_DEAD_MS", "900")
+            .spawn()
+            .unwrap(),
+    );
+    let t = Instant::now();
+    while UnixStream::connect(&sock).is_err() {
+        assert!(t.elapsed() < Duration::from_secs(10), "ripd did not start");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let token = std::fs::read_to_string(home.join("token"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let open = || {
+        let uri: Uri = format!("ws://127.0.0.1:{port}").parse().unwrap();
+        let req =
+            ClientRequestBuilder::new(uri).with_header("Authorization", format!("Bearer {token}"));
+        let (ws, _) = connect(req).unwrap();
+        if let MaybeTlsStream::Plain(s) = ws.get_ref() {
+            s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        }
+        ws
+    };
+    let (mut quiet, mut alive) = (open(), open());
+    // The client that reads sees pings (reading answers them) for longer than the limit.
+    let t = Instant::now();
+    let mut pings = 0;
+    while t.elapsed() < Duration::from_millis(2500) {
+        if let Message::Ping(_) = alive.read().expect("a reading client is kept") {
+            pings += 1;
+        }
+    }
+    assert!(pings >= 3, "{pings} pings in 2.5 s");
+    // The one that did not read answered nothing: closed (its pings are still in the pipe).
+    loop {
+        match quiet.read() {
+            Ok(Message::Close(_)) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    // The survivor still has its connection and its answers.
+    alive
+        .send(Message::text(
+            serde_json::to_string(&Rpc::request(1, "thread.list", json!({}))).unwrap(),
+        ))
+        .unwrap();
+    loop {
+        if let Message::Text(t) = alive.read().unwrap() {
+            assert!(t.as_str().contains("\"result\""), "{t}");
+            break;
+        }
+    }
+}
+
 #[test]
 fn ws_address_must_be_loopback() {
     let home = home("wsb");

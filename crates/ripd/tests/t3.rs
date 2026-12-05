@@ -14,7 +14,7 @@ use std::{
 
 const SCHEMA: &str = "
 CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT NOT NULL, deleted_at TEXT);
-CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT NOT NULL,
+CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT,
   title TEXT NOT NULL, default_provider TEXT NOT NULL, active_provider_thread_id TEXT, updated_at TEXT NOT NULL,
   archived_at TEXT, deleted_at TEXT, payload_json TEXT NOT NULL);
 CREATE TABLE orchestration_v2_projection_provider_threads (provider_thread_id TEXT PRIMARY KEY, driver TEXT,
@@ -747,4 +747,74 @@ fn session_that_vanishes_after_import_still_gets_the_history() {
         "{stdin}"
     );
     let _ = std::fs::remove_dir_all(f.root.parent().unwrap());
+}
+
+#[test]
+fn all_projects_lists_and_imports_every_project_and_the_project_less_threads_once() {
+    let mut f = fixture("t3all");
+    // A thread without a project (T3's "No project"), which runs in `~/.t3/scratch`.
+    let scratch = f.home.join("h/.t3/scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    f.env.push(("HOME", f.home.join("h").display().to_string()));
+    let db = &f
+        .env
+        .iter()
+        .find(|(k, _)| *k == "RIPPERDOC_T3_DB")
+        .unwrap()
+        .1;
+    let t3 = Connection::open(db).unwrap();
+    t3.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES ('Z', NULL, 'No project chat', 'claudeAgent', NULL, '2026-11-18T10:00:00.000Z', NULL, NULL, '{}')",
+        [],
+    )
+    .unwrap();
+    t3.execute(
+        "INSERT INTO orchestration_v2_projection_turn_items VALUES ('Z-1', 'Z', 1, 'user_message', 'completed', ?1)",
+        [json!({"id": "z", "text": "hello", "startedAt": "2026-11-18T10:00:00.000Z"}).to_string()],
+    )
+    .unwrap();
+    drop(t3);
+    let _d = start(&f.home, &f.env);
+    let mut c = Client::connect(&f.home);
+    let cwd = f.root.display().to_string();
+
+    // The project of `cwd` alone, unless asked for all.
+    assert_eq!(
+        ids(&c.call("t3.list", json!({"cwd": cwd}))),
+        ["A", "B", "D"]
+    );
+    let all = json!({"cwd": cwd, "all_projects": true});
+    assert_eq!(
+        ids(&c.call("t3.list", all.clone())),
+        ["A", "B", "D", "X", "Z"]
+    );
+    let e = c
+        .try_call("t3.import", json!({"cwd": cwd, "t3_thread_ids": ["X"]}))
+        .unwrap_err();
+    assert!(e.contains("no T3 thread"), "{e}");
+
+    let mut pick = |already: bool| {
+        let out = c.call(
+            "t3.import",
+            json!({"cwd": cwd, "all_projects": true, "t3_thread_ids": ["X", "Z"]}),
+        );
+        let out = out.as_array().unwrap().clone();
+        assert!(
+            out.iter().all(|o| o["already_imported"] == already),
+            "{out:?}"
+        );
+        out.iter()
+            .map(|o| o["thread_id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let first = pick(false);
+    assert_eq!(
+        pick(true),
+        first,
+        "a second import returns the first threads"
+    );
+    assert_eq!(
+        c.call("thread.list", json!({})).as_array().unwrap().len(),
+        2
+    );
 }

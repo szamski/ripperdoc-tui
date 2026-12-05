@@ -3,11 +3,15 @@
 //! as `--git-dir` with the thread's cwd as `--work-tree`). A snapshot is a git tree id; only
 //! `add -A` and `write-tree` ever write to that repository and its own index. The project's `.git`,
 //! index, branches and stash are never touched, and its `.gitignore` files decide what is saved.
+//! Every tree a row refers to is also kept reachable by a ref of its own (`refs/snap/<tree>`),
+//! which is all that stops `git prune` from taking an object that a row still needs; refs go
+//! when no row wants their tree any more.
 
 use super::*;
 use rip_proto::{
     SnapshotDiff, SnapshotEntry, SnapshotFile, SnapshotRestoreParams, SnapshotRestored,
 };
+use std::collections::HashMap;
 use std::process::Stdio;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -19,6 +23,8 @@ const DIFF_MAX: usize = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(120);
 /// Snapshots older than this are forgotten: their rows, and the trees nothing refers to.
 const KEEP_DAYS: i64 = 30;
+/// What no snapshot holds, said with every restore (the work tree keeps these as they are).
+const NOT_COVERED: &str = "git-ignored files, files over 2 MB and the contents of nested git repositories are not part of snapshots: changes to them are neither undone nor restored";
 
 fn fnv64(s: &str) -> u64 {
     s.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
@@ -36,6 +42,15 @@ fn exclude_line(path: &str) -> String {
         s.push(c);
     }
     s
+}
+
+/// A snapshot row: id, tree before, tree after.
+type Row = (i64, String, Option<String>);
+
+/// One path of a diff between two trees; `link` when either side is a nested repository (a gitlink).
+struct Change {
+    file: SnapshotFile,
+    link: bool,
 }
 
 struct Shadow {
@@ -75,6 +90,15 @@ impl Shadow {
         })
     }
 
+    /// For what only touches refs and objects: the work tree is never looked at.
+    fn bare(git_dir: PathBuf) -> Self {
+        Self {
+            work: git_dir.clone(),
+            git_dir,
+            skip: None,
+        }
+    }
+
     fn cmd(&self) -> tokio::process::Command {
         let mut c = tokio::process::Command::new("git");
         // What the user's shell exports for their own repository must not redirect ours.
@@ -92,6 +116,18 @@ impl Shadow {
         }
         c.env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_TERMINAL_PROMPT", "0")
+            // For `commit-tree`, whatever the user's config says.
+            .env("GIT_AUTHOR_NAME", "ripd")
+            .env("GIT_AUTHOR_EMAIL", "ripd@localhost")
+            .env("GIT_COMMITTER_NAME", "ripd")
+            .env("GIT_COMMITTER_EMAIL", "ripd@localhost")
+            // No hook of the user's (global `core.hooksPath`) runs in our repository.
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "commit.gpgsign=false",
+            ])
             // Bytes in, the same bytes out: no end-of-line or sparse-checkout setting of the user.
             .args(["-c", "core.autocrlf=false", "-c", "core.safecrlf=false"])
             .args([
@@ -145,7 +181,10 @@ impl Shadow {
         if !self.git_dir.join("HEAD").exists() {
             std::fs::create_dir_all(&self.git_dir)?;
             let o = tokio::process::Command::new("git")
-                .args(["init", "-q", "--bare"])
+                // (Creating HEAD runs `reference-transaction` hooks too.) An empty template: no
+                // sample hooks, nothing from the user's `init.templateDir`.
+                .args(["-c", "core.hooksPath=/dev/null"])
+                .args(["init", "-q", "--bare", "--template="])
                 .arg(&self.git_dir)
                 .stdin(Stdio::null())
                 .output()
@@ -165,7 +204,10 @@ impl Shadow {
     }
 
     fn write_exclude(&self, big: &[String]) -> Result<()> {
-        let mut lines: Vec<String> = self.skip.iter().map(|s| exclude_line(s)).collect();
+        // Other checkouts of the project (agents' worktrees) are repositories of their own, and
+        // ripd's own home, `worktrees/` included, is never part of anything.
+        let mut lines: Vec<String> = vec!["**/.claude/worktrees/".into()];
+        lines.extend(self.skip.iter().map(|s| exclude_line(s)));
         lines.extend(big.iter().map(|p| exclude_line(p)));
         Ok(std::fs::write(
             self.git_dir.join("info/exclude"),
@@ -194,49 +236,145 @@ impl Shadow {
         if paths.len() > MAX_FILES {
             return Ok(None);
         }
-        let big: Vec<String> = paths
+        // A line of `info/exclude` cannot name a path with a line break: that one is added and taken
+        // out of the index again.
+        let (odd, big): (Vec<String>, Vec<String>) = paths
             .iter()
             .filter(|p| {
                 std::fs::symlink_metadata(self.work.join(p))
                     .is_ok_and(|m| m.is_file() && m.len() > MAX_FILE)
             })
             .map(|p| p.to_string())
-            .collect();
+            .partition(|p| p.contains(['\n', '\r']));
         if !big.is_empty() {
             self.write_exclude(&big)?;
         }
         self.run(&["add", "-A"]).await?;
-        let tree = self.run(&["write-tree"]).await?;
-        Ok(Some(String::from_utf8_lossy(&tree).trim().to_string()))
+        if !odd.is_empty() {
+            let nul: Vec<u8> = odd
+                .iter()
+                .flat_map(|p| [p.as_bytes(), b"\0"].concat())
+                .collect();
+            self.run_in(
+                &[
+                    "rm",
+                    "-q",
+                    "--cached",
+                    "--ignore-unmatch",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                nul,
+            )
+            .await?;
+        }
+        Ok(Some(self.write_tree().await?))
+    }
+
+    /// The index as a tree, kept reachable.
+    async fn write_tree(&self) -> Result<String> {
+        let tree = String::from_utf8_lossy(&self.run(&["write-tree"]).await?)
+            .trim()
+            .to_string();
+        self.anchor(&tree).await?;
+        Ok(tree)
+    }
+
+    /// `refs/snap/<tree>` -> a commit of `tree`, made now (its date says how long the tree has
+    /// been wanted). A failure fails the snapshot: a row must not rest on an unprotected tree.
+    async fn anchor(&self, tree: &str) -> Result<()> {
+        let commit = self
+            .run(&["commit-tree", tree, "-m", "ripd snapshot"])
+            .await?;
+        let commit = String::from_utf8_lossy(&commit).trim().to_string();
+        self.run(&["update-ref", &format!("refs/snap/{tree}"), &commit])
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps the trees in `live` and lets go of the other anchored ones that no snapshot has
+    /// asked for since `before` (unix seconds). Returns the trees in `live` whose objects are gone.
+    async fn retain(&self, live: &HashSet<String>, before: i64) -> Result<HashSet<String>> {
+        let out = self
+            .run(&[
+                "for-each-ref",
+                "--format=%(refname)%09%(committerdate:unix)",
+                "refs/snap",
+            ])
+            .await?;
+        let mut anchored = HashSet::new();
+        let mut drop = String::new();
+        for line in String::from_utf8_lossy(&out).lines() {
+            let Some((name, at)) = line.split_once('\t') else {
+                continue;
+            };
+            let tree = name.trim_start_matches("refs/snap/");
+            anchored.insert(tree.to_string());
+            if !live.contains(tree) && at.parse::<i64>().is_ok_and(|at| at < before) {
+                drop += &format!("delete {name}\n");
+            }
+        }
+        if !drop.is_empty() {
+            self.run_in(&["update-ref", "--stdin"], drop.into_bytes())
+                .await?;
+        }
+        // A tree without a ref predates them: anchor it if all of it is still there.
+        let mut gone = HashSet::new();
+        for tree in live.iter().filter(|t| !anchored.contains(*t)) {
+            let broken = !is_tree_id(tree)
+                || self
+                    .run(&["rev-list", "--objects", "--missing=print", tree])
+                    .await
+                    .map_or(true, |o| {
+                        String::from_utf8_lossy(&o)
+                            .lines()
+                            .any(|l| l.starts_with('?'))
+                    });
+            if broken {
+                gone.insert(tree.clone());
+            } else {
+                self.anchor(tree).await?;
+            }
+        }
+        Ok(gone)
     }
 
     async fn files(&self, from: &str, to: &str) -> Result<Vec<SnapshotFile>> {
+        Ok(self
+            .changes(from, to)
+            .await?
+            .into_iter()
+            .map(|c| c.file)
+            .collect())
+    }
+
+    async fn changes(&self, from: &str, to: &str) -> Result<Vec<Change>> {
         let out = self
-            .run(&[
-                "diff-tree",
-                "-r",
-                "-z",
-                "--name-status",
-                "--no-renames",
-                from,
-                to,
-            ])
+            .run(&["diff-tree", "-r", "-z", "--raw", "--no-renames", from, to])
             .await?;
+        // `:<old mode> <new mode> <old id> <new id> <status>` NUL path NUL
         let mut parts = out
             .split(|b| *b == 0)
             .map(|p| String::from_utf8_lossy(p).into_owned());
-        let mut files = vec![];
-        while let (Some(status), Some(path)) = (parts.next(), parts.next()) {
-            files.push(SnapshotFile {
-                status: if status == "A" || status == "D" {
-                    status
-                } else {
-                    "M".into()
+        let mut changes = vec![];
+        while let (Some(meta), Some(path)) = (parts.next(), parts.next()) {
+            let f: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            let [old, new, _, _, status] = f[..] else {
+                continue;
+            };
+            changes.push(Change {
+                file: SnapshotFile {
+                    status: if status == "A" || status == "D" {
+                        status.into()
+                    } else {
+                        "M".into()
+                    },
+                    path,
                 },
-                path,
+                link: old == "160000" || new == "160000",
             });
         }
-        Ok(files)
+        Ok(changes)
     }
 
     /// The unified diff, read up to `DIFF_MAX` bytes (then git is stopped).
@@ -395,30 +533,146 @@ impl Hub {
         }
     }
 
-    /// Retention, once at start: the rows older than `KEEP_DAYS` go, and so do the objects of
-    /// our hidden repositories (`<home>/snapshots/*`, never a project's own) that nothing
-    /// refers to and nobody wrote or reused for as long. Waits for a snapshot in flight.
-    pub async fn prune_snapshots(&self) {
-        let cutoff = now_ms() - KEEP_DAYS * 86_400_000;
-        if let Err(e) = self
-            .db
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM snapshots WHERE ts < ?1", [cutoff])
-        {
-            eprintln!("ripd: pruning the snapshot rows: {e}");
+    /// The snapshot rows (id, before, after) of every thread, by the hidden repository their
+    /// thread's cwd maps to. Rows of a thread whose cwd is gone belong to no repository.
+    fn rows_by_repo(&self) -> Result<HashMap<PathBuf, Vec<Row>>> {
+        let rows: Vec<(i64, String, String, Option<String>)> = {
+            let db = self.db.lock().unwrap();
+            let mut st = db.prepare("SELECT id, thread, before, after FROM snapshots")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let mut repo_of: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut out: HashMap<PathBuf, Vec<_>> = HashMap::new();
+        for (id, thread, before, after) in rows {
+            let dir = repo_of.entry(thread.clone()).or_insert_with(|| {
+                let t = self.thread(&thread).ok()?;
+                Some(Shadow::new(&self.home, &t.cwd)?.git_dir)
+            });
+            if let Some(dir) = dir {
+                out.entry(dir.clone())
+                    .or_default()
+                    .push((id, before, after));
+            }
         }
-        let Ok(dirs) = std::fs::read_dir(self.home.join("snapshots")) else {
+        Ok(out)
+    }
+
+    /// The hidden repository a cwd uses, while the directory still exists.
+    pub(super) fn snapshot_dir(&self, cwd: &str) -> Option<PathBuf> {
+        Some(Shadow::new(&self.home, cwd)?.git_dir)
+    }
+
+    /// The trees the rows of a thread name.
+    pub(super) fn snapshot_trees(&self, db: &Connection, id: &str) -> Result<HashSet<String>> {
+        let mut st = db.prepare("SELECT before, after FROM snapshots WHERE thread = ?1")?;
+        let mut out = HashSet::new();
+        for r in st.query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })? {
+            let (before, after) = r?;
+            out.extend([Some(before), after].into_iter().flatten());
+        }
+        Ok(out)
+    }
+
+    /// After a thread's rows are gone: the refs of its `trees` that no other row wants go too (the
+    /// objects with the next retention pass), and the whole repository when `whole` (its work
+    /// tree is gone) and nothing else uses it.
+    pub(super) async fn forget_snapshots(&self, dir: PathBuf, trees: HashSet<String>, whole: bool) {
+        let Ok(mut rows) = self.rows_by_repo() else {
             return;
         };
-        for dir in dirs.flatten().map(|d| d.path()) {
-            if !dir.join("HEAD").is_file() {
-                continue;
+        let live: HashSet<String> = rows
+            .remove(&dir)
+            .into_iter()
+            .flatten()
+            .flat_map(|(_, before, after)| [Some(before), after])
+            .flatten()
+            .collect();
+        let _g = self.snap_lock.lock().await;
+        if whole && live.is_empty() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let stale: String = trees
+            .difference(&live)
+            .filter(|t| is_tree_id(t))
+            .map(|t| format!("delete refs/snap/{t}\n"))
+            .collect();
+        if !stale.is_empty()
+            && let Err(e) = Shadow::bare(dir.clone())
+                .run_in(&["update-ref", "--stdin"], stale.into_bytes())
+                .await
+        {
+            eprintln!("ripd: dropping snapshot refs of {}: {e:#}", dir.display());
+        }
+    }
+
+    /// Retention, once at start: the rows older than `KEEP_DAYS` go, and so do the objects of
+    /// our hidden repositories (`<home>/snapshots/*`, never a project's own) that no row wants.
+    /// A row's trees are kept reachable by refs (rows from before there were refs get theirs now;
+    /// a row whose objects are gone is dropped, with a line in the log). Waits for a snapshot in flight.
+    pub async fn prune_snapshots(&self) {
+        let cutoff = now_ms() - KEEP_DAYS * 86_400_000;
+        {
+            let db = self.db.lock().unwrap();
+            // The second: left behind by a thread deleted before its rows went with it.
+            for r in [
+                db.execute("DELETE FROM snapshots WHERE ts < ?1", [cutoff]),
+                db.execute(
+                    "DELETE FROM snapshots WHERE thread NOT IN (SELECT id FROM threads)",
+                    [],
+                ),
+            ] {
+                if let Err(e) = r {
+                    eprintln!("ripd: pruning the snapshot rows: {e}");
+                }
             }
+        }
+        // Without knowing what the rows want nothing is let go.
+        let mut rows = match self.rows_by_repo() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("ripd: reading the snapshot rows: {e:#}");
+                return;
+            }
+        };
+        let dirs: Vec<PathBuf> = std::fs::read_dir(self.home.join("snapshots"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|d| d.path())
+            .filter(|d| d.join("HEAD").is_file())
+            .collect();
+        for dir in &dirs {
             let _g = self.snap_lock.lock().await;
+            let mine = rows.remove(dir).unwrap_or_default();
+            let live: HashSet<String> = mine
+                .iter()
+                .flat_map(|(_, before, after)| [Some(before.clone()), after.clone()])
+                .flatten()
+                .collect();
+            let sh = Shadow::bare(dir.clone());
+            match tokio::time::timeout(TIMEOUT, sh.retain(&live, cutoff / 1000)).await {
+                Ok(Ok(gone)) => self.drop_rows(
+                    mine.iter().filter(|(_, b, a)| {
+                        gone.contains(b) || a.as_ref().is_some_and(|a| gone.contains(a))
+                    }),
+                    dir,
+                ),
+                Ok(Err(e)) => {
+                    eprintln!("ripd: snapshot refs of {}: {e:#}", dir.display());
+                    continue;
+                }
+                Err(_) => {
+                    eprintln!("ripd: snapshot refs of {} timed out", dir.display());
+                    continue;
+                }
+            }
             let prune = tokio::process::Command::new("git")
                 .arg("--git-dir")
-                .arg(&dir)
+                .arg(dir)
                 .args(["prune", &format!("--expire={KEEP_DAYS}.days.ago")])
                 .stdin(Stdio::null())
                 .kill_on_drop(true)
@@ -433,6 +687,22 @@ impl Hub {
                 Ok(Err(e)) => eprintln!("ripd: pruning {}: {e}", dir.display()),
                 Err(_) => eprintln!("ripd: pruning {} timed out", dir.display()),
             }
+        }
+        // Rows of a repository that is not there any more have nothing to restore from.
+        for (dir, rows) in rows {
+            self.drop_rows(rows.iter(), &dir);
+        }
+    }
+
+    fn drop_rows<'a>(&self, rows: impl Iterator<Item = &'a Row>, dir: &Path) {
+        let db = self.db.lock().unwrap();
+        for (id, before, _) in rows {
+            eprintln!(
+                "ripd: snapshot {id} ({}): its files are gone from {}; row dropped",
+                &before[..before.len().min(12)],
+                dir.display()
+            );
+            let _ = db.execute("DELETE FROM snapshots WHERE id = ?1", [id]);
         }
     }
 
@@ -526,6 +796,16 @@ impl Hub {
         ) {
             bail!("thread is busy");
         }
+        // Waiting is over: a turn without its end snapshot (still being taken, or it failed)
+        // would make "what the agent left" its start, and the restore would report success
+        // while putting back nothing, or part of it.
+        if self
+            .snapshots_list(&p.thread)?
+            .last()
+            .is_some_and(|e| e.kind == "turn" && e.after.is_none())
+        {
+            bail!("the snapshot of the last turn is not finished; try again");
+        }
         let safety = tokio::time::timeout(TIMEOUT, sh.snapshot())
             .await
             .map_err(|_| anyhow!("snapshot timed out"))??
@@ -546,12 +826,13 @@ impl Hub {
             .into_iter()
             .map(|f| f.path)
             .collect();
-        let files: Vec<SnapshotFile> = sh
-            .files(&safety, &target)
+        let (links, files): (Vec<Change>, Vec<Change>) = sh
+            .changes(&safety, &target)
             .await?
             .into_iter()
-            .filter(|f| mine.contains(&f.path))
-            .collect();
+            .filter(|c| mine.contains(&c.file.path))
+            .partition(|c| c.link);
+        let files: Vec<SnapshotFile> = files.into_iter().map(|c| c.file).collect();
         let outside: HashSet<String> = sh
             .files(&agent, &safety)
             .await?
@@ -563,12 +844,30 @@ impl Hub {
             .filter(|f| outside.contains(&f.path))
             .map(|f| f.path.clone())
             .collect();
-        if !conflicts.is_empty() && !p.force {
+        // A nested repository is not in a snapshot, only the commit it was at: nothing here puts
+        // one back (or takes one away), and one that is gone stops the restore.
+        let mut warnings = vec![NOT_COVERED.to_string()];
+        for c in &links {
+            warnings.push(format!(
+                "{}: nested git repository, {}",
+                c.file.path,
+                match c.file.status.as_str() {
+                    "A" => "deleted since, and its files are not in any snapshot",
+                    "D" => "created since, left alone",
+                    _ => "at another commit, left alone",
+                }
+            ));
+        }
+        let skipped: Vec<String> = links.iter().map(|c| c.file.path.clone()).collect();
+        let lost = links.iter().any(|c| c.file.status == "A");
+        if (!conflicts.is_empty() || lost) && !p.force {
             return Ok(SnapshotRestored {
                 restored: false,
                 conflicts,
                 files: vec![],
                 safety,
+                skipped,
+                warnings,
             });
         }
         if files.is_empty() {
@@ -577,6 +876,8 @@ impl Hub {
                 conflicts,
                 files,
                 safety,
+                skipped,
+                warnings,
             });
         }
         let nul = |deleted: bool| {
@@ -587,42 +888,60 @@ impl Hub {
             }
             v
         };
-        // The index is `safety` right now; these two keep it equal to the work tree.
+        // The index is `safety` right now; these two keep it equal to the work tree. What goes
+        // is removed first: a directory that became a file (or a link) has to be out of the way
+        // before what was in it, or the other way round, can be put back.
         let (put, gone) = (nul(false), nul(true));
-        if !put.is_empty() {
-            sh.run_in(
-                &[
-                    "checkout",
-                    &target,
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-                put,
-            )
-            .await?;
+        let done: Result<()> = async {
+            if !gone.is_empty() {
+                sh.run_in(
+                    &[
+                        "rm",
+                        "-q",
+                        "-f",
+                        "--ignore-unmatch",
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ],
+                    gone,
+                )
+                .await?;
+            }
+            if !put.is_empty() {
+                sh.run_in(
+                    &[
+                        "checkout",
+                        &target,
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ],
+                    put,
+                )
+                .await?;
+            }
+            Ok(())
         }
-        if !gone.is_empty() {
-            sh.run_in(
-                &[
-                    "rm",
-                    "-q",
-                    "-f",
-                    "--ignore-unmatch",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-                gone,
-            )
-            .await?;
-        }
-        let after = String::from_utf8_lossy(&sh.run(&["write-tree"]).await?)
-            .trim()
-            .to_string();
+        .await;
+        // What is in the work tree now, whether or not everything went through.
+        let after = match &done {
+            Ok(()) => sh.write_tree().await?,
+            Err(_) => match sh.snapshot().await {
+                Ok(Some(tree)) => tree,
+                _ => safety.clone(),
+            },
+        };
         let db = self.db.lock().unwrap();
         db.execute(
             "INSERT INTO snapshots (thread, kind, turn, before, after, ts) VALUES (?1, 'restore', ?2, ?3, ?4, ?5)",
             params![p.thread, turn.map(|t| t as i64), safety, after, now_ms()],
         )?;
+        if let Err(e) = done {
+            let message = format!(
+                "restore stopped halfway ({e}); the files are as they are now; undo what was done with the snapshot {safety}"
+            );
+            self.append(&db, &p.thread, EventKind::Info, json!({"message": message}))?;
+            bail!("{message}");
+        }
         let what = turn.map_or_else(
             || "an earlier snapshot".into(),
             |n| format!("before turn {n}"),
@@ -638,71 +957,11 @@ impl Hub {
             conflicts,
             files,
             safety,
+            skipped,
+            warnings,
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pruning_forgets_old_rows_and_unreferenced_objects_only() {
-        let dir = std::env::temp_dir().join(format!("snap-prune-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let hub = Hub::open(&dir.join("ripd.db")).unwrap();
-        let repo = dir.join("snapshots/x-1");
-        std::fs::create_dir_all(&repo).unwrap();
-        std::process::Command::new("git")
-            .args(["init", "-q", "--bare"])
-            .arg(&repo)
-            .status()
-            .unwrap();
-        let object = |content: &str, age_days: u64| {
-            let mut c = std::process::Command::new("git")
-                .arg("--git-dir")
-                .arg(&repo)
-                .args(["hash-object", "-w", "--stdin"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            std::io::Write::write_all(&mut c.stdin.take().unwrap(), content.as_bytes()).unwrap();
-            let id = String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap();
-            let id = id.trim();
-            let path = repo.join("objects").join(&id[..2]).join(&id[2..]);
-            let at = std::time::SystemTime::now() - Duration::from_secs(age_days * 86_400);
-            // (Objects are read-only files; the owner may still set their times.)
-            std::fs::File::open(&path)
-                .unwrap()
-                .set_modified(at)
-                .unwrap();
-            path
-        };
-        let (old, young) = (object("old", 40), object("young", 5));
-        {
-            let db = hub.db.lock().unwrap();
-            for (id, days) in [("old", 40), ("young", 5)] {
-                db.execute(
-                    "INSERT INTO snapshots (thread, kind, turn, before, ts) VALUES (?1, 'turn', 1, 'x', ?2)",
-                    params![id, now_ms() - days * 86_400_000],
-                )
-                .unwrap();
-            }
-        }
-        hub.prune_snapshots().await;
-        assert!(!old.exists() && young.exists());
-        let left: Vec<String> = hub
-            .db
-            .lock()
-            .unwrap()
-            .prepare("SELECT thread FROM snapshots")
-            .unwrap()
-            .query_map([], |r| r.get(0))
-            .unwrap()
-            .collect::<rusqlite::Result<_>>()
-            .unwrap();
-        assert_eq!(left, ["young"]);
-    }
-}
+mod tests;

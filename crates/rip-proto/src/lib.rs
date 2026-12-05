@@ -56,6 +56,25 @@ impl Provider {
             Provider::Acp { command } => command.iter().any(|a| a == "--always-approve"),
         }
     }
+
+    /// How much the agent may do without asking: plan < default < acceptEdits < auto <
+    /// full-access. A mode this does not know counts as full access, so only a thread that has
+    /// that can hand it on.
+    pub fn mode_rank(&self) -> u8 {
+        match self {
+            Provider::Claude {
+                permission_mode, ..
+            } => match permission_mode.as_deref() {
+                Some("plan" | "dontAsk") => 0,
+                None | Some("default") => 1,
+                Some("acceptEdits") => 2,
+                Some("auto") => 3,
+                Some(_) => 4,
+            },
+            Provider::Acp { .. } if self.full_access() => 4,
+            Provider::Acp { .. } => 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +156,12 @@ pub struct Thread {
     /// chain of these is at most `MAX_SPAWN_DEPTH` long.
     #[serde(default)]
     pub created_by: Option<ThreadId>,
+}
+
+/// An `AgentText` ripd stores now is a whole message (`"whole": true`), so the one after it is
+/// another message. Old threads stored one per streamed chunk, and those chunks run together.
+pub fn is_whole(payload: &Value) -> bool {
+    payload["whole"] == true
 }
 
 /// How many agent-created threads may hang below one another (a thread made by a person is depth 0).
@@ -497,6 +522,18 @@ pub struct ThreadParams {
     pub thread: ThreadId,
 }
 
+/// `thread.delete`. `force` also deletes the git-ignored files of the thread's worktree (target/,
+/// node_modules/ ...), which ripd otherwise reports with `CODE_NEEDS_FORCE` and leaves alone.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteParams {
+    pub thread: ThreadId,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// JSON-RPC error code of a `thread.delete` that only needs `force` (its message names what goes).
+pub const CODE_NEEDS_FORCE: i64 = -32011;
+
 /// A file sent with a message. `mime` is the client's guess and is not trusted.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Attachment {
@@ -610,10 +647,13 @@ pub struct AnswerParams {
     pub answers: Vec<Vec<String>>,
 }
 
-/// `t3.list`: threads of the T3 Code project whose directory is `cwd` or contains it.
+/// `t3.list`: threads of the T3 Code project whose directory is `cwd` or contains it; with
+/// `all_projects`, of every project (and the ones without a project), wherever `cwd` is.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct T3ListParams {
     pub cwd: String,
+    #[serde(default)]
+    pub all_projects: bool,
 }
 
 /// One T3 Code thread as `t3.list` reports it (deleted ones and subagent threads are not listed).
@@ -634,11 +674,13 @@ pub struct T3Thread {
     pub resumable: bool,
 }
 
-/// `t3.import`: each id must be one `t3.list` returns for `cwd`; importing a thread twice
-/// returns the first import.
+/// `t3.import`: each id must be one `t3.list` returns for `cwd` (and `all_projects`); importing a
+/// thread twice returns the first import.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct T3ImportParams {
     pub cwd: String,
+    #[serde(default)]
+    pub all_projects: bool,
     pub t3_thread_ids: Vec<String>,
 }
 
@@ -737,6 +779,13 @@ pub struct SnapshotRestored {
     pub files: Vec<SnapshotFile>,
     /// The state just before the restore, to undo it with `snapshots.restore {tree}`.
     pub safety: String,
+    /// Paths a restore cannot put back: nested git repositories (their content is not part of a
+    /// snapshot). Without `force`, a deleted one stops the restore.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    /// What the restore did not cover, in words (nested repositories, git-ignored and big files).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// `thread.fork`: a new thread that starts from this thread's conversation up to the end of
@@ -830,4 +879,10 @@ pub fn socket_path() -> PathBuf {
 /// Bearer token for the WebSocket listener (created by `ripd --ws`, printed by `rip token`).
 pub fn token_path() -> PathBuf {
     home_dir().join("token")
+}
+
+/// Bearer token for `POST /hook/<routine>` only (`rip token --hook`): it is handed to webhook
+/// senders (CI, T3), so it must not open the WebSocket/RPC listener the `token` file guards.
+pub fn hook_token_path() -> PathBuf {
+    home_dir().join("hook_token")
 }

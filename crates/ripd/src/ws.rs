@@ -5,7 +5,7 @@
 use crate::{Hub, handle};
 use anyhow::{Context, Result, bail};
 use futures_util::{SinkExt, StreamExt};
-use rip_proto::{Rpc, token_path};
+use rip_proto::{Rpc, hook_token_path, token_path};
 use std::{
     io::{ErrorKind, Read, Write},
     net::SocketAddr,
@@ -23,6 +23,17 @@ use tokio_tungstenite::{
         protocol::WebSocketConfig,
     },
 };
+
+/// A client that sends nothing for this long is dead (a phone that changed network or went to
+/// sleep leaves the socket open): its connection is dropped, and with it its subscriptions. The
+/// server pings every third of it, so a healthy idle client always answers in time.
+/// `RIPPERDOC_WS_DEAD_MS` shortens it (tests).
+fn dead_after() -> Duration {
+    std::env::var("RIPPERDOC_WS_DEAD_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .map_or(Duration::from_secs(45), Duration::from_millis)
+}
 
 /// `--ws ADDR` / `--ws=ADDR` / `RIPPERDOC_WS`. Loopback only: the token travels in clear over
 /// `ws://`, so remote access goes through a TLS terminator (`tailscale serve`).
@@ -50,7 +61,15 @@ pub fn addr_from_args() -> Result<Option<SocketAddr>> {
 
 /// The token in `RIPPERDOC_HOME/token`: 256 random bits as hex, created (chmod 600) on first use.
 pub fn token() -> Result<String> {
-    let path = token_path();
+    secret(&token_path())
+}
+
+/// The webhook token in `RIPPERDOC_HOME/hook_token`, made the same way. Only `/hook/*` accepts it.
+pub fn hook_token() -> Result<String> {
+    secret(&hook_token_path())
+}
+
+fn secret(path: &std::path::Path) -> Result<String> {
     let mut raw = [0u8; 32];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut raw)?;
     let fresh: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -58,15 +77,15 @@ pub fn token() -> Result<String> {
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&path)
+        .open(path)
     {
         Ok(mut f) => {
             writeln!(f, "{fresh}")?;
             Ok(fresh)
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            let t = std::fs::read_to_string(&path)?.trim().to_string();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+            let t = std::fs::read_to_string(path)?.trim().to_string();
             if t.len() < 32 {
                 bail!(
                     "{} holds fewer than 32 characters; delete it to generate a new token",
@@ -94,12 +113,24 @@ fn authorized(req: &Request, token: &str) -> bool {
         })
 }
 
-pub async fn accept_loop(hub: Arc<Hub>, listener: tokio::net::TcpListener, token: String) {
+pub async fn accept_loop(
+    hub: Arc<Hub>,
+    listener: tokio::net::TcpListener,
+    token: String,
+    hook_token: String,
+) {
     let token: Arc<str> = token.into();
+    let hook_token: Arc<str> = hook_token.into();
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
-                tokio::spawn(serve(hub.clone(), stream, peer, token.clone()));
+                tokio::spawn(serve(
+                    hub.clone(),
+                    stream,
+                    peer,
+                    token.clone(),
+                    hook_token.clone(),
+                ));
             }
             Err(e) => {
                 eprintln!("ripd: ws accept: {e}");
@@ -109,10 +140,17 @@ pub async fn accept_loop(hub: Arc<Hub>, listener: tokio::net::TcpListener, token
     }
 }
 
-async fn serve(hub: Arc<Hub>, stream: TcpStream, peer: SocketAddr, token: Arc<str>) {
-    // A plain `POST /hook/<routine>` is a webhook, not a WebSocket handshake.
+async fn serve(
+    hub: Arc<Hub>,
+    stream: TcpStream,
+    peer: SocketAddr,
+    token: Arc<str>,
+    hook_token: Arc<str>,
+) {
+    // A plain `POST /hook/<routine>` is a webhook, not a WebSocket handshake; it has its own
+    // token, which `authorized` above does not accept (and this path never accepts `token`).
     if crate::hook::is_post(&stream).await {
-        return crate::hook::serve(&hub, stream, &token).await;
+        return crate::hook::serve(&hub, stream, &hook_token).await;
     }
     let check = |req: &Request, resp: Response| -> Result<Response, ErrorResponse> {
         if authorized(req, &token) {
@@ -139,21 +177,39 @@ async fn serve(hub: Arc<Hub>, stream: TcpStream, peer: SocketAddr, token: Arc<st
     let (mut sink, mut incoming) = ws.split();
     // Same shape as the unix transport: a bounded outbox drained by its own writer task.
     let (out, mut outbox) = mpsc::channel::<Rpc>(256);
-    tokio::spawn(async move {
-        while let Some(m) = outbox.recv().await {
-            let Ok(s) = serde_json::to_string(&m) else {
-                continue;
-            };
-            if sink.send(Message::text(s)).await.is_err() {
-                break;
+    let dead = dead_after();
+    let writer = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(dead / 3);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                m = outbox.recv() => {
+                    let Some(m) = m else { break };
+                    let Ok(s) = serde_json::to_string(&m) else {
+                        continue;
+                    };
+                    if sink.send(Message::text(s)).await.is_err() {
+                        break;
+                    }
+                }
+                // The answer (a pong, or any frame) is what proves the client is still there.
+                _ = tick.tick() => {
+                    if sink.send(Message::Ping(Default::default())).await.is_err() {
+                        break;
+                    }
+                }
             }
         }
     });
-    while let Some(Ok(msg)) = incoming.next().await {
+    // Pings from the client are answered by the library while it reads; any frame counts as
+    // life, and silence for `dead` ends the connection.
+    while let Ok(Some(Ok(msg))) = timeout(dead, incoming.next()).await {
         match msg {
             Message::Text(t) => handle(&hub, &out, t.as_str()).await,
             Message::Close(_) => break,
             _ => {}
         }
     }
+    // Ends the forwarders at once (see the unix transport in main.rs).
+    writer.abort();
 }

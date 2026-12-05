@@ -9,6 +9,7 @@ mod ask;
 mod attach;
 pub(crate) mod chat;
 mod complete;
+mod edit;
 mod icons;
 pub(crate) mod logo;
 mod md;
@@ -25,6 +26,10 @@ mod tests_complete;
 mod tests_life;
 #[cfg(test)]
 mod tests_md;
+#[cfg(test)]
+mod tests_r1;
+#[cfg(test)]
+mod tests_r2;
 mod theme;
 mod tools;
 pub(crate) mod ui;
@@ -59,7 +64,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI32, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -78,14 +83,39 @@ pub fn run(thread: Option<String>) -> Result<()> {
     app.tools_open = state::read_tools(&app.home);
     app.load_settings();
     app.default_model = state::claude_default_model();
+    catch_signals();
     let mut term = init(app.mouse);
     let res = app.run(&mut term);
     restore();
     // Only a user's quit: a lost terminal (an error here) or SIGHUP/SIGTERM must keep the record.
-    if res.is_ok() {
+    let sig = SIGNAL.load(Ordering::Relaxed);
+    if res.is_ok() && sig == 0 {
         resume::clear();
     }
+    if sig != 0 {
+        // As the shell would see it had the signal killed us.
+        std::process::exit(128 + sig);
+    }
     res
+}
+
+/// The signal (SIGTERM, SIGHUP) that asked us to end; the main loop sees it within a tick, the
+/// terminal is put back by the normal exit path, and the resume record stays.
+static SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn on_signal(sig: libc::c_int) {
+    // A second one means the loop is stuck (a blocked call): give up at once.
+    if SIGNAL.swap(sig, Ordering::Relaxed) != 0 {
+        // SAFETY: `_exit` is async-signal-safe.
+        unsafe { libc::_exit(128 + sig) };
+    }
+}
+
+fn catch_signals() {
+    for sig in [libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: the handler only touches an atomic and may call `_exit`.
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
 }
 
 /// Bracketed paste makes a pasted brief arrive as one event, newlines and all, instead of as keys
@@ -108,12 +138,13 @@ fn init(mouse: bool) -> DefaultTerminal {
         );
         ENHANCED.store(true, Ordering::Relaxed);
     }
-    // ratatui's panic hook leaves the alternate screen; the pushed flags would stay otherwise.
+    // ratatui's panic hook leaves the alternate screen and raw mode; the rest (mouse, paste and
+    // focus reporting, the kitty flags, the title, the Rex status) would stay on the shell after.
     static HOOK: std::sync::Once = std::sync::Once::new();
     HOOK.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            pop_enhancement();
+            restore_modes();
             prev(info)
         }));
     });
@@ -129,7 +160,8 @@ fn pop_enhancement() {
     }
 }
 
-fn restore() {
+/// Everything `init` switched on, off again (but the alternate screen and raw mode: ratatui's).
+fn restore_modes() {
     pop_enhancement();
     let _ = execute!(
         std::io::stdout(),
@@ -138,6 +170,10 @@ fn restore() {
         DisableFocusChange
     );
     print_now("\x1b[23;0t\x1b]7501;state=clear\x1b\\");
+}
+
+fn restore() {
+    restore_modes();
     ratatui::restore();
 }
 
@@ -158,6 +194,9 @@ fn local_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
 }
+
+/// A scroll offset that every transcript is clamped below: the top.
+const TOP: usize = usize::MAX / 4;
 
 /// Lines per wheel notch (and per arrow press): a phone needs more than one to get anywhere.
 const STEP: usize = 3;
@@ -185,6 +224,10 @@ struct Picker {
     archived: bool,
     /// A delete waits for a yes (ctrl+d): the thread's id.
     confirm: Option<String>,
+    /// What ripd said a delete would take along (git-ignored files): the yes then forces it.
+    ignored: Option<String>,
+    /// Only the threads that wait for an answer (the "N need you" chip).
+    need: bool,
 }
 
 /// `marked` holds T3 thread ids; the rows themselves are `App::t3`.
@@ -238,6 +281,10 @@ enum Hit {
     Cancel,
     /// The `[×]` of the settings layer.
     SettingsClose,
+    /// A row of the scrollbar (0 = top): the view jumps to that place of the thread.
+    Bar(usize),
+    /// The "N need you" chip: the picker, filtered to those threads.
+    Need,
     /// The agent and model in the caption of a thread's prompt.
     Model,
     /// An option (row, index) of the agent layer, and its `[ Switch ]`.
@@ -522,6 +569,8 @@ struct App {
     ask: Option<ask::Card>,
     /// Notifications decided on, delivered by the main loop (`deliver`).
     notices: Vec<rip_proto::notify::Notice>,
+    /// Running in Rex (`TERM_PROGRAM=rex`): it reports the open thread's status itself.
+    in_rex: bool,
     connected: bool,
     screen: Screen,
     /// The thread of the thread view; may be missing from `threads` for a moment after creation.
@@ -530,6 +579,8 @@ struct App {
     /// Selected row of the home menu.
     menu: usize,
     input: String,
+    /// Byte offset of the cursor in `input` (see `cursor()`); `usize::MAX` is the end.
+    cursor: usize,
     /// Images waiting to go with the next message (`/attach`, a pasted path, ctrl+v); image paths
     /// typed into the text count too, see `found`.
     attached: Vec<PathBuf>,
@@ -537,6 +588,13 @@ struct App {
     claude: bool,
     /// Permission mode of the next new Claude thread; kept in the config file.
     mode: String,
+    /// Model and effort of the next new Claude thread (`None`: claude's own default); the layer
+    /// of ctrl+p on Home sets them, for this session.
+    new_model: Option<String>,
+    new_effort: Option<String>,
+    /// The next new thread gets a git worktree of its own (this session; the layer of ctrl+p on
+    /// Home).
+    new_worktree: bool,
     /// The ripperdoc home: config file and clipboard images.
     home: PathBuf,
     /// ripd is draining for a reload: how many turns it still waits for.
@@ -634,15 +692,20 @@ impl App {
             choice: None,
             ask: None,
             notices: vec![],
+            in_rex: rip_proto::notify::in_rex(std::env::var("TERM_PROGRAM").ok().as_deref()),
             connected: true,
             screen: Screen::Home,
             current: None,
             overlay: None,
             menu: 0,
             input: String::new(),
+            cursor: usize::MAX,
             attached: vec![],
             claude: true,
             mode: "default".into(),
+            new_model: None,
+            new_effort: None,
+            new_worktree: false,
             home: rip_proto::home_dir(),
             drain: None,
             exe: None,
@@ -696,7 +759,7 @@ impl App {
         threads_stream(self.tx.clone());
         let start = Instant::now();
         let mut checked = Instant::now();
-        while !self.quit {
+        while !self.quit && SIGNAL.load(Ordering::Relaxed) == 0 {
             self.report_resume();
             while let Ok(m) = self.rx.try_recv() {
                 self.net(m);
@@ -704,6 +767,12 @@ impl App {
             }
             for n in std::mem::take(&mut self.notices) {
                 Self::deliver(&n);
+            }
+            // A remote connection that sits idle is pinged (and the server's pings answered).
+            if !self.conn.keepalive()
+                && let Ok(c) = Conn::attach()
+            {
+                self.conn = c;
             }
             if self.exe_check || checked.elapsed() >= Duration::from_secs(3) {
                 (checked, self.exe_check) = (Instant::now(), false);
@@ -806,7 +875,7 @@ impl App {
     /// Back from an exec: the view the previous image saved.
     fn restore_view(&mut self, v: Option<state::View>) {
         let Some(v) = v else { return };
-        self.input = v.input;
+        self.set_input(v.input);
         self.attached = v.attached.into_iter().filter(|p| p.is_file()).collect();
         self.menu = v.menu;
         self.claude = v.claude;
@@ -895,7 +964,8 @@ impl App {
                         .events
                         .get(&t.id)
                         .and_then(|e| e.iter().rev().find(|e| e.kind == EventKind::Error));
-                    let msg = err.map_or("failed".into(), |e| ui::flat(&e.payload["message"]));
+                    let msg =
+                        err.map_or("failed".into(), |e| ui::error_text(&e.payload["message"]));
                     (Phase::Error, msg)
                 } else {
                     (Phase::Idle, String::new())
@@ -949,8 +1019,11 @@ impl App {
             Ok(v) => Some(v),
             Err(e) => {
                 self.status = format!("{e:#}");
-                // The daemon may have restarted; the next call then goes through.
-                if let Ok(c) = Conn::attach() {
+                // The daemon may have restarted; the next call then goes through (ripd's own
+                // refusal says nothing about the connection).
+                if e.downcast_ref::<crate::conn::RpcFail>().is_none()
+                    && let Ok(c) = Conn::attach()
+                {
                     self.conn = c;
                 }
                 None
@@ -1182,21 +1255,25 @@ impl App {
             return;
         }
         let cfg = notify::Cfg::read(&self.home);
+        // Inside Rex the open thread is already announced by the status OSC 7501 (blocked / idle /
+        // error), and a second one would be a duplicate; the others are not in that status at
+        // all, so they get the system notification.
+        let open = self.screen == Screen::Thread && self.current.as_deref() == Some(&t.id);
         if let Some(kind) = notify::kind_of(was, t.state)
             && notify::decide(&cfg, kind, self.focus)
+            && !(self.in_rex && open)
         {
             self.notices
                 .push(notify::notice(kind, &self.label(t), &cfg));
         }
     }
 
-    /// Show a notification with `osascript`. Inside Rex there is nothing to do: it notifies from
-    /// the status OSC 7501 already (blocked / idle / error), and a second one would be a duplicate.
+    /// Show a notification with `osascript` (`RIPPERDOC_NO_NOTIFY` silences it, for tests).
     fn deliver(n: &rip_proto::notify::Notice) {
-        use rip_proto::notify;
-        if !notify::in_rex(std::env::var("TERM_PROGRAM").ok().as_deref()) {
-            notify::system(n);
+        if std::env::var_os("RIPPERDOC_NO_NOTIFY").is_some_and(|v| !v.is_empty() && v != "0") {
+            return;
         }
+        rip_proto::notify::system(n);
     }
 
     /// The request is an `AskUserQuestion`: it has `questions` to show as a card.
@@ -1363,8 +1440,8 @@ impl App {
             // Always explicit: the user's own default mode in claude's settings would win otherwise.
             Provider::Claude {
                 permission_mode: Some(self.mode.clone()),
-                model: None,
-                effort: None,
+                model: self.new_model.clone(),
+                effort: self.new_effort.clone(),
             }
         } else if self.mode == rip_proto::FULL_ACCESS {
             // The only mode grok has besides asking about everything.
@@ -1436,17 +1513,22 @@ impl App {
                 if k.modifiers
                     .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
             {
-                self.input.push('\n');
+                self.insert("\n");
                 return;
             }
             _ => {}
+        }
+        if ctrl && self.edit_chord(k) {
+            return;
         }
         if ctrl {
             match k.code {
                 KeyCode::Char('n') => {
                     self.create(None, &[]);
                 }
-                KeyCode::Char('j') => self.input.push('\n'),
+                KeyCode::Home if self.screen == Screen::Thread => self.scroll = TOP,
+                KeyCode::End if self.screen == Screen::Thread => self.scroll = 0,
+                KeyCode::Char('j') => self.insert("\n"),
                 KeyCode::Char('x') => {
                     if !self.drop_chip() && self.input.is_empty() && self.screen == Screen::Thread {
                         self.unqueue(false);
@@ -1457,7 +1539,6 @@ impl App {
                 KeyCode::Char('o') => self.open_orch(),
                 KeyCode::Char('t') if self.screen == Screen::Thread => self.toggle_tools(),
                 KeyCode::Char('t') => self.open_import(),
-                KeyCode::Char('p') if self.screen == Screen::Home => self.claude = !self.claude,
                 KeyCode::Char('p') => self.open_model(),
                 KeyCode::Char('s') if self.screen == Screen::Thread => self.send_with(true),
                 KeyCode::Char('e') if self.screen == Screen::Thread => self.scroll = 0,
@@ -1477,6 +1558,19 @@ impl App {
         }
     }
 
+    /// The ctrl chords of the line editor. ctrl+e and ctrl+u scroll a thread while its prompt is
+    /// empty (there is nothing to edit then).
+    fn edit_chord(&mut self, k: KeyEvent) -> bool {
+        let scrolls = self.screen == Screen::Thread && self.input.is_empty();
+        match k.code {
+            KeyCode::Char('a' | 'b' | 'f' | 'w' | 'k') => {}
+            KeyCode::Char('e' | 'u') if !scrolls => {}
+            _ => return false,
+        }
+        self.type_into_input(k);
+        true
+    }
+
     /// What the prompt's last word asks to complete, for the open thread (or Home).
     fn popup(&mut self) -> Option<complete::Popup> {
         if self.choice == Some(Choice::Reason) {
@@ -1493,7 +1587,12 @@ impl App {
             }),
             thread: thread.is_some(),
             cwd: thread.map_or(self.cwd.as_str(), |t| t.cwd.as_str()),
+            remote: crate::conn::remote_url().is_some(),
         };
+        // The popup completes the last word: only while that is where the cursor is.
+        if self.cursor() != self.input.len() {
+            return None;
+        }
         self.comp.popup(&self.input, &src)
     }
 
@@ -1504,28 +1603,39 @@ impl App {
             complete::Act::Pass => false,
             complete::Act::Eat => true,
             complete::Act::Accept => {
-                self.input = p.accepted(&self.input);
+                let done = p.accepted(&self.input);
+                self.set_input(done);
                 true
             }
         }
     }
 
-    /// Text typed into the prompt; Alt/Ctrl chords are never text.
+    /// The cursor, always on a char boundary inside `input`.
+    fn cursor(&self) -> usize {
+        edit::clamp(&self.input, self.cursor)
+    }
+
+    /// The prompt becomes `s`, the cursor after it.
+    fn set_input(&mut self, s: String) {
+        self.cursor = usize::MAX;
+        self.input = s;
+    }
+
+    /// Text at the cursor (typing, a paste).
+    fn insert(&mut self, t: &str) {
+        edit::insert(&mut self.input, &mut self.cursor, t);
+    }
+
+    /// Keys of the prompt: text, and the line editor (`edit::apply`); Alt/Ctrl chords are never text.
     fn type_into_input(&mut self, k: KeyEvent) {
-        match k.code {
-            KeyCode::Backspace => {
-                self.input.pop();
-            }
-            KeyCode::Char(c) if !k.modifiers.intersects(KeyModifiers::ALT) => self.input.push(c),
-            _ => {}
-        }
+        edit::apply(&mut self.input, &mut self.cursor, k);
     }
 
     fn home_key(&mut self, k: KeyEvent) {
         let n = self.items().len();
         match k.code {
-            KeyCode::Up => self.menu = self.menu.saturating_sub(1),
-            KeyCode::Down => self.menu = (self.menu + 1).min(n - 1),
+            KeyCode::Up if self.input.is_empty() => self.menu = self.menu.saturating_sub(1),
+            KeyCode::Down if self.input.is_empty() => self.menu = (self.menu + 1).min(n - 1),
             KeyCode::Esc => {
                 self.input.clear();
                 self.attached.clear();
@@ -1554,7 +1664,8 @@ impl App {
             std::mem::take(&mut self.attached),
         );
         if !self.create(Some(text), &files) {
-            (self.input, self.attached) = (raw, chips);
+            self.set_input(raw);
+            self.attached = chips;
         }
     }
 
@@ -1624,7 +1735,7 @@ impl App {
                 self.attached.push(p);
             }
         }
-        self.input = text;
+        self.set_input(text);
         self.status.clear();
         true
     }
@@ -1654,11 +1765,11 @@ impl App {
                         self.attached.push(p);
                     }
                 } else {
-                    self.input.push_str(&format!("{} ", attach::quoted(&p)));
+                    self.insert(&format!("{} ", attach::quoted(&p)));
                 }
             }
         } else {
-            self.input.push_str(&s);
+            self.insert(&s);
         }
     }
 
@@ -1681,6 +1792,7 @@ impl App {
         if let Some((r, _)) = self.found().pop() {
             let end = r.end + usize::from(self.input[r.end..].starts_with(' '));
             self.input.replace_range(r.start..end, "");
+            self.cursor = r.start;
         } else if let Some(p) = self.attached.pop() {
             forget_clips(&self.home, &[p]);
         } else {
@@ -1689,16 +1801,29 @@ impl App {
         true
     }
 
-    /// ctrl+x on an empty prompt takes the last queued message back; `/queue clear` all of them.
+    /// ctrl+x on an empty prompt takes the last queued message back into the prompt (its text and
+    /// attachments); `/queue clear` drops all of them.
     fn unqueue(&mut self, all: bool) {
         let Some(id) = self.current.clone() else {
             return;
         };
+        let last = if all {
+            None
+        } else {
+            self.queue.get(&id).and_then(|q| q.items.last()).cloned()
+        };
+        let params = json!({"thread": id, "all": all, "id": last.as_ref().map(|m| m.id)});
         if let Some(q) = self
-            .call("queue.remove", json!({"thread": id, "all": all}))
-            .and_then(|v| serde_json::from_value(v).ok())
+            .call("queue.remove", params)
+            .and_then(|v| serde_json::from_value::<rip_proto::QueueState>(v).ok())
         {
             self.queue.insert(id, q);
+            if let Some(m) = last {
+                self.input = m.text;
+                self.cursor = self.input.len();
+                self.attached
+                    .extend(m.attachments.iter().map(|a| PathBuf::from(&a.path)));
+            }
         }
     }
 
@@ -1815,6 +1940,11 @@ impl App {
                 }
             }
             Some(Hit::Tools) => self.toggle_tools(),
+            Some(Hit::Bar(row)) => {
+                let h = self.view_h.max(2);
+                let max = self.anchor.1.saturating_sub(h);
+                self.scroll = max * h.saturating_sub(1 + row) / (h - 1);
+            }
             Some(Hit::Mode) => self.cycle_mode(),
             Some(Hit::Model) => self.open_model(),
             Some(Hit::ModelOpt(r, i)) => {
@@ -1829,6 +1959,12 @@ impl App {
             }
             Some(Hit::Stop) if self.stoppable() => self.interrupt(),
             Some(Hit::Stop) => {}
+            Some(Hit::Need) => {
+                self.open_picker();
+                if let Some(Overlay::Picker(p)) = &mut self.overlay {
+                    p.need = true;
+                }
+            }
             // The prompt always has the keyboard; in a thread a click on it also goes to the tail.
             Some(Hit::Input) => {
                 self.armed = false;
@@ -1908,14 +2044,20 @@ impl App {
         }
     }
 
+    /// `thread.create` params: mode, model and effort of the layer are in the provider, the only
+    /// place ripd reads them from.
+    fn create_params(&self, prompt: &Option<String>) -> Value {
+        json!({"provider": self.provider(), "cwd": self.cwd, "prompt": prompt,
+               "worktree": self.new_worktree.then(|| json!({}))})
+    }
+
     /// A new thread in the current directory; with a prompt it starts the first turn. False when
     /// the thread could not be created. With images the thread is created first and the message
     /// sent to it, as `thread.create` takes no attachments.
     fn create(&mut self, prompt: Option<String>, files: &[PathBuf]) -> bool {
         let first = if files.is_empty() { &prompt } else { &None };
-        let p = json!({"provider": self.provider(), "cwd": self.cwd, "prompt": first});
         let Some(t) = self
-            .call("thread.create", p)
+            .call("thread.create", self.create_params(first))
             .and_then(|t| serde_json::from_value::<Thread>(t).ok())
         else {
             return false;
@@ -1945,7 +2087,8 @@ impl App {
             } else {
                 // The thread is open; the message waits in its input for another Enter.
                 self.sent.remove(&id);
-                (self.input, self.attached) = (text, files.to_vec());
+                self.set_input(text);
+                self.attached = files.to_vec();
             }
         }
         true
@@ -1978,7 +2121,7 @@ impl App {
             (Some(Choice::Always), _) => return,
         }
         let h = self.view_h.saturating_sub(1).max(1);
-        // Alt+arrows scroll even with text in the prompt (which has no cursor to move).
+        // Alt+up/down scroll even with text in the prompt; Alt+left/right jump a word in it.
         let alt = k.modifiers.contains(KeyModifiers::ALT);
         let paused = self
             .current
@@ -1993,7 +2136,8 @@ impl App {
             },
             KeyCode::PageUp => self.scroll += h,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(h),
-            KeyCode::End => self.scroll = 0,
+            KeyCode::End if self.input.is_empty() => self.scroll = 0,
+            KeyCode::Home if self.input.is_empty() => self.scroll = TOP,
             KeyCode::Up if self.input.is_empty() || alt => self.scroll_by(true),
             KeyCode::Down if self.input.is_empty() || alt => self.scroll_by(false),
             KeyCode::Enter if paused && self.input.is_empty() && self.attached.is_empty() => {
@@ -2099,7 +2243,8 @@ impl App {
             forget_clips(&self.home, &j.files);
         } else {
             self.sent.remove(&j.thread);
-            (self.input, self.attached) = (j.raw, j.chips);
+            self.set_input(j.raw);
+            self.attached = j.chips;
         }
     }
 
@@ -2182,16 +2327,48 @@ impl App {
 
     /// ctrl+p in a thread: the layer that switches its agent, model and effort.
     fn open_model(&mut self) {
-        let Some(t) = self.cur().cloned() else { return };
+        let t = match self.screen {
+            Screen::Home => None,
+            Screen::Thread => match self.cur().cloned() {
+                Some(t) => Some(t),
+                None => return,
+            },
+        };
         self.status.clear();
         // ripd says which agents it can start; when it cannot be asked, both are offered.
         let on = self.call("agents.installed", Value::Null);
         let has = |a: &str| on.as_ref().is_none_or(|v| v[a].as_bool().unwrap_or(false));
+        let installed = (has("claude"), has("grok"));
         self.status.clear();
-        self.overlay = Some(Overlay::Model(model::Pick::new(
-            &t,
-            (has("claude"), has("grok")),
-        )));
+        self.overlay = Some(Overlay::Model(match t {
+            Some(t) => model::Pick::new(&t, installed),
+            None => model::Pick::for_new(
+                installed,
+                self.claude,
+                self.new_model.as_deref(),
+                self.new_effort.as_deref(),
+                (&self.mode, self.new_worktree),
+                self.remote_dirs(),
+                &self.cwd,
+            ),
+        }));
+    }
+
+    /// Over `--remote` the folders of ripd's threads, newest first (this machine's cwd is not on the
+    /// host); empty locally.
+    fn remote_dirs(&self) -> Vec<String> {
+        if crate::conn::remote_url().is_none() {
+            return vec![];
+        }
+        let mut all: Vec<&Thread> = self.raw.iter().collect();
+        all.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+        let mut dirs: Vec<String> = vec![];
+        for d in all.iter().map(|t| &t.cwd).chain(std::iter::once(&self.cwd)) {
+            if !d.is_empty() && !dirs.contains(d) {
+                dirs.push(d.clone());
+            }
+        }
+        dirs
     }
 
     fn model_key(&mut self, mut p: model::Pick, k: KeyEvent) -> Option<model::Pick> {
@@ -2204,6 +2381,22 @@ impl App {
 
     /// Switch the thread (ripd refuses while a turn runs, and says so); `None` closes the layer.
     fn apply_model(&mut self, p: model::Pick) -> Option<model::Pick> {
+        if p.for_next() {
+            // Home: nothing to switch, the next new thread starts like this.
+            let (agent, model, effort) = p.choice();
+            self.claude = agent == ProviderChoice::Claude;
+            (self.new_model, self.new_effort) = (model, effort);
+            self.mode = p.mode();
+            self.new_worktree = p.worktree();
+            if let Some(d) = p.dir().filter(|d| *d != self.cwd) {
+                self.cwd = d.to_string();
+                self.branch = None;
+            }
+            if let Err(e) = state::write_mode(&self.home, &self.mode) {
+                self.status = format!("cannot save the mode: {e}");
+            }
+            return None;
+        }
         let t = self.threads.iter().find(|t| t.id == p.thread)?.clone();
         if self.busy(&t.id) {
             self.status = "a turn is running: stop it (ctrl+c), then switch".into();
@@ -2305,11 +2498,15 @@ impl App {
     /// under their coordinator).
     fn picked_in(&self, p: &Picker) -> Vec<&Thread> {
         let words: Vec<String> = p.filter.split_whitespace().map(str::to_lowercase).collect();
+        let needing: Vec<&str> = self.needing().iter().map(|t| t.id.as_str()).collect();
         let mut rows: Vec<&Thread> = self
             .threads
             .iter()
             .filter(|t| {
                 if t.archived_at.is_some() && !p.archived {
+                    return false;
+                }
+                if p.need && !needing.contains(&t.id.as_str()) {
                     return false;
                 }
                 let hay = format!(
@@ -2349,20 +2546,44 @@ impl App {
         }
     }
 
-    /// `thread.delete`; a refusal (a turn in flight, a worktree with uncommitted changes) is the status.
-    fn delete_thread(&mut self, id: &str) {
+    /// `thread.delete`; a refusal (a turn in flight, a worktree with uncommitted changes) is the
+    /// status. A worktree with only git-ignored files comes back as what would go: that is `Some`,
+    /// and the picker asks again, forcing it on a yes.
+    fn delete_thread(&mut self, id: &str, force: bool) -> Option<String> {
         self.status.clear();
-        if self.call("thread.delete", json!({"thread": id})).is_some() {
-            self.forget(id);
+        match self
+            .conn
+            .call("thread.delete", json!({"thread": id, "force": force}))
+        {
+            Ok(_) => self.forget(id),
+            Err(e) => match e.downcast_ref::<crate::conn::RpcFail>() {
+                Some(f) if f.code == rip_proto::CODE_NEEDS_FORCE && !force => {
+                    return Some(f.message.clone());
+                }
+                _ => {
+                    self.status = format!("{e:#}");
+                    // Only a lost connection is worth another one; a refusal came from ripd.
+                    if e.downcast_ref::<crate::conn::RpcFail>().is_none()
+                        && let Ok(c) = Conn::attach()
+                    {
+                        self.conn = c;
+                    }
+                }
+            },
         }
+        None
     }
 
     fn picker_key(&mut self, mut p: Picker, k: KeyEvent) -> Option<Picker> {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // A delete waits for a y; any other key is a no.
         if let Some(id) = p.confirm.take() {
+            let force = p.ignored.take().is_some();
             if matches!(k.code, KeyCode::Char('y' | 'Y')) {
-                self.delete_thread(&id);
+                if let Some(what) = self.delete_thread(&id, force) {
+                    p.confirm = Some(id);
+                    p.ignored = Some(what);
+                }
                 p.sel = p.sel.min(self.picked_in(&p).len().saturating_sub(1));
             }
             return Some(p);
@@ -2575,8 +2796,10 @@ fn git_branch(cwd: &str) -> Option<String> {
     (out.status.success() && !b.is_empty()).then_some(b)
 }
 
-/// Workers right after their coordinator; a worker whose coordinator is gone stays where it was.
-fn tree(threads: Vec<Thread>) -> Vec<Thread> {
+/// Newest first (by last update), workers right after their coordinator; a worker whose
+/// coordinator is gone stays where it was.
+fn tree(mut threads: Vec<Thread>) -> Vec<Thread> {
+    threads.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
     let worker_of = |t: &Thread| match &t.role {
         Role::Worker { parent, .. } => Some(parent.clone()),
         _ => None,

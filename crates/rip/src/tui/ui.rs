@@ -45,6 +45,10 @@ pub(super) struct HomeGeo {
 }
 
 /// Where `draw_input` puts `caption`: right-aligned in the bottom border of the box `a`.
+/// A chip of a header line: its rank (0 goes last when the line is short), the text, and what a
+/// click on it does.
+type Chip = (u8, Span<'static>, Option<Hit>);
+
 fn caption_rect(a: Rect, caption: &str) -> Rect {
     let w = (clip(caption, (a.width as usize).saturating_sub(5)).width() + 2) as u16;
     let w = w.min(a.width.saturating_sub(2));
@@ -66,7 +70,12 @@ fn paint_box(buf: &mut Buffer, a: Rect, st: Style) {
     if a.width < 2 || a.height < 2 {
         return;
     }
-    let (l, r, t, b) = (a.x, a.right() - 1, a.y, a.bottom() - 1);
+    let (l, r, t, b) = (
+        a.x,
+        a.right().saturating_sub(1),
+        a.y,
+        a.bottom().saturating_sub(1),
+    );
     for x in l + 1..r {
         buf.set_string(x, t, "─", st);
         buf.set_string(x, b, "─", st);
@@ -214,7 +223,10 @@ impl App {
         }
         // So is the agent layer, over the thread it switches.
         if let Some(Overlay::Model(p)) = self.overlay.take_if(|o| matches!(o, Overlay::Model(_))) {
-            self.draw_thread(f);
+            match self.screen {
+                Screen::Home => self.draw_home(f),
+                Screen::Thread => self.draw_thread(f),
+            }
             self.hits.borrow_mut().clear();
             self.pop = None;
             let t = self.threads.iter().find(|t| t.id == p.thread);
@@ -320,16 +332,23 @@ impl App {
             .iter()
             .filter(|t| t.state == State::Running)
             .count();
-        let mut busy = vec![];
+        let mut busy: Vec<Chip> = vec![];
+        if let Some(c) = self.need_chip() {
+            busy.push((0, c, Some(Hit::Need)));
+        }
         if running > 0 {
-            busy.push(Span::styled(
-                format!("{} {running} running", self.spinner()),
-                th::WARNING.fg(),
+            busy.push((
+                1,
+                Span::styled(
+                    format!("{} {running} running", self.spinner()),
+                    th::WARNING.fg(),
+                ),
+                None,
             ));
         }
         // The name, right in the header, when there is room for it.
         if f.area().width >= 60 {
-            busy.push(Span::styled("ripperdoc", th::DIM.fg()));
+            busy.push((2, Span::styled("ripperdoc", th::DIM.fg()), None));
         }
         f.render_widget(
             self.where_line(
@@ -338,6 +357,7 @@ impl App {
                 self.branch.as_deref(),
                 "",
                 busy,
+                g.header,
             ),
             g.header,
         );
@@ -356,7 +376,7 @@ impl App {
             ),
             g.title,
         );
-        let logo_w = g.rows.first().map_or(0, |r| r.chars().count());
+        let logo_w = g.rows.first().map_or(0, |r| r.width());
         f.render_widget(
             Paragraph::new(logo::lines(&g.rows, logo_w as u16, self.t, self.anim)),
             g.logo,
@@ -421,10 +441,15 @@ impl App {
         }
         let caption = if self.claude {
             let model = self
-                .default_model
+                .new_model
                 .as_deref()
+                .or(self.default_model.as_deref())
                 .map_or("default".into(), short_model);
-            format!("claude · {model} · {}", self.mode)
+            let effort = self
+                .new_effort
+                .as_ref()
+                .map_or(String::new(), |e| format!(" · {e}"));
+            format!("claude · {model}{effort} · {}", self.mode)
         } else if self.mode == rip_proto::FULL_ACCESS {
             "grok · full-access".into()
         } else {
@@ -461,13 +486,13 @@ impl App {
             hints(
                 &[
                     ("Shift+Tab", "mode"),
-                    ("Ctrl+p", "provider"),
+                    ("Ctrl+p", "agent"),
                     ("Ctrl+q", "quit"),
                 ],
                 room,
             )
         } else {
-            hints(&[("Ctrl+p", "provider"), ("Ctrl+q", "quit")], room)
+            hints(&[("Ctrl+p", "agent"), ("Ctrl+q", "quit")], room)
         };
         f.render_widget(spread(left.spans, right.into_iter().collect(), w), g.foot);
     }
@@ -480,7 +505,8 @@ impl App {
         cwd: &str,
         branch: Option<&str>,
         title: &str,
-        chips: Vec<Span<'static>>,
+        chips: Vec<Chip>,
+        at: Rect,
     ) -> Line<'static> {
         // The branch is kept (cut when very long), then the folder and the title get what the
         // chips leave them; a folder that would shrink to nothing gives way to the chips, and
@@ -491,18 +517,43 @@ impl App {
         } else {
             2 + branch.width()
         };
-        let mut right: Vec<Span<'static>> = vec![];
-        for c in chips {
-            if !right.is_empty() {
-                right.push(Span::styled(" │ ", th::DIM.recede(0.3).fg()));
-            }
-            right.push(c);
-        }
+        // `chips` come left to right, each with a rank (0 is the most important): while the rest
+        // of the line would get less than 10 columns the least important chip goes, last first.
+        let mut chips = chips;
         let used = |s: &[Span]| s.iter().map(Span::width).sum::<usize>();
-        let mut room = w.saturating_sub(head + used(&right) + 1);
-        if room < 10 {
-            right.clear();
-            room = w.saturating_sub(head);
+        let build = |chips: &[Chip]| {
+            let mut right: Vec<Span<'static>> = vec![];
+            for (_, c, _) in chips {
+                if !right.is_empty() {
+                    right.push(Span::styled(" │ ", th::DIM.recede(0.3).fg()));
+                }
+                right.push(c.clone());
+            }
+            right
+        };
+        let mut right = build(&chips);
+        // The title is worth more than `connected` (which only reassures): that chip goes before
+        // the title does.
+        let room = loop {
+            let room = w.saturating_sub(head + used(&right) + 1);
+            let squeezes = !title.is_empty() && room < 30 && chips.iter().any(|c| c.0 >= 5);
+            if room >= 10 && !squeezes {
+                break room;
+            }
+            let Some(worst) = (0..chips.len()).max_by_key(|&i| (chips[i].0, i)) else {
+                break w.saturating_sub(head);
+            };
+            chips.remove(worst);
+            right = build(&chips);
+        };
+        // Where each chip that can be clicked ended up (the chips are flush right).
+        let mut x = w.saturating_sub(used(&right));
+        for (_, c, hit) in &chips {
+            let cw = c.width();
+            if let Some(h) = hit {
+                self.hit(Rect::new(at.x + x as u16, at.y, cw as u16, 1), *h);
+            }
+            x += cw + 3;
         }
         // The title takes up to half of what is left, when there is plenty.
         let title = if title.is_empty() || room < 30 {
@@ -664,22 +715,16 @@ impl App {
         ))
     }
 
-    /// Rows of the prompt text at a box `box_w` wide (border and `❯ ` taken off), newlines kept.
-    fn input_rows(&self, box_w: u16) -> Vec<String> {
-        let mut lines = vec![];
-        wrap(
-            &mut lines,
-            &self.input,
-            (box_w as usize).saturating_sub(5).max(1),
-            Style::new(),
-            "",
-        );
-        lines.iter().map(ToString::to_string).collect()
+    /// Rows of the prompt text at a box `box_w` wide (border and `❯ ` taken off), newlines kept,
+    /// and where the cursor is in them: (row, column).
+    fn input_layout(&self, box_w: u16) -> (Vec<String>, (usize, usize)) {
+        let room = (box_w as usize).saturating_sub(5).max(1);
+        layout(&self.input, room, self.cursor())
     }
 
-    /// The prompt grows with its text up to six rows, then shows its last six.
-    fn input_h(&self, box_w: u16) -> u16 {
-        self.input_rows(box_w).len().clamp(1, 6) as u16 + 2
+    /// The prompt grows with its text up to six rows, then scrolls to keep the cursor in view.
+    pub(super) fn input_h(&self, box_w: u16) -> u16 {
+        self.input_layout(box_w).0.len().clamp(1, 6) as u16 + 2
     }
 
     /// `[img: name]` for every image that goes with the next message.
@@ -700,17 +745,10 @@ impl App {
         }
         let hint = " ctrl+x remove";
         let text = names.join(" ");
-        let room = w.saturating_sub(hint.chars().count());
+        let room = w.saturating_sub(hint.width());
         Some(Line::from(vec![
             Span::styled(clip(&text, w.max(1)), th::PATH.fg().bold()),
-            Span::styled(
-                if text.chars().count() <= room {
-                    hint
-                } else {
-                    ""
-                },
-                th::MUTED.fg(),
-            ),
+            Span::styled(if text.width() <= room { hint } else { "" }, th::MUTED.fg()),
         ]))
     }
 
@@ -721,9 +759,12 @@ impl App {
         let focus = self.focus && self.overlay.is_none();
         let fade = if focus { 0.0 } else { 0.5 };
         let room = (a.width as usize).saturating_sub(5);
-        let rows = self.input_rows(a.width);
+        let (rows, (cur_row, cur_col)) = self.input_layout(a.width);
         let inner = (a.height as usize).saturating_sub(2).max(1);
-        let hidden = rows.len().saturating_sub(inner);
+        // The window ends at the cursor's row (the tail while typing at the end).
+        let hidden = (cur_row + 1)
+            .saturating_sub(inner)
+            .min(rows.len().saturating_sub(inner));
         let prompt = |i: usize| {
             if i == 0 {
                 Span::styled(
@@ -745,6 +786,7 @@ impl App {
         } else {
             rows[hidden..]
                 .iter()
+                .take(inner)
                 .enumerate()
                 .map(|(i, r)| {
                     Line::from(vec![
@@ -754,10 +796,9 @@ impl App {
                 })
                 .collect()
         };
-        let (last, row) = (
-            rows.last().map_or(0, |r| r.chars().count()),
-            lines.len().saturating_sub(1),
-        );
+        let row = cur_row
+            .saturating_sub(hidden)
+            .min(lines.len().saturating_sub(1));
         let edge = if focus { th::BORDER_FOCUS } else { th::BORDER };
         paint_box(f.buffer_mut(), a, edge.fg());
         f.render_widget(
@@ -777,7 +818,7 @@ impl App {
         spans.push(Span::raw(" "));
         f.render_widget(Line::from(spans), at);
         f.set_cursor_position((
-            a.x + 4 + last.min(room.saturating_sub(1)) as u16,
+            a.x + 4 + cur_col.min(room.saturating_sub(1)) as u16,
             a.y + 1 + row as u16,
         ));
     }
@@ -878,6 +919,36 @@ impl App {
             Some(_) => 2 + usize::from(area.height >= 24),
             None => pend.len().min(if area.height >= 24 { 4 } else { 2 }),
         };
+        // What the card shows is wrapped whole (a rule or the picked request is read before it is
+        // confirmed); only past `tall` rows does the last one end in ….
+        let cw = (area.width as usize).saturating_sub(2);
+        let tall = (area.height as usize).saturating_sub(12).max(5);
+        let rows_of = |text: &str| {
+            let mut r = fold(text, cw.saturating_sub(2).max(1));
+            if r.len() > tall {
+                r.truncate(tall);
+                r[tall - 1].push('…');
+            }
+            r
+        };
+        let rule_rows = match choice {
+            Some(Choice::Always) => rows_of(&self.rule().unwrap_or_default()),
+            _ => vec![],
+        };
+        let first = (sel + 1).saturating_sub(shown);
+        let window: Vec<(usize, Vec<String>)> = match choice {
+            None => (first..(first + shown).min(pend.len()))
+                .map(|i| {
+                    let rows = if i == sel {
+                        rows_of(&pend[i])
+                    } else {
+                        vec![pend[i].clone()]
+                    };
+                    (i, rows)
+                })
+                .collect(),
+            _ => vec![],
+        };
         let chips = self.chips_line(area.width as usize);
         let working = self.activity_line(area.width as usize);
         let agents = self.agents_running();
@@ -908,7 +979,13 @@ impl App {
             Constraint::Length(match &card {
                 Some(c) => c.lines.len() as u16,
                 None if pend.is_empty() => 0,
-                None => 1 + shown as u16,
+                None => {
+                    1 + match choice {
+                        Some(Choice::Always) => rule_rows.len().max(1),
+                        Some(_) => shown,
+                        None => window.iter().map(|(_, r)| r.len()).sum(),
+                    } as u16
+                }
             }),
             Constraint::Length(u16::from(queued.is_some())),
             Constraint::Length(u16::from(chips.is_some())),
@@ -917,7 +994,7 @@ impl App {
         ])
         .areas(area);
 
-        f.render_widget(self.header(area.width as usize), head);
+        f.render_widget(self.header(head), head);
 
         let lines = self.chat_lines(chat.width as usize, chat.height as usize);
         // A tool group or subagent line (not one of its children, which are indented) folds or
@@ -1083,22 +1160,14 @@ impl App {
             let mut lines = vec![Line::from(head).style(surface)];
             let sel_style = th::WARNING.on(th::BAND).bold();
             let dim_style = th::WARNING.recede(0.4).on(th::BAND);
-            let cw = w.saturating_sub(2);
             let row = |text: &str, st: Style| {
                 Line::from(vec![rail(), Span::styled(clip(text, cw), st)]).style(surface)
             };
             f.buffer_mut().set_style(waiting, surface);
             match choice {
                 Some(Choice::Always) => {
-                    // Exactly what will be saved, over as many rows as it takes (the last one
-                    // ends in … only when even those are too few).
-                    let rule = self.rule().unwrap_or_default();
-                    let mut rows = fold(&rule, cw.saturating_sub(2).max(1));
-                    if rows.len() > shown {
-                        rows.truncate(shown);
-                        rows[shown - 1].push('…');
-                    }
-                    lines.extend(rows.iter().map(|r| row(&format!("  {r}"), sel_style)));
+                    // Exactly what will be saved, over as many rows as it takes.
+                    lines.extend(rule_rows.iter().map(|r| row(&format!("  {r}"), sel_style)));
                 }
                 Some(Choice::Reason) => {
                     let what = pend.get(sel).map_or("", String::as_str);
@@ -1116,25 +1185,23 @@ impl App {
                     ));
                 }
                 None => {
-                    // The window that keeps the picked request in view.
-                    let first = (sel + 1).saturating_sub(shown);
-                    for i in first..(first + shown).min(pend.len()) {
+                    // The window that keeps the picked request in view; the picked one wraps.
+                    let mut y = 1;
+                    for (i, rows) in &window {
                         self.hit(
-                            Rect::new(
-                                waiting.x,
-                                waiting.y + 1 + (i - first) as u16,
-                                waiting.width,
-                                1,
-                            ),
-                            Hit::Approval(i),
+                            Rect::new(waiting.x, waiting.y + y, waiting.width, rows.len() as u16),
+                            Hit::Approval(*i),
                         );
+                        y += rows.len() as u16;
+                        let st = if *i == sel { sel_style } else { dim_style };
+                        for (n, r) in rows.iter().enumerate() {
+                            let mark = match (n, *i == sel) {
+                                (0, true) => "▸ ",
+                                _ => "  ",
+                            };
+                            lines.push(row(&format!("{mark}{r}"), st));
+                        }
                     }
-                    lines.extend(pend.iter().enumerate().skip(first).take(shown).map(
-                        |(i, what)| {
-                            let st = if i == sel { sel_style } else { dim_style };
-                            row(&format!("{} {what}", if i == sel { "▸" } else { " " }), st)
-                        },
-                    ));
                 }
             }
             f.render_widget(Paragraph::new(lines), waiting);
@@ -1280,7 +1347,8 @@ impl App {
 
     /// `⎇ main ~/.t/projects/rip  Fix the tests` left, the context chip right once ripd reports
     /// the usage.
-    fn header(&self, w: usize) -> Line<'static> {
+    fn header(&self, head: Rect) -> Line<'static> {
+        let w = head.width as usize;
         let Some(id) = &self.current else {
             return Line::default();
         };
@@ -1307,11 +1375,59 @@ impl App {
             branch.as_deref(),
             &format!("{from}{role}{label}"),
             self.context_chip()
+                .map(|c| (2, c, None))
                 .into_iter()
-                .chain(self.usage_chip(w))
-                .chain(self.warning_chip())
+                .chain(self.usage_chip(w).map(|c| (3, c, None)))
+                .chain(self.warning_chip().map(|c| (0, c, None)))
+                .chain(self.need_chip().map(|c| (1, c, Some(Hit::Need))))
+                .chain(Some(self.link_chip()))
                 .collect(),
+            head,
         )
+    }
+
+    /// `● connected` (dim) while ripd answers, `○ reconnecting…` (red) while it does not: the
+    /// first thing a phone on a bad network needs to know. It goes first when there is no room.
+    fn link_chip(&self) -> Chip {
+        if self.connected {
+            (
+                5,
+                Span::styled(
+                    format!("{} connected", icon(Icon::Idle)),
+                    th::OK.recede(0.35).fg(),
+                ),
+                None,
+            )
+        } else {
+            (
+                0,
+                Span::styled("○ reconnecting…", th::ERROR.fg().bold()),
+                None,
+            )
+        }
+    }
+
+    /// Threads other than the open one that wait for an answer (approval or question).
+    pub(super) fn needing(&self) -> Vec<&Thread> {
+        self.threads
+            .iter()
+            .filter(|t| {
+                t.state == State::AwaitingApproval
+                    && !matches!(t.role, Role::Worker { .. })
+                    && !(self.screen == Screen::Thread && self.current.as_deref() == Some(&t.id))
+            })
+            .collect()
+    }
+
+    /// `2 need you`: click it for the list of those threads.
+    fn need_chip(&self) -> Option<Span<'static>> {
+        let n = self.needing().len();
+        (n > 0).then(|| {
+            Span::styled(
+                format!("{} {n} need you", icon(Icon::Approval)),
+                th::WARNING.fg().bold(),
+            )
+        })
     }
 
     /// One column at the right edge of the transcript, from the first row of it to the last: the
@@ -1321,6 +1437,9 @@ impl App {
         let (total, h) = (self.anchor.1, a.height as usize);
         if total <= h || h == 0 || a.x == 0 {
             return;
+        }
+        for y in 0..h {
+            self.hit(Rect::new(a.x, a.y + y as u16, 1, 1), Hit::Bar(y));
         }
         let thumb = (h * h / total).clamp(1, h);
         let top = (total - h - self.scroll.min(total - h)) * (h - thumb) / (total - h);
@@ -1343,13 +1462,58 @@ impl App {
         let area = f.area();
         f.render_widget(Clear, area);
         th::wash(f.buffer_mut(), area);
+        let w = area.width as usize;
+        // A delete asks in the footer, over two rows when it does not fit in one.
+        let ask: Vec<Line> = match &self.overlay {
+            Some(Overlay::Picker(Picker {
+                confirm: Some(id),
+                ignored,
+                ..
+            })) => self.threads.iter().find(|t| &t.id == id).map(|t| {
+                let mut rows = vec![];
+                // The title gives way so that the `y / N` always stays in the two rows.
+                let room = (2 * w).saturating_sub(48);
+                let q = match ignored {
+                    Some(what) => format!("{what} — y / N"),
+                    // The worktree and its branch go with the thread: say so before the y.
+                    None if t.worktree.is_some() => format!(
+                        "delete \"{}\", its history, worktree and branch? y / N",
+                        clip(&self.label(t), room.saturating_sub(24).max(6))
+                    ),
+                    None => format!(
+                        "delete \"{}\" and its history? y / N",
+                        clip(&self.label(t), room.max(6))
+                    ),
+                };
+                wrap(&mut rows, &q, w, th::WARNING.fg().bold(), " ");
+                rows.truncate(2);
+                rows
+            }),
+            _ => None,
+        }
+        .unwrap_or_default();
+        // A refusal (the reason first, the way out after it) wraps over up to four rows
+        // instead of being cut at the end of one.
+        let ask = if ask.is_empty() && !self.status.is_empty() {
+            let mut rows = vec![];
+            wrap(
+                &mut rows,
+                &self.status,
+                w.saturating_sub(1),
+                th::ERROR.fg(),
+                " ",
+            );
+            rows.truncate(4);
+            rows
+        } else {
+            ask
+        };
         let [head, body, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
-            Constraint::Length(1),
+            Constraint::Length(ask.len().max(1) as u16),
         ])
         .areas(area);
-        let w = area.width as usize;
         let hints: &[&str] = match &self.overlay {
             Some(Overlay::Picker(p)) => {
                 self.draw_picker(f, p, head, body);
@@ -1377,24 +1541,13 @@ impl App {
             }
             Some(Overlay::Settings(_) | Overlay::Model(_)) | None => &[],
         };
-        let ask = match &self.overlay {
-            Some(Overlay::Picker(Picker {
-                confirm: Some(id), ..
-            })) => self.threads.iter().find(|t| &t.id == id).map(|t| {
-                clip(
-                    &format!(" delete \"{}\" and its history? y / N", self.label(t)),
-                    w - 1,
-                )
-            }),
-            _ => None,
-        };
-        let line = if let Some(q) = ask {
-            Line::styled(q, th::WARNING.fg().bold())
-        } else if self.status.is_empty() {
-            Line::styled(format!(" {}", fit(hints, w - 1)), th::MUTED.fg())
-        } else {
-            Line::styled(format!(" {}", clip(&self.status, w - 1)), th::ERROR.fg())
-        };
+        if !ask.is_empty() {
+            return f.render_widget(Paragraph::new(ask), foot);
+        }
+        let line = Line::styled(
+            format!(" {}", fit(hints, w.saturating_sub(1))),
+            th::MUTED.fg(),
+        );
         f.render_widget(line, foot);
     }
 
@@ -1407,16 +1560,16 @@ impl App {
             .filter(|t| t.archived_at.is_some())
             .count();
         let count = match (p.archived, hidden) {
-            (_, 0) => format!("{} threads", rows.len()),
-            (true, _) => format!("{} threads · archived shown", rows.len()),
-            (false, n) => format!("{} threads · {n} archived (tab)", rows.len()),
+            _ if p.need => format!("{} need you", rows.len()),
+            (_, 0) => plural(rows.len(), "thread"),
+            (true, _) => format!("{} · archived shown", plural(rows.len(), "thread")),
+            (false, n) => format!("{} · {n} archived (tab)", plural(rows.len(), "thread")),
         };
         f.render_widget(bar("Resume", &count, w), head);
         let [filter_a, list_a] =
             Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(body);
         let room = w.saturating_sub(3);
-        let n = p.filter.chars().count();
-        let shown: String = p.filter.chars().skip(n.saturating_sub(room)).collect();
+        let shown = tail(&p.filter, room);
         f.render_widget(
             Line::from(vec![
                 Span::styled(" /", th::ACCENT.fg().bold()),
@@ -1428,9 +1581,14 @@ impl App {
             ]),
             filter_a,
         );
-        f.set_cursor_position((filter_a.x + 3 + shown.chars().count() as u16, filter_a.y));
+        f.set_cursor_position((filter_a.x + 3 + shown.width() as u16, filter_a.y));
         if rows.is_empty() {
-            f.render_widget(Line::styled(" no matching threads", th::MUTED.fg()), list_a);
+            let none = if self.threads.is_empty() {
+                " no threads yet"
+            } else {
+                " no matching threads"
+            };
+            f.render_widget(Line::styled(none, th::MUTED.fg()), list_a);
             return;
         }
         let h = list_a.height as usize;
@@ -1511,10 +1669,10 @@ impl App {
         } else {
             String::new()
         };
-        let fixed = head.chars().count() + 2 + prov.chars().count() + 1 + word.chars().count();
-        let room = w.saturating_sub(fixed + tail.chars().count() + 1);
+        let fixed = head.width() + 2 + prov.width() + 1 + word.width();
+        let room = w.saturating_sub(fixed + tail.width() + 1);
         let label = clip(&self.label(t), room);
-        let pad = " ".repeat(room.saturating_sub(label.chars().count()) + 1);
+        let pad = " ".repeat(room.saturating_sub(label.width()) + 1);
         let line = Line::from(vec![
             Span::raw(head),
             Span::styled(format!("{glyph} "), color.fg()),
@@ -1609,8 +1767,7 @@ impl App {
                 Style::new()
             };
             let room = w.saturating_sub(11);
-            let n = val.chars().count();
-            let val: String = val.chars().skip(n.saturating_sub(room)).collect();
+            let val = tail(val, room);
             Line::from(vec![
                 Span::styled(format!(" {label:<9}"), s.bold()),
                 Span::styled(val, s),
@@ -1649,7 +1806,7 @@ impl App {
         if o.field != 1 {
             let room = w.saturating_sub(11);
             f.set_cursor_position((
-                body.x + 10 + text.chars().count().min(room) as u16,
+                body.x + 10 + text.width().min(room) as u16,
                 body.y + 2 + o.field as u16,
             ));
         }
@@ -1687,7 +1844,7 @@ fn column(a: Rect, max: u16) -> Rect {
 pub(super) fn fit<S: AsRef<str>>(opts: &[S], w: usize) -> String {
     opts.iter()
         .map(AsRef::as_ref)
-        .find(|o| o.chars().count() <= w)
+        .find(|o| o.width() <= w)
         .map_or_else(
             || clip(opts.last().map_or("", AsRef::as_ref), w),
             String::from,
@@ -1733,13 +1890,13 @@ fn project_row(project: &str, n: usize, w: usize) -> Line<'static> {
         .filter(|s| !s.is_empty())
         .unwrap_or(project);
     let count = format!(" ({n})");
-    let room = w.saturating_sub(count.chars().count() + 3);
+    let room = w.saturating_sub(count.width() + 3);
     let name = clip(name, room);
     let dir = project
         .trim_end_matches('/')
         .strip_suffix(name.as_str())
         .unwrap_or_default();
-    let left = name.chars().count() + count.chars().count() + 1;
+    let left = name.width() + count.width() + 1;
     Line::from(vec![
         Span::styled(format!(" {name}"), th::ACCENT.fg().bold()),
         Span::styled(count, th::MUTED.fg()),
@@ -1751,7 +1908,7 @@ fn project_row(project: &str, n: usize, w: usize) -> Line<'static> {
 }
 
 fn bar(title: &str, right: &str, w: usize) -> Line<'static> {
-    let room = w.saturating_sub(title.chars().count() + 3);
+    let room = w.saturating_sub(title.width() + 3);
     Line::from(vec![
         Span::styled(format!(" {title} "), th::BG.on(th::ACCENT).bold()),
         Span::styled(format!(" {}", clip(right, room)), th::MUTED.fg()),
@@ -1802,7 +1959,7 @@ pub(super) fn short_path(p: &str, max: usize) -> String {
     };
     let mut parts: Vec<String> = p.split('/').map(String::from).collect();
     for i in 0..parts.len().saturating_sub(1) {
-        if parts.join("/").chars().count() <= max {
+        if parts.join("/").width() <= max {
             break;
         }
         if !parts[i].is_empty() && parts[i] != "~" {
@@ -1811,16 +1968,10 @@ pub(super) fn short_path(p: &str, max: usize) -> String {
         }
     }
     let s = parts.join("/");
-    let n = s.chars().count();
-    if n <= max {
+    if s.width() <= max {
         s
     } else {
-        format!(
-            "…{}",
-            s.chars()
-                .skip(n - max.saturating_sub(1))
-                .collect::<String>()
-        )
+        format!("…{}", tail(&s, max.saturating_sub(1)))
     }
 }
 
@@ -1839,11 +1990,12 @@ pub(super) fn approval_what(p: &Value) -> String {
 
 /// Word-wrap at `w` columns, keeping the message's own newlines and indentation; `first` leads
 /// the first row and the rest are indented by its width. Words longer than a row are split.
+/// Everything is measured in display columns, so a wide character (CJK, emoji) never overflows.
 pub(super) fn wrap(out: &mut Vec<Line<'static>>, text: &str, w: usize, style: Style, first: &str) {
     if text.is_empty() {
         return;
     }
-    let pad = first.chars().count();
+    let pad = first.width();
     let room = w.saturating_sub(pad).max(1);
     let mut lead = first.to_string();
     for para in text.replace('\t', "    ").split('\n') {
@@ -1855,32 +2007,105 @@ pub(super) fn wrap(out: &mut Vec<Line<'static>>, text: &str, w: usize, style: St
 }
 
 fn fold(para: &str, room: usize) -> Vec<String> {
+    fold_rows(para, room).into_iter().map(|r| r.text).collect()
+}
+
+/// A row of a folded paragraph: its text, the byte offset in the paragraph of its first source
+/// character and the columns of indentation in front of it.
+struct Folded {
+    text: String,
+    from: usize,
+    ind: usize,
+}
+
+fn fold_rows(para: &str, room: usize) -> Vec<Folded> {
+    let room = room.max(1);
     let body = para.trim_start_matches(' ');
-    let ind = (para.len() - body.len()).min(room / 2);
+    let lead = para.len() - body.len();
+    let ind = lead.min(room / 2);
     let blank = || " ".repeat(ind);
     let (mut rows, mut cur, mut n, mut fresh) = (vec![], blank(), ind, true);
+    let (mut from, mut pos) = (lead, lead);
+    let done = |rows: &mut Vec<Folded>, cur: &mut String, from: usize| {
+        rows.push(Folded {
+            text: std::mem::replace(cur, blank()),
+            from,
+            ind,
+        });
+    };
     for word in body.split(' ') {
-        let wl = word.chars().count();
-        if !fresh && n + 1 + wl > room {
-            rows.push(std::mem::replace(&mut cur, blank()));
-            (n, fresh) = (ind, true);
+        if !fresh && n + 1 + word.width() > room {
+            done(&mut rows, &mut cur, from);
+            (n, fresh, from) = (ind, true, pos);
         }
         if !fresh {
             cur.push(' ');
             n += 1;
         }
-        for ch in word.chars() {
-            if n >= room {
-                rows.push(std::mem::replace(&mut cur, blank()));
-                n = ind;
+        for (i, ch) in word.char_indices() {
+            let cw = ch.width().unwrap_or(0);
+            // A row takes at least one character, whatever its width.
+            if n + cw > room && n > ind {
+                done(&mut rows, &mut cur, from);
+                (n, from) = (ind, pos + i);
             }
             cur.push(ch);
-            n += 1;
+            n += cw;
         }
         fresh = false;
+        pos += word.len() + 1;
     }
-    rows.push(cur);
+    done(&mut rows, &mut cur, from);
     rows
+}
+
+/// The prompt text folded at `room` columns, and where byte offset `at` of it falls on screen:
+/// (row, column). Empty text has no rows.
+pub(super) fn layout(text: &str, room: usize, at: usize) -> (Vec<String>, (usize, usize)) {
+    if text.is_empty() {
+        return (vec![], (0, 0));
+    }
+    let at = super::edit::clamp(text, at);
+    let (mut out, mut found, mut base) = (vec![], (0, 0), 0);
+    for para in text.split('\n') {
+        let tabs = para.replace('\t', "    ");
+        let rows = fold_rows(&tabs, room);
+        if (base..=base + para.len()).contains(&at) {
+            let q = at - base;
+            // Offset in the paragraph with its tabs spread out.
+            let q = q + 3 * para[..q].matches('\t').count();
+            let i = rows.iter().rposition(|r| r.from <= q).unwrap_or(0);
+            let r = &rows[i];
+            let col = if q < r.from {
+                q.min(r.ind)
+            } else {
+                r.ind + tabs[r.from..q].width()
+            };
+            found = (out.len() + i, col);
+        }
+        out.extend(rows.into_iter().map(|r| r.text));
+        base += para.len() + 1;
+    }
+    (out, found)
+}
+
+/// The last `w` columns of `s` (a field that scrolls so its end stays visible).
+pub(crate) fn tail(s: &str, w: usize) -> String {
+    let (mut n, mut at) = (0, s.len());
+    for (i, c) in s.char_indices().rev() {
+        let cw = c.width().unwrap_or(0);
+        if n + cw > w {
+            break;
+        }
+        n += cw;
+        at = i;
+    }
+    s[at..].to_string()
+}
+
+/// `1 thread`, `2 threads`.
+pub(super) fn plural(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 pub(crate) fn clip(s: &str, w: usize) -> String {
@@ -1911,6 +2136,25 @@ pub(super) fn flat(v: &Value) -> String {
             .or_else(|| o.get("content"))
             .map_or_else(|| v.to_string(), flat),
         _ => v.to_string(),
+    }
+}
+
+/// The text of an error payload without a dangling colon: ripd says `claude exited (...):` and
+/// then what the agent wrote to stderr, which may be nothing.
+pub(super) fn error_text(v: &Value) -> String {
+    let text = flat(v);
+    let text = text.trim_end().trim_end_matches(':').trim_end();
+    // `Claude AI usage limit reached|1796466986`: the number is the reset (ripd reads it; a person
+    // has no use for it).
+    match text.rsplit_once('|') {
+        Some((what, epoch))
+            if epoch.len() >= 9
+                && epoch.bytes().all(|b| b.is_ascii_digit())
+                && what.to_lowercase().contains("limit") =>
+        {
+            what.trim_end().to_string()
+        }
+        _ => text.to_string(),
     }
 }
 

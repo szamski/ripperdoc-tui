@@ -4,9 +4,10 @@ use crate::orch::ProviderChoice;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// When a routine runs. `fixed_time` is `HH:MM` in the local time of the machine ripd runs on,
-/// on the listed weekdays (0 = Sunday .. 6 = Saturday; none = every day). The shapes and field
-/// names (`timeOfDay`, `weekdays`, `filters`) are those of T3 Code's `scheduled_tasks`.
+/// When a routine runs. `fixed_time` is `HH:MM` in the time zone `tz` (an IANA name such as
+/// `Europe/Warsaw`; none = the `routine_tz` of the config, else the local time of the machine ripd
+/// runs on), on the listed weekdays (0 = Sunday .. 6 = Saturday; none = every day). The shapes and
+/// field names (`timeOfDay`, `weekdays`, `filters`) are those of T3 Code's `scheduled_tasks`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Schedule {
@@ -15,6 +16,8 @@ pub enum Schedule {
         time_of_day: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         weekdays: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tz: Option<String>,
     },
     Interval {
         seconds: u64,
@@ -24,12 +27,15 @@ pub enum Schedule {
         at: String,
     },
     /// `POST /hook/<routine id>` on ripd's `--ws` listener. Every filter must match; `dedupe` is
-    /// a key template (`{{body.request_id}}`): a request whose key was seen before is ignored.
+    /// a key template (`{{body.request_id}}`): a request whose key was seen before is ignored,
+    /// for `dedupe_ttl` seconds when that is set (T3's `coalesceWindowSeconds`), else for good.
     Webhook {
         #[serde(default)]
         filters: Vec<Filter>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dedupe: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dedupe_ttl: Option<u64>,
     },
 }
 
@@ -69,8 +75,12 @@ impl Schedule {
             Schedule::FixedTime {
                 time_of_day,
                 weekdays,
+                tz,
             } => {
                 parse_hhmm(time_of_day).ok_or("timeOfDay must be HH:MM")?;
+                if tz.as_deref().is_some_and(|t| !valid_tz_name(t)) {
+                    return Err("tz is an IANA name such as Europe/Warsaw".into());
+                }
                 if weekdays.iter().flatten().any(|d| *d > 6) {
                     return Err("weekdays are 0 (Sunday) to 6 (Saturday)".into());
                 }
@@ -83,7 +93,9 @@ impl Schedule {
                 parse_iso(at)
                     .ok_or("at must be ISO 8601 with an offset, e.g. 2026-12-24T09:00:00+01:00")?;
             }
-            Schedule::Webhook { filters, dedupe } => {
+            Schedule::Webhook {
+                filters, dedupe, ..
+            } => {
                 if filters.len() > 16 {
                     return Err("at most 16 filters".into());
                 }
@@ -106,6 +118,16 @@ impl Schedule {
         }
         Ok(())
     }
+}
+
+/// A time zone name that is safe to look up as a file name: `Europe/Warsaw`, `UTC`, `Etc/GMT+1`.
+pub fn valid_tz_name(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= 64
+        && !t.starts_with(['/', '.', '-'])
+        && !t.contains("..")
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_+-/".contains(&b))
 }
 
 /// `09:30` -> seconds after midnight.
@@ -220,6 +242,9 @@ pub struct Routine {
     pub model: Option<String>,
     #[serde(default)]
     pub permission_mode: Option<String>,
+    /// claude `--effort` of the routine's thread (claude only); set by the T3 import.
+    #[serde(default)]
+    pub effort: Option<String>,
     pub schedule: Schedule,
     pub thread_mode: ThreadMode,
     /// The thread of a `continue` routine, once its first run started one.
@@ -234,6 +259,13 @@ pub struct Routine {
     #[serde(default)]
     pub last_status: Option<String>,
     pub run_count: u64,
+    /// Filled in by `routine.list`/`add`/`edit`/`enable`, never stored: the time zone the
+    /// schedule is read in (`local` = the machine of ripd) and the next run in it, `2026-12-07
+    /// 08:00 +01:00`.
+    #[serde(default)]
+    pub tz: Option<String>,
+    #[serde(default)]
+    pub next_in_tz: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,7 +297,8 @@ fn yes() -> bool {
     true
 }
 
-/// `routine.edit`: what is given replaces what is stored.
+/// `routine.edit`: what is given replaces what is stored; an empty `model` or `permission_mode`
+/// clears it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RoutineEdit {
     pub id: String,
@@ -302,6 +335,10 @@ pub struct RoutineEnable {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RoutineImport {
     pub path: String,
+    /// The time zone T3 read its `fixed_time` schedules in (T3 does not say): given to every
+    /// imported one. None = the daemon's `routine_tz`, else its local time.
+    #[serde(default)]
+    pub tz: Option<String>,
 }
 
 #[cfg(test)]
@@ -332,6 +369,15 @@ mod tests {
             serde_json::from_str(r#"{"type":"fixed_time","timeOfDay":"07:30","weekdays":[1,2]}"#)
                 .unwrap();
         assert_eq!(s.check(), Ok(()));
+        let zoned: Schedule = serde_json::from_str(
+            r#"{"type":"fixed_time","timeOfDay":"08:00","tz":"Europe/Warsaw"}"#,
+        )
+        .unwrap();
+        assert_eq!(zoned.check(), Ok(()));
+        for t in ["../etc/passwd", "/etc/x", "a b", ""] {
+            assert!(!valid_tz_name(t), "{t}");
+        }
+        assert!(valid_tz_name("America/Argentina/Buenos_Aires") && valid_tz_name("Etc/GMT+1"));
         let bad: Schedule =
             serde_json::from_str(r#"{"type":"fixed_time","timeOfDay":"7:30"}"#).unwrap();
         assert!(bad.check().is_err());

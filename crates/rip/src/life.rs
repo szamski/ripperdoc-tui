@@ -2,7 +2,7 @@
 //! and `thread.delete` do, for a thread named by id or unique prefix.
 
 use crate::conn::Conn;
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use serde_json::json;
 use std::io::{BufRead, IsTerminal, Write};
 
@@ -22,7 +22,7 @@ pub fn archive(thread: &str, on: bool) -> Result<()> {
 }
 
 /// Delete after a yes (`--yes` skips the question; without a terminal it is required).
-pub fn rm(thread: &str, yes: bool) -> Result<()> {
+pub fn rm(thread: &str, yes: bool, force: bool) -> Result<()> {
     let mut c = Conn::open()?;
     let id = c.resolve(thread)?;
     if !yes {
@@ -49,7 +49,17 @@ pub fn rm(thread: &str, yes: bool) -> Result<()> {
             return Ok(());
         }
     }
-    let d = c.call("thread.delete", json!({"thread": id}))?;
+    let d = c
+        .call("thread.delete", json!({"thread": id, "force": force}))
+        .map_err(|e| match e.downcast_ref::<crate::conn::RpcFail>() {
+            Some(f) if f.code == rip_proto::CODE_NEEDS_FORCE => {
+                anyhow!(
+                    "{}; nothing deleted. Pass --force to delete them",
+                    f.message
+                )
+            }
+            _ => e,
+        })?;
     println!(
         "{id}  deleted (worktree: {}, branch: {})",
         d["worktree"].as_str().unwrap_or("none"),

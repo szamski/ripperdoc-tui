@@ -244,3 +244,195 @@ fn an_agent_made_thread_reports_to_its_creator_and_can_be_read() {
     assert_eq!(r["created_by"], json!(creator));
     assert_eq!(r["archived"], false);
 }
+
+#[test]
+fn an_agent_cannot_make_a_thread_more_permissive_than_itself() {
+    let root = dir("esc");
+    let home = root.join("home");
+    let _d = start(&home);
+    let proj = root.join("proj");
+    let plain = create(&home, &proj);
+    let mode = |m: &str| json!({"claude": {"permission_mode": m}});
+    let e = make(
+        &home,
+        &proj,
+        json!({"parent": plain, "provider": mode("bypassPermissions")}),
+    )
+    .unwrap_err();
+    assert!(e.contains("more permissive"), "{e}");
+    // The same mode, or a narrower one, is fine; none means the creator's own.
+    assert!(make(&home, &proj, json!({"parent": plain})).is_ok());
+    assert!(
+        make(
+            &home,
+            &proj,
+            json!({"parent": plain, "provider": mode("plan")})
+        )
+        .is_ok()
+    );
+    // A creator with full access may hand it on.
+    let full = make(&home, &proj, json!({"provider": mode("full-access")})).unwrap();
+    let full = full["id"].as_str().unwrap();
+    let c = make(
+        &home,
+        &proj,
+        json!({"parent": full, "provider": mode("bypassPermissions")}),
+    )
+    .unwrap();
+    assert_eq!(
+        c["provider"]["claude"]["permission_mode"],
+        "bypassPermissions"
+    );
+}
+
+#[test]
+fn a_thread_cannot_message_one_that_runs_with_more_freedom_than_itself() {
+    let root = dir("sendesc");
+    let home = root.join("home");
+    let _d = start(&home);
+    let proj = root.join("proj");
+    let plain = create(&home, &proj);
+    let mode = |m: &str| json!({"claude": {"permission_mode": m}});
+    let full = make(&home, &proj, json!({"provider": mode("full-access")})).unwrap();
+    let full = full["id"].as_str().unwrap().to_string();
+    let send = |from: &str, to: &str| {
+        try_call(
+            &home,
+            "thread.send",
+            json!({"thread": to, "text": "do it", "from": from}),
+        )
+    };
+    let e = send(&plain, &full).unwrap_err();
+    assert!(e.contains("more permissive"), "{e}");
+    assert!(
+        events(&home, &full).iter().all(|e| e["kind"] != "user_msg"),
+        "a refused message is not delivered"
+    );
+    // Down is fine, and so is a narrower child answering its own creator (but no other thread).
+    assert!(send(&full, &plain).is_ok());
+    let child = make(
+        &home,
+        &proj,
+        json!({"parent": full, "provider": mode("plan")}),
+    )
+    .unwrap();
+    let child = child["id"].as_str().unwrap().to_string();
+    assert!(send(&child, &full).is_ok());
+    assert!(send(&child, &plain).is_err());
+    let other_full = make(&home, &proj, json!({"provider": mode("full-access")})).unwrap();
+    assert!(send(&child, other_full["id"].as_str().unwrap()).is_err());
+}
+
+#[test]
+fn a_thread_an_agent_makes_keeps_the_rule_key_of_its_creator_whatever_cwd_it_picks() {
+    let root = dir("rulekey");
+    let home = root.join("home");
+    let _d = start(&home);
+    let (mine, other) = (root.join("mine"), root.join("other"));
+    std::fs::create_dir_all(&other).unwrap();
+    let parent = create(&home, &mine);
+    let child = make(&home, &other, json!({"parent": parent})).unwrap();
+    assert_eq!(child["project"], json!(mine));
+    assert_eq!(child["cwd"], json!(other));
+    // A person's thread is keyed by the directory it starts in.
+    let own = make(&home, &other, json!({})).unwrap();
+    assert_eq!(own["project"], json!(other));
+}
+
+#[test]
+fn delete_loses_nothing_that_is_not_in_git_and_nothing_another_thread_stands_on() {
+    let root = dir("wtsafe");
+    let home = root.join("home");
+    let _d = start(&home);
+    let proj = repo(&root, "proj");
+    let new_wt = |home: &Path| {
+        let t = make(home, &proj, json!({"worktree": {}})).unwrap();
+        (
+            t["id"].as_str().unwrap().to_string(),
+            std::path::PathBuf::from(t["worktree"]["path"].as_str().unwrap()),
+        )
+    };
+    let shadows = || std::fs::read_dir(home.join("snapshots")).map_or(0, |d| d.count());
+
+    // A git-ignored file (a .env copy, a local database) is as precious as an untracked one.
+    let (t, wt) = new_wt(&home);
+    turn(&home, &t, "hi");
+    std::fs::write(wt.join("ignored.log"), "local only\n").unwrap();
+    let e = try_call(&home, "thread.delete", json!({"thread": t})).unwrap_err();
+    assert!(e.contains("1 ignored files (ignored.log)"), "{e}");
+    assert!(wt.join("ignored.log").exists() && thread(&home, &t).is_object());
+    std::fs::remove_file(wt.join("ignored.log")).unwrap();
+
+    // Ignored files only: the refusal names the top-level entries, `force` takes them along.
+    // Untracked (not ignored) files are refused even with `force`.
+    let (u, uwt) = new_wt(&home);
+    std::fs::write(uwt.join(".gitignore"), "target/\nnode_modules/\n").unwrap();
+    git(&uwt, &["add", ".gitignore"]);
+    git(&uwt, &["commit", "-q", "-m", "ignore"]);
+    for d in ["target/debug", "node_modules/x"] {
+        std::fs::create_dir_all(uwt.join(d)).unwrap();
+        std::fs::write(uwt.join(d).join("f"), "x").unwrap();
+    }
+    let e = try_call(&home, "thread.delete", json!({"thread": u})).unwrap_err();
+    assert!(
+        e.contains("2 ignored files (node_modules/, target/)"),
+        "{e}"
+    );
+    std::fs::write(uwt.join("notes.txt"), "n").unwrap();
+    let e = try_call(&home, "thread.delete", json!({"thread": u, "force": true})).unwrap_err();
+    assert!(e.contains("untracked"), "{e}");
+    assert!(uwt.join("target").exists());
+    std::fs::remove_file(uwt.join("notes.txt")).unwrap();
+    let d = call(&home, "thread.delete", json!({"thread": u, "force": true}));
+    assert_eq!(d["worktree"], "removed");
+    assert!(!uwt.exists());
+
+    // A fork that works in the same directory: refused for the source, fine for the fork.
+    let f = call(&home, "thread.fork", json!({"thread": t}));
+    let fork = f["id"].as_str().unwrap().to_string();
+    assert_eq!(f["cwd"], json!(wt));
+    let e = try_call(&home, "thread.delete", json!({"thread": t})).unwrap_err();
+    assert!(e.contains(&fork[..8]), "{e}");
+    assert!(wt.is_dir());
+    let d = call(&home, "thread.delete", json!({"thread": fork}));
+    assert_eq!(d["worktree"], "none");
+    assert_eq!(shadows(), 1);
+
+    // Commits made with HEAD detached would be on no branch after the worktree is gone.
+    git(&wt, &["checkout", "-q", "--detach"]);
+    std::fs::write(wt.join("work.txt"), "w\n").unwrap();
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "detached work"]);
+    let e = try_call(&home, "thread.delete", json!({"thread": t})).unwrap_err();
+    assert!(e.contains("no branch"), "{e}");
+    assert!(wt.join("work.txt").exists());
+    git(&wt, &["branch", "saved"]);
+    let d = call(&home, "thread.delete", json!({"thread": t}));
+    assert_eq!(d["worktree"], "removed");
+    assert!(!wt.exists());
+    assert!(git(&proj, &["branch", "--list", "saved"]).contains("saved"));
+    // The worktree is gone, and so is the snapshot repository that was only ever its own.
+    assert_eq!(shadows(), 0);
+}
+
+#[test]
+fn an_interrupt_ends_a_claude_that_closed_its_output_but_keeps_running() {
+    let root = dir("eof");
+    let home = root.join("home");
+    let _d = start(&home);
+    // Replaces the fake before the agent is started: init, then stdout closed, process alive.
+    let fake = home.join("bin").join("claude");
+    std::fs::write(
+        &fake,
+        "#!/bin/bash\necho '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"c1\"}'\nexec 1>&-\nsleep 60\n",
+    )
+    .unwrap();
+    let t = create(&home, &root.join("proj"));
+    call(&home, "thread.send", json!({"thread": t, "text": "hi"}));
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(thread(&home, &t)["state"], "running");
+    call(&home, "thread.interrupt", json!({"thread": t}));
+    until("the thread to fail", || {
+        (thread(&home, &t)["state"] == "failed").then_some(())
+    });
+}

@@ -8,7 +8,7 @@ use super::{
     local_ms, md,
     theme::{self as th, Rgb},
     tools::{self, Status, Subs, is_agent_call, summary_in},
-    ui::{approval_what, brief, clip, flat, fmt_tokens_short, wrap},
+    ui::{approval_what, brief, clip, error_text, flat, fmt_tokens_short, wrap},
 };
 use ratatui::{
     style::Style,
@@ -316,7 +316,7 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
             let mut rows = vec![];
             wrap(
                 &mut rows,
-                &flat(&p["message"]),
+                &error_text(&p["message"]),
                 w.saturating_sub(2).max(1),
                 Style::new(),
                 "",
@@ -451,8 +451,16 @@ fn sub_line(s: &tools::Sub, w: usize, now: i64) -> Line<'static> {
 /// A run of tool calls and results between messages: collapsed to one summary line and a line per
 /// subagent, or (`ctrl+t`) every call and result in order with the subagents' tools under them.
 fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, growing: bool) {
+    let asked = |e: &Event| {
+        e.payload["id"]
+            .as_str()
+            .is_some_and(|id| c.subs.asks.contains(id))
+    };
     let regular = |e: &Event| {
-        e.kind == EventKind::ToolCall && e.payload["parent"].is_null() && !is_agent_call(&e.payload)
+        e.kind == EventKind::ToolCall
+            && e.payload["parent"].is_null()
+            && !is_agent_call(&e.payload)
+            && !asked(e)
     };
     // The block of a subagent is drawn where its home event is, once.
     let home = |e: &Event| -> Option<&tools::Sub> {
@@ -472,6 +480,7 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
             e.kind == EventKind::ToolResult
                 && e.payload["parent"].is_null()
                 && e.payload["is_error"] == true
+                && !asked(e)
                 && e.payload["id"]
                     .as_str()
                     .is_none_or(|id| !c.subs.by_id.contains_key(id))
@@ -507,6 +516,7 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
             } else if regular(e)
                 || (e.kind == EventKind::ToolResult
                     && e.payload["parent"].is_null()
+                    && !asked(e)
                     && e.payload["id"]
                         .as_str()
                         .is_none_or(|id| !c.subs.by_id.contains_key(id)))
@@ -643,6 +653,10 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                 let mut text = String::new();
                 let j = i;
                 while i < evs.len() && evs[i].kind == EventKind::AgentText {
+                    // Whole messages (two turns, a steer) stay apart; chunks run together.
+                    if i > j && rip_proto::is_whole(&evs[i].payload) {
+                        text.push_str("\n\n");
+                    }
                     text.push_str(evs[i].payload["text"].as_str().unwrap_or_default());
                     i += 1;
                 }

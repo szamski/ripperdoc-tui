@@ -5,6 +5,7 @@ mod hook;
 mod hub;
 mod limit;
 mod orch;
+mod proc;
 mod sched;
 mod t3;
 mod ws;
@@ -34,7 +35,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
     sync::{
         broadcast::{self, error::RecvError},
-        mpsc, watch,
+        mpsc, oneshot, watch,
     },
 };
 
@@ -71,7 +72,11 @@ async fn main() -> Result<()> {
     let sock = socket_path();
     // Bound before the old socket is touched, so a taken port leaves a failed start harmless.
     let ws_listener = match ws_addr {
-        Some(addr) => Some((TcpListener::bind(addr).await?, ws::token()?)),
+        Some(addr) => Some((
+            TcpListener::bind(addr).await?,
+            ws::token()?,
+            ws::hook_token()?,
+        )),
         None => None,
     };
     let _ = std::fs::remove_file(&sock);
@@ -85,13 +90,14 @@ async fn main() -> Result<()> {
     eprintln!("ripd listening on {}", sock.display());
     // Routines and the resume of threads that a usage limit stopped.
     hub.start_scheduler();
-    if let Some((l, token)) = ws_listener {
+    if let Some((l, token, hook_token)) = ws_listener {
         eprintln!(
-            "ripd websocket on ws://{} (token: {})",
+            "ripd websocket on ws://{} (token: {}, webhook token: {})",
             l.local_addr()?,
-            rip_proto::token_path().display()
+            rip_proto::token_path().display(),
+            rip_proto::hook_token_path().display()
         );
-        tokio::spawn(ws::accept_loop(hub.clone(), l, token));
+        tokio::spawn(ws::accept_loop(hub.clone(), l, token, hook_token));
     }
 
     let mut term = signal(SignalKind::terminate())?;
@@ -129,26 +135,47 @@ fn reexec() -> std::io::Error {
         .exec()
 }
 
+/// One reply on the wire; false when the client cannot be written to any more.
+async fn write_line(w: &mut tokio::net::unix::OwnedWriteHalf, m: &Rpc) -> bool {
+    let Ok(mut s) = serde_json::to_string(m) else {
+        return true;
+    };
+    s.push('\n');
+    w.write_all(s.as_bytes()).await.is_ok()
+}
+
 async fn serve(hub: Arc<Hub>, stream: UnixStream) {
     let (r, mut w) = stream.into_split();
     // Bounded: a slow client throttles only its own forwarders, never the daemon's memory.
     let (out, mut outbox) = mpsc::channel::<Rpc>(256);
+    let (gone, mut gone_rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        while let Some(m) = outbox.recv().await {
-            let Ok(mut s) = serde_json::to_string(&m) else {
-                continue;
-            };
-            s.push('\n');
-            if w.write_all(s.as_bytes()).await.is_err() {
-                break;
+        loop {
+            tokio::select! {
+                m = outbox.recv() => match m {
+                    Some(m) if write_line(&mut w, &m).await => {}
+                    _ => break,
+                },
+                // The client is gone (or only done sending): what is queued still goes out.
+                _ = &mut gone_rx => {
+                    while let Ok(m) = outbox.try_recv() {
+                        if !write_line(&mut w, &m).await {
+                            break;
+                        }
+                    }
+                    break;
+                }
             }
         }
+        // `outbox` drops here: the forwarders, which hold senders of their own, see `closed()`
+        // at once instead of at their next failed write (never, for a quiet thread).
     });
 
     let mut lines = BufReader::new(r).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         handle(&hub, &out, &line).await;
     }
+    let _ = gone.send(());
 }
 
 /// One request (a line on the unix socket, a text frame on the WebSocket): parse, dispatch and
@@ -194,6 +221,7 @@ async fn handle(hub: &Arc<Hub>, out: &mpsc::Sender<Rpc>, line: &str) {
                 let code = match e.downcast_ref::<orch::OrchError>() {
                     Some(orch::OrchError::NotFound(_)) => CODE_NOT_FOUND,
                     Some(orch::OrchError::NotInit(_)) => CODE_NOT_INIT,
+                    _ if e.is::<hub::NeedsForce>() => rip_proto::CODE_NEEDS_FORCE,
                     _ => -32000,
                 };
                 Rpc::err(id.clone(), code, format!("{e:#}"))
@@ -256,6 +284,10 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
                 .await?,
         )?,
         "agents.installed" => hub::agents_installed(),
+        "rules.list" => serde_json::to_value(hub.rules_list()?)?,
+        "rules.delete" => serde_json::to_value(
+            hub.rules_delete(&parse::<rip_proto::rules::DeleteRule>(params)?.id)?,
+        )?,
         "config.get" => hub.config_get(),
         "config.set" => {
             let p: ConfigSetParams = parse(params)?;
@@ -276,7 +308,8 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             serde_json::to_value(hub.unarchive(&parse::<ThreadParams>(params)?.thread)?)?
         }
         "thread.delete" => {
-            serde_json::to_value(hub.delete(&parse::<ThreadParams>(params)?.thread).await?)?
+            let p: rip_proto::DeleteParams = parse(params)?;
+            serde_json::to_value(hub.delete(&p.thread, p.force).await?)?
         }
         "thread.result" => hub.result(&parse::<ThreadParams>(params)?.thread)?,
         "thread.fork" => serde_json::to_value(hub.fork(parse::<ForkParams>(params)?).await?)?,
@@ -292,7 +325,10 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             hub.snapshots_restore(parse::<SnapshotRestoreParams>(params)?)
                 .await?,
         )?,
-        "t3.list" => serde_json::to_value(hub.t3_list(parse::<T3ListParams>(params)?.cwd).await?)?,
+        "t3.list" => {
+            let p = parse::<T3ListParams>(params)?;
+            serde_json::to_value(hub.t3_list(p.cwd, p.all_projects).await?)?
+        }
         "t3.import" => {
             serde_json::to_value(hub.t3_import(parse::<T3ImportParams>(params)?).await?)?
         }
@@ -308,7 +344,10 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
         }
         "routine.edit" => serde_json::to_value(hub.routine_edit(parse(params)?)?)?,
         "routine.run" => hub.routine_run_now(&parse::<RoutineId>(params)?.id).await?,
-        "routine.import_t3" => hub.routine_import_t3(&parse::<RoutineImport>(params)?.path)?,
+        "routine.import_t3" => {
+            let p: RoutineImport = parse(params)?;
+            hub.routine_import_t3(&p.path, p.tz.as_deref())?
+        }
         "orch" => hub.orch(parse::<OrchCall>(params)?).await?,
         "orch.coordinator" => {
             serde_json::to_value(hub.coordinator(parse::<CoordinatorParams>(params)?).await?)?
@@ -483,5 +522,65 @@ async fn catch_up(hub: &Hub, out: &mpsc::Sender<Rpc>, thread: &str, next: &mut u
                 return false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_forwarders_of_a_quiet_thread_end_when_the_client_disconnects() {
+        let dir = std::env::temp_dir().join(format!("ripd-forward-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+        let thread = hub
+            .create(CreateParams {
+                provider: rip_proto::Provider::Acp {
+                    command: vec!["true".into()],
+                },
+                cwd: dir.display().to_string(),
+                prompt: None,
+                worktree: None,
+                parent: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(hub.clone(), server));
+        let (r, mut w) = client.into_split();
+        let mut lines = BufReader::new(r).lines();
+        for (id, method, params) in [
+            (
+                1,
+                "events.subscribe",
+                json!({"thread": thread, "from_seq": 1}),
+            ),
+            (2, "threads.subscribe", json!({})),
+        ] {
+            let req = serde_json::to_string(&Rpc::request(id, method, params)).unwrap();
+            w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            // The ack; the thread is quiet, so nothing else is written after it.
+            loop {
+                let l = lines.next_line().await.unwrap().unwrap();
+                if l.contains(&format!("\"id\":{id}")) {
+                    break;
+                }
+            }
+        }
+        // Subscribed: the thread's stream has its forwarder as a receiver.
+        assert_eq!(hub.sender(&thread).receiver_count(), 1);
+        drop((lines, w));
+        let t = std::time::Instant::now();
+        while hub.sender(&thread).receiver_count() > 0 {
+            assert!(
+                t.elapsed() < Duration::from_secs(3),
+                "the forwarder outlived its client"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

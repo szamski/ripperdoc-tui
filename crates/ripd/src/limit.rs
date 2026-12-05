@@ -18,9 +18,9 @@ const PHRASES: [&str; 5] = [
     "limit will reset",
 ];
 
-/// The reset (unix seconds) that the text of a failed `result` names, when it names a usage limit
-/// and gives the time as `|1760000000` (seconds or milliseconds).
-pub fn reset_in_result(v: &Value) -> Option<i64> {
+/// The text of a failed `result` (its message and `errors`), lower case, when it names a usage
+/// limit; `None` for a success and for any other failure.
+fn limit_text(v: &Value) -> Option<String> {
     if v["type"] != "result" || v["is_error"] != true {
         return None;
     }
@@ -35,9 +35,18 @@ pub fn reset_in_result(v: &Value) -> Option<i64> {
         text.push_str(e);
     }
     let lower = text.to_lowercase();
-    if !PHRASES.iter().any(|p| lower.contains(p)) {
-        return None;
-    }
+    PHRASES.iter().any(|p| lower.contains(p)).then_some(text)
+}
+
+/// Whether `v` is a failed `result` whose text names a usage limit (with or without a time).
+pub fn names_limit(v: &Value) -> bool {
+    limit_text(v).is_some()
+}
+
+/// The reset (unix seconds) that the text of a failed `result` names, when it names a usage limit
+/// and gives the time as `|1760000000` (seconds or milliseconds).
+pub fn reset_in_result(v: &Value) -> Option<i64> {
+    let text = limit_text(v)?;
     let digits = text.rsplit_once('|')?.1.trim();
     let n: i64 = digits.parse().ok().filter(|_| digits.len() >= 10)?;
     Some(if n > 100_000_000_000 { n / 1000 } else { n })

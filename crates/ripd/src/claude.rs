@@ -9,15 +9,8 @@ use rip_proto::{
     AgentCommand, AgentCommands, Decision, EventKind, Limit, Provider, State, Thread, ask,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::{HashMap, HashSet},
-    process::Stdio,
-};
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::mpsc,
-    time::Instant,
-};
+use std::collections::{HashMap, HashSet};
+use tokio::{io::AsyncWriteExt, sync::mpsc, time::Instant};
 
 enum Exit {
     /// Retired for idleness, or the hub dropped us.
@@ -110,16 +103,8 @@ async fn session(
     if let Some(sid) = &resume {
         cmd.args(["--resume", sid]);
     }
-    let mut child = cmd
-        .current_dir(&t.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("spawning claude")?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let (mut child, mut stdin, mut lines, mut errs) =
+        crate::proc::spawn(cmd.current_dir(&t.cwd)).context("spawning claude")?;
     let mut session = resume.clone();
     // A resumed process proves it found the session by sending `system/init`; until then an
     // error result or EOF means the resume failed.
@@ -145,6 +130,8 @@ async fn session(
     // window out of the per-model usage of a result; and whether the CLI is summarising.
     let mut main_model: Option<String> = None;
     let mut compacting = false;
+    // The reset of a limit this turn's `rate_limit_event` rejected (see `limit_reset`).
+    let mut rejected: Option<i64> = None;
 
     // Armed from the end of the last turn, not from the last byte: agents emit unrelated chatter.
     let mut deadline = Instant::now() + hub.idle;
@@ -241,12 +228,12 @@ async fn session(
                     None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
                 },
                 None => {
-                    // `kill_on_drop` alone leaves the reaping to chance; a reload execs right after.
-                    let _ = child.kill().await;
+                    // The whole group, reaped: a reload execs right after.
+                    child.kill().await;
                     return Ok(Exit::Done);
                 }
             },
-            line = lines.next_line() => {
+            line = child.read(&mut lines) => {
                 let Some(line) = line? else { break };
                 let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
                 if !confirmed {
@@ -339,7 +326,11 @@ async fn session(
                         }
                         _ => {}
                     },
-                    Some("rate_limit_event") => hub.set_limits(&limits_of(&v["rate_limit_info"]))?,
+                    Some("rate_limit_event") => {
+                        let info = &v["rate_limit_info"];
+                        rejected = rejected_reset_of(info).or(rejected);
+                        hub.set_limits(&limits_of(info))?;
+                    }
                     _ => {
                         if v["type"] == "assistant"
                             && v["parent_tool_use_id"].is_null()
@@ -370,6 +361,8 @@ async fn session(
                         if v["type"] == "result" {
                             sent = None;
                             deadline = Instant::now() + hub.idle;
+                            // What this turn's events rejected counts for this turn only.
+                            let turn_rejected = rejected.take();
                             if let Some(m) = steer.take() {
                                 // The thread stays Running: the steering message is the next turn.
                                 let m = Msg { text: hub.seeded(&t.id, m.text)?, files: m.files };
@@ -381,9 +374,7 @@ async fn session(
                                 hub.set_state(&t.id, State::Idle)?;
                             } else {
                                 // A turn that a usage limit stopped is continued when it resets.
-                                if v["is_error"] == true
-                                    && let Some(reset) = limit::reset_in_result(&v).or_else(|| hub.rejected_reset())
-                                {
+                                if let Some(reset) = limit_reset(hub, &v, turn_rejected) {
                                     hub.limit_hit(&t.id, reset)?;
                                 }
                                 hub.set_state(&t.id, if v["is_error"] == true { State::Failed } else { State::Idle })?;
@@ -394,25 +385,33 @@ async fn session(
             }
             _ = tokio::time::sleep_until(deadline) => {
                 if subagents.is_empty() && hub.retire(&t.id) {
-                    let _ = child.kill().await;
+                    child.kill().await;
                     return Ok(Exit::Done);
                 }
                 deadline = Instant::now() + hub.idle;
             }
         }
     }
-    let mut err = String::new();
-    if let Some(e) = child.stderr.take() {
-        let _ = e.take(2000).read_to_string(&mut err).await;
-    }
+    let err = errs.tail().await;
     if !confirmed {
         return Ok(Exit::ResumeFailed {
-            reason: err.trim().into(),
+            reason: err,
             msg: sent,
         });
     }
-    let status = child.wait().await?;
-    Err(anyhow!("claude exited ({status}): {}", err.trim()))
+    // Its stdout is closed but the process may still be alive: wait for it, but let a command
+    // (an interrupt, a steer, a delete dropping the sender) end it, or nothing could.
+    let status = tokio::select! {
+        s = child.wait() => s?,
+        cmd = rx.recv() => {
+            child.kill().await;
+            if cmd.is_none() {
+                return Ok(Exit::Done);
+            }
+            return Err(anyhow!("claude closed its output and was ended: {err}"));
+        }
+    };
+    Err(anyhow!("claude exited ({status}): {err}"))
 }
 
 /// A plain string for a text message; with images, content blocks (`image` with a base64
@@ -587,8 +586,34 @@ fn spent_of(v: &Value, main: Option<&str>) -> (Vec<Spent>, Option<u64>) {
     (spent, window)
 }
 
+/// When a failed `result` should be continued: only if it really is a usage limit. That is when the
+/// text names one (the reset is the time it gives, else Claude's rejected window), or when a
+/// `rate_limit_event` of the same turn was rejected (`turn_rejected`, its reset). Any other
+/// failure, and a limit of another provider, is not waited for.
+fn limit_reset(hub: &Hub, result: &Value, turn_rejected: Option<i64>) -> Option<i64> {
+    if result["is_error"] != true {
+        return None;
+    }
+    if limit::names_limit(result) {
+        limit::reset_in_result(result)
+            .or(turn_rejected)
+            .or_else(|| hub.rejected_reset("claude"))
+    } else {
+        turn_rejected
+    }
+}
+
+/// The reset of a `rate_limit_info` whose own (top-level) `status` is `rejected`.
+fn rejected_reset_of(info: &Value) -> Option<i64> {
+    (info["status"] == "rejected")
+        .then(|| info["resetsAt"].as_i64())
+        .flatten()
+}
+
 /// The windows of a `rate_limit_event`'s `rate_limit_info`: `unifiedWindows` (`five_hour`,
-/// `seven_day`, ...; `utilization` is 0..1), or, without them, the one `rateLimitType` names.
+/// `seven_day`, ...; `utilization` is 0..1), or, without them, the one `rateLimitType` names. A
+/// top-level `status: rejected` holds even when the windows say `allowed`: it rejects the window
+/// `rateLimitType` names.
 fn limits_of(info: &Value) -> Vec<Limit> {
     let overage = info["isUsingOverage"] == true;
     let window = |name: &str, w: &Value| {
@@ -607,14 +632,24 @@ fn limits_of(info: &Value) -> Vec<Limit> {
             overage,
         })
     };
-    match info["unifiedWindows"].as_object() {
+    let mut out: Vec<Limit> = match info["unifiedWindows"].as_object() {
         Some(ws) if !ws.is_empty() => ws.iter().filter_map(|(k, w)| window(k, w)).collect(),
         _ => info["rateLimitType"]
             .as_str()
             .and_then(|k| window(k, info))
             .into_iter()
             .collect(),
+    };
+    if let (Some(name), Some(reset)) = (info["rateLimitType"].as_str(), rejected_reset_of(info))
+        && let Some(l) = window(name, info)
+    {
+        out.retain(|o| o.window != name);
+        out.push(Limit {
+            resets_at: reset,
+            ..l
+        });
     }
+    out
 }
 
 /// `attempt 2/10 · rate_limit · in 4s`, from a `system/api_retry`.
@@ -720,9 +755,10 @@ fn map(
                 match b["type"].as_str() {
                     // A subagent's report comes back in the parent's tool result; its text is not
                     // part of the main transcript.
-                    Some("text") if parent.is_none() => {
-                        out.push((EventKind::AgentText, json!({"text": b["text"]})))
-                    }
+                    Some("text") if parent.is_none() => out.push((
+                        EventKind::AgentText,
+                        json!({"text": b["text"], "whole": true}),
+                    )),
                     Some("tool_use") => {
                         let mut p = json!({"id": b["id"], "name": b["name"], "input": b["input"]});
                         if matches!(b["name"].as_str(), Some("Agent" | "Task")) {
@@ -902,5 +938,105 @@ mod tests {
             r#"{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":3500,"error_status":429,"error":"rate_limit"}"#,
         );
         assert_eq!(retry_note(&v), "attempt 2/10 · rate_limit · in 4s");
+    }
+
+    #[test]
+    fn a_top_level_rejection_holds_even_when_the_windows_say_allowed() {
+        let info = json(
+            r#"{"status":"rejected","resetsAt":1796427600,"rateLimitType":"five_hour","unifiedWindows":{"five_hour":{"status":"allowed","utilization":0.4,"resetsAt":1796420000},"seven_day":{"status":"allowed","utilization":0.2,"resetsAt":1796900000}}}"#,
+        );
+        assert_eq!(rejected_reset_of(&info), Some(1_796_427_600));
+        let l = limits_of(&info);
+        let five = l.iter().find(|w| w.window == "five_hour").unwrap();
+        assert_eq!(
+            (five.status.as_str(), five.used_pct, five.resets_at),
+            ("rejected", 100.0, 1_796_427_600)
+        );
+        assert_eq!(l.len(), 2);
+        assert_eq!(
+            l.iter().find(|w| w.window == "seven_day").unwrap().status,
+            "allowed"
+        );
+        // Only the top-level status counts as a rejection of the turn.
+        assert_eq!(
+            rejected_reset_of(&json(r#"{"status":"allowed","resetsAt":1796427600}"#)),
+            None
+        );
+    }
+
+    fn hub(name: &str) -> std::sync::Arc<Hub> {
+        let d = std::env::temp_dir().join(format!("claude-limit-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        Hub::open(&d.join("ripd.db")).unwrap()
+    }
+
+    fn rejected_window(provider: &str, resets_at: i64) -> Limit {
+        Limit {
+            provider: provider.into(),
+            window: "five_hour".into(),
+            used_pct: 100.0,
+            resets_at,
+            status: "rejected".into(),
+            overage: false,
+        }
+    }
+
+    fn failed(text: &str) -> Value {
+        json!({"type": "result", "is_error": true, "result": text})
+    }
+
+    #[tokio::test]
+    async fn only_a_usage_limit_gets_a_resume() {
+        let hub = hub("only");
+        let soon = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + 600;
+        // A window of Claude is rejected now, and another provider's too.
+        hub.set_limits(&[
+            rejected_window("claude", soon),
+            rejected_window("grok", soon + 5),
+        ])
+        .unwrap();
+        // A failure that names no limit, with no rejection in its turn: not waited for.
+        assert_eq!(
+            limit_reset(&hub, &failed("API Error: 500 overloaded"), None),
+            None
+        );
+        assert_eq!(
+            limit_reset(
+                &hub,
+                &json!({"type": "result", "is_error": false}),
+                Some(soon)
+            ),
+            None
+        );
+        // The text names a limit but no time: the rejected window of Claude, not Grok's.
+        assert_eq!(
+            limit_reset(&hub, &failed("You've hit your limit · resets 3pm"), None),
+            Some(soon)
+        );
+        // A time in the text wins; a rejection of this turn counts without any phrase.
+        assert_eq!(
+            limit_reset(
+                &hub,
+                &failed("Claude AI usage limit reached|1796427600"),
+                Some(soon)
+            ),
+            Some(1_796_427_600)
+        );
+        assert_eq!(
+            limit_reset(&hub, &failed("something broke"), Some(soon + 1)),
+            Some(soon + 1)
+        );
+        // Only another provider's window is rejected: nothing to wait for.
+        let hub = self::hub("other");
+        hub.set_limits(&[rejected_window("grok", soon)]).unwrap();
+        assert_eq!(
+            limit_reset(&hub, &failed("You've hit your limit"), None),
+            None
+        );
     }
 }

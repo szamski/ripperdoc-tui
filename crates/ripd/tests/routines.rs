@@ -229,6 +229,26 @@ fn post(port: u16, path: &str, token: Option<&str>, body: &str) -> (u16, Value) 
     (code, serde_json::from_str(body).unwrap_or(Value::Null))
 }
 
+/// A POST whose body is `Transfer-Encoding: chunked` (no Content-Length), in two chunks.
+fn post_chunked(port: u16, path: &str, token: &str, parts: [&str; 2]) -> (u16, Value) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(
+        s,
+        "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {token}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        parts[0].len(),
+        parts[0],
+        parts[1].len(),
+        parts[1]
+    )
+    .unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let code = out[9..12].parse().unwrap();
+    let body = out.split_once("\r\n\r\n").map_or("", |p| p.1);
+    (code, serde_json::from_str(body).unwrap_or(Value::Null))
+}
+
 #[test]
 fn a_webhook_needs_the_token_applies_its_filters_and_runs_a_request_once() {
     let home = dir("hook");
@@ -238,10 +258,40 @@ fn a_webhook_needs_the_token_applies_its_filters_and_runs_a_request_once() {
         .unwrap()
         .port();
     let _d = start(&home, Some(port));
-    let token = std::fs::read_to_string(home.join("token"))
-        .unwrap()
-        .trim()
-        .to_string();
+    let read = |f: &str| {
+        std::fs::read_to_string(home.join(f))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    // The webhook has a token of its own: the master one (which opens the RPC) is not a webhook
+    // credential, and the webhook one does not open the WebSocket.
+    let (token, master) = (read("hook_token"), read("token"));
+    assert_ne!(token, master);
+    assert_eq!(token.len(), 64);
+    assert_eq!(
+        std::fs::metadata(home.join("hook_token"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    assert_eq!(post(port, "/hook/x", Some(&master), "{}").0, 401);
+    let upgrade = |t: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        write!(
+            s,
+            "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer {t}\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[9..12]).into_owned()
+    };
+    assert_eq!(upgrade(&master), "101");
+    assert_eq!(upgrade(&token), "401");
     let cwd = project(&home);
     let r = call(
         &home,
@@ -287,6 +337,13 @@ fn a_webhook_needs_the_token_applies_its_filters_and_runs_a_request_once() {
     );
     assert_eq!(code, 202);
     assert_eq!(call(&home, "routine.list", json!({}))[0]["run_count"], 2);
+    // R2-8: a sender without Content-Length (chunked) is served, not answered 411.
+    let (code, out) = post_chunked(port, &hook, &token, [r#"{"request_id":"#, r#""x-chunk"}"#]);
+    assert_eq!((code, &out["status"]), (202, &json!("started")), "{out}");
+    assert_eq!(
+        post_chunked(port, &hook, &token, [r#"{"request_id":"#, r#""x-chunk"}"#]),
+        (200, json!({"status": "duplicate"}))
+    );
 
     // The token never reaches the agent: the routine's thread has no trace of it.
     assert!(!user_msgs(&home, id).concat().contains(&token));

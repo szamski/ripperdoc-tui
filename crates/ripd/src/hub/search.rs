@@ -7,7 +7,7 @@ use super::*;
 use rip_proto::{SearchHit, SearchParams};
 
 /// Bump when the table changes: an index of another version is rebuilt.
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 const DEFAULT_LIMIT: u32 = 20;
 const MAX_LIMIT: u32 = 200;
 
@@ -32,7 +32,8 @@ fn create(path: &Path) -> rusqlite::Result<Connection> {
     db.execute_batch(&format!(
         "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
              text, thread UNINDEXED, seq UNINDEXED, ts UNINDEXED, role UNINDEXED,
-             cwd UNINDEXED, project UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
+             cwd UNINDEXED, project UNINDEXED, raw UNINDEXED,
+             tokenize = 'unicode61 remove_diacritics 2');
          CREATE TABLE IF NOT EXISTS idx (thread TEXT PRIMARY KEY, seq INTEGER NOT NULL);
          PRAGMA user_version = {VERSION};"
     ))?;
@@ -128,8 +129,8 @@ impl Index {
             return Err(rusqlite::Error::QueryReturnedNoRows);
         };
         self.db.execute(
-            "INSERT INTO search (text, thread, seq, ts, role, cwd, project) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![text, thread, seq, ts, role, cwd, project],
+            "INSERT INTO search (text, thread, seq, ts, role, cwd, project, raw) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![fold(text), thread, seq, ts, role, cwd, project, text],
         )?;
         self.db.execute(
             "INSERT INTO idx (thread, seq) VALUES (?1, ?2) ON CONFLICT (thread) DO UPDATE SET seq = excluded.seq",
@@ -200,7 +201,7 @@ impl Index {
     /// Best matches first, at most `limit * 20` rows (see `Hub::search`).
     fn query(&self, fts: &str, cwd: Option<&str>, rows: u32) -> rusqlite::Result<Vec<SearchHit>> {
         let mut st = self.db.prepare(
-            "SELECT thread, seq, ts, role, snippet(search, 0, '«', '»', '…', 16), bm25(search)
+            "SELECT thread, seq, ts, role, snippet(search, 0, '«', '»', '…', 16), bm25(search), raw
                FROM search
               WHERE search MATCH ?1
                 AND (?2 IS NULL OR cwd = ?2 OR project = ?2
@@ -217,7 +218,7 @@ impl Index {
                 seq: r.get::<_, i64>(1)? as u64,
                 ts: r.get(2)?,
                 role: r.get(3)?,
-                snippet: r.get(4)?,
+                snippet: unfold(&r.get::<_, String>(4)?, &r.get::<_, String>(6)?),
                 // bm25 is smaller for a better match.
                 score: -r.get::<_, f64>(5)?,
             })
@@ -230,9 +231,46 @@ fn create_tables(db: &Connection) {
     let _ = db.execute_batch(
         "CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5(
              text, thread UNINDEXED, seq UNINDEXED, ts UNINDEXED, role UNINDEXED,
-             cwd UNINDEXED, project UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');
+             cwd UNINDEXED, project UNINDEXED, raw UNINDEXED,
+             tokenize = 'unicode61 remove_diacritics 2');
          CREATE TABLE IF NOT EXISTS idx (thread TEXT PRIMARY KEY, seq INTEGER NOT NULL);",
     );
+}
+
+/// Letters that unicode61's `remove_diacritics` leaves alone (a stroke is no diacritic): `ł` is
+/// indexed and searched as `l`, so `zazolc` finds `zażółć`. One char for one char, which is what
+/// lets `unfold` give the snippet its real letters back.
+fn fold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'ł' => 'l',
+            'Ł' => 'L',
+            'ø' => 'o',
+            'Ø' => 'O',
+            'đ' => 'd',
+            'Đ' => 'D',
+            c => c,
+        })
+        .collect()
+}
+
+/// `snippet` was cut from `fold(raw)` (and marked with «», …); the same cut of `raw`.
+fn unfold(snippet: &str, raw: &str) -> String {
+    let plain: String = snippet.chars().filter(|c| !"«»…".contains(*c)).collect();
+    let Some(at) = fold(raw).find(&plain) else {
+        return snippet.into();
+    };
+    let mut src = raw.chars().skip(fold(raw)[..at].chars().count());
+    snippet
+        .chars()
+        .map(|c| {
+            if "«»…".contains(c) {
+                c
+            } else {
+                src.next().unwrap_or(c)
+            }
+        })
+        .collect()
 }
 
 /// Every word of the user's text is a phrase (so no FTS operator or punctuation of theirs can
@@ -240,7 +278,7 @@ fn create_tables(db: &Connection) {
 fn fts_query(q: &str) -> Option<String> {
     let words: Vec<String> = q
         .split_whitespace()
-        .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+        .map(|w| format!("\"{}\"", fold(w).replace('"', "\"\"")))
         .collect();
     let (last, _) = words.split_last()?;
     let mut out = words[..words.len() - 1].join(" ");
@@ -321,6 +359,18 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strokes_fold_and_the_snippet_keeps_the_real_letters() {
+        // Only the letters with a stroke: the rest is the tokenizer's (`remove_diacritics`).
+        assert_eq!(fold("zażółć Łódź ørsted đ"), "zażólć Lódź orsted d");
+        let raw = "dziś zażółć gęślą jaźń";
+        assert_eq!(
+            unfold("…dziś «zażólć» gęślą…", raw),
+            "…dziś «zażółć» gęślą…"
+        );
+        assert_eq!(unfold("«gone»", raw), "«gone»");
+    }
 
     #[test]
     fn the_query_is_always_valid_fts() {

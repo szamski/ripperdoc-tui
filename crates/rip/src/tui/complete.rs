@@ -162,6 +162,9 @@ pub struct Sources<'a> {
     /// `/queue` only means something in a thread.
     pub thread: bool,
     pub cwd: &'a str,
+    /// Connected with `--remote`: `cwd` and the skill folders are on the other machine, so this
+    /// one's disk says nothing about them (ponytail: no RPC lists them yet).
+    pub remote: bool,
 }
 
 #[derive(Default)]
@@ -202,6 +205,15 @@ impl State {
             Kind::File => files(self, src),
         };
         rank(&t.query, &mut rows, t.kind == Kind::File);
+        if t.kind == Kind::File && src.remote {
+            // Accepting it puts back what was typed.
+            rows.push(entry(
+                "@ files are not listed over --remote".into(),
+                "type the path".into(),
+                format!("@{}", t.query),
+                "",
+            ));
+        }
         if rows.is_empty() {
             return None;
         }
@@ -275,7 +287,7 @@ fn agent_list(st: &mut State, src: &Sources) -> Vec<AgentCommand> {
         .into_iter()
         .flat_map(|a| a.commands.iter().cloned())
         .collect();
-    if src.claude && list.iter().any(|c| c.description.is_none()) {
+    if src.claude && !src.remote && list.iter().any(|c| c.description.is_none()) {
         let local = cached(&mut st.skills, src.cwd, || local_skills(src.cwd));
         for c in list.iter_mut().filter(|c| c.description.is_none()) {
             c.description = local
@@ -305,7 +317,7 @@ fn commands(st: &mut State, src: &Sources) -> Vec<Entry> {
 fn skills(st: &mut State, src: &Sources) -> Vec<Entry> {
     let mut list = agent_list(st, src);
     list.retain(|c| c.skill);
-    if list.is_empty() && src.claude {
+    if list.is_empty() && src.claude && !src.remote {
         list = cached(&mut st.skills, src.cwd, || local_skills(src.cwd))
             .iter()
             .filter(|c| c.skill)
@@ -322,21 +334,25 @@ fn files(st: &mut State, src: &Sources) -> Vec<Entry> {
         .into_iter()
         .flat_map(|a| &a.mcp)
         .map(|m| entry(format!("@{m}:"), "MCP server".into(), format!("@{m}:"), m));
-    let files = cached(&mut st.files, src.cwd, || list_files(src.cwd))
-        .iter()
-        .map(|p| Entry {
-            file: true,
-            ..entry(
-                p.clone(),
-                String::new(),
-                if p.contains(char::is_whitespace) {
-                    format!("@\"{p}\" ")
-                } else {
-                    format!("@{p} ")
-                },
-                p,
-            )
-        });
+    // Over `--remote` the files are on the other machine: none are listed (`State::popup` says so).
+    let listed: &[String] = if src.remote {
+        &[]
+    } else {
+        cached(&mut st.files, src.cwd, || list_files(src.cwd))
+    };
+    let files = listed.iter().map(|p| Entry {
+        file: true,
+        ..entry(
+            p.clone(),
+            String::new(),
+            if p.contains(char::is_whitespace) {
+                format!("@\"{p}\" ")
+            } else {
+                format!("@{p} ")
+            },
+            p,
+        )
+    });
     mcp.chain(files).collect()
 }
 
@@ -438,6 +454,18 @@ fn walk(root: &Path) -> Vec<String> {
     out
 }
 
+/// A YAML scalar without its quotes: `\"` and `\\` of a double-quoted one are what they stand for,
+/// `\'\'` of a single-quoted one is a quote.
+fn unquote(v: &str) -> String {
+    if let Some(d) = v.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        d.replace("\\\"", "\"").replace("\\\\", "\\")
+    } else if let Some(d) = v.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        d.replace("\'\'", "'")
+    } else {
+        v.to_string()
+    }
+}
+
 /// `name` and `description` of a skill's frontmatter. A folded or block description (`>`, `|`)
 /// takes the indented lines under it.
 fn frontmatter(text: &str) -> (Option<String>, Option<String>) {
@@ -465,8 +493,8 @@ fn frontmatter(text: &str) -> (Option<String>, Option<String>) {
         let Some((k, v)) = l.split_once(':') else {
             continue;
         };
-        let v = v.trim().trim_matches(['"', '\'']);
-        let folded = matches!(v, ">" | "|" | ">-" | "|-");
+        let v = unquote(v.trim());
+        let folded = matches!(v.as_str(), ">" | "|" | ">-" | "|-");
         let slot = match k.trim() {
             "name" => &mut name,
             "description" => &mut desc,
@@ -793,6 +821,7 @@ mod tests {
             claude: false,
             thread,
             cwd,
+            remote: false,
         }
     }
 
@@ -944,6 +973,7 @@ mod tests {
             claude: true,
             thread: true,
             cwd: &cwd,
+            remote: false,
         };
         let mut st = State::default();
         let p = st.popup("/", &src).unwrap();
@@ -1142,5 +1172,36 @@ mod tests {
             "…tui/complete.rs"
         );
         assert_eq!(tail("short.rs", 20), "short.rs");
+    }
+
+    #[test]
+    fn quoted_descriptions_lose_their_escapes() {
+        assert_eq!(unquote(r#""say \"hi\" \\ now""#), r#"say "hi" \ now"#);
+        assert_eq!(unquote("'it''s'"), "it's");
+        assert_eq!(unquote("plain"), "plain");
+        let md = "---\nname: x\ndescription: \"Use for \\\"quoted\\\" things\"\n---\nbody";
+        assert_eq!(
+            frontmatter(md).1.as_deref(),
+            Some(r#"Use for "quoted" things"#)
+        );
+    }
+
+    #[test]
+    fn remote_lists_no_files_and_says_so() {
+        let (a, mut st) = (agent(), State::default());
+        let dir = std::env::temp_dir();
+        let cwd = dir.display().to_string();
+        let mut s = src(&a, &cwd, true);
+        s.remote = true;
+        let p = st.popup("@", &s).unwrap();
+        // No file of this machine; the hint is there (the agent's own `@xcode:` is ripd's).
+        let labels: Vec<&String> = p.rows.iter().map(|r| &r.label).collect();
+        assert!(labels.iter().any(|l| l.contains("--remote")), "{labels:?}");
+        assert!(
+            labels
+                .iter()
+                .all(|l| l.starts_with("@xcode") || l.contains("--remote")),
+            "{labels:?}"
+        );
     }
 }

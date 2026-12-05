@@ -32,6 +32,9 @@ fn routine(id: &str, schedule: Schedule, next: Option<i64>) -> Routine {
         last_run_at: None,
         last_status: None,
         run_count: 0,
+        effort: None,
+        tz: None,
+        next_in_tz: None,
     }
 }
 
@@ -43,6 +46,7 @@ fn hook(filters: Vec<Filter>, dedupe: Option<&str>) -> Schedule {
     Schedule::Webhook {
         filters,
         dedupe: dedupe.map(Into::into),
+        dedupe_ttl: None,
     }
 }
 
@@ -204,6 +208,7 @@ async fn adding_enabling_and_editing_keep_the_next_run_right() {
     let at = Schedule::FixedTime {
         time_of_day: "07:30".into(),
         weekdays: Some(vec![1, 2, 3, 4, 5]),
+        tz: None,
     };
     let r = hub.routine_add(add(at)).unwrap();
     let next = r.next_run_at.unwrap();
@@ -371,7 +376,7 @@ async fn auto_resume_off_holds_the_resume_until_it_is_on_again() {
 #[tokio::test]
 async fn a_rejected_window_is_the_reset_of_a_failure_that_names_none() {
     let hub = Hub::open(&home("rejected").join("ripd.db")).unwrap();
-    assert_eq!(hub.rejected_reset(), None);
+    assert_eq!(hub.rejected_reset("claude"), None);
     let soon = secs() + 500;
     let limit = |window: &str, status: &str, resets_at: i64| rip_proto::Limit {
         provider: "claude".into(),
@@ -386,7 +391,7 @@ async fn a_rejected_window_is_the_reset_of_a_failure_that_names_none() {
         limit("seven_day", "allowed", soon + 9),
     ])
     .unwrap();
-    assert_eq!(hub.rejected_reset(), Some(soon));
+    assert_eq!(hub.rejected_reset("claude"), Some(soon));
 }
 
 #[tokio::test]
@@ -404,7 +409,7 @@ async fn t3_scheduled_tasks_come_in_disabled_once_with_their_project_path_and_sc
             thread_mode TEXT NOT NULL DEFAULT 'new_thread');
          INSERT INTO scheduled_tasks VALUES ('t-1', 'Sentry brief', 'Summarise errors', 1,
             '{\"type\":\"fixed_time\",\"timeOfDay\":\"07:45\",\"weekdays\":[1,2,3,4,5]}', 'p1', NULL,
-            '{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5\"}', 'full-access', '2026-12-07T06:45:00.000Z',
+            '{\"instanceId\":\"claudeAgent\",\"model\":\"claude-opus-5\",\"options\":[{\"id\":\"effort\",\"value\":\"high\"}]}', 'full-access', '2026-12-07T06:45:00.000Z',
             '2026-12-05T06:45:03.120Z', 'succeeded', 41, 'fresh_session');
          INSERT INTO scheduled_tasks VALUES ('t-2', 'Intake', 'Handle {{body.request_id}}', 1,
             '{\"type\":\"webhook\",\"signature\":null,\"filters\":[{\"path\":\"body.request_id\",\"op\":\"startsWith\",\"value\":\"x-\"}],\"dedupe\":{\"replayKey\":\"{{body.request_id}}\",\"coalesceWindowSeconds\":120}}',
@@ -416,7 +421,7 @@ async fn t3_scheduled_tasks_come_in_disabled_once_with_their_project_path_and_sc
     .unwrap();
     drop(t3);
     let out = hub
-        .routine_import_t3(&fixture.display().to_string())
+        .routine_import_t3(&fixture.display().to_string(), Some("Europe/Warsaw"))
         .unwrap();
     assert_eq!(
         (out["imported"].as_array().unwrap().len(), &out["skipped"]),
@@ -448,16 +453,31 @@ async fn t3_scheduled_tasks_come_in_disabled_once_with_their_project_path_and_sc
         a.schedule,
         Schedule::FixedTime {
             time_of_day: "07:45".into(),
-            weekdays: Some(vec![1, 2, 3, 4, 5])
+            weekdays: Some(vec![1, 2, 3, 4, 5]),
+            tz: Some("Europe/Warsaw".into())
         }
     );
     assert_eq!(a.last_run_at, parse_iso("2026-12-05T06:45:03.120Z"));
+    // T3's effort is the routine's, and its thread runs with it.
+    assert_eq!(a.effort.as_deref(), Some("high"));
+    assert!(matches!(run_provider(a), Provider::Claude { effort: Some(e), .. } if e == "high"));
     let b = get("t3-t-2");
     assert_eq!(b.provider, ProviderChoice::Grok);
+    // T3's coalesce window (120 s) is the dedupe window; "approval-required" is the default mode.
     assert_eq!(
         b.schedule,
-        hook(vec![x_filter()], Some("{{body.request_id}}"))
+        Schedule::Webhook {
+            filters: vec![x_filter()],
+            dedupe: Some("{{body.request_id}}".into()),
+            dedupe_ttl: Some(120)
+        }
     );
+    assert_eq!(b.permission_mode.as_deref(), Some("default"));
+    assert!(out["notes"].as_array().unwrap().iter().any(|n| {
+        n.as_str()
+            .unwrap()
+            .contains("Intake: T3 asked for approval")
+    }));
     let c = get("t3-t-3");
     assert_eq!(
         (c.schedule.clone(), c.thread_mode, c.cwd.as_str()),
@@ -470,10 +490,28 @@ async fn t3_scheduled_tasks_come_in_disabled_once_with_their_project_path_and_sc
             .iter()
             .any(|n| n.as_str().unwrap().contains("project gone not found"))
     );
+    // Its project path does not exist here: enabling says so, until a directory is given.
+    let e = hub.routine_enable("t3-t-1", true).unwrap_err().to_string();
+    assert!(e.contains("cwd is not a directory: /srv/blog"), "{e}");
+    assert!(
+        hub.routine_enable("t3-t-3", true)
+            .unwrap_err()
+            .to_string()
+            .contains("no cwd")
+    );
+    hub.routine_edit(RoutineEdit {
+        id: "t3-t-1".into(),
+        cwd: Some(dir.display().to_string()),
+        ..Default::default()
+    })
+    .unwrap();
+    let on = hub.routine_enable("t3-t-1", true).unwrap();
+    // 07:45 read in Warsaw, whatever zone this host is in.
+    assert_eq!(on.tz.as_deref(), Some("Europe/Warsaw"));
+    assert!(on.next_in_tz.unwrap().contains(" 07:45 +0"));
     // Again: nothing new, and what was edited since stays.
-    hub.routine_enable("t3-t-1", true).unwrap();
     let again = hub
-        .routine_import_t3(&fixture.display().to_string())
+        .routine_import_t3(&fixture.display().to_string(), None)
         .unwrap();
     assert_eq!(again["imported"].as_array().unwrap().len(), 0);
     assert!(
@@ -490,5 +528,488 @@ async fn t3_scheduled_tasks_come_in_disabled_once_with_their_project_path_and_sc
         .unwrap()
         .execute_batch("CREATE TABLE x (y)")
         .unwrap();
-    assert!(hub.routine_import_t3(&other.display().to_string()).is_err());
+    assert!(
+        hub.routine_import_t3(&other.display().to_string(), None)
+            .is_err()
+    );
+    // An unknown zone stops the import before it writes anything.
+    assert!(
+        hub.routine_import_t3(&fixture.display().to_string(), Some("Mars/Olympus"))
+            .is_err()
+    );
+}
+
+/// A T3 database with one webhook task whose `filters` is the JSON given.
+fn t3_with_filters(dir: &std::path::Path, filters: &str) -> String {
+    let path = dir.join(format!("f{}.sqlite", filters.len()));
+    let t3 = Connection::open(&path).unwrap();
+    t3.execute_batch(&format!(
+        "CREATE TABLE scheduled_tasks (task_id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL, enabled INTEGER NOT NULL,
+            schedule_json TEXT NOT NULL, project_id TEXT NOT NULL, model_selection_json TEXT NOT NULL,
+            runtime_mode TEXT NOT NULL, last_run_status TEXT NOT NULL, run_count INTEGER NOT NULL);
+         INSERT INTO scheduled_tasks VALUES ('w', 'Hook', 'p', 1,
+            '{{\"type\":\"webhook\",\"filters\":{filters}}}', 'p1', '{{}}', 'auto', 'never', 0);"
+    ))
+    .unwrap();
+    path.display().to_string()
+}
+
+/// R2-1: one filter that cannot be read used to empty the whole list (`unwrap_or_default`), and
+/// the routine fired on every authenticated POST.
+#[tokio::test]
+async fn a_t3_webhook_with_a_filter_we_cannot_read_never_fires_without_it() {
+    let dir = home("lost-filter");
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    let good = r#"{"path":"body.request_id","op":"startsWith","value":"x-"}"#;
+    let odd = r#"{"path":"body.a","op":"contains","value":"x"}"#;
+    let out = hub
+        .routine_import_t3(&t3_with_filters(&dir, &format!("[{good},{odd}]")), None)
+        .unwrap();
+    assert_eq!(out["imported"].as_array().unwrap().len(), 1);
+    assert!(
+        out["notes"]
+            .to_string()
+            .contains("webhook filter not understood")
+    );
+    let r = hub.routine_list().unwrap().remove(0);
+    let Schedule::Webhook { filters, .. } = &r.schedule else {
+        panic!()
+    };
+    assert!(!r.enabled && filters.len() == 2 && filters[0] == x_filter());
+    // The lost filter is one that matches nothing, so even a matching request is ignored...
+    let ctx = json!({"body": {"request_id": "x-1"}, "headers": {}, "query": {}});
+    assert_eq!(plan(&r.schedule, &ctx), Ok(Plan::Ignore));
+    // ...and it cannot be switched on until the filters are set again.
+    let e = hub.routine_enable(&r.id, true).unwrap_err().to_string();
+    assert!(
+        e.contains("filter of the T3 import was not understood"),
+        "{e}"
+    );
+    // Every filter unreadable, or `filters` not even a list: the same, never an empty list.
+    for (i, f) in [r#"[{"nope":1}]"#, r#""x""#].into_iter().enumerate() {
+        let hub = Hub::open(&dir.join(format!("ripd{i}.db"))).unwrap();
+        hub.routine_import_t3(&t3_with_filters(&dir, f), None)
+            .unwrap();
+        let r = hub.routine_list().unwrap().remove(0);
+        assert_eq!(plan(&r.schedule, &ctx), Ok(Plan::Ignore), "{f}");
+        assert!(hub.routine_enable(&r.id, true).is_err(), "{f}");
+    }
+    // Setting the filters again is the way out.
+    hub.routine_edit(RoutineEdit {
+        id: r.id.clone(),
+        cwd: Some(dir.display().to_string()),
+        schedule: Some(hook(vec![x_filter()], None)),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(hub.routine_enable(&r.id, true).unwrap().enabled);
+    // Plain T3 webhooks without any filter stay as they were.
+    let hub = Hub::open(&dir.join("ripd-none.db")).unwrap();
+    hub.routine_import_t3(&t3_with_filters(&dir, "[]"), None)
+        .unwrap();
+    let r = hub.routine_list().unwrap().remove(0);
+    assert_eq!(r.schedule, hook(vec![], None));
+}
+
+/// R2-2: the dedupe key of a request whose run could not be created is given back, so the
+/// sender's retry runs instead of being told `duplicate`.
+#[tokio::test]
+async fn a_webhook_whose_run_failed_does_not_burn_its_dedupe_key() {
+    let hub = Hub::open(&home("burnt").join("ripd.db")).unwrap();
+    store(
+        &hub.db.lock().unwrap(),
+        &routine("w", hook(vec![], Some("{{body.id}}")), None),
+    )
+    .unwrap();
+    let ctx = json!({"body": {"id": "k1"}, "headers": {}, "query": {}});
+    // The routine's cwd does not exist: creating the run fails.
+    let first = hub.webhook("w", ctx.clone()).await;
+    assert!(matches!(first, Err((500, _))));
+    let second = hub.webhook("w", ctx).await;
+    assert!(matches!(second, Err((500, _))), "retried, not `duplicate`");
+}
+
+/// R2-5: a key older than T3's coalesce window no longer blocks; within it, it still does.
+#[tokio::test]
+async fn a_dedupe_key_blocks_only_for_its_window() {
+    let hub = Hub::open(&home("ttl").join("ripd.db")).unwrap();
+    let schedule = Schedule::Webhook {
+        filters: vec![],
+        dedupe: Some("{{body.id}}".into()),
+        dedupe_ttl: Some(120),
+    };
+    store(&hub.db.lock().unwrap(), &routine("w", schedule, None)).unwrap();
+    let seen = |ts: i64| {
+        hub.db
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT OR REPLACE INTO routine_runs (run_id, routine, ts) VALUES ('w#k', 'w', ?1)",
+                [ts],
+            )
+            .unwrap();
+    };
+    let ctx = json!({"body": {"id": "k"}, "headers": {}, "query": {}});
+    seen(secs() - 10);
+    assert!(matches!(
+        hub.webhook("w", ctx.clone()).await,
+        Ok(Hook::Duplicate)
+    ));
+    seen(secs() - 121);
+    // Past the window the request runs again (and here fails on the missing directory).
+    assert!(matches!(hub.webhook("w", ctx).await, Err((500, _))));
+}
+
+/// R2-3, R2-10: enabling needs a directory and a zone that exist; a model or mode can be cleared.
+#[tokio::test]
+async fn enabling_needs_a_cwd_and_edit_can_clear_what_it_set() {
+    let dir = home("enable");
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    let add = |cwd: &std::path::Path| RoutineAdd {
+        title: "t".into(),
+        prompt: "p".into(),
+        cwd: cwd.display().to_string(),
+        provider: ProviderChoice::Claude,
+        model: Some("opus".into()),
+        permission_mode: Some("acceptEdits".into()),
+        schedule: every(60),
+        thread_mode: ThreadMode::Continue,
+        thread: None,
+        enabled: false,
+    };
+    let r = hub.routine_add(add(&dir)).unwrap();
+    // The directory goes away after the routine was added.
+    let gone = dir.join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    let r2 = hub.routine_add(add(&gone)).unwrap();
+    std::fs::remove_dir(&gone).unwrap();
+    let e = hub.routine_enable(&r2.id, true).unwrap_err().to_string();
+    assert!(e.contains("cwd is not a directory"), "{e}");
+    assert!(!hub.routine_list().unwrap().iter().any(|r| r.enabled));
+    // An unknown zone is refused when the routine is added, even switched off.
+    let at = |tz: &str| Schedule::FixedTime {
+        time_of_day: "08:00".into(),
+        weekdays: None,
+        tz: Some(tz.into()),
+    };
+    let bad = RoutineAdd {
+        schedule: at("Mars/Olympus"),
+        ..add(&dir)
+    };
+    assert!(
+        hub.routine_add(bad)
+            .unwrap_err()
+            .to_string()
+            .contains("time zone")
+    );
+    // Cleared by an empty value; left alone by none; a fresh thread mode forgets the thread.
+    hub.db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE routines SET thread = 't-old' WHERE id = ?1",
+            [&r.id],
+        )
+        .unwrap();
+    let kept = hub
+        .routine_edit(RoutineEdit {
+            id: r.id.clone(),
+            prompt: Some("q".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        (kept.model.as_deref(), kept.permission_mode.as_deref()),
+        (Some("opus"), Some("acceptEdits"))
+    );
+    let cleared = hub
+        .routine_edit(RoutineEdit {
+            id: r.id.clone(),
+            model: Some(String::new()),
+            permission_mode: Some(String::new()),
+            thread_mode: Some(ThreadMode::FreshSession),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        (cleared.model, cleared.permission_mode, cleared.thread),
+        (None, None, None)
+    );
+    // The agent of a routine has to be on the PATH of ripd.
+    let installed = json!({"claude": true, "grok": false});
+    assert!(agent_missing(ProviderChoice::Claude, &installed).is_ok());
+    assert!(
+        agent_missing(ProviderChoice::Grok, &installed)
+            .unwrap_err()
+            .to_string()
+            .contains("grok is not installed")
+    );
+}
+
+/// R2-4: the config's `routine_tz` is the zone of a fixed time that names none; its own wins.
+#[tokio::test]
+async fn a_fixed_time_is_read_in_its_zone_then_the_configs_then_the_hosts() {
+    let dir = home("tz");
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    let at = |tz: Option<&str>| Schedule::FixedTime {
+        time_of_day: "08:00".into(),
+        weekdays: None,
+        tz: tz.map(Into::into),
+    };
+    assert_eq!(hub.tz_name(&at(None)), None);
+    rip_proto::write_config(&dir, "routine_tz", "Europe/Warsaw").unwrap();
+    assert_eq!(hub.tz_name(&at(None)).as_deref(), Some("Europe/Warsaw"));
+    assert_eq!(hub.tz_name(&at(Some("UTC"))).as_deref(), Some("UTC"));
+    // Listing shows the zone and the next run in it.
+    let r = hub
+        .routine_add(RoutineAdd {
+            title: "t".into(),
+            prompt: "p".into(),
+            cwd: dir.display().to_string(),
+            provider: ProviderChoice::Claude,
+            model: None,
+            permission_mode: None,
+            schedule: at(Some("UTC")),
+            thread_mode: ThreadMode::FreshSession,
+            thread: None,
+            enabled: true,
+        })
+        .unwrap();
+    assert_eq!(r.tz.as_deref(), Some("UTC"));
+    assert!(r.next_in_tz.unwrap().ends_with(" 08:00 +00:00"));
+}
+
+/// Guards of agent-reachable paths: a delegate's or coordinator's permission mode is argv for
+/// `claude`, and one agent may not have more than `MAX_LIVE_CHILDREN` children at work.
+#[tokio::test]
+async fn delegated_modes_are_checked_and_an_agent_cannot_fan_out_without_end() {
+    assert!(Hub::provider(ProviderChoice::Claude, Some("--dangerously".into())).is_err());
+    assert!(Hub::provider(ProviderChoice::Claude, Some("plan".into())).is_ok());
+    assert!(Hub::provider(ProviderChoice::Grok, Some("--x".into())).is_err());
+    let dir = home("fanout");
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    let make = |parent: Option<String>| {
+        let hub = hub.clone();
+        let cwd = dir.display().to_string();
+        async move {
+            hub.create(CreateParams {
+                provider: Provider::Acp {
+                    command: vec!["true".into()],
+                },
+                cwd,
+                prompt: None,
+                worktree: None,
+                parent,
+            })
+            .await
+        }
+    };
+    let parent = make(None).await.unwrap().id;
+    for _ in 0..crate::hub::MAX_LIVE_CHILDREN {
+        let c = make(Some(parent.clone())).await.unwrap();
+        hub.set_state(&c.id, State::Running).unwrap();
+    }
+    let e = make(Some(parent.clone())).await.unwrap_err().to_string();
+    assert!(e.contains("children at work"), "{e}");
+    // One of them finishing makes room; another parent (or a person) is not limited.
+    let first = hub
+        .threads()
+        .unwrap()
+        .into_iter()
+        .find(|t| t.created_by.as_deref() == Some(&parent))
+        .unwrap();
+    hub.set_state(&first.id, State::Idle).unwrap();
+    assert!(make(Some(parent.clone())).await.is_ok());
+    assert!(make(None).await.is_ok());
+}
+
+/// R2-2: a request that gives up (its timeout, a hung-up sender) used to cancel the run it was in
+/// the middle of, after the dedupe key was taken. The run is its own task now: here it is stuck
+/// on the database for longer than the request waits, answered 202, and still happens.
+/// A task that waits for the db blocks its worker thread (std mutex), and the request's timer is
+/// driven by a free worker. `Hub::open` starts two such tasks (auto-archive, queue flush) that may
+/// run only once the lock is held here, and the webhook task is a third: with fewer than four
+/// workers the 50 ms wait could not fire before the run (which fails: no such directory) ended,
+/// and the answer was that failure's 500 instead of 202.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_gives_up_does_not_cancel_its_run() {
+    let dir = home("detach");
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    store(
+        &hub.db.lock().unwrap(),
+        &routine("w", hook(vec![], Some("{{body.id}}")), None),
+    )
+    .unwrap();
+    let (held, locked) = std::sync::mpsc::channel();
+    let holder = {
+        let hub = hub.clone();
+        std::thread::spawn(move || {
+            let _db = hub.db.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(1000));
+        })
+    };
+    locked.recv().unwrap();
+    let ctx = json!({"body": {"id": "k"}, "headers": {}, "query": {}});
+    let (code, body) =
+        crate::hook::dispatch(&hub, "w".into(), ctx, Duration::from_millis(50)).await;
+    assert_eq!((code, &body["status"]), (202, &json!("accepted")), "{body}");
+    holder.join().unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The run happened (and failed on the missing directory, which still counts as a run).
+    assert_eq!(runs(&hub, "w").0, 1);
+}
+
+#[test]
+fn t3_effort_is_read_from_its_model_selection_when_claude_takes_it() {
+    let e = |v: Value| t3_effort(&v);
+    assert_eq!(
+        e(json!({"options": [{"id": "effort", "value": "xhigh"}]})),
+        Some("xhigh".into())
+    );
+    assert_eq!(
+        e(json!({"options": {"reasoningEffort": "low"}})),
+        Some("low".into())
+    );
+    assert_eq!(e(json!({"reasoningEffort": "max"})), Some("max".into()));
+    assert_eq!(
+        e(json!({"options": [{"id": "effort", "value": "minimal"}]})),
+        None
+    );
+    assert_eq!(e(json!({"model": "m"})), None);
+}
+
+#[tokio::test]
+async fn a_scheduler_pass_starts_each_fire_as_its_own_task() {
+    let hub = Hub::open(&home("spawn").join("ripd.db")).unwrap();
+    let due = secs() - 60;
+    store(
+        &hub.db.lock().unwrap(),
+        &routine("a", every(600), Some(due)),
+    )
+    .unwrap();
+    store(
+        &hub.db.lock().unwrap(),
+        &routine("b", every(600), Some(due)),
+    )
+    .unwrap();
+    let jobs = hub.tick_spawn(due + 1);
+    // Nothing ran inside the pass itself: a slow fire cannot hold the pass (and the next
+    // routine, or a limit resume) up.
+    assert_eq!(
+        (jobs.len(), runs(&hub, "a").0, runs(&hub, "b").0),
+        (2, 0, 0)
+    );
+    for j in jobs {
+        j.await.unwrap();
+    }
+    assert_eq!((runs(&hub, "a").0, runs(&hub, "b").0), (1, 1));
+}
+
+#[tokio::test]
+async fn old_run_records_are_pruned_but_a_lasting_dedupe_key_stays() {
+    let hub = Hub::open(&home("prune").join("ripd.db")).unwrap();
+    let now = 10 * RUN_KEEP;
+    {
+        let db = hub.db.lock().unwrap();
+        store(
+            &db,
+            &routine("lasting", hook(vec![], Some("{{body.id}}")), None),
+        )
+        .unwrap();
+        store(&db, &routine("plain", hook(vec![], None), None)).unwrap();
+        for (run, routine, ts) in [
+            ("lasting#k", "lasting", 1),
+            ("plain#u", "plain", 1),
+            ("plain@1", "plain", 1),
+            ("plain@new", "plain", now - 10),
+        ] {
+            db.execute(
+                "INSERT INTO routine_runs (run_id, routine, ts) VALUES (?1, ?2, ?3)",
+                params![run, routine, ts],
+            )
+            .unwrap();
+        }
+    }
+    hub.prune_runs(now);
+    let left: Vec<String> = {
+        let db = hub.db.lock().unwrap();
+        db.prepare("SELECT run_id FROM routine_runs ORDER BY run_id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(left, ["lasting#k", "plain@new"]);
+}
+
+#[tokio::test]
+async fn a_once_in_the_past_is_refused_instead_of_stored_enabled_with_no_next_run() {
+    let dir = home("past");
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    let once = |at: &str| Schedule::Once { at: at.into() };
+    let add = |enabled: bool, schedule: Schedule| RoutineAdd {
+        title: "t".into(),
+        prompt: "p".into(),
+        cwd: dir.display().to_string(),
+        provider: ProviderChoice::Claude,
+        model: None,
+        permission_mode: None,
+        schedule,
+        thread_mode: ThreadMode::FreshSession,
+        thread: None,
+        enabled,
+    };
+    let past = "2020-01-01T00:00:00Z";
+    let e = hub
+        .routine_add(add(true, once(past)))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("in the past"), "{e}");
+    assert!(hub.routine_list().unwrap().is_empty());
+    // Switched off it is kept, and enabling it says the same.
+    let r = hub.routine_add(add(false, once(past))).unwrap();
+    assert!(
+        hub.routine_enable(&r.id, true)
+            .unwrap_err()
+            .to_string()
+            .contains("in the past")
+    );
+    // An enabled routine moved to a past time is refused, and keeps its schedule.
+    let ok = hub.routine_add(add(true, every(60))).unwrap();
+    let e = hub
+        .routine_edit(RoutineEdit {
+            id: ok.id.clone(),
+            schedule: Some(once(past)),
+            ..Default::default()
+        })
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("in the past"), "{e}");
+    assert_eq!(
+        hub.routine_list()
+            .unwrap()
+            .iter()
+            .find(|x| x.id == ok.id)
+            .unwrap()
+            .schedule,
+        every(60)
+    );
+}
+
+#[test]
+fn a_routines_table_from_before_effort_gets_the_column() {
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(
+        "CREATE TABLE routines (id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
+            provider TEXT NOT NULL, model TEXT, permission_mode TEXT, schedule TEXT NOT NULL, thread_mode TEXT NOT NULL,
+            thread TEXT, enabled INTEGER NOT NULL, next_run_at INTEGER, last_run_at INTEGER, last_status TEXT,
+            run_count INTEGER NOT NULL DEFAULT 0);",
+    )
+    .unwrap();
+    init(&db).unwrap();
+    init(&db).unwrap();
+    store(&db, &routine("a", every(60), None)).unwrap();
+    assert_eq!(find(&db, "a").unwrap().effort, None);
 }

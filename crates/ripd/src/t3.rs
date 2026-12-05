@@ -122,17 +122,18 @@ const THREADS: &str = "
         ON pt.provider_thread_id = t.active_provider_thread_id
       LEFT JOIN orchestration_v2_projection_provider_sessions ps
         ON ps.provider_session_id = pt.provider_session_id
-     WHERE t.project_id = ?1 AND t.deleted_at IS NULL
+     WHERE t.project_id IS ?1 AND t.deleted_at IS NULL
        AND COALESCE(json_extract(t.payload_json, '$.lineage.relationshipToParent'), '') <> 'subagent'
      ORDER BY t.updated_at DESC";
 
-/// Threads of every live T3 project whose directory is `cwd` or contains it. Empty threads and
-/// subagent threads (work T3 itself delegated) are left out.
-pub fn list(path: &Path, cwd: &str) -> Result<Vec<Found>> {
+/// Threads of every live T3 project whose directory is `cwd` or contains it; with `all`, of every
+/// live project and the threads that have none ("No project"), wherever `cwd` is. Empty threads
+/// and subagent threads (work T3 itself delegated) are left out.
+pub fn list(path: &Path, cwd: &str, all: bool) -> Result<Vec<Found>> {
     let Some(db) = open(path)? else {
         return Ok(vec![]);
     };
-    list_in(&db, cwd).with_context(|| {
+    list_in(&db, cwd, all).with_context(|| {
         format!(
             "reading T3 database {} (did its schema change?)",
             path.display()
@@ -140,19 +141,24 @@ pub fn list(path: &Path, cwd: &str) -> Result<Vec<Found>> {
     })
 }
 
-fn list_in(db: &Connection, cwd: &str) -> Result<Vec<Found>> {
+fn list_in(db: &Connection, cwd: &str, all: bool) -> Result<Vec<Found>> {
     let cwd = norm(cwd);
-    let projects: Vec<(String, String)> = db
+    let mut projects: Vec<(Option<String>, String)> = db
         .prepare(
             "SELECT project_id, workspace_root FROM projection_projects WHERE deleted_at IS NULL",
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
+    if all {
+        // Threads without a project run in T3's scratch directory.
+        let scratch = Path::new(&std::env::var_os("HOME").unwrap_or_default()).join(".t3/scratch");
+        projects.push((None, scratch.display().to_string()));
+    }
     let mut st = db.prepare(THREADS)?;
     let mut out = vec![];
     for (pid, root) in projects {
         let root = norm(&root);
-        if cwd != root && !cwd.strip_prefix(&root).is_some_and(|r| r.starts_with('/')) {
+        if !all && cwd != root && !cwd.strip_prefix(&root).is_some_and(|r| r.starts_with('/')) {
             continue;
         }
         let rows = st.query_map([&pid], |r| {
@@ -242,7 +248,7 @@ pub fn transcript(path: &Path, thread: &str) -> Result<Vec<Entry>> {
                     } else {
                         EventKind::AgentText
                     };
-                    push(started, kind, json!({ "text": text }));
+                    push(started, kind, json!({ "text": text, "whole": true }));
                 }
             }
             _ => {

@@ -408,7 +408,7 @@ fn layer_over_a_thread_at_100x32() {
     goto(&mut a, "mouse");
     let out = render(&mut a, 100, 40);
     // The thread stays visible above and below the layer, which is centred and 76 wide.
-    assert!(out[0].starts_with("  /p/proj") && out[0].ends_with("Fix the build"));
+    assert!(out[0].starts_with("  /p/proj") && out[0].contains("Fix the build"));
     assert!(out.iter().any(|r| r.contains("│ ❯ message")), "{out:#?}");
     let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let pad = " ".repeat(12);
@@ -503,11 +503,11 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     let want = [
         "╭ Settings ──────────────────────────── [×] ╮",
         "│ / to search                          9/20 │",
-        "│   Scroll lines ······················ 3 › │",
+        "│   Scroll lines ······················ 3 ›▲│",
         "│ ── Editor & Input ─────────────────────── │",
         "│   Follow-up while working ······· queue › │",
         "│   Permission mode (new) ······· default › │",
-        "│ ❯ Agent (new threads) ·········· claude › │",
+        "│ ❯ Agent (new threads) ·········· claude ›▼│",
         "│                                           │",
         "│ Who answers in a new thread. ctrl+p on    │",
         "│ Home picks one for this session only.     │",
@@ -538,4 +538,52 @@ fn clicks_select_a_row_and_the_cross_closes_the_layer() {
     let out = render(&mut a, 100, 32);
     a.click(at(&out, "[×]"));
     assert!(a.overlay.is_none());
+}
+
+fn plain(rows: &[String]) -> String {
+    rows.join(" ")
+        .replace('│', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_tip_of_every_row_is_whole_on_a_phone() {
+    let (mut a, _s) = app();
+    for w in [40, 45] {
+        for r in &ROWS {
+            goto(&mut a, r.key);
+            let text = plain(&render(&mut a, w, 36));
+            let tip = r.tip.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.contains(&tip), "{w} cols, {}: {tip}\n{text}", r.key);
+        }
+    }
+}
+
+#[test]
+fn the_notification_details_recede_while_notifications_are_off() {
+    let (mut a, _s) = app();
+    let fg_of = |a: &mut App, word: &str| {
+        let mut term = Terminal::new(TestBackend::new(45, 36)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..36)
+            .find_map(|y| {
+                let row: Vec<&str> = (0..45).map(|x| buf[(x, y)].symbol()).collect();
+                let at = row.join("").find(word)?;
+                Some(buf[(row.join("")[..at].chars().count() as u16, y)].fg)
+            })
+            .unwrap_or_else(|| panic!("no {word:?} on screen"))
+    };
+    a.open_settings();
+    let muted = th::MUTED.fg().fg.unwrap();
+    assert_ne!(fg_of(&mut a, "When it fails"), muted);
+    let Some(Overlay::Settings(s)) = &mut a.overlay else {
+        panic!("closed")
+    };
+    s.values[index("notify")] = "off".into();
+    assert_eq!(fg_of(&mut a, "When it fails"), muted);
+    // The master switch itself stays as it is.
+    assert_ne!(fg_of(&mut a, "Notifications ·"), muted);
 }

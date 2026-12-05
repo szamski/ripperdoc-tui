@@ -2,20 +2,15 @@
 //! Vendor extension methods (e.g. Grok's `_x.ai/*`) are ignored.
 
 use crate::hub::{Cmd, Hub, Msg, Spent, command_entry, image_data, tool_label};
+use crate::proc::{Lines, Proc};
 use anyhow::{Context, Result, anyhow, bail};
 use rip_proto::{AgentCommands, Decision, EventKind, Provider, Rpc, State, Thread};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
-    process::Stdio,
     time::Duration,
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
-    process::{ChildStdin, ChildStdout},
-    sync::mpsc,
-    time::Instant,
-};
+use tokio::{io::AsyncWriteExt, process::ChildStdin, sync::mpsc, time::Instant};
 
 async fn write(stdin: &mut ChildStdin, m: &Rpc) -> Result<()> {
     stdin
@@ -24,10 +19,11 @@ async fn write(stdin: &mut ChildStdin, m: &Rpc) -> Result<()> {
     Ok(())
 }
 
-async fn read(lines: &mut Lines<BufReader<ChildStdout>>) -> Result<Rpc> {
+/// The next message of the agent; its end (the process ended, or closed stdout) is an error.
+async fn read_msg(child: &mut Proc, lines: &mut Lines) -> Result<Rpc> {
     loop {
-        let line = lines
-            .next_line()
+        let line = child
+            .read(lines)
             .await?
             .ok_or_else(|| anyhow!("agent closed stdout"))?;
         if let Ok(m) = serde_json::from_str(&line) {
@@ -39,18 +35,20 @@ async fn read(lines: &mut Lines<BufReader<ChildStdout>>) -> Result<Rpc> {
 /// Send a request and wait for its response; anything else the agent says meanwhile (including a
 /// `session/load` history replay) is dropped, except the list of commands the agent offers: grok
 /// sends it before it answers `session/new`. The inner `Err` is the agent rejecting the request.
+#[allow(clippy::too_many_arguments)]
 async fn call(
     hub: &Hub,
     thread: &str,
+    child: &mut Proc,
     stdin: &mut ChildStdin,
-    lines: &mut Lines<BufReader<ChildStdout>>,
+    lines: &mut Lines,
     id: i64,
     method: &str,
     params: Value,
 ) -> Result<Result<Value, String>> {
     write(stdin, &Rpc::request(id, method, params)).await?;
     loop {
-        let m = read(lines).await?;
+        let m = read_msg(child, lines).await?;
         if m.method.as_deref() == Some("session/update") {
             commands_update(hub, thread, &m.params.unwrap_or_default()["update"])?;
             continue;
@@ -64,27 +62,42 @@ async fn call(
     }
 }
 
-pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()> {
+pub async fn run(hub: &Hub, t: Thread, rx: mpsc::Receiver<Cmd>) -> Result<()> {
     let Provider::Acp { command } = &t.provider else {
         unreachable!()
     };
-    let mut child = hub
-        .agent_command(&t, &command[0])
-        .args(&command[1..])
-        .current_dir(&t.cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("spawning {}", command[0]))?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let (mut child, stdin, lines, mut errs) = crate::proc::spawn(
+        hub.agent_command(&t, &command[0])
+            .args(&command[1..])
+            .current_dir(&t.cwd),
+    )
+    .with_context(|| format!("spawning {}", command[0]))?;
+    let ended = drive(hub, t, rx, &mut child, stdin, lines).await;
+    if let Err(e) = ended {
+        // A failure says what the agent wrote to stderr (the group goes first: its pipe then ends).
+        child.kill().await;
+        let tail = errs.tail().await;
+        return Err(if tail.is_empty() {
+            e
+        } else {
+            anyhow!("{e:#}\nagent stderr: {tail}")
+        });
+    }
+    Ok(())
+}
 
+async fn drive(
+    hub: &Hub,
+    t: Thread,
+    mut rx: mpsc::Receiver<Cmd>,
+    child: &mut Proc,
+    mut stdin: ChildStdin,
+    mut lines: Lines,
+) -> Result<()> {
     // fs/terminal are declared unsupported, so the agent must use its own tools.
     let caps = json!({"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false});
     let handshake = Duration::from_secs(60);
-    let init = tokio::time::timeout(handshake, call(hub, &t.id, &mut stdin, &mut lines, 1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")}})))
+    let init = tokio::time::timeout(handshake, call(hub, &t.id, child, &mut stdin, &mut lines, 1, "initialize", json!({"protocolVersion": 1, "clientCapabilities": caps, "clientInfo": {"name": "ripd", "version": env!("CARGO_PKG_VERSION")}})))
         .await
         .context("ACP handshake timed out")??
         .map_err(|e| anyhow!(e))?;
@@ -106,6 +119,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                 call(
                     hub,
                     &t.id,
+                    child,
                     &mut stdin,
                     &mut lines,
                     next_id,
@@ -157,6 +171,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                 call(
                     hub,
                     &t.id,
+                    child,
                     &mut stdin,
                     &mut lines,
                     id,
@@ -182,8 +197,9 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     let mut steer: Option<Msg> = None;
     // The agent message being streamed in chunks; see `flush`.
     let mut said = String::new();
-    // approval request_id -> (agent's JSON-RPC id, permission options)
-    let mut pending: HashMap<String, (Value, Vec<Value>)> = HashMap::new();
+    // approval request_id -> (agent's JSON-RPC id, permission options, the tool's name and input
+    // as `rules` knows them, for "always allow")
+    let mut pending: HashMap<String, (Value, Vec<Value>, String, Value)> = HashMap::new();
     // Sessions of running subagents (announced by the agent before they say anything), and the
     // calls of the tool that starts them: those are shown as the subagent, not as a tool.
     let mut children: HashSet<String> = HashSet::new();
@@ -210,7 +226,7 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                     // answered with `stopReason: cancelled`), and a steer sends its message then.
                     // Permission requests still open are answered as cancelled, as the protocol asks.
                     let open = !pending.is_empty();
-                    for (_, (id, _)) in pending.drain() {
+                    for (_, (id, ..)) in pending.drain() {
                         write(&mut stdin, &Rpc::ok(id, json!({"outcome": {"outcome": "cancelled"}}))).await?;
                     }
                     if open {
@@ -222,8 +238,15 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                         steer = Some(m);
                     }
                 }
-                Some(Cmd::Approval { request_id, decision, .. }) => match pending.remove(&request_id) {
-                    Some((id, options)) => {
+                Some(Cmd::Approval { request_id, decision, always, .. }) => match pending.remove(&request_id) {
+                    Some((id, options, tool, input)) => {
+                        if always && decision == Decision::Allow && !tool.is_empty() {
+                            let rule = rip_proto::rules::rule_for(&tool, &input);
+                            match hub.add_rule(&t.project, &rule) {
+                                Ok(()) => hub.emit(&t.id, EventKind::Info, json!({"message": format!("always allowed: {rule}")}))?,
+                                Err(e) => hub.emit(&t.id, EventKind::Error, json!({"message": format!("could not save {rule}: {e}")}))?,
+                            };
+                        }
                         write(&mut stdin, &Rpc::ok(id, outcome(&options, decision))).await?;
                         if pending.is_empty() {
                             hub.set_state(&t.id, State::Running)?;
@@ -234,18 +257,19 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                 // ACP has no AskUserQuestion: `Hub::answer` finds no question among its requests.
                 Some(Cmd::Answer { .. }) => {}
                 None => {
-                    let _ = child.kill().await;
+                    child.kill().await;
                     return Ok(());
                 }
             },
             _ = tokio::time::sleep_until(deadline) => {
-                if hub.retire(&t.id) {
-                    let _ = child.kill().await;
+                // A subagent may still be at work in the background: not for idleness to end.
+                if children.is_empty() && hub.retire(&t.id) {
+                    child.kill().await;
                     return Ok(());
                 }
                 deadline = Instant::now() + hub.idle;
             }
-            m = read(&mut lines) => {
+            m = read_msg(child, &mut lines) => {
                 let m = match m {
                     Ok(m) => m,
                     Err(e) => {
@@ -264,7 +288,13 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
                             write(&mut stdin, &Rpc::ok(id, outcome(&options, Decision::Allow))).await?;
                             continue;
                         }
-                        pending.insert(request_id.clone(), (id, options));
+                        let (tool, input) = rule_tool(&p["toolCall"]);
+                        // Covered by a rule the user saved with "always allow": no question.
+                        if !tool.is_empty() && hub.rule_allows(&t.project, &tool, &input) {
+                            write(&mut stdin, &Rpc::ok(id, outcome(&options, Decision::Allow))).await?;
+                            continue;
+                        }
+                        pending.insert(request_id.clone(), (id, options, tool, input));
                         hub.emit(&t.id, EventKind::ApprovalRequest, json!({"request_id": request_id, "tool_call": p["toolCall"], "options": p["options"]}))?;
                         hub.set_state(&t.id, State::AwaitingApproval)?;
                     }
@@ -457,7 +487,11 @@ fn mentions(text: &str, cwd: &str) -> Vec<Value> {
 fn flush(hub: &Hub, thread: &str, said: &mut String) -> Result<()> {
     let text = std::mem::take(said);
     if !text.trim().is_empty() {
-        hub.emit(thread, EventKind::AgentText, json!({"text": text}))?;
+        hub.emit(
+            thread,
+            EventKind::AgentText,
+            json!({"text": text, "whole": true}),
+        )?;
     }
     Ok(())
 }
@@ -571,6 +605,17 @@ fn set_model(hub: &Hub, thread: &str, answer: &Value) -> Result<()> {
         hub.set_model(thread, m)?;
     }
     Ok(())
+}
+
+/// The tool of a permission request by the names `rip_proto::rules` knows (a command to run is
+/// `Bash`, a fetch `WebFetch`), and its input; any other tool is its title.
+fn rule_tool(call: &Value) -> (String, Value) {
+    let input = call["rawInput"].clone();
+    match call["kind"].as_str() {
+        Some("execute") if input["command"].is_string() => ("Bash".into(), input),
+        Some("fetch") if input["url"].is_string() => ("WebFetch".into(), input),
+        _ => (call["title"].as_str().unwrap_or_default().into(), input),
+    }
 }
 
 /// Pick the agent's own option of the right kind; with none to match, cancel rather than guess.

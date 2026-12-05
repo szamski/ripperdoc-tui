@@ -6,7 +6,7 @@
 use super::ui::{brief, flat};
 use rip_proto::{Event, EventKind};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum Status {
@@ -72,6 +72,9 @@ pub(super) struct Subs {
     /// Events that bear on the blocks: when this changes, cached lines of them are stale.
     pub events: usize,
     pub running: usize,
+    /// Ids of `AskUserQuestion` calls: the question card and its row say it all, so neither the
+    /// call (its input is raw JSON) nor its result is listed among the tools.
+    pub asks: HashSet<String>,
 }
 
 /// A call of the tool that starts a subagent.
@@ -94,6 +97,9 @@ pub(super) fn subs(evs: &[Event]) -> Subs {
         let id = p["id"].as_str().unwrap_or_default();
         match e.kind {
             EventKind::ToolCall => {
+                if p["name"] == "AskUserQuestion" {
+                    out.asks.insert(id.into());
+                }
                 if let Some(parent) = p["parent"].as_str() {
                     let s = out.by_id.entry(parent.into()).or_default();
                     s.calls += 1;

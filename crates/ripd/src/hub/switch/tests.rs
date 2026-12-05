@@ -125,3 +125,49 @@ async fn another_agent_gets_the_conversation_once_and_usage_follows_it() {
         (&json!("grok"), &json!(7), &json!(null))
     );
 }
+
+#[tokio::test]
+async fn the_history_keeps_two_messages_apart_and_old_chunks_together() {
+    let dir = std::env::temp_dir().join(format!("switch-unit-text-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    let t = hub
+        .create(CreateParams {
+            provider: claude(FULL_ACCESS, None),
+            cwd: dir.to_string_lossy().into(),
+            prompt: None,
+            worktree: None,
+            parent: None,
+        })
+        .await
+        .unwrap();
+    let id = t.id.as_str();
+    hub.emit(id, EventKind::UserMsg, json!({"text": "q"}))
+        .unwrap();
+    // Two turns with a steer in between: the second text is a message of its own.
+    for text in ["slow one", "fake claude says"] {
+        hub.emit(
+            id,
+            EventKind::AgentText,
+            json!({"text": text, "whole": true}),
+        )
+        .unwrap();
+    }
+    hub.emit(id, EventKind::UserMsg, json!({"text": "q2"}))
+        .unwrap();
+    // A thread of an older ripd stored one event per chunk.
+    for text in ["ans", "wer"] {
+        hub.emit(id, EventKind::AgentText, json!({"text": text}))
+            .unwrap();
+    }
+    hub.emit(id, EventKind::UserMsg, json!({"text": "now"}))
+        .unwrap();
+    let log = Hub::text_log(&hub.db.lock().unwrap(), id).unwrap();
+    let (out, _) = t3::history("x", &log, "now");
+    assert!(
+        out.contains("Assistant: slow one\n\nfake claude says"),
+        "{out}"
+    );
+    assert!(out.contains("Assistant: answer"), "{out}");
+}
