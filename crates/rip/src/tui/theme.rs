@@ -9,14 +9,18 @@
 //! `groknight.rs` / `tokyonight.rs`.
 //!
 //! Themes (`theme` setting): `terminal` (the default: the terminal's own foreground and ANSI
-//! colours, DIM and BOLD; no RGB, no surfaces, so every emulator palette, light or dark, stays
-//! readable and Rex matches itself), then the RGB palettes below. In an RGB theme true colour is used
+//! colours, DIM and BOLD; no RGB of its own, so every emulator palette, light or dark, stays
+//! readable and Rex matches itself), then the RGB palettes below. The one RGB `terminal` may draw
+//! is derived from the terminal itself: at startup the background is asked for (OSC 11, see
+//! `detect_ground`), and the surfaces are that colour a little lighter (dark ground) or darker
+//! (light ground). With no answer, or in 16 colours, it has no surfaces. In an RGB theme true colour is used
 //! as it is, else the nearest of the 256 palette, else the 16 ANSI colours (`color` setting).
 //!
 //! Rules of the look (muted like Grok): a few greys and ONE accent; colour mostly lives in code, in
 //! state (ok / warning / error) and in the dots that show it. `BRAND` is for the logo only.
-//! Surfaces (`RAISED`, `BAND`, `HILITE`, `HOVER`) exist in the RGB themes; in `terminal` they are the
-//! terminal's own ground (no fill), and a selected row is told by its marker and BOLD instead.
+//! Surfaces (`RAISED`, `BAND`, `HILITE`, `HOVER`) exist in the RGB themes; in `terminal` only when
+//! the terminal reported its background, else they are its own ground (no fill) and a selected
+//! row is told by its marker and BOLD, a message by its left bar.
 
 use ratatui::{
     buffer::Buffer,
@@ -26,7 +30,8 @@ use ratatui::{
 };
 use std::{
     cell::Cell,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -337,9 +342,10 @@ impl Theme {
         &PALETTES[self.0 as usize]
     }
 
-    /// Every theme but `terminal` has surfaces (fills); `terminal` keeps the terminal's own ground.
+    /// Every theme but `terminal` has surfaces (fills); `terminal` has them only on a ground the
+    /// terminal reported (and not in 16 colours), else it keeps the terminal's own.
     pub fn has_surfaces(self) -> bool {
-        self != Theme::Terminal
+        self != Theme::Terminal || terminal_surface(Slot::Raised).is_some()
     }
 
     pub fn by_name(name: &str) -> Option<Theme> {
@@ -379,12 +385,122 @@ pub fn scoped<R>(t: Theme, f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// The terminal's own background, as it reported it (`u32::MAX`: it did not).
+static REPORTED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+thread_local! {
+    /// A reported background forced for the code running in `with_reported_bg` (tests).
+    static FORCED_BG: Cell<Option<Option<Rgb>>> = const { Cell::new(None) };
+}
+
+fn reported_bg() -> Option<Rgb> {
+    FORCED_BG.get().unwrap_or_else(|| {
+        let v = REPORTED.load(Ordering::Relaxed);
+        (v <= 0xff_ffff).then(|| hex(v))
+    })
+}
+
+/// Runs `f` as if the terminal had reported `bg` as its background (or nothing).
+#[cfg(test)]
+pub fn with_reported_bg<R>(bg: Option<Rgb>, f: impl FnOnce() -> R) -> R {
+    let before = FORCED_BG.replace(Some(bg));
+    let out = f();
+    FORCED_BG.set(before);
+    out
+}
+
+/// A surface of `terminal`: the reported background lightened (dark ground) or darkened (light
+/// ground) by a few percent, in the order of the RGB themes (raised, band, hover, selection). The
+/// first is about 10 levels of 255 on a dark ground, a little more than Grok Night's own step
+/// (6 to 8). `None`: no fill (nothing reported, or 16 colours, which have none).
+fn surface_in(mode: Mode, reported: Option<Rgb>, s: Slot) -> Option<Rgb> {
+    let pct = match s {
+        Slot::Raised => 4,
+        Slot::Band => 6,
+        Slot::Hover => 8,
+        Slot::Hilite => 14,
+        _ => return None,
+    };
+    let bg = reported.filter(|_| mode != Mode::Ansi16)?;
+    let light = 299 * u32::from(bg.0) + 587 * u32::from(bg.1) + 114 * u32::from(bg.2) > 128_000;
+    let to = if light {
+        Rgb(0, 0, 0)
+    } else {
+        Rgb(255, 255, 255)
+    };
+    Some(mix(bg, to, pct))
+}
+
+fn terminal_surface(s: Slot) -> Option<Rgb> {
+    surface_in(mode(), reported_bg(), s)
+}
+
+/// `Some(bg)` for the background an OSC 11 reply (`ESC ] 11 ; rgb:RRRR/GGGG/BBBB` and BEL or
+/// `ESC \`, 1 to 4 hex digits a channel) tells.
+fn parse_ground(reply: &str) -> Option<Rgb> {
+    let rest = reply.split_once("]11;rgb:")?.1;
+    let mut ch = rest.split(['/', '\x07', '\x1b']).map(|c| {
+        let n = u32::from_str_radix(c, 16).ok()?;
+        let max = (1u32 << (4 * c.len().clamp(1, 4))) - 1;
+        (c.len() <= 4).then(|| (n * 255 / max) as u8)
+    });
+    Some(Rgb(ch.next()??, ch.next()??, ch.next()??))
+}
+
+/// Asks the terminal for its background (OSC 11) and keeps the answer for the surfaces of
+/// `terminal`: the reply is waited for 100 ms at most, then there are none. DA1 goes right after, as
+/// every terminal answers it, so one that ignores OSC 11 costs no wait. Call it with the terminal in
+/// raw mode, before anything else reads the input.
+pub fn detect_ground() {
+    use std::io::{IsTerminal, Write};
+    if cfg!(test) || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return;
+    }
+    let mut out = std::io::stdout();
+    if out
+        .write_all(b"\x1b]11;?\x07\x1b[c")
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return;
+    }
+    let end = Instant::now() + Duration::from_millis(100);
+    let mut buf = Vec::new();
+    // DA1 answers `ESC [ ? ... c`, after the OSC reply: it ends the wait.
+    while !(buf.ends_with(b"c") && buf.windows(3).any(|w| w == b"\x1b[?")) {
+        let left = end.saturating_duration_since(Instant::now()).as_millis();
+        let mut fd = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let mut chunk = [0u8; 256];
+        // SAFETY: `fd` is one valid pollfd and `chunk` a valid buffer of the length given.
+        let n = unsafe {
+            if left == 0 || libc::poll(&mut fd, 1, left as i32) <= 0 {
+                break;
+            }
+            libc::read(0, chunk.as_mut_ptr().cast(), chunk.len())
+        };
+        if n <= 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n as usize]);
+    }
+    let bg = parse_ground(&String::from_utf8_lossy(&buf));
+    REPORTED.store(
+        bg.map_or(u32::MAX, |c| u32::from_be_bytes([0, c.0, c.1, c.2])),
+        Ordering::Relaxed,
+    );
+}
+
 /// What a slot is in the `terminal` theme.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     /// A foreground colour (`Reset` is the terminal's own text colour).
     Fg(Color),
-    /// A surface behind the text: the terminal's own background shows.
+    /// A surface behind the text: the terminal's own background shows (`terminal_surface`: a little
+    /// off it, when the terminal said what it is).
     Ground,
 }
 
@@ -501,6 +617,13 @@ impl Role {
         kind_of(self.term)
     }
 
+    /// The fill of a surface role in `terminal`, derived from the terminal's own background.
+    fn terminal_fill(self) -> Option<Color> {
+        terminal_surface(self.term)
+            .filter(|_| self.kind() == Kind::Ground)
+            .map(|c| paint(c, true))
+    }
+
     /// `t` of the way from `self` (a plain role) to `to` (0 = self, 1 = to). In the terminal theme
     /// there is no in between: what is closer to `self` is `self` dimmed, else `to`.
     pub fn blend(self, to: Role, t: f32) -> Role {
@@ -541,10 +664,10 @@ impl Role {
     /// As a background colour (the terminal's own for the roles that are none).
     pub fn bg_color(self) -> Color {
         match theme() {
-            Theme::Terminal => match self.kind() {
+            Theme::Terminal => self.terminal_fill().unwrap_or(match self.kind() {
                 Kind::Fg(c) if c != Color::Reset => c,
                 _ => Color::Reset,
-            },
+            }),
             _ => paint(self.rgb(), true),
         }
     }
@@ -567,11 +690,13 @@ impl Role {
         }
     }
 
-    /// As a surface: a background colour; the terminal has its own and no fill.
+    /// As a surface: a background colour; the terminal has its own, and no fill but the one derived
+    /// from the background it reported.
     pub fn bg_style(self) -> Style {
         match theme() {
-            Theme::Terminal => match self.kind() {
-                Kind::Fg(c) if c != Color::Reset => Style::new().bg(c),
+            Theme::Terminal => match (self.terminal_fill(), self.kind()) {
+                (Some(c), _) => Style::new().bg(c),
+                (None, Kind::Fg(c)) if c != Color::Reset => Style::new().bg(c),
                 _ => Style::new(),
             },
             _ => Style::new().bg(paint(self.rgb(), true)),
@@ -584,7 +709,10 @@ impl Role {
         match theme() {
             Theme::Terminal => match (self.kind(), bg.kind()) {
                 (Kind::Ground, Kind::Fg(_)) => bg.fg().add_modifier(Modifier::REVERSED),
-                _ => self.fg(),
+                _ => match bg.terminal_fill() {
+                    Some(c) => self.fg().bg(c),
+                    None => self.fg(),
+                },
             },
             _ => Style::new()
                 .fg(paint(self.rgb(), false))
@@ -947,6 +1075,81 @@ mod tests {
                 ACCENT.fg().fg,
                 Some(Color::Rgb(..) | Color::Indexed(_))
             ));
+        });
+    }
+
+    const DARK: Rgb = Rgb(0x0d, 0x11, 0x17);
+    const LIGHT: Rgb = Rgb(0xfa, 0xf8, 0xf5);
+
+    #[test]
+    fn the_reply_of_osc_11_is_read_in_every_form_terminals_send_it() {
+        let want = Some(Rgb(0x0d, 0x11, 0x17));
+        assert_eq!(parse_ground("\x1b]11;rgb:0d0d/1111/1717\x07"), want);
+        assert_eq!(parse_ground("\x1b]11;rgb:0d/11/17\x1b\\"), want);
+        // Behind the reply the answer to DA1 may come in the same read.
+        assert_eq!(
+            parse_ground("\x1b]11;rgb:0d0d/1111/1717\x07\x1b[?62;4c"),
+            want
+        );
+        assert_eq!(
+            parse_ground("\x1b]11;rgb:ffff/ffff/ffff\x07"),
+            Some(Rgb(255, 255, 255))
+        );
+        assert_eq!(
+            parse_ground("\x1b[?62;4c"),
+            None,
+            "DA1 alone: no OSC 11 support"
+        );
+        assert_eq!(parse_ground("\x1b]11;rgb:zz/00/00\x07"), None);
+        assert_eq!(parse_ground("\x1b]11;rgb:00/00\x07"), None);
+        assert_eq!(parse_ground(""), None);
+    }
+
+    #[test]
+    fn terminal_surfaces_are_the_reported_ground_lifted_in_the_order_of_the_rgb_themes() {
+        for (bg, light) in [(DARK, false), (LIGHT, true)] {
+            let at = |s| surface_in(Mode::True, Some(bg), s).unwrap();
+            let d = |s| dist(at(s), bg);
+            assert!(d(Slot::Raised) < d(Slot::Band), "{bg:?}");
+            assert!(d(Slot::Band) <= d(Slot::Hover), "{bg:?}");
+            assert!(d(Slot::Hover) < d(Slot::Hilite), "{bg:?}");
+            // Clearly there (at least 8 levels a channel), and only a step: lighter on a dark
+            // ground, darker on a light one.
+            for s in [Slot::Raised, Slot::Band, Slot::Hover, Slot::Hilite] {
+                let c = at(s);
+                for (a, b) in [(c.0, bg.0), (c.1, bg.1), (c.2, bg.2)] {
+                    assert!(a.abs_diff(b) >= 8 && a.abs_diff(b) < 50, "{s:?} {c:?}");
+                    assert_eq!(a > b, !light, "{s:?} {c:?}");
+                }
+            }
+        }
+        for s in [Slot::Bg, Slot::Text, Slot::Accent] {
+            assert_eq!(surface_in(Mode::True, Some(DARK), s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn terminal_has_no_fill_without_a_reported_ground_and_none_in_16_colours() {
+        assert_eq!(surface_in(Mode::True, None, Slot::Raised), None);
+        assert_eq!(surface_in(Mode::Palette256, None, Slot::Raised), None);
+        assert_eq!(surface_in(Mode::Ansi16, Some(DARK), Slot::Raised), None);
+        scoped(Theme::Terminal, || {
+            with_reported_bg(None, || {
+                assert!(!Theme::Terminal.has_surfaces());
+                assert_eq!(RAISED.bg_style(), Style::new());
+                assert_eq!(RAISED.bg_color(), Color::Reset);
+            });
+            with_reported_bg(Some(DARK), || {
+                assert!(Theme::Terminal.has_surfaces());
+                assert_ne!(RAISED.bg_color(), Color::Reset);
+                assert_ne!(RAISED.bg_style().bg, BG.bg_style().bg);
+                assert_eq!(
+                    BG.bg_style(),
+                    Style::new(),
+                    "the ground stays the terminal's"
+                );
+                assert_eq!(TEXT.on(RAISED).bg, RAISED.bg_style().bg);
+            });
         });
     }
 

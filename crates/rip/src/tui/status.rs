@@ -22,19 +22,20 @@ use unicode_width::UnicodeWidthStr;
 /// What a finished turn used, for its summary line.
 pub(super) struct TurnStat {
     pub model: Option<String>,
-    /// Output tokens the turn added to the thread's total.
-    pub tokens: u64,
+    /// Output tokens the turn added to the thread's total; `None` when the thread's total before
+    /// the turn was not known (the whole thread's output would pass for the turn's).
+    pub tokens: Option<u64>,
 }
 
 /// What the TUI saw of the turns of each thread: ripd stores no per-turn usage, so a turn that ran
 /// while the thread was open is the only one with tokens.
 #[derive(Default)]
 pub(super) struct Tally {
-    /// Output tokens of the thread when its running turn began.
-    base: HashMap<String, u64>,
+    /// Output tokens of the thread when its running turn began (`None`: not known).
+    base: HashMap<String, Option<u64>>,
     /// The turn that just ended: the `seq` of its message and the `base` it had. ripd's usage for
     /// the turn can come after the state, so the stat is settled again when it does.
-    ended: HashMap<String, (u64, u64)>,
+    ended: HashMap<String, (u64, Option<u64>)>,
     /// Per thread, per message that started a turn.
     pub stats: HashMap<String, HashMap<u64, TurnStat>>,
 }
@@ -50,7 +51,20 @@ impl Tally {
 impl App {
     /// A turn of `id` began.
     pub(super) fn turn_begin(&mut self, id: &str) {
-        let base = self.usage.get(id).map_or(0, |u| u.output_tokens);
+        // Without the thread's usage the base is 0 only for its very first turn; anywhere else the
+        // usage just has not come yet, and 0 would count every earlier turn as this one.
+        let first = || {
+            self.events.get(id).is_some_and(|evs| {
+                let human = |e: &&rip_proto::Event| {
+                    e.kind == EventKind::UserMsg && e.payload["steer"] != true
+                };
+                evs.iter().filter(human).count() <= 1
+            })
+        };
+        let base = match self.usage.get(id) {
+            Some(u) => Some(u.output_tokens),
+            None => first().then_some(0),
+        };
         self.tally.ended.remove(id);
         self.tally.base.entry(id.into()).or_insert(base);
     }
@@ -81,7 +95,7 @@ impl App {
             .model
             .clone()
             .or_else(|| self.threads.iter().find(|t| t.id == id)?.model.clone());
-        let tokens = u.output_tokens.saturating_sub(base);
+        let tokens = base.map(|b| u.output_tokens.saturating_sub(b));
         self.tally
             .stats
             .entry(id.into())

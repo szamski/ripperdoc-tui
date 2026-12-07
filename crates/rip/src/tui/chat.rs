@@ -639,7 +639,7 @@ fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
     out.push(blocks::turn_summary(
         model.as_deref(),
         secs as u64,
-        stat.map(|s| s.tokens),
+        stat.and_then(|s| s.tokens),
     ));
     indent(out, from);
 }

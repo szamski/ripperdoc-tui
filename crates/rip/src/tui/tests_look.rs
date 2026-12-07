@@ -248,10 +248,13 @@ fn fixed_colours(buf: &Buffer) -> Vec<(u16, u16, Color)> {
 
 #[test]
 fn the_terminal_theme_draws_no_rgb_and_no_palette_colour_on_any_main_screen() {
+    // Unless the terminal told its background (below), it has no RGB of its own.
     for name in SCENES {
         for (w, h) in [(45, 30), (120, 40)] {
             let (mut a, _l) = scene(name);
-            let buf = th::scoped(th::Theme::Terminal, || draw(&mut a, w, h));
+            let buf = th::scoped(th::Theme::Terminal, || {
+                th::with_reported_bg(None, || draw(&mut a, w, h))
+            });
             let bad = fixed_colours(&buf);
             assert!(
                 bad.is_empty(),
@@ -262,6 +265,38 @@ fn the_terminal_theme_draws_no_rgb_and_no_palette_colour_on_any_main_screen() {
             );
         }
     }
+}
+
+#[test]
+fn the_terminal_theme_draws_rgb_only_as_surfaces_derived_from_the_reported_background() {
+    let reported = Some(th::Rgb(0x0d, 0x11, 0x17));
+    let mut screens_with_fill = 0;
+    for name in SCENES {
+        for (w, h) in [(45, 30), (120, 40)] {
+            let (mut a, _l) = scene(name);
+            let (buf, surfaces) = th::scoped(th::Theme::Terminal, || {
+                th::with_reported_bg(reported, || {
+                    let s = [th::RAISED, th::BAND, th::HILITE, th::HOVER].map(|r| r.bg_color());
+                    (draw(&mut a, w, h), s)
+                })
+            });
+            let bad: Vec<_> = fixed_colours(&buf)
+                .into_iter()
+                .filter(|(x, y, col)| {
+                    let c = &buf[(*x, *y)];
+                    !(c.bg == *col && surfaces.contains(col))
+                })
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{name} {w}x{h}: {:?}\n{}",
+                bad[0],
+                text(&buf)
+            );
+            screens_with_fill += usize::from(!fixed_colours(&buf).is_empty());
+        }
+    }
+    assert!(screens_with_fill > 0, "some screen draws a surface");
 }
 
 #[test]

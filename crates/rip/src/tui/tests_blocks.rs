@@ -8,7 +8,7 @@ use super::tests_feel::typed;
 use super::tests_look::{app, draw, ev, open, text};
 use super::theme as th;
 use super::*;
-use ratatui::layout::Position;
+use ratatui::{layout::Position, style::Color};
 use rip_proto::{Event, State};
 use serde_json::json;
 use std::time::{Duration, Instant};
@@ -134,6 +134,105 @@ fn the_user_block_is_raised_behind_an_accent_bar_with_padding_and_a_muted_time()
         narrow.contains("┃ fix the build") && !narrow.contains(&clock.to_string()),
         "{narrow}"
     );
+}
+
+/// The `terminal` theme with `reported` as the background the terminal told: the screen of a
+/// thread with one message, and the cells (the message, the ground below it) with their colours.
+fn terminal_message(reported: Option<th::Rgb>) -> (String, ratatui::buffer::Buffer, usize) {
+    let (mut a, _l) = app();
+    let id = "b1000098-1";
+    open(&mut a, id, State::Idle);
+    a.events.insert(
+        id.into(),
+        vec![evt(
+            id,
+            1,
+            1_000_000,
+            EventKind::UserMsg,
+            json!({"text": "fix the build"}),
+        )],
+    );
+    th::scoped(th::Theme::Terminal, || {
+        th::with_reported_bg(reported, || {
+            let buf = draw(&mut a, 100, 16);
+            let screen = text(&buf);
+            let at = screen
+                .lines()
+                .position(|r| r.contains("┃  fix the build"))
+                .unwrap();
+            (screen, buf, at)
+        })
+    })
+}
+
+#[test]
+fn in_the_terminal_theme_the_message_stands_out_by_a_fill_derived_from_the_reported_background() {
+    let ground = |buf: &ratatui::buffer::Buffer, at: usize| buf[(60, at as u16 + 5)].bg;
+    let dark = th::Rgb(0x0d, 0x11, 0x17);
+    let (screen, buf, at) = terminal_message(Some(dark));
+    let fill = buf[(60, at as u16)].bg;
+    assert_ne!(fill, Color::Reset, "{screen}");
+    assert_eq!(
+        ground(&buf, at),
+        Color::Reset,
+        "the ground stays the terminal's: {screen}"
+    );
+    // The padding rows above and below are on it too, to the time's column.
+    for row in [at - 1, at, at + 1] {
+        assert_eq!(buf[(90, row as u16)].bg, fill, "row {row}\n{screen}");
+    }
+    assert!(
+        screen.contains("┃  fix the build"),
+        "the bar stays: {screen}"
+    );
+    if let Color::Rgb(r, g, b) = fill {
+        assert!(
+            r > 0x0d && g > 0x11 && b > 0x17,
+            "lighter than the ground: {fill:?}"
+        );
+    }
+    // A light ground gets a darker fill.
+    let light = th::Rgb(0xfa, 0xf8, 0xf5);
+    let (screen, buf, at) = terminal_message(Some(light));
+    let fill = buf[(60, at as u16)].bg;
+    assert_ne!(fill, Color::Reset, "{screen}");
+    if let Color::Rgb(r, g, b) = fill {
+        assert!(
+            r < 0xfa && g < 0xf8 && b < 0xf5,
+            "darker than the ground: {fill:?}"
+        );
+    }
+}
+
+#[test]
+fn in_the_terminal_theme_without_an_answer_the_message_has_no_fill_but_keeps_its_bar() {
+    let (screen, buf, at) = terminal_message(None);
+    for (x, row) in [(60, at), (90, at + 1), (90, at - 1)] {
+        assert_eq!(buf[(x, row as u16)].bg, Color::Reset, "{screen}");
+    }
+    let rows: Vec<&str> = screen.lines().collect();
+    assert!(rows[at].contains("┃  fix the build"), "{screen}");
+    assert_eq!(rows[at - 1].trim(), "┃", "{screen}");
+    assert_eq!(rows[at + 1].trim(), "┃", "{screen}");
+}
+
+/// Writes the message in `terminal` with a dark reported ground, a light one and none to
+/// `$RIP_DUMP_DIR` (run with `COLORTERM=truecolor`); nothing without the variable.
+#[test]
+fn dump_the_terminal_message() {
+    let Ok(dir) = std::env::var("RIP_DUMP_DIR") else {
+        return;
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bg) in [
+        ("dark-0d1117", Some(th::Rgb(0x0d, 0x11, 0x17))),
+        ("light-faf8f5", Some(th::Rgb(0xfa, 0xf8, 0xf5))),
+        ("no-reply", None),
+    ] {
+        let (_, buf, _) = terminal_message(bg);
+        let path = std::path::Path::new(&dir).join(format!("terminal-message-{name}.ansi.txt"));
+        std::fs::write(path, ansi(&buf)).unwrap();
+    }
 }
 
 #[test]
@@ -316,6 +415,111 @@ fn a_finished_turn_ends_in_model_duration_and_rate() {
     let screen = shown(&mut a, 100, 20);
     // 800 tokens in 20 s.
     assert!(screen.contains("opus-4.7 · 20s · 40 tok/s"), "{screen}");
+}
+
+/// A real-looking usage of a thread: most of the context is cache read, little is output.
+fn used(output: u64, turns: u64) -> rip_proto::Usage {
+    rip_proto::Usage {
+        provider: "claude".into(),
+        model: Some("claude-opus-4-7".into()),
+        input_tokens: 3 * turns,
+        output_tokens: output,
+        cache_read_tokens: 1_200_000 * turns,
+        cache_write_tokens: 40_000 * turns,
+        context_used: 146_000,
+        ..Default::default()
+    }
+}
+
+/// The screen after a turn of 9 s that came after `prior` earlier turns of the thread, when the
+/// thread's usage was `before` as the turn began and `after` once it was over.
+fn nine_second_turn(
+    prior: u64,
+    before: Option<rip_proto::Usage>,
+    after: rip_proto::Usage,
+) -> String {
+    let (mut a, _l) = app();
+    let id = "b1000099-1";
+    open(&mut a, id, State::Idle);
+    let mut evs = vec![];
+    for n in 0..prior {
+        let seq = evs.len() as u64 + 1;
+        evs.push(evt(
+            id,
+            seq,
+            1_000 + n as i64,
+            EventKind::UserMsg,
+            json!({"text": "old"}),
+        ));
+        evs.push(evt(
+            id,
+            seq + 1,
+            2_000 + n as i64,
+            EventKind::StateChanged,
+            json!({"state": "idle"}),
+        ));
+    }
+    let seq = evs.len() as u64 + 1;
+    evs.push(evt(
+        id,
+        seq,
+        100_000,
+        EventKind::UserMsg,
+        json!({"text": "go"}),
+    ));
+    evs.push(evt(
+        id,
+        seq + 1,
+        109_000,
+        EventKind::AgentText,
+        json!({"text": "done"}),
+    ));
+    evs.push(evt(
+        id,
+        seq + 2,
+        109_000,
+        EventKind::StateChanged,
+        json!({"state": "idle"}),
+    ));
+    a.events.insert(id.into(), evs);
+    if let Some(u) = before {
+        a.net(Msg::Usage(id.into(), Box::new(u)));
+    }
+    a.upsert(super::tests_look::thread(id, State::Running, "t", 0));
+    let act = Activity {
+        status: "thinking".into(),
+        detail: None,
+        since: 0,
+        now: 0,
+    };
+    a.net(Msg::Activity(id.into(), Some(Box::new(act))));
+    a.net(Msg::Usage(id.into(), Box::new(after.clone())));
+    a.net(Msg::Thread(Box::new(super::tests_look::thread(
+        id,
+        State::Idle,
+        "t",
+        0,
+    ))));
+    a.net(Msg::Usage(id.into(), Box::new(after)));
+    shown(&mut a, 100, 20)
+}
+
+#[test]
+fn the_rate_is_the_output_of_the_turn_over_its_time_whatever_the_cache_read() {
+    // 450 output tokens in 9 s; 1.2M tokens were read from the cache and must not count.
+    let screen = nine_second_turn(1, Some(used(5_000, 1)), used(5_450, 2));
+    assert!(screen.contains("opus-4.7 · 9s · 50 tok/s"), "{screen}");
+    // The first turn of a thread that had no usage yet: its whole output is the turn's.
+    let screen = nine_second_turn(0, None, used(450, 1));
+    assert!(screen.contains("opus-4.7 · 9s · 50 tok/s"), "{screen}");
+}
+
+#[test]
+fn without_the_usage_the_turn_began_with_there_is_no_rate_rather_than_the_threads_total() {
+    // Earlier turns exist but their usage had not come: 90k output over 9 s would read 10000 tok/s.
+    let screen = nine_second_turn(3, None, used(90_000, 4));
+    assert!(screen.contains("opus-4.7 · 9s"), "{screen}");
+    assert!(!screen.contains("tok/s"), "{screen}");
 }
 
 #[test]

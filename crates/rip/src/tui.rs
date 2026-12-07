@@ -201,6 +201,9 @@ fn catch_signals() {
 /// what lets shift+enter differ from enter; terminals without it keep alt+enter and ctrl+j.
 fn init(mouse: bool) -> DefaultTerminal {
     let term = ratatui::init();
+    // In raw mode and before the input is read by anyone else: the background the surfaces of the
+    // `terminal` theme are derived from.
+    theme::detect_ground();
     // Keep the title the terminal had (pushed on its title stack) to put it back at the end.
     print_now("\x1b[22;0t");
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
