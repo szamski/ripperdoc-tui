@@ -8,6 +8,7 @@ fn cmd(id: &str, start: i64, text: &str, end: Option<(i64, i32)>) -> Cmd {
         text: text.into(),
         end,
         err: None,
+        thread: None,
     }
 }
 
@@ -22,6 +23,23 @@ fn parse_pairs_starts_and_ends() {
             cmd("3.12", 200, "sleep 9", None),
         ]
     );
+}
+
+#[test]
+fn t_lines_tag_the_thread_and_logs_without_them_still_work() {
+    let c = parse(
+        "S 1.1 100 ls\nT 1.1 100 abc-1 Fix the \x1b build\nS 2.2 105 pwd\nE 1.1 101 0\nT 9.9 5 zzz x\nT 2.2 105 def-2\nT 3.3 x bad\n",
+    );
+    assert_eq!(
+        c[0].thread,
+        Some(("abc-1".to_string(), "Fix the   build".to_string()))
+    );
+    // A tag without a title, a tag of an unknown id and a malformed one.
+    assert_eq!(c[1].thread, Some(("def-2".to_string(), String::new())));
+    assert_eq!(c.len(), 2);
+    // The old pane's parser ignores `T` lines the same way: the commands are as before.
+    let plain = parse("S 1.1 100 ls\nE 1.1 101 0\n");
+    assert_eq!(plain, vec![cmd("1.1", 100, "ls", Some((101, 0)))]);
 }
 
 #[test]

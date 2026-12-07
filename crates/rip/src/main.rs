@@ -226,6 +226,10 @@ enum Cli {
         owner: String,
         /// Append-only `S`/`E` command log written by `rx`.
         log: PathBuf,
+        /// The Lineage pane of the rip client in this Rex block (`block:ID`): the threads of
+        /// that window, grouped; it lasts as long as the block, not as long as an agent.
+        #[arg(long, value_name = "BLOCK")]
+        client: Option<String>,
     },
     /// Answer a pending approval request.
     Approve {
@@ -336,9 +340,11 @@ fn main() -> Result<()> {
         window,
         owner,
         log,
+        client,
     }) = &args.cmd
     {
-        return rxhome::run(app, window, owner, log, *idle_exit); // local pane: ignores --remote
+        // local pane: ignores --remote
+        return rxhome::run(app, window, owner, log, *idle_exit, client.as_deref());
     }
     if let Some(Cli::DemoAgent { scenario }) = &args.cmd {
         return demo::agent(scenario); // an ACP agent: no ripd connection of its own

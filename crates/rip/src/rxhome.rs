@@ -4,12 +4,16 @@
 //! without `X` work too). The pane shows who it is, what the agent is doing now, a rule with the
 //! counts and the history, newest first (see `draw`).
 //!
+//! With `--client BLOCK` it is instead the Lineage pane of the rip client's window (see
+//! `lineage`): all threads of that client share one log, and the pane lives as long as that block.
+//!
 //! The pane closes when nobody has run a command for the idle time of the setting
 //! `rx_close_idle_mins` (read on every tick, so a change reaches open panes; 0 = never; without the
 //! key `--idle-exit SECS` is the fallback, then 10 minutes), `DONE_GRACE` seconds after the OWNER
 //! pid (the agent) is gone, or at once on `q` / `ctrl+c`.
 
 mod label;
+mod lineage;
 
 use crate::tui::{
     chat::{SPIN, duration},
@@ -50,6 +54,9 @@ pub struct Cmd {
     pub end: Option<(i64, i32)>,
     /// The last line of its output, when `rx` logged one (`X`).
     pub err: Option<String>,
+    /// The thread that ran it and its title then, when `rx` logged one (`T <id> <epoch> THREAD
+    /// TITLE`, only in the shared window of a rip client).
+    pub thread: Option<(String, String)>,
 }
 
 /// Control characters (a stray ESC in a command) must never reach the terminal.
@@ -62,11 +69,12 @@ fn clean(s: &str) -> String {
 }
 
 /// The commands of a log in order of appearance. Lenient: a line that is not a well-formed
-/// `S`/`E`/`X` is skipped, an `E` or `X` of an unknown id is ignored, they may come before their
+/// `S`/`E`/`X`/`T` is skipped, an `E`, `X` or `T` of an unknown id is ignored, they may come before their
 /// `S`, and the last line is ignored while it has no newline yet (rx is still writing it).
 pub fn parse(log: &str) -> Vec<Cmd> {
     let done = log.rfind('\n').map_or("", |i| &log[..i]);
-    let (mut cmds, mut ends, mut errs) = (vec![], HashMap::new(), HashMap::new());
+    let (mut cmds, mut ends, mut errs, mut tags) =
+        (vec![], HashMap::new(), HashMap::new(), HashMap::new());
     for line in done.lines() {
         let mut p = line.splitn(4, ' ');
         let (kind, id) = (p.next(), p.next());
@@ -80,6 +88,7 @@ pub fn parse(log: &str) -> Vec<Cmd> {
                 text: clean(p.next().unwrap_or("")),
                 end: None,
                 err: None,
+                thread: None,
             }),
             (Some("E"), Some(id)) => {
                 if let Some(rc) = p.next().and_then(|r| r.trim().parse().ok()) {
@@ -96,12 +105,20 @@ pub fn parse(log: &str) -> Vec<Cmd> {
                     errs.insert(id, t.chars().take(300).collect::<String>());
                 }
             }
+            (Some("T"), Some(id)) => {
+                let r = p.next().unwrap_or("");
+                let (t, title) = r.split_once(' ').unwrap_or((r, ""));
+                if !t.is_empty() {
+                    tags.insert(id, (clean(t), clean(title)));
+                }
+            }
             _ => {}
         }
     }
     for c in &mut cmds {
         c.end = ends.get(c.id.as_str()).copied();
         c.err = errs.remove(c.id.as_str());
+        c.thread = tags.remove(c.id.as_str());
     }
     cmds
 }
@@ -609,7 +626,14 @@ fn osc_app(app: &str) -> String {
         .collect()
 }
 
-pub fn run(app: &str, window: &str, owner: &str, log: &Path, idle: Option<u64>) -> Result<()> {
+pub fn run(
+    app: &str,
+    window: &str,
+    owner: &str,
+    log: &Path,
+    idle: Option<u64>,
+    client: Option<&str>,
+) -> Result<()> {
     let owner = match owner {
         "none" => None,
         o => Some(
@@ -621,8 +645,15 @@ pub fn run(app: &str, window: &str, owner: &str, log: &Path, idle: Option<u64>) 
     };
     print!("\x1b]7501;state=idle:app={}\x1b\\", osc_app(app));
     std::io::stdout().flush()?;
+    // The block goes to `rex` as an argument: only a block id.
+    if client.is_some_and(|c| !c.starts_with("block:")) {
+        return Err(anyhow!("rx-home: --client must be a Rex block id"));
+    }
     let mut term = ratatui::try_init()?;
-    let res = event_loop(&mut term, app, window, owner, log, idle);
+    let res = match client {
+        Some(c) => lineage::event_loop(&mut term, c, log),
+        None => event_loop(&mut term, app, window, owner, log, idle),
+    };
     ratatui::restore();
     res
 }
@@ -685,25 +716,33 @@ fn event_loop(
         } else {
             Duration::from_secs(1)
         };
-        let deadline = Instant::now() + wait;
-        while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-            if !event::poll(left)? {
-                break;
-            }
-            match event::read()? {
-                Term::Key(k)
-                    if k.kind == KeyEventKind::Press
-                        && (k.code == KeyCode::Char('q')
-                            || (k.code == KeyCode::Char('c')
-                                && k.modifiers.contains(KeyModifiers::CONTROL))) =>
-                {
-                    return Ok(());
-                }
-                Term::Resize(..) => break,
-                _ => {}
-            }
+        if quit_within(wait)? {
+            return Ok(());
         }
     }
+}
+
+/// Waits up to `wait` for input; true on `q` or ctrl+c. A resize ends the wait early (redraw).
+fn quit_within(wait: Duration) -> Result<bool> {
+    let deadline = Instant::now() + wait;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        if !event::poll(left)? {
+            break;
+        }
+        match event::read()? {
+            Term::Key(k)
+                if k.kind == KeyEventKind::Press
+                    && (k.code == KeyCode::Char('q')
+                        || (k.code == KeyCode::Char('c')
+                            && k.modifiers.contains(KeyModifiers::CONTROL))) =>
+            {
+                return Ok(true);
+            }
+            Term::Resize(..) => break,
+            _ => {}
+        }
+    }
+    Ok(false)
 }
 
 #[cfg(test)]

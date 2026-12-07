@@ -67,6 +67,8 @@ ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FI
 
 Agent windows open in the Rex session where your `rip` runs. When `rip` (TUI or CLI) runs in Rex and talks to the ripd on the same machine, `thread.create` and `thread.send` carry the pane's `REX_BLOCK` as `rex`. ripd keeps the last one per thread in `$RIPPERDOC_HOME/rx/<thread>.session`, and `rx` reads that file on every command, so a running agent follows you without a restart. A thread you resume or write to from another pane moves with you. It is never sent to a remote host. Without a client session, or when that pane is gone (you closed `rip`), `rx` uses `RIPPERDOC_RX_SESSION`: the name of the thread's folder.
 
+When the client's pane is known (and `RX_WINDOW` is not set), `rx` opens no windows of its own. The commands of all threads of that client, delegated children included, become panes of the client's window: `rip` stays on the left at full height; on the right a Lineage pane (`rip rx-home --client BLOCK`) sits on top, with the commands stacked below it. At most 3 command panes are open: when a new one needs room, the oldest finished one closes (a running one never does, so with 3 still running the 4th opens anyway). The Lineage pane groups the commands by thread, shows children under their parent with each thread's state, elapsed time and last command, and lasts as long as the client's pane (or `q`), not as long as one agent; `rx_close_idle_mins` does not apply to it. Without ripd it groups by the log alone. `rx --bg` panes stack there too and are never closed by `rx`.
+
 For long-running commands (servers, watchers), `rx --bg LABEL 'COMMAND'` starts the command in a labelled pane and prints its block id.
 
 ## The status pane (`rip rx-home`)
