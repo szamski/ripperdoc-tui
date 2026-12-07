@@ -1,0 +1,123 @@
+title = "Commands in Rex panes, child threads in Lineage, a pop-out"
+about = """Four commands go through rx (at most 3 panes: the oldest finished one closes), two child \
+threads appear under their parent in the thread list and in the Lineage pane, and a pop-out opens \
+the diff in the same column. Needs Rex for the panes; without it the commands run plainly."""
+agent = "main"
+
+[agents.main]
+
+# Scene 1: fan out.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "Three independent checks: the build here, and the docs and the examples in their own threads."
+
+[[agents.main.scene.step]]
+say = "I will hand the docs and the examples to two child threads and run the build myself.\n\n"
+
+[[agents.main.scene.step]]
+child = "docs"
+prompt = "Check the docs for broken links"
+
+[[agents.main.scene.step]]
+child = "examples"
+prompt = "Run the examples and report what fails"
+
+[[agents.main.scene.step]]
+edit = "NOTES.md"
+from = ""
+to = """# Release checks
+
+- build: compiled by the parent thread
+- docs: checked by a child thread
+- examples: run by a child thread
+"""
+
+[[agents.main.scene.step]]
+run = "echo 'build: compiling 12 crates' && sleep 3 && echo 'build: ok'"
+
+[[agents.main.scene.step]]
+run = "ls -1 | head -5; sleep 2; echo 'listing: done'"
+
+[[agents.main.scene.step]]
+run = "echo 'tests: 41 passed' && sleep 2"
+
+[[agents.main.scene.step]]
+run = "echo 'lint: clean' && sleep 2"
+
+[[agents.main.scene.step]]
+say = "My own checks are green; waiting for the two children.\n"
+
+# Scenes 2 and 3: a child reported (ripd tells the parent when a child's turn ends).
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+say = "One child has reported.\n"
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+say = "Both children are done: build, docs and examples are all fine.\n"
+
+[agents.docs]
+
+[[agents.docs.scene]]
+
+[[agents.docs.scene.step]]
+think = "A link check over the docs folder."
+
+[[agents.docs.scene.step]]
+run = "echo 'docs: 14 links checked' && sleep 4 && echo 'docs: no broken links'"
+
+[[agents.docs.scene.step]]
+say = "No broken links in the docs.\n"
+
+[agents.examples]
+
+[[agents.examples.scene]]
+
+[[agents.examples.scene.step]]
+think = "Run each example once."
+
+[[agents.examples.scene.step]]
+run = "echo 'examples: 3 found' && sleep 6 && echo 'examples: all passed'"
+
+[[agents.examples.scene.step]]
+say = "All three examples run.\n"
+
+[[person]]
+caption = "Home: a task that fans out to child threads and runs commands"
+type = "Check the build, the docs and the examples before the release"
+
+[[person]]
+caption = "Enter starts the parent thread"
+key = "enter"
+until = "thread_create"
+within = 90
+
+[[person]]
+caption = "The children are real threads of ripd: they nest under their parent in the thread list"
+when = "Run the examples"
+key = "ctrl+r"
+wait = 2500
+
+[[person]]
+caption = "Back to the parent"
+key = "esc"
+
+[[person]]
+caption = "The parent's commands run through rx: at most 3 panes, the oldest finished one closes for the 4th"
+until = "lint: clean"
+within = 120
+rex = true
+
+[[person]]
+caption = "Both children report back to the parent: its next turns are their reports"
+until = "Both children are done"
+within = 120
+
+[[person]]
+caption = "A pop-out (rx --pop): the diff opens as a pane of the same right column"
+key = "alt+o"
+wait = 4000
+rex = true

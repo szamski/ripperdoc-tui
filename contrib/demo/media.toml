@@ -1,0 +1,71 @@
+title = "An image, a mermaid diagram and /usage"
+about = """A picture as a tool result (drawn with kitty graphics in Rex, Ghostty and kitty; one text line \
+elsewhere), a mermaid diagram (rendered when `mmdc` is installed, else the code with a hint), and \
+the /usage card. The limit windows of /usage come from Claude's own events, so a scripted agent \
+shows the thread's usage only."""
+agent = "main"
+
+[agents.main]
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "A chart of the benchmark first, then the shape of the pipeline as a diagram."
+
+[[agents.main.scene.step]]
+image = "benchmark.png"
+
+[[agents.main.scene.step]]
+used = 38200
+
+[[agents.main.scene.step]]
+say = """The benchmark: the new reader (the tall bars) is about three times faster than the old one \
+on every size. The pipeline behind it:\n\n"""
+
+[[agents.main.scene.step]]
+mermaid = """graph LR
+  A[Client] --> B[Gateway]
+  B --> C[Reader]
+  C --> D[(Index)]
+  B --> E[Cache]"""
+
+[[agents.main.scene.step]]
+say = "And the call that uses it:\n\n"
+
+[[agents.main.scene.step]]
+code = "rust"
+text = """let rows = index.read(thread, since)?;
+for row in rows.iter().take(20) {
+    println!("{} {}", row.seq, row.kind);
+}"""
+
+[[agents.main.scene.step]]
+used = 61500
+
+[[agents.main.scene.step]]
+say = "That is the whole change: one reader, one index.\n"
+
+[[person]]
+caption = "Home: a prompt that makes the agent show a picture and a diagram"
+type = "show me the benchmark chart and the pipeline"
+
+[[person]]
+caption = "Enter starts the thread"
+key = "enter"
+until = "That is the whole change"
+within = 90
+
+[[person]]
+caption = "The person types a slash command"
+type = "/usage"
+wait = 1500
+
+[[person]]
+caption = "Enter runs /usage: the context and what the thread has used"
+key = "enter"
+until = "Usage"
+wait = 3000
+
+[[person]]
+caption = "Esc closes the card"
+key = "esc"

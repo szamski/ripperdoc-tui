@@ -1,0 +1,126 @@
+title = "Billing: an approval request that is allowed once and one that is denied"
+about = "The agent wants to run the tests: the person allows it the first time; a second thread denies it."
+agent = "main"
+
+[agents.main]
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = """The failing test is about rounding in the invoice total. I will read the test first, \
+then the function it exercises."""
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "test/billing.test.js"
+out = "Read 6 lines"
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "src/routes/billing.js"
+out = "Read 13 lines"
+
+[[agents.main.scene.step]]
+used = 17300
+
+[[agents.main.scene.step]]
+say = """The test expects `6.14` for one 4.99 item with 23% VAT, and `invoiceTotal` rounds \
+with `Math.floor`. I want to run the suite to confirm that is the actual failure \
+before I touch anything.\n\n"""
+
+[[agents.main.scene.step]]
+ask = "Bash"
+arg = "npm test"
+
+[[agents.main.scene.step.allowed]]
+tool = "Bash"
+arg = "npm test"
+out = '''✖ adds VAT and rounds to the nearest cent
+  AssertionError: 6.13 !== 6.14
+ℹ tests 1
+ℹ pass 0
+ℹ fail 1'''
+
+[[agents.main.scene.step.allowed]]
+used = 24100
+
+[[agents.main.scene.step.allowed]]
+say = """Confirmed: 4.99 × 1.23 = 6.1377, and flooring gives 6.13. The total should \
+round to the nearest cent.\n\n"""
+
+[[agents.main.scene.step.allowed]]
+edit = "src/routes/billing.js"
+from = "Math.floor(net * (1 + TAX_RATE) * 100) / 100"
+to = "Math.round(net * (1 + TAX_RATE) * 100) / 100"
+
+[[agents.main.scene.step.allowed]]
+tool = "Bash"
+arg = "npm test"
+out = '''✔ adds VAT and rounds to the nearest cent
+ℹ tests 1
+ℹ pass 1
+ℹ fail 0'''
+
+[[agents.main.scene.step.allowed]]
+used = 29600
+
+[[agents.main.scene.step.allowed]]
+say = "Fixed. `invoiceTotal` now uses `Math.round`, and the billing test passes.\n"
+
+[[agents.main.scene.step.denied]]
+say = """Understood, I will not run anything. Reading the code is enough to be fairly \
+sure: `invoiceTotal` uses `Math.floor`, so 4.99 with VAT comes out as 6.13 \
+instead of 6.14.\n\nSwitching it to `Math.round` should fix the test. Want me \
+to make that change?\n"""
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = """An empty invoice should total 0. `reduce` starts from 0, but nothing pins that \
+down yet."""
+
+[[agents.main.scene.step]]
+edit = "test/billing.test.js"
+from = 'test("adds VAT'
+to = '''test("an invoice without items totals zero", () => {
+  assert.equal(invoiceTotal([]), 0);
+});
+
+test("adds VAT'''
+
+[[agents.main.scene.step]]
+tool = "Bash"
+arg = "node --test test/billing.test.js"
+out = '''✔ an invoice without items totals zero
+ℹ tests 2
+ℹ pass 2
+ℹ fail 0'''
+
+[[agents.main.scene.step]]
+say = "Added a test for the empty invoice; it passes with the current code.\n"
+
+[[person]]
+caption = "Home: the person reports a failing test"
+type = "Fix the failing billing test"
+
+[[person]]
+caption = "Enter starts the thread; the agent reads, then asks before running the tests"
+key = "enter"
+until = "Allow once"
+within = 60
+
+[[person]]
+caption = "The thread waits for a decision: the person allows it once"
+click = "allow"
+until = "Fixed."
+within = 60
+
+[[person]]
+caption = "A follow-up: the next scene adds a test"
+type = "Add a test for an empty invoice"
+
+[[person]]
+key = "enter"
+caption = "Enter sends it"
+until = "empty invoice"
+within = 60

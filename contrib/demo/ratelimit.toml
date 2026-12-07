@@ -1,0 +1,200 @@
+title = "Rate limiting: a long answer that streams with tool calls and edits"
+about = "The agent reads the server, writes a limiter and a test and runs it: real edits to the sample project, so the turn has a diff."
+agent = "main"
+
+[agents.main]
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = """The API has no throttling at all, so one noisy client can starve everybody else. \
+Before I pick a place for a limiter I want to see how the server mounts its routes."""
+
+[[agents.main.scene.step]]
+tool = "Grep"
+arg = "app.use"
+out = '''src/server.js:6:app.use(express.json());
+src/server.js:7:app.use("/users", users);
+src/server.js:8:app.use("/billing", billing);'''
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "src/server.js"
+out = "Read 11 lines"
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "package.json"
+out = "Read 14 lines"
+
+[[agents.main.scene.step]]
+used = 21400
+
+[[agents.main.scene.step]]
+say = """Two routers sit behind `express.json()`, so a single limiter mounted right after the \
+body parser covers every route. I will write a small fixed-window limiter keyed by \
+client IP, so there is no new dependency to review.\n\n"""
+
+[[agents.main.scene.step]]
+wait = 1200
+
+[[agents.main.scene.step]]
+edit = "src/middleware/rateLimit.js"
+from = ""
+to = '''// Fixed-window rate limiter keyed by client IP.
+export function rateLimit({ windowMs, max }) {
+  const hits = new Map();
+
+  return (req, res, next) => {
+    const now = Date.now();
+    const entry = hits.get(req.ip);
+
+    if (!entry || now >= entry.resetAt) {
+      hits.set(req.ip, { count: 1, resetAt: now + windowMs });
+      return next();
+    }
+
+    if (++entry.count > max) {
+      res.set("Retry-After", String(Math.ceil((entry.resetAt - now) / 1000)));
+      return res.status(429).json({ error: "rate limit exceeded" });
+    }
+    next();
+  };
+}
+'''
+
+[[agents.main.scene.step]]
+edit = "src/server.js"
+from = 'import { billing } from "./routes/billing.js";'
+to = '''import { billing } from "./routes/billing.js";
+import { rateLimit } from "./middleware/rateLimit.js";'''
+
+[[agents.main.scene.step]]
+edit = "src/server.js"
+from = "app.use(express.json());"
+to = '''app.use(express.json());
+app.use(rateLimit({ windowMs: 60_000, max: 100 }));'''
+
+[[agents.main.scene.step]]
+used = 34800
+
+[[agents.main.scene.step]]
+wait = 1500
+
+[[agents.main.scene.step]]
+say = """Now a test for what matters: requests under the limit pass, the next one gets a \
+`429` with `Retry-After`.\n\n"""
+
+[[agents.main.scene.step]]
+edit = "test/rateLimit.test.js"
+from = ""
+to = '''import test from "node:test";
+import assert from "node:assert/strict";
+import { rateLimit } from "../src/middleware/rateLimit.js";
+
+function call(limiter, ip = "10.0.0.1") {
+  const res = {
+    headers: {},
+    set(k, v) { this.headers[k] = v; },
+    status(code) { this.code = code; return this; },
+    json() {},
+  };
+  let passed = false;
+  limiter({ ip }, res, () => (passed = true));
+  return { passed, res };
+}
+
+test("lets requests under the limit through", () => {
+  const limiter = rateLimit({ windowMs: 1000, max: 2 });
+  assert.ok(call(limiter).passed);
+  assert.ok(call(limiter).passed);
+});
+
+test("answers 429 with Retry-After once the limit is hit", () => {
+  const limiter = rateLimit({ windowMs: 1000, max: 1 });
+  call(limiter);
+  const { passed, res } = call(limiter);
+  assert.equal(passed, false);
+  assert.equal(res.code, 429);
+  assert.ok(res.headers["Retry-After"]);
+});
+'''
+
+[[agents.main.scene.step]]
+tool = "Bash"
+arg = "node --test test/rateLimit.test.js"
+out = '''✔ lets requests under the limit through
+✔ answers 429 with Retry-After once the limit is hit
+ℹ tests 2
+ℹ pass 2
+ℹ fail 0'''
+
+[[agents.main.scene.step]]
+used = 41900
+
+[[agents.main.scene.step]]
+wait = 1500
+
+[[agents.main.scene.step]]
+tool = "Bash"
+arg = "git diff --stat"
+out = ''' src/middleware/rateLimit.js | 20 ++++++++++++++++++++
+ src/server.js | 3 ++-
+ test/rateLimit.test.js | 31 +++++++++++++++++++++++++++++++
+ 3 files changed, 53 insertions(+), 1 deletion(-)'''
+
+[[agents.main.scene.step]]
+wait = 1000
+
+[[agents.main.scene.step]]
+say = """Done. Every route now sits behind a limit of 100 requests per minute per IP:\n\n\
+- `src/middleware/rateLimit.js`: the limiter, answers `429` with `Retry-After`\n\
+- `src/server.js`: mounted right after `express.json()`\n\
+- `test/rateLimit.test.js`: under the limit and over it\n\n\
+The counters live in memory, so with several instances behind a load balancer each \
+one counts on its own. A shared store such as Redis would be the next step.\n"""
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = """A hardcoded limit is awkward to tune per environment. An environment variable that \
+defaults to the current value keeps today's behaviour."""
+
+[[agents.main.scene.step]]
+edit = "src/server.js"
+from = "app.use(rateLimit({ windowMs: 60_000, max: 100 }));"
+to = '''app.use(
+  rateLimit({
+    windowMs: 60_000,
+    max: Number(process.env.RATE_LIMIT_MAX ?? 100),
+  }),
+);'''
+
+[[agents.main.scene.step]]
+say = """The limit now comes from `RATE_LIMIT_MAX` and still defaults to 100 per minute, so \
+nothing changes until you set it.\n"""
+
+[[person]]
+caption = "Home: the person asks for rate limiting"
+type = "Add rate limiting to the public API"
+
+[[person]]
+caption = "Enter starts the thread; the agent reads the server first"
+key = "enter"
+until = "Explored"
+live = true
+
+[[person]]
+caption = "A long answer streams in between its tool calls and edits"
+until = "Done. Every route"
+within = 120
+
+[[person]]
+caption = "A follow-up: the next scene of the same agent"
+type = "Make the limit configurable"
+
+[[person]]
+key = "enter"
+caption = "Enter sends it; the agent edits the file again"
+until = "RATE_LIMIT_MAX"
+within = 60

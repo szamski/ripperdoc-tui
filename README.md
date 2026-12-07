@@ -78,7 +78,7 @@ cd ~/code/app && rip                         # open the TUI here; type a prompt,
 rip thread new --provider claude "explain the build"   # or start a thread from the shell
 rip ls                                       # list threads
 rip tail <thread-id>                         # follow one thread's events live
-rip demo                                     # the TUI on scripted fake agents, for screen recordings (touches none of your threads)
+rip demo                                     # review mode: an autopilot plays the real TUI on scripted agents (touches none of your threads); see docs/review-mode.md
 ```
 
 In the TUI, `?` lists every key and `/` lists the commands. `Ctrl+r` picks a thread and `Esc` goes back Home.

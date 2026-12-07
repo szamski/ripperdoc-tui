@@ -1,0 +1,138 @@
+# Review mode
+
+`rip demo` plays the real TUI on a scripted scenario. An autopilot plays the person: it types
+character by character, presses keys, clicks named targets, steers and queues. The agents are
+scripted too (no LLM), so the same run looks the same every time. Use it to review how the app
+behaves: a prompt, the conversation, Lineage, approvals, Orchestrate.
+
+It never touches your threads or your ripd: the demo starts a ripd of its own in a throwaway
+home under `/tmp/rip-demo-<pid>`, on a small sample project, and removes both when it ends.
+
+```sh
+rip demo                           # list the scenarios
+rip demo tour                      # play one
+rip demo --script my.toml          # play a scenario file
+rip demo tour --headless --dump DIR [--size 120x40]   # no terminal: a frame per step
+```
+
+## Controls
+
+| Key | Does |
+| --- | --- |
+| `Space` | pause / resume |
+| `Right` | one step (while paused) |
+| `+` / `-` | speed (0.5x to 8x) |
+| `q` or `Ctrl+c` | quit |
+
+Other keys and the mouse are ignored, so a stray key cannot throw the script off. While paused
+the mouse wheel scrolls. The bar on the last row reads `step 4/12: <caption>`.
+
+## Real and simulated
+
+- Real: the TUI, ripd, the threads, their events, approvals, steering and queueing, child threads,
+  the Orchestrate program (units, inbox, gate), edits to the sample project, and the commands of
+  `run` steps.
+- In Rex (the window `rip demo` runs in): the commands of `run` steps go through `rx` into Rex
+  panes of that window, so you see the Lineage column and the command panes. Outside Rex, or
+  headless, they run plainly and the caption says so.
+- Simulated: the agent. It plays the script and no model is called. Token counts come from the
+  script. `/usage` shows thread usage only; limit windows come from Claude events.
+- Images need kitty graphics (Rex, Ghostty, kitty), so headless frames show none. A mermaid
+  diagram needs `mmdc`.
+
+## Headless
+
+`--headless --dump DIR` plays without a terminal (a ratatui `TestBackend`, default 120x40) and
+never touches Rex. It writes `NN-<caption>.txt` (the screen as text) and `.ansi` (with colors)
+per step, `index.txt` (one line per step), and `final.txt` / `final.ansi`. A target that is not on
+screen or a text that never comes fails the run with the screen printed.
+
+`RIPPERDOC_DEMO_FAST=1` removes every pause: the whole scenario plays in a couple of seconds.
+Steps marked `live = true` (what they wait for or click is only there at the agent's own pace)
+skip their waits and a missing target in a fast run. `crates/rip/tests/review.rs` plays `tour`
+this way.
+
+## Scenarios
+
+The built-in ones are in `contrib/demo/*.toml` (embedded in the binary):
+
+| Name | Shows |
+| --- | --- |
+| `tour` | Home, a typed prompt, the thinking band, grouped tool calls, a code block with `[Copy]`, the answer, the per-turn summary |
+| `lineage` | four commands through `rx` (3-pane limit), two child threads in Lineage, a pop-out |
+| `steer` | a long turn steered mid-way, a queued message, an approval allowed once and denied once |
+| `orchestrate` | the `/orchestrate` form, a program with workers, inbox and gate |
+| `media` | an image, a mermaid diagram, `/usage` |
+| `ratelimit`, `billing`, `review` | the older recordings: a long edit turn, an approval, a finished thread to open |
+
+## Scenario format
+
+A scenario is a TOML file with agents (what the scripted agents do) and `person` steps (what the
+autopilot does).
+
+```toml
+title = "One line for the list"
+about = "What it shows."
+agent = "main"            # the agent of threads the person starts (default "main")
+
+[[thread]]                # optional: a thread that exists when the TUI opens
+prompt = "Review the code"
+agent = "main"
+settle = true             # wait for its first turn to end
+
+[agents.main]             # an agent: one scene per prompt it receives, in order
+[[agents.main.scene]]
+[[agents.main.scene.step]]
+think = "Streamed as the thinking."
+[[agents.main.scene.step]]
+tool = "Grep"
+arg = "TODO"
+out = "src/lib.rs:3: TODO"
+[[agents.main.scene.step]]
+say = "Streamed as the answer. Markdown works.\n"
+
+[[person]]                # the autopilot, in order
+caption = "The person types a prompt"
+type = "why is the build slow?"
+[[person]]
+caption = "Enter sends it"
+key = "enter"
+until = "Worked for"      # then wait for this text
+```
+
+Agent steps (exactly one key each):
+
+| Key | Does |
+| --- | --- |
+| `think`, `say` | stream text as the thinking or the answer |
+| `wait` | pause, in ms |
+| `used` | tokens in the context (the context bar) |
+| `tool` + `arg` + `out` | a tool call (`Read`, `Grep`, `Bash` ...) with a fake output |
+| `edit` + `from` + `to` | really edits a file of the sample project (`from` empty: creates it) |
+| `ask` + `arg`, with `[[...allowed]]` and `[[...denied]]` step lists | waits for the person's decision, then plays that branch |
+| `run` | a command that really runs (through `rx` in Rex) |
+| `child` + `prompt` | a child thread of this one, played by another agent |
+| `delegate` + `goal` | a worker of the program this thread coordinates |
+| `orch` + `args` | any other orchestrate op of ripd (`gate_park`, `inbox_drain` ...) |
+| `code` + `text` | a fenced code block in the answer |
+| `mermaid` | a mermaid diagram |
+| `image` | a generated PNG as a tool result |
+
+An agent that runs out of scenes closes with a short summary. Orchestrate scenarios define
+`coordinator`, `worker-<unit>` and `worker` agents; ripd's own `grok` is the demo's shim, so the
+role decides the script.
+
+Person steps run in order. Each one: `when` (wait for this text on screen), then at most one of
+`type`, `key`, `click` or `agent` (new threads start with that agent), then `until` (wait for
+this text), then `wait` (hold, ms). `within` is the seconds `when` and `until` may take (60).
+`live` and `rex` as described above and below.
+
+- `key`: `enter`, `esc`, `tab`, `shift+tab`, `space`, `backspace`, arrows, `pgup`, `f2`, a
+  character, with `ctrl+`, `alt+` or `shift+` (`ctrl+s`, `alt+o`).
+- `click`: a named target of the screen. `allow`, `deny`, `stop`, `copy`, `fold`, `menu`, `tool`,
+  `queued`, `row`, `orch`, `key:ID` ... (see `target_name` in `crates/rip/src/tui/auto.rs`).
+  `fold:1` is the second one from the top. The click is a real mouse event at a cell the hit
+  test confirms.
+- `rex = true`: the step needs Rex panes; without Rex the caption says the commands run plainly.
+
+A mistake in a file names the step (`step 2: ...`) when it is loaded, before anything starts.

@@ -54,13 +54,34 @@ enum Cli {
         #[arg(long)]
         thread: Option<String>,
     },
-    /// The TUI on a scripted conversation, for screen recordings: its own throwaway ripd and
-    /// home, three fake agents at work on a sample project; nothing of yours shows, nothing is
-    /// left behind. Type any prompt and the agent plays its next scene.
-    Demo,
+    /// Review mode: the TUI played by an autopilot on a scripted scenario, for looking at the
+    /// app's behaviour (typing, the chat, Lineage ...) the same way every time. It has its own
+    /// throwaway ripd and home and scripted agents; nothing of yours shows, nothing is left
+    /// behind. Without a name the scenarios are listed.
+    Demo {
+        /// The scenario to play (embedded; `rip demo` lists them).
+        name: Option<String>,
+        /// Play this TOML file instead (see docs/review-mode.md).
+        #[arg(long, value_name = "FILE")]
+        script: Option<String>,
+        /// No terminal: draw into a buffer and write a frame per step (needs --dump).
+        #[arg(long)]
+        headless: bool,
+        /// Where `--headless` writes its frames (text and ANSI per step, `final.*`, `index.txt`).
+        #[arg(long, value_name = "DIR", requires = "headless")]
+        dump: Option<std::path::PathBuf>,
+        /// The size of the headless screen.
+        #[arg(
+            long,
+            value_name = "WxH",
+            default_value = "120x40",
+            requires = "headless"
+        )]
+        size: String,
+    },
     /// The scripted agent of `rip demo` (ACP on stdio); started by ripd, not by hand.
     #[command(hide = true)]
-    DemoAgent { scenario: String },
+    DemoAgent { scenario: String, agent: String },
     /// PreToolUse hook that ripd gives claude threads: reads the hook JSON on stdin and wraps a
     /// Bash command in `rx` (see `rxhook`).
     #[command(hide = true)]
@@ -359,8 +380,8 @@ fn main() -> Result<()> {
         rxhook::run(); // a hook of claude: no ripd connection, never fails
         return Ok(());
     }
-    if let Some(Cli::DemoAgent { scenario }) = &args.cmd {
-        return demo::agent(scenario); // an ACP agent: no ripd connection of its own
+    if let Some(Cli::DemoAgent { scenario, agent }) = &args.cmd {
+        return demo::agent::run(scenario, agent); // an ACP agent: no ripd connection of its own
     }
     // These work on this machine's ripperdoc home (or, `watch`, choose their own targets).
     let local_only = matches!(
@@ -368,7 +389,7 @@ fn main() -> Result<()> {
         Some(
             Cli::Token { .. }
                 | Cli::Daemon { .. }
-                | Cli::Demo
+                | Cli::Demo { .. }
                 | Cli::Host(_)
                 | Cli::Service(_)
                 | Cli::Doctor { .. }
@@ -400,7 +421,19 @@ fn main() -> Result<()> {
             println!("{}", t.trim());
             Ok(())
         }
-        Cli::Demo => demo::run(),
+        Cli::Demo {
+            name,
+            script,
+            headless,
+            dump,
+            size,
+        } => demo::run(demo::Opts {
+            name,
+            script,
+            headless,
+            dump,
+            size,
+        }),
         Cli::DemoAgent { .. } | Cli::RxHook => unreachable!("handled above"),
         Cli::Host(cmd) => hostcmd::run(cmd, args.token.as_deref()),
         Cli::Service(cmd) => service::run(cmd),

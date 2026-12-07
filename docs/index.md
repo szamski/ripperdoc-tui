@@ -12,6 +12,7 @@
 | [Configuration](configuration.md) | look up every config key, theme and environment variable |
 | [Migrating from T3 Code](migrating-from-t3.md) | bring over T3 threads and scheduled tasks |
 | [Troubleshooting](troubleshooting.md) | fix a problem; find the logs |
+| [Review mode](review-mode.md) | replay a scripted scenario of the real TUI (`rip demo`), live or as frames |
 | [Architecture](architecture.md) | understand how ripd, rip and the protocol fit together |
 
 Developer notes: [t3-import.md](t3-import.md) (T3 schema). Contributing: [../CONTRIBUTING.md](../CONTRIBUTING.md).
@@ -29,6 +30,7 @@ rip <command> --help          # e.g. rip routine add --help
 | --- | --- |
 | `rip` / `rip tui` | the TUI |
 | `rip doctor [--json]` | check the install and print fixes |
+| `rip demo [NAME]` | review mode: an autopilot plays a scripted scenario ([guide](review-mode.md)) |
 | `rip setup`, `rip setup skill [--dir DIR] [--force]` | the setup steps; install the `ripperdoc-setup` Claude Code skill |
 | `rip thread new`, `send`, `approve`, `tail`, `ls` | threads from the shell |
 | `rip archive`, `unarchive`, `rm` | hide, restore, delete threads |

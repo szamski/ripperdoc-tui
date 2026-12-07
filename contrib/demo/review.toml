@@ -1,0 +1,89 @@
+title = "Review: a thread that finished before the TUI opened, then a follow-up"
+about = "A seeded thread that is already done (the list opens with it), opened from the thread picker."
+agent = "main"
+
+[[thread]]
+prompt = "Review the code before we release"
+agent = "main"
+settle = true
+
+[agents.main]
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "A look at what the last commit brought in, then at the code that is exposed."
+
+[[agents.main.scene.step]]
+tool = "Bash"
+arg = "git show --stat --format=%s HEAD"
+out = '''Initial commit
+
+ README.md | 3 +++
+ package.json | 14 ++++++++++++++
+ src/routes/billing.js | 13 +++++++++++++
+ src/routes/users.js | 15 +++++++++++++++
+ src/server.js | 10 ++++++++++
+ test/billing.test.js | 6 ++++++
+ 6 files changed, 61 insertions(+)'''
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "src/routes/users.js"
+out = "Read 15 lines"
+
+[[agents.main.scene.step]]
+used = 14200
+
+[[agents.main.scene.step]]
+say = """Two things in `src/routes/users.js` I would fix before the release:\n\n\
+1. **`POST /users` stores the request body as it is.** A client can set any field, \
+`admin: true` included. Pick the fields you accept and answer `400` when `email` is \
+missing.\n\
+2. **IDs come from `db.size + 1`.** They collide as soon as a user is deleted. A \
+counter or `crypto.randomUUID()` avoids that.\n\n\
+`billing.js` has the rounding bug the failing test already points at. `server.js` \
+is fine; it has no rate limiting yet, but that is a separate change.\n"""
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "The first point is the one that can be abused, so I will fix that one."
+
+[[agents.main.scene.step]]
+edit = "src/routes/users.js"
+from = '''  const id = String(db.size + 1);
+  db.set(id, { id, ...req.body });'''
+to = '''  const { email, name } = req.body;
+  if (!email) return res.status(400).json({ error: "email is required" });
+  const id = String(db.size + 1);
+  db.set(id, { id, email, name });'''
+
+[[agents.main.scene.step]]
+say = """`POST /users` now keeps only `email` and `name`, and answers `400` without an \
+email. I left the ID scheme alone; say the word and I will switch to \
+`crypto.randomUUID()`.\n"""
+
+[[person]]
+caption = "Home: the thread the demo started before the TUI opened is already done"
+wait = 1200
+
+[[person]]
+caption = "Ctrl+R opens the thread picker; the person opens the thread"
+key = "ctrl+r"
+wait = 1200
+
+[[person]]
+caption = "Enter opens the selected thread: its review is there"
+key = "enter"
+until = "Two things"
+
+[[person]]
+caption = "The person asks for the first point to be fixed"
+type = "Fix the first one"
+
+[[person]]
+key = "enter"
+caption = "Enter sends it; the agent edits the file"
+until = "keeps only"
+within = 60

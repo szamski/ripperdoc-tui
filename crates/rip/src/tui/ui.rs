@@ -256,7 +256,7 @@ impl App {
     }
 
     /// The screen, then what the terminal makes of it (`feel`): links and the pointer's highlight.
-    pub(super) fn draw(&mut self, f: &mut Frame) {
+    pub(super) fn draw_plain(&mut self, f: &mut Frame) {
         self.draw_screen(f);
         self.fx_pass(f);
     }
@@ -643,7 +643,12 @@ impl App {
         } else if self.mode == rip_proto::FULL_ACCESS {
             "grok · full-access".into()
         } else {
-            "grok · acp".into()
+            // Review mode: the agent is the scenario's, whatever the label would say.
+            String::from(if self.auto.is_some() {
+                "demo · acp"
+            } else {
+                "grok · acp"
+            })
         };
         self.draw_input(f, g.input, "Ask anything…", &caption);
         self.hit(g.input, Hit::Input);

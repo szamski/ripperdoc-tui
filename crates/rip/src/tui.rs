@@ -7,6 +7,7 @@
 mod approval;
 mod ask;
 mod attach;
+pub mod auto;
 mod blocks;
 mod card;
 mod chart;
@@ -39,6 +40,8 @@ mod status;
 mod tests;
 #[cfg(test)]
 mod tests_ask;
+#[cfg(test)]
+mod tests_auto;
 #[cfg(test)]
 mod tests_b2;
 #[cfg(test)]
@@ -116,6 +119,16 @@ use std::{
 };
 
 pub fn run(thread: Option<String>) -> Result<()> {
+    run_with(thread, None)
+}
+
+/// The `rx` that knows `--pop` (review mode sends the commands of its agents through it).
+pub fn find_rx() -> Option<PathBuf> {
+    popout::find_rx()
+}
+
+/// An app as `rip` starts it: its connection, the view saved before a hot reload and the settings.
+fn start_app(thread: Option<String>) -> Result<App> {
     let mut app = App::new(Conn::open()?);
     app.follow_hosts();
     app.mode = state::new_thread_mode(&app.home);
@@ -131,6 +144,15 @@ pub fn run(thread: Option<String>) -> Result<()> {
     app.anim &= std::io::IsTerminal::is_terminal(&std::io::stdout());
     app.default_model = state::claude_default_model();
     app.hint = !state::welcomed(&app.home);
+    Ok(app)
+}
+
+/// `rip` on the terminal; with an autopilot (`rip demo`) the script types and clicks.
+fn run_with(thread: Option<String>, auto: Option<auto::Auto>) -> Result<()> {
+    let mut app = start_app(thread)?;
+    if let Some(a) = auto {
+        app.set_auto(a);
+    }
     catch_signals();
     app.fx.caps = feel::Caps::detect();
     feel::enable(app.fx.caps);
@@ -139,7 +161,7 @@ pub fn run(thread: Option<String>) -> Result<()> {
     restore();
     // Only a user's quit: a lost terminal (an error here) or SIGHUP/SIGTERM must keep the record.
     let sig = SIGNAL.load(Ordering::Relaxed);
-    if res.is_ok() && sig == 0 {
+    if res.is_ok() && sig == 0 && app.auto.is_none() {
         resume::clear();
         // Seen once is enough: quitting counts as dismissing.
         if app.hint {
@@ -797,6 +819,10 @@ struct App {
     phase: activity::Phase,
     /// The user stopped the turn: it ends as `idle`, not `done`.
     interrupted: bool,
+    /// Review mode (`rip demo`): the autopilot that plays the person, and the scripted agent a
+    /// thread the person starts gets.
+    auto: Option<auto::Auto>,
+    new_agent: Option<Provider>,
     /// Clickable areas of the last frame, topmost last.
     hits: RefCell<Vec<(Rect, Hit)>>,
     /// Lines per wheel notch and arrow press in a thread (Settings).
@@ -912,6 +938,8 @@ impl App {
             osc: String::new(),
             phase: activity::Phase::Idle,
             interrupted: false,
+            auto: None,
+            new_agent: None,
             hits: RefCell::default(),
             scroll_lines: STEP,
             steer: true,
@@ -939,14 +967,22 @@ impl App {
         }
     }
 
-    fn run(&mut self, term: &mut DefaultTerminal) -> Result<()> {
+    /// Before the first frame: the branch, and the streams that feed `rx`.
+    fn begin(&mut self) {
         self.branch = git_branch(&self.cwd);
-        self.refresh_t3();
+        // Review mode shows the same Home on every machine: no T3 import entry.
+        if self.auto.is_none() {
+            self.refresh_t3();
+        }
         // Lives as long as the process: the UI exits by returning from `main`.
         threads_stream(self.tx.clone(), self.dial_of(None), None);
         for (i, p) in self.peers.iter().enumerate() {
             threads_stream(self.tx.clone(), p.dial.clone(), Some((i, p.name.clone())));
         }
+    }
+
+    fn run(&mut self, term: &mut DefaultTerminal) -> Result<()> {
+        self.begin();
         let start = Instant::now();
         let mut checked = Instant::now();
         while !self.quit && SIGNAL.load(Ordering::Relaxed) == 0 {
@@ -964,6 +1000,7 @@ impl App {
             if self.expire() | image::poll() | self.orch_poll() {
                 self.dirty = true;
             }
+            self.auto_tick()?;
             if std::mem::take(&mut self.edit_req) {
                 self.external_edit(term);
                 self.dirty = true;
@@ -1012,11 +1049,14 @@ impl App {
                 if sync {
                     print_now("\x1b[?2026h");
                 }
-                let drawn = term.draw(|f| self.draw(f)).map(|_| ());
+                let drawn = term.draw(|f| self.draw(f)).map(|c| c.buffer.clone());
                 if sync {
                     print_now("\x1b[?2026l");
                 }
-                drawn?;
+                let frame = drawn?;
+                if self.auto.is_some() {
+                    self.auto_drawn(&frame);
+                }
                 self.dirty = false;
                 let osc = self.osc();
                 if osc != self.osc {
@@ -1037,12 +1077,20 @@ impl App {
                     execute!(std::io::stdout(), DisableMouseCapture)
                 };
             }
-            if event::poll(if moving {
+            let wait = if moving {
                 FRAME
+            } else if self.auto.is_some() {
+                // The script has things to do on its own clock.
+                Duration::from_millis(30)
             } else {
                 Duration::from_millis(100)
-            })? {
-                match event::read()? {
+            };
+            if event::poll(wait)? {
+                let ev = event::read()?;
+                if !self.auto_input(&ev) {
+                    continue;
+                }
+                match ev {
                     Term::Key(k) if k.kind == KeyEventKind::Press => {
                         self.key(k);
                         self.dirty = true;
@@ -1671,6 +1719,9 @@ impl App {
     }
 
     fn provider(&self) -> Provider {
+        if let Some(p) = &self.new_agent {
+            return p.clone();
+        }
         if self.claude {
             // Always explicit: the user's own default mode in claude's settings would win otherwise.
             Provider::Claude {

@@ -1,0 +1,148 @@
+title = "Orchestrate: fill the form, start a program, watch workers, inbox and a gate"
+about = """The form is filled and started by the autopilot; the coordinator and its three workers are \
+scripted agents, but the program is real in ripd: units, inbox and gate come from ripd's own \
+orch RPCs (what the coordinator's MCP tools call). Simulated: the agents' work and words. Real: \
+threads, units, inbox, gate, the program view."""
+agent = "main"
+
+# The coordinator and the workers are started by ripd as `grok agent stdio`, which the demo makes
+# the scripted agent; ripd's role of the thread picks the script: `coordinator`, `worker-UNIT`.
+[agents.main]
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+say = "Unused: the orchestrate scenario starts its threads from the form.\n"
+
+[agents.coordinator]
+
+# The brief arrives as the first message: split the task into units.
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+think = "Three independent units: the docs, the examples and the changelog. One worker each, and a gate before anything ships."
+
+[[agents.coordinator.scene.step]]
+delegate = "docs"
+goal = "Check every link in the docs"
+
+[[agents.coordinator.scene.step]]
+delegate = "examples"
+goal = "Run every example and report what fails"
+
+[[agents.coordinator.scene.step]]
+delegate = "changelog"
+goal = "Check that the changelog names every change since the last tag"
+
+[[agents.coordinator.scene.step]]
+orch = "gate_park"
+args = { id = "ship", question = "All checks are in. Ship the release?", options = "yes,no", default_answer = "no" }
+
+[[agents.coordinator.scene.step]]
+say = "Three workers are on it and the ship gate is open for you. I will read their reports as they come.\n"
+
+# A worker's report is an inbox entry; ripd wakes the coordinator with "[ripd] inbox: N new".
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+orch = "inbox_drain"
+args = { peek = true }
+
+[[agents.coordinator.scene.step]]
+say = "A report is in; I will keep reading until all three are.\n"
+
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+say = "Another report is in.\n"
+
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+say = "All three workers reported. The release waits for your answer at the ship gate.\n"
+
+[agents.worker-docs]
+
+[[agents.worker-docs.scene]]
+
+[[agents.worker-docs.scene.step]]
+run = "echo 'docs: 31 links checked' && sleep 2"
+
+[[agents.worker-docs.scene.step]]
+say = "DOCS: no broken links in 31 checked.\n"
+
+[agents.worker-examples]
+
+[[agents.worker-examples.scene]]
+
+[[agents.worker-examples.scene.step]]
+run = "echo 'examples: 3 run' && sleep 4"
+
+[[agents.worker-examples.scene.step]]
+say = "EXAMPLES: all three run; the second needs a network and was skipped.\n"
+
+[agents.worker-changelog]
+
+[[agents.worker-changelog.scene]]
+
+[[agents.worker-changelog.scene.step]]
+run = "echo 'changelog: 12 commits since the last tag' && sleep 6"
+
+[[agents.worker-changelog.scene.step]]
+say = "CHANGELOG: one change is missing from the list: the rate limiter.\n"
+
+[[person]]
+caption = "Home: Orchestrate starts a program, a coordinator that splits a task between workers"
+wait = 1200
+
+[[person]]
+caption = "Ctrl+O opens Orchestrate; with no program yet it opens the form"
+key = "ctrl+o"
+wait = 1500
+
+[[person]]
+caption = "The form: first a name for the program"
+type = "release-checks"
+
+[[person]]
+caption = "Tab: the agent that runs the coordinator (left and right change it)"
+key = "tab"
+wait = 1200
+
+[[person]]
+caption = "Tab: the task, in plain words"
+key = "tab"
+
+[[person]]
+type = "Check the docs, the examples and the changelog before the release"
+caption = "What the program should get done"
+
+[[person]]
+caption = "Enter starts the program: a coordinator thread, then the program view"
+key = "enter"
+until = "release-checks"
+wait = 2000
+
+[[person]]
+caption = "Workers appear as the coordinator delegates units; the ship gate waits for the person"
+until = "ship"
+within = 90
+wait = 3000
+
+[[person]]
+caption = "Workers report one by one: their reports land in the inbox the coordinator reads"
+until = "DOCS: no broken links"
+within = 90
+wait = 2500
+
+[[person]]
+caption = "The last report is in; the inbox shows all three"
+until = "CHANGELOG: one change"
+within = 120
+wait = 2000
+
+[[person]]
+caption = "Enter opens the coordinator's thread: it read the reports and waits at the gate"
+key = "enter"
+until = "All three workers reported"
+within = 60

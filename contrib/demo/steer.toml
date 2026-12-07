@@ -1,0 +1,168 @@
+title = "A long turn: steer it, queue a message, answer two approvals"
+about = "Enter steers a running turn, ctrl+s queues; an approval card is allowed once and denied once."
+agent = "main"
+
+[agents.main]
+
+# Scene 1: a long turn the person interrupts.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = """The config loader reads the file and trusts what it finds. I will look at where \
+the values are used before deciding what to validate."""
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "src/config.rs"
+out = "Read 88 lines"
+
+[[agents.main.scene.step]]
+say = """The loader parses the TOML straight into `Config` and every field has a default, so a typo \
+in a key is silently ignored. The plan is to reject unknown keys, check the ranges of the \
+numeric fields, and report all problems at once instead of the first one. Then each caller gets \
+a `Result` instead of a panic, which means touching the three places that call `load()` today: \
+`main`, the reload handler and the test helpers.\n\n"""
+
+[[agents.main.scene.step]]
+wait = 2500
+
+[[agents.main.scene.step]]
+say = """I will start with the schema check, because the rest depends on it. The check walks the parsed \
+table, compares every key with the known ones and collects the errors in a list, so the \
+message names each wrong key and where it was found. After that the numeric ranges, and last \
+the callers, so the diff stays reviewable in that order.\n"""
+
+[[agents.main.scene.step]]
+wait = 8000
+
+# Scene 2: the steering message cut the turn; the agent follows the new direction.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "A missing file is a different failure from a bad one: it should fall back to the defaults, with a note."
+
+[[agents.main.scene.step]]
+say = """Understood, the missing-file case comes first: `load()` returns the defaults and a note \
+when the file does not exist, and fails only when it exists and is wrong.\n\n"""
+
+[[agents.main.scene.step]]
+wait = 6000
+
+[[agents.main.scene.step]]
+say = "That is in place for `main`; the other two callers use the same function.\n"
+
+# Scene 3: the queued message; the agent wants to run the tests.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "A test for the missing file, then run the suite."
+
+[[agents.main.scene.step]]
+edit = "tests/config.rs"
+from = ""
+to = '''#[test]
+fn a_missing_file_gives_the_defaults() {
+    let (cfg, note) = load("does-not-exist.toml").unwrap();
+    assert_eq!(cfg, Config::default());
+    assert!(note.is_some());
+}
+'''
+
+[[agents.main.scene.step]]
+say = "The test is written. I want to run the suite to see it pass.\n\n"
+
+[[agents.main.scene.step]]
+ask = "Bash"
+arg = "cargo test --test config"
+
+[[agents.main.scene.step.allowed]]
+tool = "Bash"
+arg = "cargo test --test config"
+out = """running 3 tests
+test a_missing_file_gives_the_defaults ... ok
+test result: ok. 3 passed; 0 failed"""
+
+[[agents.main.scene.step.allowed]]
+say = "All three tests pass.\n"
+
+[[agents.main.scene.step.denied]]
+say = "Understood, I will not run it.\n"
+
+# Scene 4: a second approval, the one that gets denied.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "Pushing is a step outside the project; it needs a yes."
+
+[[agents.main.scene.step]]
+ask = "Bash"
+arg = "git push origin main"
+
+[[agents.main.scene.step.allowed]]
+tool = "Bash"
+arg = "git push origin main"
+out = "Everything up-to-date"
+
+[[agents.main.scene.step.allowed]]
+say = "Pushed.\n"
+
+[[agents.main.scene.step.denied]]
+say = "Understood, nothing was pushed. The work stays on the local branch until you say so.\n"
+
+[[person]]
+caption = "Home: the person starts a task that will take a while"
+type = "Make the config loader validate what it reads"
+
+[[person]]
+caption = "Enter starts the thread"
+key = "enter"
+until = "Thinking"
+live = true
+
+[[person]]
+caption = "The turn is under way: the answer streams in"
+until = "reject unknown keys"
+live = true
+
+[[person]]
+caption = "The person has an extra requirement and types it while the turn runs"
+type = "Handle a missing file too: fall back to the defaults"
+
+[[person]]
+caption = "Enter steers: the running turn is cut and the message starts a new one at once"
+key = "enter"
+until = "missing-file case comes first"
+live = true
+
+[[person]]
+caption = "Another idea comes up; the person types it while the agent is still working"
+type = "Add a test for it"
+
+[[person]]
+caption = "Ctrl+S queues it: it waits behind the running turn instead of cutting it"
+key = "ctrl+s"
+wait = 1500
+
+[[person]]
+caption = "The queued message runs next; the agent asks before running the tests"
+when = "Allow"
+wait = 1200
+
+[[person]]
+caption = "Allow once: a click on the card's Allow"
+click = "allow"
+until = "All three tests pass"
+
+[[person]]
+caption = "A last message: the agent wants to push, which needs a yes"
+type = "Push it"
+
+[[person]]
+key = "enter"
+caption = "Enter sends it"
+
+[[person]]
+caption = "This time the person denies"
+when = "git push origin main"
+click = "deny"
+until = "nothing was pushed"

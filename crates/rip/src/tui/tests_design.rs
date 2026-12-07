@@ -16,8 +16,8 @@ use rip_proto::State;
 use std::path::Path;
 
 /// Files that may name a colour: the logo turns its inks into the colour of a role, and needs the
-/// type for it.
-const ALLOWED: [&str; 1] = ["tui/logo.rs"];
+/// type for it; review mode writes the cells it drew as ANSI (`--dump`), which maps every colour.
+const ALLOWED: [&str; 2] = ["tui/logo.rs", "tui/auto.rs"];
 
 fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {

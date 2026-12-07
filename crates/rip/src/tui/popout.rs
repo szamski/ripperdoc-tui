@@ -88,7 +88,7 @@ fn knows_pop(path: &Path) -> bool {
 
 /// The `rx` to use: `$RIPPERDOC_RX`, the installed `~/.agents/bin/rx`, `~/.local/bin/rx`, then the
 /// `PATH`; the first that knows `--pop`.
-fn find_rx() -> Option<PathBuf> {
+pub(super) fn find_rx() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path = std::env::var_os("PATH").unwrap_or_default();
     std::env::var_os("RIPPERDOC_RX")

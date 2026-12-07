@@ -1,0 +1,100 @@
+title = "Home, a prompt, thinking, tool calls, a code block, the answer and the turn summary"
+about = "The basic life of a thread: what typing a prompt does and how the conversation looks."
+agent = "main"
+
+[agents.main]
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = """The query for a thread's events scans the whole table: there is no index on \
+(thread, seq). Before I change anything I want to see the schema and how the query is built."""
+
+[[agents.main.scene.step]]
+tool = "Grep"
+arg = "FROM events"
+out = """src/db.rs:41:    "SELECT * FROM events WHERE thread = ?1 ORDER BY seq"
+src/db.rs:88:    "SELECT count(*) FROM events WHERE thread = ?1\""""
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "src/db.rs"
+out = "Read 120 lines"
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "migrations/0006.sql"
+out = "Read 14 lines"
+
+[[agents.main.scene.step]]
+used = 18400
+
+[[agents.main.scene.step]]
+say = """The table has an index on `id` only, so every read of a thread walks all events. \
+A migration that adds the missing index fixes it:\n\n"""
+
+[[agents.main.scene.step]]
+code = "sql"
+text = """-- migrations/0007.sql
+CREATE INDEX IF NOT EXISTS idx_events_thread_seq ON events (thread, seq);"""
+
+[[agents.main.scene.step]]
+edit = "migrations/0007.sql"
+from = ""
+to = """-- Reads of one thread's events walked the whole table.
+CREATE INDEX IF NOT EXISTS idx_events_thread_seq ON events (thread, seq);
+"""
+
+[[agents.main.scene.step]]
+tool = "Bash"
+arg = "cargo test --lib db::"
+out = """running 6 tests
+test db::reads_events_in_order ... ok
+test db::counts_events ... ok
+test result: ok. 6 passed; 0 failed"""
+
+[[agents.main.scene.step]]
+used = 26100
+
+[[agents.main.scene.step]]
+say = """Done. The index is in `migrations/0007.sql` and the six `db::` tests pass. \
+Reading a thread now seeks instead of scanning."""
+
+[[person]]
+caption = "Home: the quiet start screen. Nothing is running yet"
+wait = 1500
+
+[[person]]
+caption = "The person types a prompt, character by character"
+type = "why is the build slow? find the cause and fix it"
+
+[[person]]
+caption = "Enter starts the thread; the agent begins to think (live, behind a dim bar)"
+key = "enter"
+until = "Thinking"
+live = true
+
+[[person]]
+caption = "The thought is over: a collapsed band. A click opens it"
+when = "Thought for"
+click = "fold"
+live = true
+
+[[person]]
+caption = "Tool calls are grouped in one band with counters; a click opens that too"
+when = "Explored"
+click = "fold:1"
+wait = 1500
+
+[[person]]
+caption = "A code block has a [Copy] button; the person clicks it"
+when = "[Copy]"
+click = "copy"
+wait = 1200
+live = true
+
+[[person]]
+caption = "The answer ends; the per-turn summary sits under it"
+until = "Worked for"
+within = 90
+live = true
