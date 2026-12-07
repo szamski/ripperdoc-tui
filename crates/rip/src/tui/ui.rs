@@ -2,10 +2,9 @@
 //! being cut mid-word.
 
 use super::{
-    App, Choice, Hit, Import, Item, OrchForm, Overlay, Picker, Screen, complete,
+    App, Choice, Hit, Import, Item, OrchForm, Overlay, Picker, Screen, approval, complete,
     icons::{Icon, icon},
-    logo,
-    theme::{self as th, Rgb},
+    keys, logo, theme as th,
     tools::short_model,
 };
 use ratatui::{
@@ -16,21 +15,66 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Paragraph},
 };
-use rip_proto::{Limit, Provider, Role, State, Thread};
+use rip_proto::{EventKind, Limit, Provider, Role, State, Thread};
 use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The widest the home card gets.
-const CARD: u16 = 84;
+/// The widest the home card gets: 116 columns of logo, a border and a pad of 3 on each side.
+const CARD: u16 = 124;
 
 /// What the first character of the prompt opens: (key, what), as the home screen's tip.
 pub(super) const TIPS: [(&str, &str); 3] = [("/", "commands"), ("$", "skills"), ("@", "files")];
+
+/// The one-time line of a first run, in the longest wording that fits `width` (the commands in the
+/// accent colour). Esc or a click on it dismisses it.
+fn first_run_hint(width: usize) -> Line<'static> {
+    const WORDINGS: [&[(&str, bool)]; 3] = [
+        &[
+            ("New here? ", false),
+            ("rip setup skill", true),
+            (" installs a guided setup · ", false),
+            ("rip doctor", true),
+            (" checks your install  (esc hides)", false),
+        ],
+        &[
+            ("New here? ", false),
+            ("rip setup skill", true),
+            (" · ", false),
+            ("rip doctor", true),
+        ],
+        &[
+            ("rip setup skill", true),
+            (" · ", false),
+            ("rip doctor", true),
+        ],
+    ];
+    let len = |w: &[(&str, bool)]| w.iter().map(|(t, _)| t.width()).sum::<usize>();
+    let w = WORDINGS
+        .iter()
+        .find(|w| len(w) <= width)
+        .unwrap_or(&WORDINGS[2]);
+    let mut room = width;
+    let mut spans = vec![];
+    for (t, cmd) in *w {
+        let t = clip(t, room);
+        room -= t.width();
+        let style = if *cmd {
+            th::ACCENT.fg()
+        } else {
+            th::MUTED.fg()
+        };
+        spans.push(Span::styled(t, style));
+    }
+    Line::from(spans)
+}
 
 /// Where the pieces of Home are (see `App::home_geo`).
 pub(super) struct HomeGeo {
     pub header: Rect,
     pub card: Rect,
+    /// No frame around the card (a phone).
+    pub flat: bool,
     pub logo: Rect,
     /// The name and the version.
     pub title: Rect,
@@ -41,7 +85,7 @@ pub(super) struct HomeGeo {
     pub chips: Rect,
     pub input: Rect,
     pub foot: Rect,
-    rows: Vec<String>,
+    art: std::sync::Arc<logo::Art>,
 }
 
 /// Where `draw_input` puts `caption`: right-aligned in the bottom border of the box `a`.
@@ -99,14 +143,14 @@ pub(super) fn fmt_tokens(n: u64) -> String {
     }
 }
 
-fn unix_secs() -> i64 {
+pub(super) fn unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// How long until a window resets: `12m`, `1h12m`, `2d3h`.
-fn reset_in(secs: i64) -> String {
+pub(super) fn reset_in(secs: i64) -> String {
     let s = secs.max(0);
     match s {
         0..3600 => format!("{}m", (s / 60).max(1)),
@@ -116,7 +160,7 @@ fn reset_in(secs: i64) -> String {
 }
 
 /// Watt-hours with the figures that mean something: `0.42`, `3.1`, `12`.
-fn fmt_wh(wh: f64) -> String {
+pub(super) fn fmt_wh(wh: f64) -> String {
     if wh < 1.0 {
         format!("{wh:.2}")
     } else if wh < 10.0 {
@@ -141,19 +185,16 @@ pub(super) fn fmt_tokens_short(n: u64) -> String {
 }
 
 /// The colour of a permission mode in the caption of the prompt.
-pub(super) fn mode_color(mode: &str) -> Rgb {
+pub(super) fn mode_color(mode: &str) -> th::Role {
     match mode {
         // Nothing is asked: not a colour to get used to.
         "full-access" => th::ERROR,
-        "acceptEdits" => th::ACCENT,
-        "auto" => th::WARNING,
-        "plan" => th::OK,
         _ => th::MUTED,
     }
 }
 
-/// `claude · opus-4.7 · default` as spans: names plain, separators dim, the mode in its colour;
-/// everything faded into the ground a little, more without focus.
+/// `claude · opus-4.7 · default` as spans: all muted, separators dim, only the mode that never asks
+/// in its colour; everything faded into the ground a little, more without focus.
 fn caption_spans(caption: &str, focus: bool) -> Vec<Span<'static>> {
     let fade = if focus { 0.3 } else { 0.55 };
     let parts: Vec<&str> = caption.split(" · ").collect();
@@ -164,10 +205,8 @@ fn caption_spans(caption: &str, focus: bool) -> Vec<Span<'static>> {
         }
         let c = if i + 1 == parts.len() && parts.len() > 1 {
             mode_color(p)
-        } else if i > 0 {
-            th::MODEL
         } else {
-            th::SECONDARY
+            th::MUTED
         };
         spans.push(Span::styled(p.to_string(), c.recede(fade).fg()));
     }
@@ -234,6 +273,17 @@ impl App {
             self.overlay = Some(Overlay::Model(p));
             return;
         }
+        // The diff view takes the whole screen.
+        if let Some(Overlay::Diff(mut d)) = self.overlay.take_if(|o| matches!(o, Overlay::Diff(_)))
+        {
+            self.pop = None;
+            super::diff::draw(f, &mut d, &self.status, &self.hits);
+            self.overlay = Some(Overlay::Diff(d));
+            return;
+        }
+        if self.pane_open() {
+            return self.draw_pane(f);
+        }
         if self.overlay.is_some() {
             self.view_h = f.area().height.saturating_sub(4) as usize;
             return self.draw_overlay(f);
@@ -264,23 +314,28 @@ impl App {
         let fixed = 1 + 1 + u16::from(chips) + input_h + 1;
         let avail = area.height.saturating_sub(fixed);
         let cw = area.width.min(CARD);
-        let pad = if cw >= CARD { 3 } else { 1 };
-        let inner_w = cw.saturating_sub(2 + 2 * pad);
+        // At 44-45 columns the hand-hinted 44-column logo has no room for a frame.
+        let flat = (44..=45).contains(&area.width);
+        let (edge, pad) = if flat {
+            (0, 0)
+        } else {
+            (1, if cw >= CARD { 3 } else { 1 })
+        };
         // The biggest logo that leaves room for the title and the menu (blank rows between them
         // only when there is room for those too).
         let mut h = area.height;
-        let (rows, gaps) = loop {
-            let rows = logo::rows(inner_w, h);
-            let need = |g: u16| 2 + 1 + rows.len() as u16 + 1 + n + g;
+        let (art, gaps) = loop {
+            let art = logo::pick(area.width, h);
+            let need = |g: u16| 2 * edge + 1 + art.h as u16 + 1 + n + g;
             if need(3) <= avail || h <= 1 {
-                break (rows, 3);
+                break (art, 3);
             }
             if need(0) <= avail {
-                break (rows, 0);
+                break (art, 0);
             }
             h -= 1;
         };
-        let card_h = (2 + 1 + rows.len() as u16 + 1 + n + gaps).min(avail);
+        let card_h = (2 * edge + 1 + art.h as u16 + 1 + n + gaps).min(avail);
         let [header, _, card, _, tip, chips_a, input, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
@@ -294,15 +349,15 @@ impl App {
         .areas(area);
         let card = column(card, CARD);
         let content = Rect::new(
-            card.x + 1 + pad,
-            card.y + 1,
-            card.width.saturating_sub(2 + 2 * pad),
-            card.height.saturating_sub(2),
+            card.x + edge + pad,
+            card.y + edge,
+            card.width.saturating_sub(2 * (edge + pad)),
+            card.height.saturating_sub(2 * edge),
         );
         let gap = gaps / 3;
         let title = Rect::new(content.x, content.y, content.width, 1);
         let mut y = content.y + 1 + gap;
-        let logo = Rect::new(content.x, y, content.width, rows.len() as u16);
+        let logo = Rect::new(content.x, y, content.width, art.h as u16);
         y += logo.height + gap;
         let tagline = Rect::new(content.x, y, content.width, 1);
         y += 1 + gap;
@@ -312,6 +367,7 @@ impl App {
         HomeGeo {
             header: Rect::new(inset.x, header.y, inset.width, 1),
             card,
+            flat,
             logo,
             title,
             tagline,
@@ -320,11 +376,38 @@ impl App {
             chips: Rect::new(inset.x, chips_a.y, inset.width, chips_a.height),
             input: Rect::new(inset.x, input.y, inset.width, input.height),
             foot: Rect::new(inset.x, foot.y, inset.width, 1),
-            rows,
+            art,
         }
     }
 
+    /// Home keeps its cyberpunk look, whatever the theme.
     fn draw_home(&self, f: &mut Frame) {
+        th::scoped(th::Theme::Cyberpunk, || {
+            let all = f.area();
+            th::wash(f.buffer_mut(), all);
+            self.draw_home_in(f);
+        });
+    }
+
+    /// The keys dim, what they open in plain text.
+    fn draw_tip(&self, f: &mut Frame, area: Rect) {
+        let mut tip = vec![Span::styled("Tip: ", th::MUTED.fg())];
+        let mut room = (area.width as usize).saturating_sub(5);
+        for (i, (key, what)) in TIPS.iter().enumerate() {
+            let gap = if i == 0 { "" } else { "   " };
+            let w = gap.width() + key.width() + 1 + what.width();
+            if w > room {
+                break;
+            }
+            room -= w;
+            tip.push(Span::raw(gap));
+            tip.push(Span::styled(format!("{key} "), th::DIM.fg()));
+            tip.push(Span::styled(*what, th::TEXT.fg()));
+        }
+        f.render_widget(Line::from(tip), area);
+    }
+
+    fn draw_home_in(&self, f: &mut Frame) {
         let g = self.home_geo(f.area());
         let items = self.items();
         let running = self
@@ -346,15 +429,27 @@ impl App {
                 None,
             ));
         }
+        // Hosts that do not answer, and the one new threads go to when it is not this machine.
+        if let Some(c) = self.hosts_chip() {
+            busy.push((1, c, None));
+        }
+        if let Some((i, _)) = &self.new_at {
+            busy.push((
+                3,
+                Span::styled(format!("@{}", self.peers[*i].name), th::ACCENT.fg()),
+                None,
+            ));
+        }
         // The name, right in the header, when there is room for it.
         if f.area().width >= 60 {
             busy.push((2, Span::styled("ripperdoc", th::DIM.fg()), None));
         }
+        let (at_peer, at_cwd) = self.new_place();
         f.render_widget(
             self.where_line(
                 g.header.width as usize,
-                &self.cwd,
-                self.branch.as_deref(),
+                &at_cwd,
+                self.branch.as_deref().filter(|_| at_peer.is_none()),
                 "",
                 busy,
                 g.header,
@@ -362,12 +457,14 @@ impl App {
             g.header,
         );
 
-        f.render_widget(
-            Block::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(th::BORDER.fg()),
-            g.card,
-        );
+        if !g.flat {
+            f.render_widget(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(th::BORDER.fg()),
+                g.card,
+            );
+        }
         f.render_widget(
             spread(
                 vec![Span::styled("RipperDoc", th::TEXT.fg().bold())],
@@ -376,14 +473,15 @@ impl App {
             ),
             g.title,
         );
-        let logo_w = g.rows.first().map_or(0, |r| r.width());
+        // Still while typing: the glitch is for a Home at rest.
+        let anim = self.anim && self.input.is_empty();
         f.render_widget(
-            Paragraph::new(logo::lines(&g.rows, logo_w as u16, self.t, self.anim)),
+            Paragraph::new(logo::lines(&g.art, g.art.w as u16, self.t, anim)),
             g.logo,
         );
         f.render_widget(
             Line::styled(
-                clip("Many agents. One nervous system.", g.tagline.width as usize),
+                clip(logo::tagline(self.t, anim), g.tagline.width as usize),
                 th::MUTED.fg(),
             ),
             g.tagline,
@@ -421,21 +519,12 @@ impl App {
             );
         }
 
-        // The keys dim, what they open in plain text.
-        let mut tip = vec![Span::styled("Tip: ", th::MUTED.fg())];
-        let mut room = (g.tip.width as usize).saturating_sub(5);
-        for (i, (key, what)) in TIPS.iter().enumerate() {
-            let gap = if i == 0 { "" } else { "   " };
-            let w = gap.width() + key.width() + 1 + what.width();
-            if w > room {
-                break;
-            }
-            room -= w;
-            tip.push(Span::raw(gap));
-            tip.push(Span::styled(format!("{key} "), th::DIM.fg()));
-            tip.push(Span::styled(*what, th::TEXT.fg()));
+        if self.hint {
+            f.render_widget(first_run_hint(g.tip.width as usize), g.tip);
+            self.hit(g.tip, Hit::Hint);
+        } else {
+            self.draw_tip(f, g.tip);
         }
-        f.render_widget(Line::from(tip), g.tip);
         if let Some(c) = self.chips_line(g.chips.width as usize) {
             f.render_widget(c, g.chips);
         }
@@ -482,17 +571,25 @@ impl App {
             Line::styled(clip(&self.status, room), th::ERROR.fg())
         } else if let Some(n) = self.drain {
             Line::styled(clip(&reloading(n), room), th::WARNING.fg())
-        } else if self.claude {
-            hints(
-                &[
-                    ("Shift+Tab", "mode"),
-                    ("Ctrl+p", "agent"),
-                    ("Ctrl+q", "quit"),
-                ],
-                room,
+        } else if self.quit_at.is_some() {
+            Line::styled(
+                fit(
+                    &["press Ctrl+c again to quit", "Ctrl+c again to quit"],
+                    room,
+                ),
+                th::WARNING.fg().bold(),
             )
         } else {
-            hints(&[("Ctrl+p", "agent"), ("Ctrl+q", "quit")], room)
+            let facts = keys::Facts {
+                home: true,
+                popup: self.pop.is_some(),
+                ..Default::default()
+            };
+            let flags = keys::Flags {
+                claude: self.claude,
+                ..Default::default()
+            };
+            hints(&keys::footer(facts.ctx(), flags), room)
         };
         f.render_widget(spread(left.spans, right.into_iter().collect(), w), g.foot);
     }
@@ -564,7 +661,7 @@ impl App {
         let path_room = room.saturating_sub(if title.is_empty() {
             0
         } else {
-            title.width() + 2
+            title.width() + 3
         });
         let path = if path_room < 10 {
             String::new()
@@ -586,7 +683,8 @@ impl App {
         };
         left.push(Span::styled(path, path_color.fg()));
         if !title.is_empty() {
-            left.push(Span::styled(format!("  {title}"), th::TEXT.fg()));
+            left.push(Span::styled(" │ ", th::DIM.fg()));
+            left.push(Span::styled(title, th::TEXT.fg()));
         }
         spread(left, right, w)
     }
@@ -630,10 +728,17 @@ impl App {
     }
 
     /// `5h ▓▓▓░ 75% ↻1h12m · 7d 18% · $0.42 · ~3 Wh`, as much of it as `w` columns allow (at
-    /// 45 only the 5-hour percentage); warm from 80% used. The cost and the estimate are of this
-    /// thread, the windows of the account.
-    fn usage_chip(&self, w: usize) -> Option<Span<'static>> {
+    /// 45 only the 5-hour percentage); warm from 80% used. The cost and the estimate (`full` only,
+    /// for the `/usage` view) are of this thread, the windows of the account. Without `full`
+    /// only the windows, and only from 70% used.
+    #[allow(dead_code)] // `full`: for the /usage view
+    fn usage_chip(&self, w: usize, full: bool) -> Option<Span<'static>> {
         let limits = self.live_limits();
+        let worst = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
+        // The header only warns, from 70%; the whole picture is the `/usage` view's.
+        if !full && worst < 70.0 {
+            return None;
+        }
         let u = self.usage.get(self.current.as_ref()?);
         let short = |name: &str| match name {
             "five_hour" => "5h".to_string(),
@@ -671,7 +776,7 @@ impl App {
                 format!("{name} {}%", pct(l))
             });
         }
-        if let Some(u) = u {
+        if let Some(u) = u.filter(|_| full) {
             if (tier > 0 || limits.is_empty()) && u.cost_usd > 0.0 {
                 parts.push(if u.cost_usd < 0.01 {
                     "<$0.01".into()
@@ -686,7 +791,6 @@ impl App {
         if parts.is_empty() {
             return None;
         }
-        let worst = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
         let color = if worst >= 95.0 {
             th::ERROR
         } else if worst >= 80.0 {
@@ -901,54 +1005,35 @@ impl App {
             full.width.saturating_sub(2 * m),
             full.height,
         );
-        // A question takes the place of the approval bar, and as many rows as it needs of what the
-        // rest of the screen can spare.
+        // A question or an approval takes the place of the status row, and as many rows as it needs
+        // of what the rest of the screen can spare.
         let room = (area.height as usize).saturating_sub(12).max(5);
-        let card = self.card_now().map(|c| c.view(area.width as usize, room));
-        let asking = card.is_some();
+        let ask_view = self.card_now().map(|c| c.view(area.width as usize, room));
+        let asking = ask_view.is_some();
         let choice = self.choice_now();
-        let rich = self.rich_approvals();
         let pend: Vec<String> = self
             .pending()
             .iter()
             .map(|e| approval_what(&e.payload))
             .collect();
         let sel = self.req.min(pend.len().saturating_sub(1));
-        // A rule or a reason in the making gets rows of its own, whatever else is pending.
-        let shown = match choice {
-            Some(_) => 2 + usize::from(area.height >= 24),
-            None => pend.len().min(if area.height >= 24 { 4 } else { 2 }),
-        };
-        // What the card shows is wrapped whole (a rule or the picked request is read before it is
-        // confirmed); only past `tall` rows does the last one end in ….
-        let cw = (area.width as usize).saturating_sub(2);
-        let tall = (area.height as usize).saturating_sub(12).max(5);
-        let rows_of = |text: &str| {
-            let mut r = fold(text, cw.saturating_sub(2).max(1));
-            if r.len() > tall {
-                r.truncate(tall);
-                r[tall - 1].push('…');
-            }
-            r
-        };
-        let rule_rows = match choice {
-            Some(Choice::Always) => rows_of(&self.rule().unwrap_or_default()),
-            _ => vec![],
-        };
-        let first = (sel + 1).saturating_sub(shown);
-        let window: Vec<(usize, Vec<String>)> = match choice {
-            None => (first..(first + shown).min(pend.len()))
-                .map(|i| {
-                    let rows = if i == sel {
-                        rows_of(&pend[i])
-                    } else {
-                        vec![pend[i].clone()]
-                    };
-                    (i, rows)
-                })
-                .collect(),
-            _ => vec![],
-        };
+        let card = ask_view.or_else(|| {
+            (!pend.is_empty()).then(|| {
+                approval::view(
+                    &approval::Req {
+                        pend: &pend,
+                        sel,
+                        choice,
+                        rich: self.rich_approvals(),
+                        rule: self.rule(),
+                        opt: self.opt,
+                    },
+                    area.width as usize,
+                    (area.height as usize).saturating_sub(16).clamp(2, 6),
+                    area.height >= 24,
+                )
+            })
+        });
         let chips = self.chips_line(area.width as usize);
         let working = self.activity_line(area.width as usize);
         let agents = self.agents_running();
@@ -963,6 +1048,7 @@ impl App {
             chat,
             pos,
             agents_a,
+            _,
             work,
             waiting,
             queue_a,
@@ -975,18 +1061,12 @@ impl App {
             Constraint::Fill(1),
             Constraint::Length(u16::from(off_bottom)),
             Constraint::Length(u16::from(agents > 0)),
+            // A blank row apart from the transcript for what needs the user.
+            Constraint::Length(u16::from(
+                area.height >= 24 && (working.is_some() || card.is_some()),
+            )),
             Constraint::Length(u16::from(working.is_some())),
-            Constraint::Length(match &card {
-                Some(c) => c.lines.len() as u16,
-                None if pend.is_empty() => 0,
-                None => {
-                    1 + match choice {
-                        Some(Choice::Always) => rule_rows.len().max(1),
-                        Some(_) => shown,
-                        None => window.iter().map(|(_, r)| r.len()).sum(),
-                    } as u16
-                }
-            }),
+            Constraint::Length(card.as_ref().map_or(0, |c| c.lines.len() as u16)),
             Constraint::Length(u16::from(queued.is_some())),
             Constraint::Length(u16::from(chips.is_some())),
             Constraint::Length(self.input_h(area.width)),
@@ -997,14 +1077,23 @@ impl App {
         f.render_widget(self.header(head), head);
 
         let lines = self.chat_lines(chat.width as usize, chat.height as usize);
-        // A tool group or subagent line (not one of its children, which are indented) folds or
-        // opens all of them, like ctrl+t.
+        // A tool group or subagent line (not one of its children, which are indented) opens the
+        // full output of its turn.
+        let first = self.anchor.1.saturating_sub(self.scroll + lines.len());
         for (i, l) in lines.iter().enumerate() {
             if super::chat::is_fold_line(l) {
                 self.hit(
                     Rect::new(chat.x, chat.y + i as u16, chat.width, 1),
-                    Hit::Tools,
+                    Hit::Tool(first + i),
                 );
+                // The hint at the end of a collapsed group's line folds that group alone.
+                if let Some(h) = l.spans.last().filter(|s| s.content.trim() == "ctrl+t") {
+                    let at = l.width().saturating_sub(h.content.trim().width()) as u16;
+                    self.hit(
+                        Rect::new(chat.x + at, chat.y + i as u16, 6, 1),
+                        Hit::Fold(first + i),
+                    );
+                }
             }
         }
         f.render_widget(Paragraph::new(lines), chat);
@@ -1056,171 +1145,23 @@ impl App {
                 self.hit(Rect::new(waiting.x + x, waiting.y + row, w, 1), *hit);
             }
             f.render_widget(Paragraph::new(v.lines), waiting);
-        } else if !pend.is_empty() {
-            let w = waiting.width as usize;
-            type Button = (&'static str, Hit, Rgb);
-            let (allow, deny): (Button, Button) = (
-                (" ✓ allow a ", Hit::Allow, th::OK),
-                (" ✕ deny d ", Hit::Deny, th::ERROR),
-            );
-            let (a, d): (Button, Button) = (
-                (" ✓ a ", Hit::Allow, th::OK),
-                (" ✕ d ", Hit::Deny, th::ERROR),
-            );
-            // The title and the rows of buttons that fit, widest first.
-            let (title, tiers): (String, Vec<Vec<Button>>) = match choice {
-                None if rich => (
-                    format!("approvals {}/{}", sel + 1, pend.len()),
-                    vec![
-                        vec![
-                            allow,
-                            (" ∞ always A ", Hit::Always, th::ACCENT),
-                            deny,
-                            (" ✎ reason D ", Hit::Why, th::PATH),
-                        ],
-                        vec![
-                            a,
-                            (" ∞ A ", Hit::Always, th::ACCENT),
-                            d,
-                            (" ✎ D ", Hit::Why, th::PATH),
-                        ],
-                        vec![a, d],
-                    ],
-                ),
-                None => (
-                    format!("approvals {}/{}", sel + 1, pend.len()),
-                    vec![vec![allow, deny], vec![a, d]],
-                ),
-                Some(Choice::Always) => (
-                    "always allow?".into(),
-                    vec![
-                        vec![
-                            (" ✓ save y ", Hit::Confirm, th::OK),
-                            (" ✕ cancel esc ", Hit::Cancel, th::ERROR),
-                        ],
-                        vec![
-                            (" ✓ y ", Hit::Confirm, th::OK),
-                            (" ✕ n ", Hit::Cancel, th::ERROR),
-                        ],
-                    ],
-                ),
-                Some(Choice::Reason) => (
-                    "deny, say why".into(),
-                    vec![
-                        vec![
-                            (" ↵ send ", Hit::Confirm, th::ERROR),
-                            (" ✕ cancel esc ", Hit::Cancel, th::MUTED),
-                        ],
-                        vec![
-                            (" ↵ ", Hit::Confirm, th::ERROR),
-                            (" ✕ ", Hit::Cancel, th::MUTED),
-                        ],
-                    ],
-                ),
-            };
-            let room = w.saturating_sub(2 + title.width());
-            let used = |t: &[Button]| {
-                t.iter().map(|b| b.0.width()).sum::<usize>() + t.len().saturating_sub(1)
-            };
-            let buttons = tiers
-                .iter()
-                .find(|t| used(t) <= room)
-                .or(tiers.last())
-                .unwrap();
-            // A space between the title and the buttons, when the buttons leave one.
-            let gap = usize::from(room > used(buttons));
-            let rest = room.saturating_sub(used(buttons) + gap);
-            let pick = if pend.len() > 1 && choice.is_none() {
-                fit(&[" · [ ] pick", " [ ]", ""], rest)
-            } else {
-                String::new()
-            };
-            // A card: the surface under a rail, buttons on its first row.
-            let surface = th::TEXT.on(th::BAND);
-            let rail = || Span::styled(format!("{} ", icon(Icon::Rail)), th::WARNING.on(th::BAND));
-            let button = |c: Rgb| th::BG.on(c).bold();
-            let mut x = waiting.x + 2 + (title.width() + gap) as u16;
-            let mut head = vec![
-                rail(),
-                Span::styled(title, th::WARNING.on(th::BAND).bold()),
-                Span::raw(" ".repeat(gap)),
-            ];
-            for (i, (label, hit, color)) in buttons.iter().enumerate() {
-                if i > 0 {
-                    head.push(Span::raw(" "));
-                    x += 1;
-                }
-                self.hit(Rect::new(x, waiting.y, label.width() as u16, 1), *hit);
-                head.push(Span::styled(*label, button(*color)));
-                x += label.width() as u16;
-            }
-            head.push(Span::styled(pick.clone(), th::MUTED.on(th::BAND)));
-            // The card runs the width of the transcript, like the rest of the layer.
-            head.push(Span::raw(" ".repeat(rest.saturating_sub(pick.width()))));
-            let mut lines = vec![Line::from(head).style(surface)];
-            let sel_style = th::WARNING.on(th::BAND).bold();
-            let dim_style = th::WARNING.recede(0.4).on(th::BAND);
-            let row = |text: &str, st: Style| {
-                Line::from(vec![rail(), Span::styled(clip(text, cw), st)]).style(surface)
-            };
-            f.buffer_mut().set_style(waiting, surface);
-            match choice {
-                Some(Choice::Always) => {
-                    // Exactly what will be saved, over as many rows as it takes.
-                    lines.extend(rule_rows.iter().map(|r| row(&format!("  {r}"), sel_style)));
-                }
-                Some(Choice::Reason) => {
-                    let what = pend.get(sel).map_or("", String::as_str);
-                    lines.push(row(&format!("▸ {what}"), sel_style));
-                    lines.push(row(
-                        &fit(
-                            &[
-                                "type the reason below · enter sends · esc cancels",
-                                "type the reason · enter sends",
-                                "enter sends",
-                            ],
-                            cw,
-                        ),
-                        dim_style,
-                    ));
-                }
-                None => {
-                    // The window that keeps the picked request in view; the picked one wraps.
-                    let mut y = 1;
-                    for (i, rows) in &window {
-                        self.hit(
-                            Rect::new(waiting.x, waiting.y + y, waiting.width, rows.len() as u16),
-                            Hit::Approval(*i),
-                        );
-                        y += rows.len() as u16;
-                        let st = if *i == sel { sel_style } else { dim_style };
-                        for (n, r) in rows.iter().enumerate() {
-                            let mark = match (n, *i == sel) {
-                                (0, true) => "▸ ",
-                                _ => "  ",
-                            };
-                            lines.push(row(&format!("{mark}{r}"), st));
-                        }
-                    }
-                }
-            }
-            f.render_widget(Paragraph::new(lines), waiting);
         }
 
         if let Some(c) = chips {
             f.render_widget(c, chips_a);
         }
         let caption = self.thread_mode((input.width as usize).saturating_sub(5));
+        let rich = self.rich_approvals();
         self.draw_input(
             f,
             input,
             match (pend.is_empty(), choice, rich) {
                 (true, ..) => "message",
-                _ if asking => "answer the question above",
+                _ if asking => "type your own answer",
                 (_, Some(Choice::Always), _) => "y saves the rule · esc cancels",
                 (_, Some(Choice::Reason), _) => "why? enter sends · esc cancels",
-                (_, None, true) => "a allow · A always · d deny · D why",
-                (_, None, false) => "a allow · d deny",
+                (_, None, true) => "1-4 answer · or type a reason",
+                (_, None, false) => "1-2 answer",
             },
             &caption,
         );
@@ -1231,7 +1172,7 @@ impl App {
         complete::draw(f, input, self.pop.as_ref());
 
         let w = area.width as usize;
-        let line = if !self.connected {
+        let line = if !self.link_up(self.current.as_deref()) {
             Line::styled(
                 fit(&["disconnected: reconnecting to ripd…", "disconnected"], w),
                 th::ERROR.fg().bold(),
@@ -1240,66 +1181,36 @@ impl App {
             Line::styled(clip(&self.status, w), th::ERROR.fg())
         } else if let Some(n) = self.drain {
             Line::styled(clip(&reloading(n), w), th::WARNING.fg())
-        } else if self.armed {
+        } else if self.armed.is_some() {
             Line::styled(
                 fit(&["esc again to stop the agent", "esc again to stop"], w),
                 th::WARNING.fg().bold(),
             )
+        } else if self.quit_at.is_some() {
+            Line::styled(
+                fit(&["press Ctrl+c again to quit", "Ctrl+c again to quit"], w),
+                th::WARNING.fg().bold(),
+            )
         } else {
-            let mouse = if self.mouse { "mouse:on" } else { "mouse:off" };
-            let busy = self.current.as_deref().is_some_and(|id| self.busy(id));
-            let claude = matches!(
-                self.cur().map(|t| &t.provider),
-                Some(Provider::Claude { .. })
-            );
-            let mut items: Vec<(&str, &str)> = if let Some(c) = choice {
-                match c {
-                    Choice::Always => vec![("y", "save"), ("Esc", "cancel")],
-                    Choice::Reason => vec![("Enter", "send"), ("Esc", "cancel")],
-                }
-            } else if asking {
-                vec![
-                    ("↑↓", "move"),
-                    ("1-9", "pick"),
-                    ("Enter", "next"),
-                    ("Esc Esc", "skip"),
-                ]
-            } else if !pend.is_empty() {
-                // The shift keys are on the bar and in the prompt already; the footer keeps them last.
-                let mut v = vec![
-                    ("a", "allow"),
-                    ("d", "deny"),
-                    ("[ ]", "pick"),
-                    ("Esc", "home"),
-                ];
-                if rich {
-                    v.extend([("A", "always"), ("D", "reason")]);
-                }
-                v
-            } else if busy {
-                vec![
-                    ("Ctrl+c", "stop"),
-                    ("Ctrl+s", "steer"),
-                    ("Enter", self.enter_mode()),
-                ]
-            } else {
-                vec![("Esc", "home")]
+            let facts = keys::Facts {
+                home: false,
+                popup: self.pop.is_some(),
+                always: choice == Some(Choice::Always),
+                reason: choice == Some(Choice::Reason),
+                asking,
+                pending: !pend.is_empty(),
+                busy: self.current.as_deref().is_some_and(|id| self.busy(id)),
             };
-            if pend.is_empty() {
-                items.push(("Ctrl+t", "tools"));
-                // The mouse switch matters most on a phone, where touch scrolling needs it.
-                if !busy {
-                    items.push(("Ctrl+g", mouse));
-                }
-                if claude {
-                    items.push(("Shift+Tab", "mode"));
-                }
-                if !busy {
-                    items.extend([("Ctrl+r", "threads"), ("↑↓", "scroll")]);
-                }
-            }
-            items.push(("Ctrl+q", "quit"));
-            hints(&items, w)
+            let flags = keys::Flags {
+                claude: matches!(
+                    self.cur().map(|t| &t.provider),
+                    Some(Provider::Claude { .. })
+                ),
+                mouse: self.mouse,
+                steer: self.steer,
+                many: pend.len() > 1,
+            };
+            hints(&keys::footer(facts.ctx(), flags), w)
         };
         f.render_widget(line, foot);
     }
@@ -1353,18 +1264,18 @@ impl App {
             return Line::default();
         };
         let Some(t) = self.cur() else {
-            return Line::styled(format!("{} …", &id[..8.min(id.len())]), th::MUTED.fg());
+            return Line::styled(format!("{} …", super::hosts::short(id)), th::MUTED.fg());
         };
         let role = match t.role {
             Role::Plain => "",
             Role::Coordinator { .. } => "C · ",
             Role::Worker { .. } => "W · ",
         };
-        let branch = t
-            .worktree
-            .as_ref()
-            .map(|x| x.branch.clone())
-            .or_else(|| self.branch.clone().filter(|_| t.cwd == self.cwd));
+        let branch = t.worktree.as_ref().map(|x| x.branch.clone()).or_else(|| {
+            self.branch
+                .clone()
+                .filter(|_| t.cwd == self.cwd && self.host_of(&t.id).is_none())
+        });
         let label = self.label(t);
         let from = t.created_by.as_deref().map_or(String::new(), |p| {
             format!("↳ from {} · ", clip(&self.parent_label(p), 24))
@@ -1377,34 +1288,43 @@ impl App {
             self.context_chip()
                 .map(|c| (2, c, None))
                 .into_iter()
-                .chain(self.usage_chip(w).map(|c| (3, c, None)))
+                .chain(self.usage_chip(w, false).map(|c| (3, c, None)))
                 .chain(self.warning_chip().map(|c| (0, c, None)))
                 .chain(self.need_chip().map(|c| (1, c, Some(Hit::Need))))
-                .chain(Some(self.link_chip()))
+                .chain(self.host_chip(&t.id))
+                .chain(self.link_chip())
                 .collect(),
             head,
         )
     }
 
-    /// `● connected` (dim) while ripd answers, `○ reconnecting…` (red) while it does not: the
-    /// first thing a phone on a bad network needs to know. It goes first when there is no room.
-    fn link_chip(&self) -> Chip {
-        if self.connected {
-            (
-                5,
-                Span::styled(
-                    format!("{} connected", icon(Icon::Idle)),
-                    th::OK.recede(0.35).fg(),
-                ),
-                None,
-            )
-        } else {
+    /// `○ reconnecting…` (red) while ripd does not answer: the first thing a phone on a bad
+    /// network needs to know. Nothing while it does.
+    fn link_chip(&self) -> Option<Chip> {
+        (!self.link_up(self.current.as_deref())).then(|| {
             (
                 0,
                 Span::styled("○ reconnecting…", th::ERROR.fg().bold()),
                 None,
             )
-        }
+        })
+    }
+
+    /// `@mini`: the thread runs on a saved host.
+    fn host_chip(&self, id: &str) -> Option<Chip> {
+        let name = &self.peers[self.host_of(id)?].name;
+        Some((4, Span::styled(format!("@{name}"), th::ACCENT.fg()), None))
+    }
+
+    /// `○ mini offline`: saved hosts that do not answer (their rows stay, dimmed).
+    fn hosts_chip(&self) -> Option<Span<'static>> {
+        let down = self.down_hosts();
+        let text = match down.as_slice() {
+            [] => return None,
+            [one] => format!("○ {one} offline"),
+            more => format!("○ {} hosts offline", more.len()),
+        };
+        Some(Span::styled(text, th::WARNING.fg()))
     }
 
     /// Threads other than the open one that wait for an answer (approval or question).
@@ -1413,6 +1333,7 @@ impl App {
             .iter()
             .filter(|t| {
                 t.state == State::AwaitingApproval
+                    && !self.offline(&t.id)
                     && !matches!(t.role, Role::Worker { .. })
                     && !(self.screen == Screen::Thread && self.current.as_deref() == Some(&t.id))
             })
@@ -1443,14 +1364,18 @@ impl App {
         }
         let thumb = (h * h / total).clamp(1, h);
         let top = (total - h - self.scroll.min(total - h)) * (h - thumb) / (total - h);
+        // Nearly invisible while the view follows the end (the terminal theme draws nothing then).
         let color = if self.scroll == 0 {
-            th::BORDER
+            if th::theme() == th::Theme::Terminal {
+                return;
+            }
+            th::BAND
         } else {
-            th::MUTED
+            th::BORDER
         };
         for y in 0..thumb {
             f.render_widget(
-                Line::styled("█", color.fg()),
+                Line::styled("▐", color.fg()),
                 Rect::new(a.x, a.y + (top + y) as u16, 1, 1),
             );
         }
@@ -1539,7 +1464,14 @@ impl App {
                     "tab · enter start · esc",
                 ]
             }
-            Some(Overlay::Settings(_) | Overlay::Model(_)) | None => &[],
+            Some(
+                Overlay::Settings(_)
+                | Overlay::Model(_)
+                | Overlay::Diff(_)
+                | Overlay::Viewer(_)
+                | Overlay::Rows(_),
+            )
+            | None => &[],
         };
         if !ask.is_empty() {
             return f.render_widget(Paragraph::new(ask), foot);
@@ -1551,77 +1483,151 @@ impl App {
         f.render_widget(line, foot);
     }
 
+    /// The resume picker: a bordered dialog (pad 2) with a search row and the count at its right, a
+    /// dashed rule under each project's path, and the threads under it: the picked one over four
+    /// rows (title and age, `agent / branch / state`, the last prompt and the last reply, the
+    /// last two where the transcript is known here), the others over two and a gap. On a narrow
+    /// screen two rows for the picked one and one for the others.
     fn draw_picker(&self, f: &mut Frame, p: &Picker, head: Rect, body: Rect) {
-        let w = body.width as usize;
         let rows = self.picked_in(p);
         let hidden = self
             .threads
             .iter()
             .filter(|t| t.archived_at.is_some())
             .count();
-        let count = match (p.archived, hidden) {
-            _ if p.need => format!("{} need you", rows.len()),
-            (_, 0) => plural(rows.len(), "thread"),
-            (true, _) => format!("{} · archived shown", plural(rows.len(), "thread")),
-            (false, n) => format!("{} · {n} archived (tab)", plural(rows.len(), "thread")),
+        let n = plural(rows.len(), "session");
+        let counts = match (p.archived, hidden) {
+            _ if p.need => vec![format!("{} need you", rows.len())],
+            (_, 0) => vec![n],
+            (true, _) => vec![format!("{n} · archived shown"), n],
+            (false, h) => vec![
+                format!("{n} · {h} archived (tab)"),
+                format!("{n} · {h} archived"),
+                n,
+            ],
         };
-        f.render_widget(bar("Resume", &count, w), head);
-        let [filter_a, list_a] =
-            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(body);
-        let room = w.saturating_sub(3);
+        let m = margin(head.width);
+        let dialog = Rect::new(
+            head.x + m,
+            head.y,
+            head.width.saturating_sub(2 * m),
+            head.height + body.height,
+        );
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(th::BORDER_FOCUS.fg())
+            .title(Line::styled(" Resume session ", th::TEXT.fg().bold()))
+            .title(Line::styled(" [x] ", th::MUTED.fg()).right_aligned());
+        let frame = block.inner(dialog);
+        f.render_widget(block, dialog);
+        self.hit(
+            Rect::new(dialog.right().saturating_sub(6), dialog.y, 5, 1),
+            Hit::SettingsClose,
+        );
+        let pad = if dialog.width >= 60 { 2 } else { 1 };
+        let inner = Rect::new(
+            frame.x + pad,
+            frame.y + 1,
+            frame.width.saturating_sub(2 * pad),
+            frame.height.saturating_sub(1),
+        );
+        let w = inner.width as usize;
+        let [filter_a, rule_a, list_a] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Fill(1),
+        ])
+        .areas(inner);
+        // The count gives way on a narrow screen, room for "/ to search" first.
+        let count = fit(&counts, w.saturating_sub(12));
+        let room = w.saturating_sub(count.width() + 3);
         let shown = tail(&p.filter, room);
+        let field = if p.filter.is_empty() {
+            Span::styled(" to search", th::MUTED.fg())
+        } else {
+            Span::raw(format!(" {shown}"))
+        };
+        let used = 1 + field.width() + count.width();
         f.render_widget(
             Line::from(vec![
-                Span::styled(" /", th::ACCENT.fg().bold()),
-                if p.filter.is_empty() {
-                    Span::styled(" filter", th::MUTED.fg())
-                } else {
-                    Span::raw(format!(" {shown}"))
-                },
+                Span::styled("/", th::MUTED.fg()),
+                field,
+                Span::raw(" ".repeat(w.saturating_sub(used))),
+                Span::styled(count, th::MUTED.fg()),
             ]),
             filter_a,
         );
-        f.set_cursor_position((filter_a.x + 3 + shown.width() as u16, filter_a.y));
+        f.render_widget(Line::styled("─".repeat(w), th::BORDER.fg()), rule_a);
+        f.set_cursor_position((filter_a.x + 2 + shown.width() as u16, filter_a.y));
         if rows.is_empty() {
             let none = if self.threads.is_empty() {
-                " no threads yet"
+                "no sessions yet"
             } else {
-                " no matching threads"
+                "no matching sessions"
             };
             f.render_widget(Line::styled(none, th::MUTED.fg()), list_a);
             return;
         }
         let h = list_a.height as usize;
         let sel = p.sel.min(rows.len() - 1);
-        // The rows of the list: a header where the project changes, then its threads.
-        let mut shown: Vec<(Option<usize>, Line)> = vec![];
+        // Blocks of lines: a project header, or a thread (what its click is, its lines).
+        let tall = w >= 56;
+        let mut blocks: Vec<(Option<usize>, Vec<Line>)> = vec![];
         for (i, t) in rows.iter().enumerate() {
-            if i == 0 || rows[i - 1].project != t.project {
-                let n = rows.iter().filter(|o| o.project == t.project).count();
-                shown.push((None, project_row(&t.project, n, w)));
+            let group = |o: &Thread| (self.host_of(&o.id), o.project.clone());
+            if i == 0 || group(rows[i - 1]) != group(t) {
+                let n = rows.iter().filter(|o| group(o) == group(t)).count();
+                let host = self.host_of(&t.id).map(|i| self.peers[i].name.as_str());
+                blocks.push((None, vec![project_row(&t.project, host, n, w)]));
             }
-            shown.push((Some(i), self.picker_row(t, i == sel, w)));
+            blocks.push((
+                Some(i),
+                self.picker_item(t, i == sel, w, (tall, head.width >= 60)),
+            ));
         }
-        let on = shown.iter().position(|(i, _)| *i == Some(sel)).unwrap_or(0);
-        let first = (on + 1).saturating_sub(h);
-        let lines: Vec<Line> = shown
-            .into_iter()
-            .skip(first)
-            .take(h)
-            .enumerate()
-            .map(|(y, (i, line))| {
-                if let Some(i) = i {
-                    let at = list_a.y + y as u16;
-                    self.hit(Rect::new(list_a.x, at, list_a.width, 1), Hit::Pick(i));
-                }
-                line
-            })
-            .collect();
+        let on = blocks
+            .iter()
+            .position(|(i, _)| *i == Some(sel))
+            .unwrap_or(0);
+        let (mut top, mut used) = (on, blocks[on].1.len());
+        while top > 0 && used + blocks[top - 1].1.len() <= h {
+            top -= 1;
+            used += blocks[top].1.len();
+        }
+        let mut lines: Vec<Line> = vec![];
+        for (i, l) in blocks.into_iter().skip(top) {
+            if lines.len() >= h {
+                break;
+            }
+            if let Some(i) = i {
+                let at = list_a.y + lines.len() as u16;
+                let n = l.len().min(h - lines.len()) as u16;
+                self.hit(Rect::new(list_a.x, at, list_a.width, n), Hit::Pick(i));
+            }
+            lines.extend(l);
+        }
+        lines.truncate(h);
         f.render_widget(Paragraph::new(lines), list_a);
     }
 
-    /// `▸ ● claude  title            t3 5m`, workers indented under their coordinator.
-    fn picker_row(&self, t: &Thread, on: bool, w: usize) -> Line<'static> {
+    /// The last text of `kind` the transcript of `id` has here, in one line.
+    fn last_text(&self, id: &str, kind: EventKind) -> Option<String> {
+        let e = self.events.get(id)?.iter().rev().find(|e| e.kind == kind)?;
+        let text = flat(&e.payload["text"])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        Some(text).filter(|t| !t.is_empty())
+    }
+
+    /// One thread of the picker: see `draw_picker`.
+    fn picker_item(
+        &self,
+        t: &Thread,
+        on: bool,
+        w: usize,
+        (tall, wide): (bool, bool),
+    ) -> Vec<Line<'static>> {
         let (state, glyph, color) = state_style(t.state);
         let glyph = if t.state == State::Running {
             self.spinner().to_string()
@@ -1634,62 +1640,93 @@ impl App {
             (Role::Coordinator { .. }, _) => "C ",
             (Role::Worker { .. }, _) => "  W ",
         };
+        let (badge, off) = (self.badge(&t.id), self.offline(&t.id));
+        // `@mini` after the title of a saved host's thread, when the row is wide enough for it.
+        let at = badge
+            .filter(|_| wide && self.host_of(&t.id).is_some())
+            .map_or(String::new(), |h| format!(" @{h}"));
         let last = Some(t.updated_at)
             .filter(|ts| *ts > 0)
             .or_else(|| self.events.get(&t.id).and_then(|e| e.last()).map(|e| e.ts));
-        // Wide terminals name the thread that made this one; narrow ones keep the arrow.
-        let from = t
-            .created_by
-            .as_deref()
-            .filter(|_| w >= 70)
-            .map(|p| format!(" ↳ from {}", clip(&self.parent_label(p), 24)))
-            .unwrap_or_default();
-        let tail = format!(
-            "{from}{}{}{}",
-            if t.archived_at.is_some() {
-                " archived"
-            } else {
-                ""
-            },
-            if t.imported_from.is_some() { " t3" } else { "" },
-            last.map_or(String::new(), |ts| format!(" {}", age(ts)))
-        );
-        let head = format!(
-            "{}{role}",
-            if on {
-                format!("{} ", icon(Icon::Select))
-            } else {
-                "  ".into()
-            }
-        );
-        let prov = provider_name(&t.provider);
-        // Wide terminals also spell the state out.
-        let word = if w >= 70 {
-            format!(" {state:<8}")
+        let age = last.map_or(String::new(), age);
+        let lead = if on {
+            format!("{} ", icon(Icon::Select))
         } else {
-            String::new()
+            "  ".into()
         };
-        let fixed = head.width() + 2 + prov.width() + 1 + word.width();
-        let room = w.saturating_sub(fixed + tail.width() + 1);
-        let label = clip(&self.label(t), room);
-        let pad = " ".repeat(room.saturating_sub(label.width()) + 1);
-        let line = Line::from(vec![
-            Span::raw(head),
-            Span::styled(format!("{glyph} "), color.fg()),
-            Span::styled(prov, th::MUTED.fg()),
-            Span::styled(word, color.fg()),
-            Span::raw(format!(" {label}{pad}")),
-            Span::styled(tail, th::MUTED.fg()),
-        ]);
-        if on {
-            line.style(
-                Style::new()
-                    .bg(th::HILITE.bg_color())
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            line
+        // Title, then the age flush right.
+        let head = format!("{lead}{role}");
+        let room = w.saturating_sub(head.width() + 2 + age.width() + 1 + at.width());
+        let title = clip(&self.label(t), room);
+        let pad = " ".repeat(room.saturating_sub(title.width()) + 1);
+        let mut out = vec![Line::from(vec![
+            Span::styled(
+                head,
+                if on {
+                    th::ACCENT.fg().bold()
+                } else {
+                    Style::new()
+                },
+            ),
+            Span::styled(
+                format!("{glyph} "),
+                if off { th::MUTED.fg() } else { color.fg() },
+            ),
+            Span::styled(
+                title,
+                match (on, off) {
+                    (_, true) => th::MUTED.fg(),
+                    (true, _) => th::TEXT.fg().bold(),
+                    _ => th::TEXT.fg(),
+                },
+            ),
+            Span::styled(at, th::DIM.fg()),
+            Span::raw(pad),
+            Span::styled(age, th::MUTED.fg()),
+        ])];
+        let indent = " ".repeat(lead.width() + role.width() + 2);
+        let plain = |text: String, st: Style| {
+            Line::from(vec![
+                Span::raw(indent.clone()),
+                Span::styled(clip(&text, w.saturating_sub(indent.width() + 1)), st),
+            ])
+        };
+        let mut meta = vec![provider_name(&t.provider)];
+        if let Some(wt) = &t.worktree {
+            meta.push(wt.branch.clone());
         }
+        if let (true, Some(p)) = (tall, &t.created_by) {
+            meta.push(format!("from {}", clip(&self.parent_label(p), 24)));
+        }
+        meta.push(state.to_string());
+        if t.archived_at.is_some() {
+            meta.push("archived".into());
+        }
+        if t.imported_from.is_some() {
+            meta.push("t3".into());
+        }
+        if off {
+            meta.push("offline".into());
+        }
+        if on || tall {
+            let host = badge.map_or(String::new(), |h| format!(" · {h}"));
+            out.push(plain(format!("{}{host}", meta.join(" / ")), th::MUTED.fg()));
+        }
+        if on && tall {
+            if let Some(p) = self.last_text(&t.id, EventKind::UserMsg) {
+                out.push(plain(p, th::TEXT.fg()));
+            }
+            if let Some(a) = self.last_text(&t.id, EventKind::AgentText) {
+                out.push(plain(a, th::MUTED.fg()));
+            }
+        }
+        if tall && !on {
+            out.push(Line::default());
+        }
+        if on {
+            out = out.into_iter().map(th::lift).collect();
+        }
+        out
     }
 
     fn draw_import(&self, f: &mut Frame, m: &Import, head: Rect, body: Rect) {
@@ -1711,8 +1748,9 @@ impl App {
             let at = body.y + 2 * (i - first) as u16;
             self.hit(Rect::new(body.x, at, body.width, 2), Hit::Import(i));
             let done = t.imported_thread.is_some();
+            let ok = format!("[{}]", icon(Icon::Check));
             let mark = if done {
-                "[✓]"
+                ok.as_str()
             } else if m.marked.contains(&t.t3_thread_id) {
                 "[x]"
             } else {
@@ -1880,34 +1918,26 @@ fn spread<'a>(mut left: Vec<Span<'a>>, right: Vec<Span<'a>>, w: usize) -> Line<'
     Line::from(left)
 }
 
-/// The header row of a project in the resume list: its folder, the rest of the path dim, and
-/// how many threads follow.
-fn project_row(project: &str, n: usize, w: usize) -> Line<'static> {
-    let name = project
-        .trim_end_matches('/')
-        .rsplit('/')
-        .next()
-        .filter(|s| !s.is_empty())
-        .unwrap_or(project);
-    let count = format!(" ({n})");
-    let room = w.saturating_sub(count.width() + 3);
-    let name = clip(name, room);
-    let dir = project
-        .trim_end_matches('/')
-        .strip_suffix(name.as_str())
-        .unwrap_or_default();
-    let left = name.width() + count.width() + 1;
+/// The header row of a project in the resume list: its path, how many threads follow, and a
+/// dashed rule to the edge.
+fn project_row(project: &str, host: Option<&str>, n: usize, w: usize) -> Line<'static> {
+    let count = format!(" ({n}){}", host.map_or(String::new(), |h| format!(" @{h}")));
+    let path = short_path(
+        project.trim_end_matches('/'),
+        w.saturating_sub(count.width() + 6),
+    );
+    let used = path.width() + count.width() + 1;
     Line::from(vec![
-        Span::styled(format!(" {name}"), th::ACCENT.fg().bold()),
+        Span::styled(path, th::MUTED.fg().bold()),
         Span::styled(count, th::MUTED.fg()),
         Span::styled(
-            format!("  {}", clip(dir, w.saturating_sub(left + 2))),
-            th::DIM.fg(),
+            format!(" {}", "┄".repeat(w.saturating_sub(used))),
+            th::BORDER.fg(),
         ),
     ])
 }
 
-fn bar(title: &str, right: &str, w: usize) -> Line<'static> {
+pub(super) fn bar(title: &str, right: &str, w: usize) -> Line<'static> {
     let room = w.saturating_sub(title.width() + 3);
     Line::from(vec![
         Span::styled(format!(" {title} "), th::BG.on(th::ACCENT).bold()),
@@ -1915,7 +1945,7 @@ fn bar(title: &str, right: &str, w: usize) -> Line<'static> {
     ])
 }
 
-pub(super) fn state_style(s: State) -> (&'static str, String, Rgb) {
+pub(super) fn state_style(s: State) -> (&'static str, String, th::Role) {
     match s {
         State::Idle => ("idle", icon(Icon::Idle), th::OK),
         State::Running => ("running", icon(Icon::Running), th::WARNING),
@@ -2006,7 +2036,7 @@ pub(super) fn wrap(out: &mut Vec<Line<'static>>, text: &str, w: usize, style: St
     }
 }
 
-fn fold(para: &str, room: usize) -> Vec<String> {
+pub(super) fn fold(para: &str, room: usize) -> Vec<String> {
     fold_rows(para, room).into_iter().map(|r| r.text).collect()
 }
 

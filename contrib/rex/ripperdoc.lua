@@ -1,12 +1,13 @@
 -- ripperdoc key mode for Rex: open ripperdoc threads from the keyboard.
 --
 -- Load it from your Rex init.lua with one line (adjust the path to this repository):
---   dofile(os.getenv("HOME") .. "/.t3/projects/ripperdoc-tui/contrib/rex/ripperdoc.lua")
+--   dofile(os.getenv("HOME") .. "/code/ripperdoc-tui/contrib/rex/ripperdoc.lua")
 -- then `rex config reload`.
 --
 -- Press ENTER_KEY, then one key:
 --   n / shift+n   new thread (`rip`) in a split to the right / in a new tab, in this pane's cwd
 --   t / shift+t   pick a thread (newest first) and open it (`rip tui --thread ID`) in a split / a new tab
+--   w             `rip watch --all-hosts` in a new tab: Rex notifications for every host's threads
 --   Esc           leave the mode
 -- The mode is one-shot: it ends after any shortcut.
 
@@ -108,11 +109,18 @@ local function new(ctx, where)
   open(ctx, where, pane_cwd(ctx), { RIP }, "rip")
 end
 
+-- Headless notifier: sets this tab's block status when a thread needs you or finishes. Leave the
+-- tab open (or start `rip watch --all-hosts` from your shell profile in a pane you keep).
+local function watch(ctx)
+  open(ctx, "tab", pane_cwd(ctx), { RIP, "watch", "--all-hosts" }, "ripperdoc watch")
+end
+
 local thread_args = { thread = "string?" }
 rex.action{ name = "rip_new", title = "ripperdoc: New Thread (split)", run = function(ctx) new(ctx, "split") end }
 rex.action{ name = "rip_new_tab", title = "ripperdoc: New Thread (tab)", run = function(ctx) new(ctx, "tab") end }
 rex.action{ name = "rip_thread", title = "ripperdoc: Open Thread (split)", args = thread_args,
   run = function(ctx, args) pick(ctx, "split", args) end }
+rex.action{ name = "rip_watch", title = "ripperdoc: Watch All Hosts (tab)", run = function(ctx) watch(ctx) end }
 rex.action{ name = "rip_thread_tab", title = "ripperdoc: Open Thread (tab)", args = thread_args,
   run = function(ctx, args) pick(ctx, "tab", args) end }
 
@@ -123,3 +131,4 @@ rex.bind(MODE .. "/n", "rip_new")
 rex.bind(MODE .. "/shift+n", "rip_new_tab")
 rex.bind(MODE .. "/t", "rip_thread")
 rex.bind(MODE .. "/shift+t", "rip_thread_tab")
+rex.bind(MODE .. "/w", "rip_watch")

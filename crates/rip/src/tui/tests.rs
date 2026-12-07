@@ -1,4 +1,3 @@
-use super::logo::{neon_rgb, paint};
 use super::ui::{clip, fit, short_path, wrap};
 use super::*;
 use ratatui::{Terminal, backend::TestBackend, style::Color, style::Style};
@@ -128,12 +127,16 @@ fn home_renders_at_all_sizes() {
         // input box has to be there.
         assert!(text.contains('╭') && text.contains('╯'), "{w}x{h}\n{text}");
     }
-    // The block logo needs room; smaller screens get half blocks, then plain text.
-    let first = |w, h| logo::rows(w, h)[0].trim().to_string();
-    assert!(render(&mut a, 160, 40).contains(&first(120, 40)));
-    assert!(render(&mut a, 80, 24).contains(&first(80, 24)));
-    assert_ne!(first(120, 40), first(80, 24));
-    assert!(render(&mut a, 45, 30).contains("RIPPERDOC"));
+    // The logo takes the width of the card (up to 76 columns inside it); the narrowest screens get
+    // the one-row mark.
+    let first = |w| logo::pick(w, 40).text()[0].trim().to_string();
+    assert!(render(&mut a, 160, 40).contains(&first(160)));
+    assert!(render(&mut a, 80, 24).contains(&first(80)));
+    assert!(render(&mut a, 60, 30).contains(&first(60)));
+    assert_ne!(first(160), first(60));
+    // The phone's 44-column logo has no frame around it.
+    let phone = render(&mut a, 45, 30);
+    assert!(phone.contains(&first(45)));
     assert!(render(&mut a, 22, 20).contains("RIPPERDOC"));
 }
 
@@ -186,14 +189,13 @@ fn thread_view_renders_at_all_sizes() {
         for want in [
             "claude",
             "⎇ rip/x",
-            "approvals 1/1",
             "❯ hello there",
             "reply text",
             "⏺ Bash  ls -la",
             "↳ total 0",
             "◆ Approval: Bash rm x",
-            "approvals 1/1",
-            "Esc:home",
+            "1 Allow once",
+            "1-4:answer",
         ] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
@@ -250,11 +252,10 @@ fn overlays_render_at_all_sizes() {
         let text = render(&mut a, w, h);
         for want in [
             "Resume",
-            "4 threads",
+            "4 sessions",
             "Imported conversation",
             "orchestrate prog",
             "worker u1",
-            "t3",
         ] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
@@ -357,6 +358,24 @@ fn import_marks_skip_imported_threads() {
 }
 
 #[test]
+fn the_logo_is_still_while_typing_and_the_tagline_is_the_constant() {
+    let (mut a, _l) = app();
+    a.anim = true;
+    a.t = 0.05; // inside the boot
+    let boot = render(&mut a, 120, 40);
+    assert!(boot.contains("> jacking in_"), "{boot}");
+    a.input = "x".into();
+    let typing = render(&mut a, 120, 40);
+    assert!(
+        typing.contains(logo::TAGLINE) && !typing.contains("jacking"),
+        "{typing}"
+    );
+    a.input.clear();
+    a.t = 30.0;
+    assert!(render(&mut a, 120, 40).contains(logo::TAGLINE));
+}
+
+#[test]
 fn the_screen_only_moves_on_home() {
     let (mut a, _l) = app();
     a.anim = true;
@@ -367,19 +386,12 @@ fn the_screen_only_moves_on_home() {
     a.overlay = Some(Overlay::Picker(Picker::default()));
     assert!(!a.moving());
     a.overlay = None;
+    // Not while typing: the prompt is the user's, the logo holds still.
+    a.input = "hel".into();
+    assert!(!a.moving());
+    a.input.clear();
     a.anim = false;
     assert!(!a.moving());
-}
-
-#[test]
-fn the_rx_home_gradient_moves_with_time_and_falls_back_to_256_colours() {
-    assert_ne!(neon_rgb(5, 0, 0.0), neon_rgb(5, 0, 0.9));
-    assert_ne!(neon_rgb(0, 0, 0.0), neon_rgb(30, 0, 0.0));
-    assert!(matches!(paint(neon_rgb(1, 1, 0.0), true), Color::Rgb(..)));
-    assert!(matches!(
-        paint(neon_rgb(1, 1, 0.0), false),
-        Color::Indexed(16..=231)
-    ));
 }
 
 #[test]
@@ -867,10 +879,7 @@ fn the_work_indicator_sits_right_above_the_prompt() {
     // Waiting for an approval does not spin; an idle thread shows nothing.
     a.upsert(thread(id, State::AwaitingApproval));
     let text = render(&mut a, 45, 20);
-    assert!(
-        text.contains("◆ Waiting for approval") && !text.contains('⠹'),
-        "{text}"
-    );
+    assert!(!text.contains("Thinking") && !text.contains('⠹'), "{text}");
     a.upsert(thread(id, State::Idle));
     let text = render(&mut a, 45, 20);
     assert!(
@@ -982,12 +991,11 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
     ]));
     let wide = render(&mut a, 120, 40);
     let head = wide.lines().next().unwrap();
-    for want in [
-        "58K / 256K",
-        "5h ▓▓▓░ 75% ↻1h12m · 7d 18% · $0.42 · ~3.0 Wh",
-    ] {
+    for want in ["58K / 256K", "5h ▓▓▓░ 75% ↻1h12m · 7d 18%"] {
         assert!(head.contains(want), "{want}\n{wide}");
     }
+    // The cost and the energy are not header chips any more.
+    assert!(!head.contains('$') && !head.contains("Wh"), "{wide}");
     assert!(!wide.contains("opus") && !wide.contains("limit"), "{wide}");
     // The tokens the turn has added to the context.
     assert!(
@@ -1006,7 +1014,7 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
         mid.lines()
             .next()
             .unwrap()
-            .contains("5h 75% ↻1h12m · 7d 18% · $0.42"),
+            .contains("5h 75% ↻1h12m · 7d 18%"),
         "{mid}"
     );
     let narrow = render(&mut a, 45, 30);
@@ -1226,17 +1234,17 @@ fn thinking_is_one_dim_line_with_the_last_words() {
     // A thin bar in front of the last words, at most three rows of them.
     let row = rows
         .iter()
-        .find(|r| r.starts_with("   ┃ ") && r.ends_with("and the final conclusion"))
+        .find(|r| r.starts_with("    ┃ ") && r.ends_with("and the final conclusion"))
         .unwrap_or_else(|| panic!("no thinking line\n{text}"));
     assert!(row.chars().count() <= 45, "{row}");
-    assert!(rows.iter().filter(|r| r.starts_with("   ┃ ")).count() <= 3);
+    assert!(rows.iter().filter(|r| r.starts_with("    ┃ ")).count() <= 3);
     assert!(!text.contains("very first idea"), "{text}");
     assert_eq!(text.matches("Thinking…").count(), 1, "{text}");
     // The text starts: the bar is gone and the thought is one line with its time.
     a.net(Msg::Delta(epoch, id.into(), "text".into(), "Answer".into()));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("Answer") && !rows_of(&text).iter().any(|r| r.starts_with("   ┃ ")),
+        text.contains("Answer") && !rows_of(&text).iter().any(|r| r.starts_with("    ┃ ")),
         "{text}"
     );
     assert!(text.contains("◆ Thought for 0."), "{text}");
@@ -1264,16 +1272,8 @@ fn spinners_show_in_the_picker_and_on_home() {
     a.overlay = Some(Overlay::Picker(Picker::default()));
     let text = render(&mut a, 45, 20);
     let rows = rows_of(&text);
-    assert!(
-        rows.iter()
-            .any(|r| r.contains("⠸ claude") && r.contains("long job")),
-        "{text}"
-    );
-    assert!(
-        rows.iter()
-            .any(|r| r.contains("● claude") && r.contains("done job")),
-        "{text}"
-    );
+    assert!(rows.iter().any(|r| r.contains("⠸ long job")), "{text}");
+    assert!(rows.iter().any(|r| r.contains("● done job")), "{text}");
     // Nothing runs, nothing ticks: the screen is redrawn for events only.
     a.upsert(thread("ff66ff66-1", State::Idle));
     assert!(!a.spinning());
@@ -1468,11 +1468,12 @@ fn arrows_wheel_and_halves_scroll_and_a_row_says_where_you_are() {
         text.contains("fn f99() {}") && !text.contains(" ↓ "),
         "{text}"
     );
-    // Three lines per press with an empty prompt, both ways; the wheel does the same.
-    a.key(key(KeyCode::Up));
-    a.key(key(KeyCode::Up));
+    // Three lines per alt+arrow, both ways; the wheel does the same.
+    let alt = |c| KeyEvent::new(c, KeyModifiers::ALT);
+    a.key(alt(KeyCode::Up));
+    a.key(alt(KeyCode::Up));
     assert_eq!(a.scroll, 6);
-    a.key(key(KeyCode::Down));
+    a.key(alt(KeyCode::Down));
     assert_eq!(a.scroll, 3);
     a.mouse_event(wheel(MouseEventKind::ScrollUp));
     assert_eq!(a.scroll, 6);
@@ -1489,7 +1490,7 @@ fn arrows_wheel_and_halves_scroll_and_a_row_says_where_you_are() {
     a.key(ctrl('d'));
     assert_eq!(a.scroll, 0);
     // Off the bottom a row of its own says so (and how to get back).
-    a.key(key(KeyCode::Up));
+    a.key(alt(KeyCode::Up));
     let text = render(&mut a, 45, 24);
     assert!(text.contains(" ↓ ctrl+e bottom"), "{text}");
     // With text in the prompt the arrows move its cursor; only alt+up/down scroll.
@@ -1568,7 +1569,7 @@ fn enter_queues_in_a_turn_ctrl_s_steers_and_an_idle_thread_just_sends() {
     assert_eq!(a.job.take().unwrap().mode, "steer");
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("Ctrl+c:stop │ Ctrl+s:steer │ Enter:queue"),
+        text.contains("Esc Esc:stop │ Ctrl+s:steer │ Enter:queue"),
         "{text}"
     );
 
@@ -1680,10 +1681,10 @@ fn ctrl_x_unqueues_ctrl_c_and_esc_esc_stop_and_enter_resumes_a_held_queue() {
 
     // Esc has to be pressed twice, in a row, to stop a working agent.
     a.key(key(KeyCode::Esc));
-    assert!(a.armed && calls.try_recv().is_err());
+    assert!(a.armed.is_some() && calls.try_recv().is_err());
     assert!(render(&mut a, 45, 20).contains("esc again to stop"));
     a.key(key(KeyCode::Char('x')));
-    assert!(!a.armed, "any other key disarms");
+    assert!(a.armed.is_none(), "any other key disarms");
     a.key(key(KeyCode::Esc));
     a.key(key(KeyCode::Esc));
     assert_eq!(
@@ -1716,6 +1717,9 @@ fn ctrl_c_leaves_an_idle_thread_and_esc_goes_home() {
     a.key(key(KeyCode::Esc));
     assert_eq!(a.screen, Screen::Home);
     open(&mut a, "6600ff66-6", State::Idle);
+    a.key(ctrl('c'));
+    assert!(!a.quit && a.quit_at.is_some(), "the first one only asks");
+    assert!(render(&mut a, 45, 20).contains("press Ctrl+c again to quit"));
     a.key(ctrl('c'));
     assert!(a.quit);
 }
@@ -1830,7 +1834,7 @@ fn tool_calls_between_messages_are_one_line_and_ctrl_t_opens_them() {
     assert_eq!(rows.iter().filter(|r| r.trim() == sum).count(), 1, "{text}");
     assert!(!text.contains("⏺ Bash"), "{text}");
     // Worked together as one tool group indented under the message.
-    assert!(rows.iter().any(|r| r.starts_with("    ◈ Ran")), "{text}");
+    assert!(rows.iter().any(|r| r.starts_with("     ◈ Ran")), "{text}");
     assert!(
         text.contains("all done") && text.contains("❯ fix it"),
         "{text}"
@@ -1838,10 +1842,10 @@ fn tool_calls_between_messages_are_one_line_and_ctrl_t_opens_them() {
     // At 45 columns the failure still shows; the sentence is cut.
     let narrow = render(&mut a, 45, 24);
     assert!(
-        narrow.contains("◈ Ran 3 commands, edited 2 fi… · 1 failed"),
+        narrow.contains("◈ Ran 3 commands, edited 2 f… · 1 failed"),
         "{narrow}"
     );
-    assert!(narrow.contains("Ctrl+t:tools"), "footer: {narrow}");
+    assert!(narrow.contains("?:help"), "footer: {narrow}");
     // ctrl+t opens every group (and keeps the choice), ctrl+t again folds them.
     a.key(ctrl('t'));
     assert!(a.tools_open && state::read_tools(&a.home));
@@ -1880,7 +1884,8 @@ fn ctrl_t_still_imports_on_home_and_an_approval_is_never_folded() {
     ));
     a.events.insert(id.into(), evs);
     let text = render(&mut a, 45, 24);
-    assert!(text.contains("◈ Ran 3 commands"), "{text}");
+    // The last call has no result: the group is in the present tense while the approval waits.
+    assert!(text.contains("◈ Running 3 commands"), "{text}");
     assert!(text.contains("◆ Approval: Bash rm x"), "{text}");
     assert!(!text.contains("APPROVAL NEEDED"), "{text}");
 }
@@ -1918,6 +1923,94 @@ fn the_group_being_written_shows_the_tool_in_use() {
         text.contains("◈ Explored 1 file, ran 2 commands, edited 1 file") && !text.contains("now:"),
         "{text}"
     );
+}
+
+#[test]
+fn a_group_whose_tool_waits_for_an_approval_says_so_in_the_present_tense() {
+    let (mut a, _l) = app();
+    let id = "7003aa11-2";
+    open(&mut a, id, State::AwaitingApproval);
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            call(id, 2, "Read", "a"),
+            result(id, 3, 2, "x", false),
+            call(id, 4, "Bash", "rm x"),
+            ev(
+                id,
+                5,
+                EventKind::StateChanged,
+                json!({"state": "awaiting_approval"}),
+            ),
+            ev(
+                id,
+                6,
+                EventKind::ApprovalRequest,
+                json!({"request_id": "r", "tool_call": {"title": "Bash", "rawInput": {"command": "rm x"}},
+                       "options": [{"name": "Allow"}, {"name": "Deny"}]}),
+            ),
+        ],
+    );
+    let text = render(&mut a, 100, 24);
+    assert!(
+        text.contains("◈ Exploring 1 file, running 1 command · Waiting for approval"),
+        "{text}"
+    );
+    // A call that has its result is past: nothing waits, nothing runs.
+    a.upsert(thread(id, State::Idle));
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            call(id, 2, "Bash", "ls"),
+            result(id, 3, 2, "x", true),
+        ],
+    );
+    let text = render(&mut a, 100, 24);
+    assert!(text.contains("◈ Ran 1 command · 1 failed"), "{text}");
+}
+
+#[test]
+fn the_hint_of_a_group_unfolds_that_group_alone_and_ctrl_t_folds_all_again() {
+    let (mut a, _l) = app();
+    let id = "7003aa11-3";
+    open(&mut a, id, State::Idle);
+    let say = |seq: u64, t: &str| ev(id, seq, EventKind::AgentText, json!({"text": t}));
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            call(id, 2, "Bash", "first"),
+            result(id, 3, 2, "one", false),
+            say(4, "between"),
+            call(id, 5, "Bash", "second"),
+            result(id, 6, 5, "two", false),
+            say(7, "end"),
+        ],
+    );
+    let text = render(&mut a, 80, 24);
+    assert_eq!(text.matches("◈ Ran 1 command").count(), 2, "{text}");
+    // The hint of the first group is its own button: that group opens, the other stays a line.
+    let first = text
+        .lines()
+        .position(|l| l.contains("◈ Ran 1 command"))
+        .unwrap();
+    let hint = text.lines().nth(first).unwrap();
+    let col = hint[..hint.find("ctrl+t").unwrap()].chars().count();
+    click_at(&mut a, col as u16 + 1, first as u16);
+    let text = render(&mut a, 80, 24);
+    assert!(
+        text.contains("⏺ Bash  first") && !text.contains("⏺ Bash  second"),
+        "{text}"
+    );
+    assert_eq!(text.matches("◈ Ran 1 command").count(), 1, "{text}");
+    assert!(!a.tools_open);
+    // Ctrl+t is still for all of them, and starts over from folded groups.
+    a.key(ctrl('t'));
+    a.key(ctrl('t'));
+    let text = render(&mut a, 80, 24);
+    assert_eq!(text.matches("◈ Ran 1 command").count(), 2, "{text}");
 }
 
 #[test]
@@ -2335,43 +2428,28 @@ fn the_agent_layer_lists_agents_models_and_efforts_at_any_width() {
         let text = render(&mut a, w, h);
         for want in [
             "Agent & model",
-            "[claude]",
-            "grok",
+            "Agent",
+            "claude",
             "Model",
-            "[default]",
-            "opus",
-            "sonnet",
-            "haiku",
+            "default",
             "Effort",
-            "low",
-            "medium",
-            "high",
-            "max",
             "[ Switch ]",
             "Same session continues",
         ] {
             assert!(text.contains(want), "{w}x{h}: {want} missing in\n{text}");
         }
-        // Nothing runs off the screen: every row fits, including the effort row of 45 columns.
+        // Nothing runs off the screen: every row fits.
         assert!(
             text.lines().all(|l| l.chars().count() <= w as usize),
             "{text}"
         );
     }
-    // Wide enough for the whole of every row.
-    let text = render(&mut a, 45, 24);
-    assert!(
-        text.contains("[default] low medium high xhigh max"),
-        "{text}"
-    );
-    // 40 columns: the row flows onto a second line, so every option stays in view, whichever is
-    // chosen.
+    // Each row shows its current value and ←→ steps through the rest, at 40 columns too.
     for k in [KeyCode::Down, KeyCode::Down, KeyCode::Left] {
         a.key(key(k));
     }
     let text = render(&mut a, 40, 20);
-    assert!(text.contains("[max]") && text.contains("xhigh"), "{text}");
-    assert!(!text.contains('‹'), "{text}");
+    assert!(text.contains("max ‹ ›"), "{text}");
     assert!(text.lines().all(|l| l.chars().count() <= 40), "{text}");
     a.key(key(KeyCode::Esc));
     assert!(a.overlay.is_none());
@@ -2404,7 +2482,7 @@ fn the_agent_layer_picks_with_keys_and_clicks_and_switches_the_thread() {
     }
     let text = render(&mut a, 60, 24);
     assert!(
-        text.contains("[sonnet]") && text.contains("[max]"),
+        text.contains("sonnet ‹ ›") && text.contains("max ‹ ›"),
         "{text}"
     );
     a.key(key(KeyCode::Enter));
@@ -2421,14 +2499,10 @@ fn the_agent_layer_picks_with_keys_and_clicks_and_switches_the_thread() {
     a.key(ctrl('p'));
     calls.recv_timeout(Duration::from_secs(2)).unwrap();
     let text = render(&mut a, 60, 24);
-    click_on(&mut a, &text, "grok");
+    click_on(&mut a, &text, "Agent");
     let text = render(&mut a, 60, 24);
     assert!(
-        text.contains("[grok]") && text.contains("New session;"),
-        "{text}"
-    );
-    assert!(
-        text.contains("Nothing") || text.contains("[default]"),
+        text.contains("grok ‹ ›") && text.contains("New session;"),
         "{text}"
     );
     click_on(&mut a, &text, "[ Switch ]");
@@ -2520,17 +2594,19 @@ fn the_scrollbar_is_dark_at_the_end_and_shows_where_a_scrolled_transcript_is() {
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
         (0..h)
-            .filter(|y| buf[(w - 1, *y)].symbol() == "█")
+            .filter(|y| buf[(w - 1, *y)].symbol() == "▐")
             .map(|y| (y, buf[(w - 1, y)].fg))
             .collect::<Vec<_>>()
     };
-    let at_end = thumb(&mut a);
-    assert!(!at_end.is_empty(), "a thumb for a long transcript");
-    assert!(at_end.iter().all(|(_, c)| *c == theme::BORDER.color()));
+    // Following the end there is nothing to show; scrolled back, the thumb says where.
+    assert!(thumb(&mut a).is_empty(), "no thumb at the end");
     a.scroll = 10;
     let up = thumb(&mut a);
-    assert!(up.iter().all(|(_, c)| *c == theme::MUTED.color()));
-    assert!(up[0].0 < at_end[0].0, "the thumb moves up with the view");
+    assert!(!up.is_empty(), "a thumb for a long transcript");
+    assert!(up.iter().all(|(_, c)| *c == theme::BORDER.color()));
+    a.scroll = 20;
+    let more = thumb(&mut a);
+    assert!(more[0].0 < up[0].0, "the thumb moves up with the view");
 }
 
 /// A transcript subscription that needs no network, so that opening a thread stays offline.
@@ -2614,33 +2690,42 @@ fn clicking_an_import_row_marks_it_and_one_already_imported_opens() {
 }
 
 #[test]
-fn clicking_a_tool_group_folds_and_opens_like_ctrl_t() {
+fn clicking_a_tool_group_opens_the_full_output_of_its_turn() {
     let (mut a, _l) = app();
     let id = "7020aa11-1";
     open(&mut a, id, State::Idle);
     a.events.insert(id.into(), tool_run(id));
     let text = render(&mut a, 80, 24);
     click_on(&mut a, &text, "◈ Ran 3 commands");
-    assert!(a.tools_open);
-    let text = render(&mut a, 80, 30);
-    assert_eq!(text.matches("⏺ Bash  cmd").count(), 3, "{text}");
-    click_on(&mut a, &text, "⏺ Bash  cmd");
-    assert!(!a.tools_open);
+    let Some(Overlay::Viewer(v)) = &a.overlay else {
+        panic!("no layer\n{text}")
+    };
+    assert!(v.title.starts_with("Tools"), "{}", v.title);
+    assert_eq!(v.text.matches("▸ Bash  cmd").count(), 3, "{}", v.text);
+    assert!(v.text.contains("  boom") && v.text.contains("(failed)"));
+    // The layer is a screen of its own and Esc brings the transcript back, still folded.
+    let text = render(&mut a, 80, 24);
+    assert!(
+        text.contains("Tools · turn 1") && text.contains("y copy"),
+        "{text}"
+    );
+    a.key(key(KeyCode::Esc));
+    assert!(a.overlay.is_none() && !a.tools_open);
     // Elsewhere in the transcript nothing happens.
     let text = render(&mut a, 80, 24);
     click_on(&mut a, &text, "all done");
-    assert!(!a.tools_open);
+    assert!(a.overlay.is_none());
 }
 
 #[test]
-fn clicking_a_subagent_line_toggles_the_blocks_too() {
+fn clicking_a_subagent_line_opens_the_output_too() {
     let (mut a, _l) = app();
     let id = "7021aa11-1";
     open(&mut a, id, State::Idle);
     a.events.insert(id.into(), subagent_run(id, true));
     let text = render(&mut a, 80, 24);
     click_on(&mut a, &text, "⧉ ");
-    assert!(a.tools_open);
+    assert!(matches!(a.overlay, Some(Overlay::Viewer(_))));
 }
 
 #[test]
@@ -2681,11 +2766,11 @@ fn clicking_the_prompt_goes_to_the_tail_of_a_thread() {
     a.events.insert(id.into(), history(id, 30));
     render(&mut a, 40, 20);
     a.scroll = 12;
-    a.armed = true;
+    a.armed = Some(Instant::now());
     let text = render(&mut a, 40, 20);
     click_on(&mut a, &text, "message");
     assert_eq!(a.scroll, 0);
-    assert!(!a.armed);
+    assert!(a.armed.is_none());
     // On Home the prompt already has the keyboard: nothing to do.
     a.go_home();
     let text = render(&mut a, 40, 20);
@@ -2714,7 +2799,9 @@ fn approval_buttons_answer_and_a_row_picks_the_request() {
     for (w, h) in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, w, h);
         assert!(
-            text.contains("✓ ") && text.contains("✕ ") && text.contains("approvals 1/2"),
+            text.contains("Allow once")
+                && text.contains("3 Deny")
+                && text.contains("approvals 1/2"),
             "{w}x{h}\n{text}"
         );
     }
@@ -2722,14 +2809,14 @@ fn approval_buttons_answer_and_a_row_picks_the_request() {
     click_on(&mut a, &text, "second-cmd");
     assert_eq!(a.chosen().unwrap().seq, 2);
     let text = render(&mut a, 40, 20);
-    click_on(&mut a, &text, "✓");
+    click_on(&mut a, &text, "Allow once");
     let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(method, "approval.respond");
     assert_eq!(params["request_id"], "r2");
     assert_eq!(params["decision"], "allow");
-    // The answered one is gone from the list; the other is denied with the red button.
+    // The answered one is gone from the list; the other is denied with the Deny row.
     let text = render(&mut a, 40, 20);
-    click_on(&mut a, &text, "✕");
+    click_on(&mut a, &text, "3 Deny");
     let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(params["request_id"], "r1");
     assert_eq!(params["decision"], "deny");
@@ -2763,17 +2850,17 @@ fn always_allow_shows_the_rule_before_it_is_saved() {
     for (w, h) in [(40, 20), (45, 24), (80, 24)] {
         let text = render(&mut a, w, h);
         assert!(
-            text.contains("∞ ") && text.contains("✎ "),
+            text.contains("Always allow") && text.contains("Deny with reason"),
             "{w}x{h}\n{text}"
         );
     }
     let text = render(&mut a, 80, 24);
     assert!(
-        text.contains("∞ always A") && text.contains("✎ reason D"),
+        text.contains("2 Always allow") && text.contains("4 Deny with reason"),
         "{text}"
     );
-    // Shift+a asks first: the rule is on screen and nothing has been sent.
-    a.key(key(KeyCode::Char('A')));
+    // 2 asks first: the rule is on screen and nothing has been sent.
+    a.key(key(KeyCode::Char('2')));
     let text = render(&mut a, 45, 24);
     assert!(
         text.contains("always allow?") && text.contains("Bash(cargo test:*)"),
@@ -2786,17 +2873,17 @@ fn always_allow_shows_the_rule_before_it_is_saved() {
     assert!(a.choice.is_none() && rx.try_recv().is_err());
     // The button asks too, and the yes button sends it.
     let text = render(&mut a, 45, 24);
-    click_on(&mut a, &text, "∞");
+    click_on(&mut a, &text, "Always allow");
     let text = render(&mut a, 45, 24);
     assert!(text.contains("Bash(cargo test:*)"), "{text}");
-    click_on(&mut a, &text, "✓");
+    click_on(&mut a, &text, "Save rule");
     let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(method, "approval.respond");
     assert_eq!(params["request_id"], "r1");
     assert_eq!(params["decision"], "allow");
     assert_eq!(params["always"], true);
     // A compound command gets its exact text as the rule, however long.
-    a.key(key(KeyCode::Char('A')));
+    a.key(key(KeyCode::Char('2')));
     a.key(key(KeyCode::Enter));
     let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(
@@ -2817,7 +2904,7 @@ fn a_long_rule_is_wrapped_and_a_plain_allow_asks_nothing() {
         id,
         &["echo one && echo two && echo three && echo four"],
     );
-    a.key(key(KeyCode::Char('A')));
+    a.key(key(KeyCode::Char('2')));
     let text = render(&mut a, 45, 24);
     // Over two rows at 45 columns, nothing is cut.
     assert!(
@@ -2825,8 +2912,8 @@ fn a_long_rule_is_wrapped_and_a_plain_allow_asks_nothing() {
         "{text}"
     );
     a.key(key(KeyCode::Esc));
-    // `a` stays a one-key answer without rule or reason.
-    a.key(key(KeyCode::Char('a')));
+    // `1` stays a one-key answer without rule or reason.
+    a.key(key(KeyCode::Char('1')));
     let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert!(params.get("always").is_none() && params.get("reason").is_none());
 }
@@ -2838,7 +2925,7 @@ fn deny_with_a_reason_types_it_in_the_prompt() {
     let id = "7027aa11-1";
     open(&mut a, id, State::AwaitingApproval);
     bash_requests(&mut a, id, &["rm -rf build", "ls"]);
-    a.key(key(KeyCode::Char('D')));
+    a.key(key(KeyCode::Char('4')));
     let text = render(&mut a, 45, 24);
     assert!(
         text.contains("deny, say why") && text.contains("rm -rf build"),
@@ -2858,14 +2945,14 @@ fn deny_with_a_reason_types_it_in_the_prompt() {
     assert_eq!(params["reason"], "not a; use dd");
     assert!(a.input.is_empty() && a.choice.is_none());
     // Esc backs out and takes the half-typed reason with it; an empty one is a plain deny.
-    a.key(key(KeyCode::Char('D')));
+    a.key(key(KeyCode::Char('4')));
     a.key(key(KeyCode::Char('x')));
     a.key(key(KeyCode::Esc));
     assert!(a.input.is_empty() && a.choice.is_none() && rx.try_recv().is_err());
     let text = render(&mut a, 45, 24);
-    click_on(&mut a, &text, "✎");
+    click_on(&mut a, &text, "Deny with reason");
     let text = render(&mut a, 45, 24);
-    click_on(&mut a, &text, "↵");
+    click_on(&mut a, &text, "Send");
     let (_, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(params["request_id"], "r2");
     assert_eq!(params["decision"], "deny");
@@ -2883,12 +2970,16 @@ fn only_claude_threads_offer_a_rule_or_a_reason() {
     bash_requests(&mut a, id, &["ls"]);
     let text = render(&mut a, 80, 24);
     assert!(
-        text.contains("✓ allow a") && !text.contains('∞') && !text.contains('✎'),
+        text.contains("1 Allow once")
+            && !text.contains("Always allow")
+            && !text.contains("Deny with reason"),
         "{text}"
     );
+    // Without the Claude adapter a letter or a digit past 2 is only text: no rule, no reason.
     a.key(key(KeyCode::Char('A')));
-    a.key(key(KeyCode::Char('D')));
+    a.key(key(KeyCode::Char('4')));
     assert!(a.choice.is_none());
+    assert_eq!(a.input, "A4");
 }
 
 /// A turn of a user message, thinking, three tools, an answer and its end, 36 s after the start.
@@ -2951,12 +3042,12 @@ fn a_finished_turn_is_a_band_a_thought_a_sentence_and_worked_for() {
         at("❯ fix it") < th && th < tools && tools < done && done < worked,
         "{text}"
     );
-    assert_eq!(rows[th], "    ◆ Thought for 0.0s");
+    assert_eq!(rows[th], "     ◆ Thought for 0.0s");
     assert_eq!(
         rows[tools],
-        "    ◈ Explored 1 file, ran 2 commands   ctrl+t"
+        "     ◈ Explored 1 file, ran 2 commands   ctrl+t"
     );
-    assert_eq!(rows[worked], "    Worked for 36s");
+    assert_eq!(rows[worked], "     Worked for 36s");
     assert!(rows[th + 1].is_empty() && rows[tools + 1].is_empty() && rows[done + 1].is_empty());
     // No room for the time on a phone, and the band keeps its marker.
     let text = render(&mut a, 45, 24);
@@ -2977,21 +3068,21 @@ fn the_prompt_box_carries_its_caption_and_the_footer_drops_hints_that_do_not_fit
     assert!(text.contains("─ claude · default · default ─╯"), "{text}");
     assert!(
         text.contains(
-            "Esc:home │ Ctrl+t:tools │ Ctrl+g:mouse:on │ Shift+Tab:mode │ Ctrl+r:threads │ ↑↓:scroll │ Ctrl+q:quit"
+            "Esc:home │ ?:help │ Ctrl+g:mouse:on │ Ctrl+t:tools │ Shift+Tab:mode │ Ctrl+r:threads │ ↑ ↓:history │ Ctrl+q:quit"
         ),
         "{text}"
     );
     let text = render(&mut a, 45, 24);
     assert!(text.contains("─ claude · default · default ─╯"), "{text}");
     let foot = rows_of(&text).pop().unwrap();
-    assert_eq!(foot, " Esc:home │ Ctrl+t:tools │ Ctrl+g:mouse:on", "{text}");
+    assert_eq!(foot, " Esc:home │ ?:help │ Ctrl+g:mouse:on", "{text}");
     // A running turn: stopping and steering come first.
     a.upsert(thread("1201aa11-1", State::Running));
     let text = render(&mut a, 120, 24);
     let foot = rows_of(&text).pop().unwrap();
     assert!(
         foot.trim().starts_with(
-            "Ctrl+c:stop │ Ctrl+s:steer │ Enter:queue │ Ctrl+t:tools │ Shift+Tab:mode"
+            "Esc Esc:stop │ Ctrl+s:steer │ Enter:queue │ Ctrl+t:tools │ Shift+Tab:mode"
         ),
         "{foot:?}"
     );
@@ -3017,7 +3108,7 @@ fn the_header_names_the_branch_and_the_folder() {
     // The folder shrinks to fit a phone, the branch stays.
     let text = render(&mut a, 45, 24);
     assert!(
-        rows_of(&text)[0].starts_with(" ⎇ main /u/l/s/ripperdoc-tui"),
+        rows_of(&text)[0].starts_with(" ⎇ main …/l/s/ripperdoc-tui"),
         "{text}"
     );
 }
@@ -3036,11 +3127,11 @@ fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_the
         // The name at the left of the card's first row, the version at its right end.
         let title = rows
             .iter()
-            .find(|r| r.contains("│") && r.contains("RipperDoc"))
+            .find(|r| r.contains("RipperDoc") && (w == 45 || r.contains("│")))
             .expect("title");
         assert!(
             title.find(env!("CARGO_PKG_VERSION")) > title.find("RipperDoc")
-                && title.trim_end().ends_with('│'),
+                && (w == 45 || title.trim_end().ends_with('│')),
             "{w}x{h}\n{text}"
         );
         assert!(text.contains("Tip: "), "{w}x{h}\n{text}");
@@ -3048,10 +3139,10 @@ fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_the
             text.contains("─ claude · default · default ─╯"),
             "{w}x{h}\n{text}"
         );
-        // The card: two boxes on screen, it and the prompt.
+        // The card: two boxes on screen, it and the prompt (the 45-column phone has no frame).
         assert_eq!(
             rows.iter().filter(|r| r.contains('╭')).count(),
-            2,
+            if w == 45 { 1 } else { 2 },
             "{w}x{h}\n{text}"
         );
         // Every menu item has a row of its own with the shortcut at the right end of it.
@@ -3074,12 +3165,13 @@ fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_the
                 "{w}x{h}: {row:?}\n{text}"
             );
         }
-        assert!(geo.card.x + geo.card.width <= w && geo.card.width <= 84);
+        assert!(geo.card.x + geo.card.width <= w && geo.card.width <= 124);
     }
     // Wide screens and tall ones get the whole logo in the card.
-    let block = logo::rows(120, 40)[0].trim().to_string();
+    let block = logo::pick(120, 40).text()[0].trim().to_string();
     assert!(render(&mut a, 120, 40).contains(&block));
-    assert!(render(&mut a, 80, 30).contains(&block));
+    let at80 = logo::pick(80, 40).text()[0].trim().to_string();
+    assert!(render(&mut a, 80, 30).contains(&at80) && !at80.eq(&block));
 }
 
 #[test]
@@ -3137,18 +3229,17 @@ fn a_pending_approval_is_one_line_in_the_transcript_and_the_bar_stays_the_contro
         let text = render(&mut a, 120, 36);
         let rows = rows_of(&text);
         assert!(
-            rows.contains(&"    ◆ Approval: Bash rm -rf target"),
+            rows.contains(&"     ◆ Approval: Bash rm -rf target"),
             "{text}"
         );
         for gone in ["APPROVAL NEEDED", "Allow / Deny", "a allow, d deny"] {
             assert!(!text.contains(gone), "{gone:?} is back\n{text}");
         }
-        // The bar says it once more: its title, the request and the state.
-        assert!(text.contains("approvals 1/1"), "{text}");
-        assert!(text.contains("◆ Waiting for approval"), "{text}");
+        // The card says it once more: its title and the request.
+        assert!(text.contains("Allow once"), "{text}");
         assert_eq!(
             text.matches("rm -rf target").count(),
-            2 + usize::from(open_tools),
+            3 + usize::from(open_tools),
             "{text}"
         );
     }
@@ -3165,19 +3256,19 @@ fn a_long_approval_wraps_on_a_narrow_screen_and_is_never_cut() {
     let rows = rows_of(&text);
     let at = rows
         .iter()
-        .position(|r| r.starts_with("   ◆ Approval:"))
-        .unwrap();
+        .position(|r| r.trim_start().starts_with("◆ Approval:"))
+        .unwrap_or_else(|| panic!("{text}"));
     assert_eq!(
         rows[at..at + 3],
         [
-            "   ◆ Approval: Bash rm -rf target && cargo",
-            "     clean --manifest-path",
-            "     crates/rip/Cargo.toml && echo finished",
+            "    ◆ Approval: Bash rm -rf target && cargo",
+            "      clean --manifest-path",
+            "      crates/rip/Cargo.toml && echo finished",
         ],
         "{text}"
     );
     assert!(!text.contains("APPROVAL NEEDED"), "{text}");
-    assert!(text.contains("approvals 1/1"), "{text}");
+    assert!(text.contains("Allow once"), "{text}");
 }
 
 #[test]
@@ -3196,10 +3287,10 @@ fn an_answered_approval_keeps_its_line_and_says_how_it_went() {
     // Answered, the tool has not reported yet: the line stays, no verdict yet.
     let text = render(&mut a, 120, 36);
     assert!(
-        rows_of(&text).contains(&"    ◆ Approval: Bash rm -rf target"),
+        rows_of(&text).contains(&"     ◆ Approval: Bash rm -rf target"),
         "{text}"
     );
-    assert!(!text.contains("approvals 1/1"), "{text}");
+    assert!(!text.contains("Allow once"), "{text}");
     // The tool ran: allowed.
     evs.push(ev(
         id,
@@ -3210,15 +3301,17 @@ fn an_answered_approval_keeps_its_line_and_says_how_it_went() {
     a.events.insert(id.into(), evs.clone());
     let text = render(&mut a, 120, 36);
     assert!(
-        rows_of(&text).contains(&"    ◆ Approval: Bash rm -rf target  ✓ allowed"),
+        rows_of(&text).contains(&"     ◆ Approval: Bash rm -rf target  ✓ allowed"),
         "{text}"
     );
     // A message after it settles the line for good, in a narrow pane too.
     evs.push(ev(id, 7, EventKind::AgentText, json!({"text": "done"})));
     a.events.insert(id.into(), evs.clone());
     let text = render(&mut a, 45, 30);
+    // (45 columns are one too few for the verdict to stay on the line.)
+    let rows = rows_of(&text);
     assert!(
-        rows_of(&text).contains(&"   ◆ Approval: Bash rm -rf target  ✓ allowed"),
+        rows.contains(&"    ◆ Approval: Bash rm -rf target") && rows.contains(&"      ✓ allowed"),
         "{text}"
     );
     // Denied: ripd's own message comes back as the tool's error. Any other failure says nothing
@@ -3227,9 +3320,9 @@ fn an_answered_approval_keeps_its_line_and_says_how_it_went() {
         (
             1,
             "Denied by the user",
-            "    ◆ Approval: Bash rm -rf target  ✕ denied",
+            "     ◆ Approval: Bash rm -rf target  ✕ denied",
         ),
-        (2, "boom", "    ◆ Approval: Bash rm -rf target"),
+        (2, "boom", "     ◆ Approval: Bash rm -rf target"),
     ] {
         let id = format!("7013aa1{n}-1");
         let (mut a, _l) = app();

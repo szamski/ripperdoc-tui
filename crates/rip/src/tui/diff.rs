@@ -1,0 +1,735 @@
+//! The diff view (`/diff` or F3 in a thread): what the thread changed in its working tree, from
+//! ripd's snapshots (`snapshots.list`, `snapshots.diff`, `snapshots.restore`). It opens on
+//! everything since the thread's first snapshot; ←/→ walk the turns one by one, `u` puts the files
+//! back to how they were before the turn shown (after a yes). Added and removed lines are tinted
+//! and signed, a file is a header that folds, long lines wrap (the `↳` marks a continuation), so
+//! nothing is cut off at 45 columns.
+
+use super::{
+    Hit, Overlay, Screen, theme as th,
+    ui::{hints, wrap},
+};
+use crate::find::restore_notes;
+use ratatui::{
+    Frame,
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
+    layout::{Constraint, Layout, Rect},
+    style::Style,
+    text::{Line, Span},
+    widgets::Paragraph,
+};
+use rip_proto::{SnapshotDiff, SnapshotEntry, SnapshotRestored};
+use serde_json::json;
+use std::{cell::RefCell, collections::HashSet};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// What a click in the view does (the keys, see `App::diff_act`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Act {
+    Close,
+    Prev,
+    Next,
+    Yes,
+    No,
+    /// The header of file `n`: selects it and folds or unfolds it.
+    File(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Add,
+    Del,
+    Ctx,
+    Hunk,
+    Meta,
+}
+
+struct File {
+    path: String,
+    /// `A`, `M` or `D`.
+    status: char,
+    add: usize,
+    del: usize,
+    /// Past the header lines of git's diff: the first `@@` was seen.
+    body: bool,
+    lines: Vec<(Kind, String)>,
+}
+
+/// One screen of diff: the files of the turn (or of all of them), as parsed.
+#[derive(Default)]
+struct Page {
+    files: Vec<File>,
+    /// ripd cut the diff (1 MiB); the files past the cut have a header and no lines.
+    cut: bool,
+    /// What replaces the files when there is nothing to show.
+    empty: String,
+}
+
+/// A question waiting for a yes.
+struct Ask {
+    text: String,
+    /// The yes overwrites files that were changed outside the agent.
+    force: bool,
+}
+
+pub struct Diff {
+    thread: String,
+    /// The turns that have a snapshot, oldest first. The view shows all of them (`sel` 0) or turn
+    /// `turns[sel - 1]`.
+    turns: Vec<u64>,
+    sel: usize,
+    page: Page,
+    /// First visible row; the draw keeps it within the rows.
+    pub(super) scroll: usize,
+    /// The selected file, and whether the next draw scrolls to its header.
+    cursor: usize,
+    jump: bool,
+    folded: HashSet<usize>,
+    ask: Option<Ask>,
+    /// What the last restore said, below the diff.
+    note: Vec<String>,
+    /// Height of the body at the last draw, for paging.
+    view_h: usize,
+    /// The rows at one width, until a fold or a new page changes them.
+    rows: Option<(usize, Vec<Line<'static>>, Vec<usize>)>,
+}
+
+impl Diff {
+    fn new(thread: String, entries: &[SnapshotEntry]) -> Self {
+        let mut turns: Vec<u64> = entries
+            .iter()
+            .filter(|e| e.kind == "turn")
+            .filter_map(|e| e.turn)
+            .collect();
+        turns.sort_unstable();
+        turns.dedup();
+        Self {
+            thread,
+            turns,
+            sel: 0,
+            page: Page::default(),
+            scroll: 0,
+            cursor: 0,
+            jump: false,
+            folded: HashSet::new(),
+            ask: None,
+            note: vec![],
+            view_h: 10,
+            rows: None,
+        }
+    }
+
+    /// The turn on screen; 0 for all of them.
+    fn turn(&self) -> u64 {
+        self.sel.checked_sub(1).map_or(0, |i| self.turns[i])
+    }
+
+    /// Moves the selection, all turns first, wrapping around.
+    fn step(&mut self, dir: i64) {
+        let n = self.turns.len() as i64 + 1;
+        self.sel = (self.sel as i64 + dir).rem_euclid(n) as usize;
+        self.note.clear();
+    }
+
+    /// The wheel and touch drags.
+    pub(super) fn wheel(&mut self, up: bool, by: usize) {
+        self.scroll = if up {
+            self.scroll.saturating_sub(by)
+        } else {
+            self.scroll.saturating_add(by)
+        };
+    }
+}
+
+// ---- parsing ---------------------------------------------------------------------------------
+
+/// Text that is safe to put in a terminal cell: tabs become spaces, other control characters (an
+/// escape sequence in a file the agent wrote) a dot.
+fn clean(s: &str) -> String {
+    s.chars()
+        .flat_map(|c| match c {
+            '\t' => vec![' '; 4],
+            c if c.is_control() => vec!['·'],
+            c => vec![c],
+        })
+        .collect()
+}
+
+/// `p` of the `a/p b/p` that follows `diff --git `; the line itself when it is not that (git quotes
+/// odd names).
+fn path_of(rest: &str) -> String {
+    let m = rest.len().saturating_sub(5) / 2;
+    match (rest.get(2..2 + m), rest.get(2 + m..)) {
+        (Some(p), Some(tail)) if rest.starts_with("a/") && tail == format!(" b/{p}") => clean(p),
+        _ => clean(rest),
+    }
+}
+
+fn parse(d: &SnapshotDiff) -> Page {
+    let mut files: Vec<File> = vec![];
+    for line in d.diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            files.push(File {
+                path: path_of(rest),
+                status: 'M',
+                add: 0,
+                del: 0,
+                body: false,
+                lines: vec![],
+            });
+            continue;
+        }
+        let Some(f) = files.last_mut() else { continue };
+        if !f.body {
+            if line.starts_with("@@") {
+                f.body = true;
+            } else if line.starts_with("new file mode") {
+                f.status = 'A';
+                continue;
+            } else if line.starts_with("deleted file mode") {
+                f.status = 'D';
+                continue;
+            } else if line.starts_with("Binary files")
+                || line.starts_with("old mode")
+                || line.starts_with("new mode")
+            {
+                f.lines.push((Kind::Meta, clean(line)));
+                continue;
+            } else {
+                // index, ---, +++, similarity: nothing the header does not say.
+                continue;
+            }
+        }
+        let (kind, text) = match line.as_bytes().first() {
+            Some(b'@') => (Kind::Hunk, line),
+            Some(b'+') => (Kind::Add, &line[1..]),
+            Some(b'-') => (Kind::Del, &line[1..]),
+            Some(b'\\') => (Kind::Meta, line),
+            Some(b' ') => (Kind::Ctx, &line[1..]),
+            _ => (Kind::Ctx, line),
+        };
+        match kind {
+            Kind::Add => f.add += 1,
+            Kind::Del => f.del += 1,
+            _ => {}
+        }
+        f.lines.push((kind, clean(text)));
+    }
+    // A cut diff still lists every file.
+    for sf in d.files.iter().filter(|_| d.truncated) {
+        if !files.iter().any(|f| f.path == clean(&sf.path)) {
+            files.push(File {
+                path: clean(&sf.path),
+                status: sf.status.chars().next().unwrap_or('M'),
+                add: 0,
+                del: 0,
+                body: false,
+                lines: vec![],
+            });
+        }
+    }
+    Page {
+        files,
+        cut: d.truncated,
+        empty: "no changes".into(),
+    }
+}
+
+// ---- rows ------------------------------------------------------------------------------------
+
+/// `text` in rows of at most `w` columns.
+fn fold(text: &str, w: usize) -> Vec<String> {
+    let (mut rows, mut cur, mut used) = (vec![], String::new(), 0);
+    for c in text.chars() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw > w && used > 0 {
+            rows.push(std::mem::take(&mut cur));
+            used = 0;
+        }
+        cur.push(c);
+        used += cw;
+    }
+    rows.push(cur);
+    rows
+}
+
+/// The end of `s` in `w` columns, `…` in front when it had to give way.
+fn clip_left(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_string();
+    }
+    let mut tail: Vec<char> = vec![];
+    let mut n = 1;
+    for c in s.chars().rev() {
+        let cw = c.width().unwrap_or(0);
+        if n + cw > w {
+            break;
+        }
+        tail.push(c);
+        n += cw;
+    }
+    format!("…{}", tail.into_iter().rev().collect::<String>())
+}
+
+fn tint(c: th::Role) -> th::Role {
+    c.blend(th::BG, 0.86)
+}
+
+fn status_color(s: char) -> th::Role {
+    match s {
+        'A' => th::OK,
+        'D' => th::ERROR,
+        _ => th::WARNING,
+    }
+}
+
+fn header(f: &File, i: usize, d: &Diff, w: usize) -> Line<'static> {
+    let on = d.cursor == i;
+    let counts = if f.add + f.del == 0 {
+        String::new()
+    } else {
+        format!(" +{} -{}", f.add, f.del)
+    };
+    let room = w.saturating_sub(6 + counts.width());
+    let mut spans = vec![
+        Span::styled(
+            format!(" {} ", if d.folded.contains(&i) { "▸" } else { "▾" }),
+            th::ACCENT.fg(),
+        ),
+        Span::styled(format!("{} ", f.status), status_color(f.status).fg().bold()),
+        Span::styled(
+            clip_left(&f.path, room.max(1)),
+            if on {
+                th::ACCENT.fg().bold()
+            } else {
+                th::TEXT.fg().bold()
+            },
+        ),
+    ];
+    let used: usize = spans.iter().map(Span::width).sum();
+    spans.push(Span::raw(
+        " ".repeat(w.saturating_sub(used + counts.width())),
+    ));
+    if !counts.is_empty() {
+        spans.push(Span::styled(format!(" +{}", f.add), th::OK.fg()));
+        spans.push(Span::styled(format!(" -{}", f.del), th::ERROR.fg()));
+    }
+    let line = Line::from(spans);
+    if on {
+        line.style(Style::new().bg(th::HILITE.bg_color()))
+    } else {
+        line
+    }
+}
+
+/// Every row of the page at width `w`, and the row of each file's header. The first column is the
+/// sign (`↳` on a continuation); the last stays free for the scroll arrows.
+fn build(d: &Diff, w: usize) -> (Vec<Line<'static>>, Vec<usize>) {
+    let (mut rows, mut heads) = (vec![], vec![]);
+    let room = w.saturating_sub(2).max(1);
+    for (i, f) in d.page.files.iter().enumerate() {
+        heads.push(rows.len());
+        rows.push(header(f, i, d, w));
+        if d.folded.contains(&i) {
+            continue;
+        }
+        for (kind, text) in &f.lines {
+            let (sign, style) = match kind {
+                Kind::Add => ("+", th::OK.on(tint(th::OK))),
+                Kind::Del => ("-", th::ERROR.on(tint(th::ERROR))),
+                Kind::Ctx => (" ", th::MUTED.fg()),
+                Kind::Hunk => (" ", th::ACCENT.recede(0.25).fg().italic()),
+                Kind::Meta => (" ", th::MUTED.fg().italic()),
+            };
+            for (n, part) in fold(text, room).into_iter().enumerate() {
+                let pad = room.saturating_sub(part.width());
+                let mark = if n == 0 { sign } else { "↳" };
+                rows.push(Line::from(vec![
+                    Span::styled(
+                        mark,
+                        if n == 0 {
+                            style
+                        } else {
+                            style.fg(th::DIM.color())
+                        },
+                    ),
+                    Span::styled(format!("{part}{}", " ".repeat(pad + 1)), style),
+                ]));
+            }
+        }
+    }
+    (rows, heads)
+}
+
+// ---- drawing ---------------------------------------------------------------------------------
+
+pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec<(Rect, Hit)>>) {
+    let area = f.area();
+    let w = area.width as usize;
+    let mut hit = hits.borrow_mut();
+    hit.clear();
+
+    // The footer: what the last restore said or the question, then the keys (or the buttons).
+    let mut foot: Vec<Line<'static>> = vec![];
+    let say = |foot: &mut Vec<Line<'static>>, text: &str, style: Style| {
+        wrap(foot, &clean(text), w.saturating_sub(1).max(1), style, " ");
+    };
+    if let Some(ask) = &d.ask {
+        for n in &d.note {
+            say(&mut foot, n, th::MUTED.fg());
+        }
+        say(&mut foot, &ask.text, th::WARNING.fg().bold());
+    } else if !status.is_empty() {
+        say(&mut foot, status, th::ERROR.fg());
+    } else {
+        for n in &d.note {
+            say(&mut foot, n, th::SECONDARY.fg());
+        }
+    }
+    if d.page.cut && d.ask.is_none() {
+        say(&mut foot, "diff cut at 1 MiB", th::MUTED.fg().italic());
+    }
+    let keys: &[(&str, &str)] = &[
+        ("Esc", "close"),
+        ("←→", "turn"),
+        ("↑↓", "scroll"),
+        ("u", "undo"),
+        ("⇥", "file"),
+        ("⏎", "fold"),
+    ];
+    let last = if d.ask.is_some() {
+        let yes = if d.ask.as_ref().is_some_and(|a| a.force) {
+            " [ y  Overwrite ] "
+        } else {
+            " [ y  Restore ] "
+        };
+        let no = " [ n  Cancel ]";
+        let y = area.bottom().saturating_sub(1);
+        hit.push((
+            Rect::new(area.x, y, yes.width() as u16, 1),
+            Hit::Diff(Act::Yes),
+        ));
+        hit.push((
+            Rect::new(area.x + yes.width() as u16, y, no.width() as u16, 1),
+            Hit::Diff(Act::No),
+        ));
+        Line::from(vec![
+            Span::styled(yes, th::WARNING.fg().bold()),
+            Span::styled(no, th::MUTED.fg()),
+        ])
+    } else {
+        Line::from(
+            [Span::raw(" ")]
+                .into_iter()
+                .chain(hints(keys, w.saturating_sub(1)).spans)
+                .collect::<Vec<_>>(),
+        )
+    };
+    foot.push(last);
+    let foot_h = (foot.len() as u16).min(area.height.saturating_sub(2));
+    let skip = foot.len() - foot_h as usize;
+    let [bar, body, foot_a] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Fill(1),
+        Constraint::Length(foot_h),
+    ])
+    .areas(area);
+    // A footer that does not fit loses its first rows, never the keys.
+    f.render_widget(Paragraph::new(foot.split_off(skip)), foot_a);
+
+    // The bar: ‹ turn › on the left, the totals and the close on the right.
+    let (adds, dels): (usize, usize) = d
+        .page
+        .files
+        .iter()
+        .fold((0, 0), |(a, r), f| (a + f.add, r + f.del));
+    let label = match d.turns.last() {
+        _ if d.sel == 0 => "all turns".to_string(),
+        Some(last) => format!("turn {}/{last}", d.turn()),
+        None => String::new(),
+    };
+    let stats = format!(
+        "{} file{} +{adds} -{dels} ",
+        d.page.files.len(),
+        if d.page.files.len() == 1 { "" } else { "s" }
+    );
+    let (prev, next, close) = (" ‹ ", " › ", " ✕ ");
+    let left = prev.width() + label.width() + next.width();
+    let mut spans = vec![
+        Span::styled(prev, th::ACCENT.fg().bold()),
+        Span::styled(label, th::TEXT.fg().bold()),
+        Span::styled(next, th::ACCENT.fg().bold()),
+    ];
+    let right = if left + stats.width() + close.width() <= w {
+        stats.width() + close.width()
+    } else {
+        close.width()
+    };
+    spans.push(Span::raw(" ".repeat(w.saturating_sub(left + right))));
+    if right > close.width() {
+        spans.push(Span::styled(stats, th::MUTED.fg()));
+    }
+    spans.push(Span::styled(close, th::MUTED.fg()));
+    f.render_widget(
+        Paragraph::new(Line::from(spans)).style(Style::new().bg(th::BAND.bg_color())),
+        bar,
+    );
+    hit.push((Rect::new(bar.x, bar.y, 3, 1), Hit::Diff(Act::Prev)));
+    hit.push((
+        Rect::new(bar.x + (left - next.width()) as u16, bar.y, 3, 1),
+        Hit::Diff(Act::Next),
+    ));
+    hit.push((
+        Rect::new(bar.right().saturating_sub(3), bar.y, 3, 1),
+        Hit::Diff(Act::Close),
+    ));
+
+    // The body.
+    if d.rows.as_ref().is_none_or(|(rw, ..)| *rw != w) {
+        let (rows, heads) = build(d, w);
+        d.rows = Some((w, rows, heads));
+    }
+    let Some((_, rows, heads)) = &d.rows else {
+        return;
+    };
+    let h = body.height as usize;
+    d.view_h = h;
+    if d.jump {
+        d.scroll = heads.get(d.cursor).copied().unwrap_or(0);
+        d.jump = false;
+    }
+    d.scroll = d.scroll.min(rows.len().saturating_sub(h));
+    if rows.is_empty() {
+        let mut msg = vec![];
+        wrap(
+            &mut msg,
+            &d.page.empty,
+            w.saturating_sub(1).max(1),
+            th::MUTED.fg(),
+            " ",
+        );
+        f.render_widget(Paragraph::new(msg), body);
+        return;
+    }
+    f.render_widget(
+        Paragraph::new(
+            rows.iter()
+                .skip(d.scroll)
+                .take(h)
+                .cloned()
+                .collect::<Vec<_>>(),
+        ),
+        body,
+    );
+    for (i, &row) in heads.iter().enumerate() {
+        if (d.scroll..d.scroll + h).contains(&row) {
+            hit.push((
+                Rect::new(body.x, body.y + (row - d.scroll) as u16, body.width, 1),
+                Hit::Diff(Act::File(i)),
+            ));
+        }
+    }
+    // More above or below than fits: an arrow in the last cell of the first / last row.
+    let edge = body.right().saturating_sub(1);
+    if d.scroll > 0 && h > 0 {
+        f.render_widget(
+            Line::styled("▲", th::ACCENT.fg()),
+            Rect::new(edge, body.y, 1, 1),
+        );
+    }
+    if d.scroll + h < rows.len() && h > 0 {
+        f.render_widget(
+            Line::styled("▼", th::ACCENT.fg()),
+            Rect::new(edge, body.bottom() - 1, 1, 1),
+        );
+    }
+}
+
+// ---- the app's side --------------------------------------------------------------------------
+
+impl super::App {
+    /// `/diff`, F3: the changes of the open thread.
+    pub(super) fn open_diff(&mut self) {
+        self.show_diff(false);
+    }
+
+    /// `/undo`: the same view, on the newest turn, where `u` puts it back.
+    pub(super) fn open_undo(&mut self) {
+        self.show_diff(true);
+    }
+
+    fn show_diff(&mut self, newest: bool) {
+        self.status.clear();
+        let Some(id) = self
+            .current
+            .clone()
+            .filter(|_| self.screen == Screen::Thread)
+        else {
+            self.status = "open a thread to see what it changed".into();
+            return;
+        };
+        let Some(list) = self.call("snapshots.list", json!({"thread": id})) else {
+            return;
+        };
+        let entries: Vec<SnapshotEntry> = serde_json::from_value(list).unwrap_or_default();
+        let mut d = Diff::new(id, &entries);
+        if newest {
+            d.sel = d.turns.len();
+        }
+        self.diff_load(&mut d);
+        self.overlay = Some(Overlay::Diff(d));
+    }
+
+    /// Reads the diff of what is selected; the view goes back to the top.
+    fn diff_load(&mut self, d: &mut Diff) {
+        d.page = if d.turns.is_empty() {
+            Page {
+                empty: "no snapshots yet: ripd takes one around each turn (setting Snapshots)"
+                    .into(),
+                ..Page::default()
+            }
+        } else {
+            let got = self
+                .call(
+                    "snapshots.diff",
+                    json!({"thread": d.thread, "turn": d.turn()}),
+                )
+                .and_then(|v| serde_json::from_value::<SnapshotDiff>(v).ok());
+            got.map_or_else(
+                || Page {
+                    empty: "could not read the diff".into(),
+                    ..Page::default()
+                },
+                |g| parse(&g),
+            )
+        };
+        (d.scroll, d.cursor, d.jump, d.rows) = (0, 0, false, None);
+        d.folded.clear();
+    }
+
+    pub(super) fn diff_key(&mut self, mut d: Diff, k: KeyEvent) -> Option<Diff> {
+        self.status.clear();
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(ask) = d.ask.take() {
+            // Only a y says yes; anything else is a no.
+            if k.code == KeyCode::Char('y') && !ctrl {
+                self.diff_restore(&mut d, ask.force);
+            }
+            return Some(d);
+        }
+        if ctrl {
+            return Some(d);
+        }
+        let h = d.view_h.saturating_sub(1).max(1);
+        let files = d.page.files.len();
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => {
+                self.status.clear();
+                return None;
+            }
+            KeyCode::Left | KeyCode::Char('[' | 'h') => {
+                d.step(-1);
+                self.diff_load(&mut d);
+            }
+            KeyCode::Right | KeyCode::Char(']' | 'l') => {
+                d.step(1);
+                self.diff_load(&mut d);
+            }
+            KeyCode::Up | KeyCode::Char('k') => d.wheel(true, self.scroll_lines),
+            KeyCode::Down | KeyCode::Char('j') => d.wheel(false, self.scroll_lines),
+            KeyCode::PageUp => d.wheel(true, h),
+            KeyCode::PageDown | KeyCode::Char('d') => d.wheel(false, h),
+            KeyCode::Home | KeyCode::Char('g') => d.scroll = 0,
+            KeyCode::End | KeyCode::Char('G') => d.scroll = usize::MAX,
+            KeyCode::Tab | KeyCode::Char('n') if files > 0 => {
+                d.cursor = (d.cursor + 1) % files;
+                (d.jump, d.rows) = (true, None);
+            }
+            KeyCode::BackTab | KeyCode::Char('p') if files > 0 => {
+                d.cursor = (d.cursor + files - 1) % files;
+                (d.jump, d.rows) = (true, None);
+            }
+            KeyCode::Enter | KeyCode::Char(' ') if files > 0 => {
+                let c = d.cursor.min(files - 1);
+                if !d.folded.remove(&c) {
+                    d.folded.insert(c);
+                }
+                (d.cursor, d.rows) = (c, None);
+            }
+            KeyCode::Char('u') => {
+                self.status.clear();
+                d.note.clear();
+                if d.sel == 0 {
+                    d.note.push("pick a turn with ←/→ to undo it".into());
+                } else {
+                    let n = d.turn();
+                    d.ask = Some(Ask {
+                        text: format!(
+                            "Put the files back to how they were before turn {n}? That undoes turn {n} and every later one."
+                        ),
+                        force: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+        Some(d)
+    }
+
+    /// Restores the files to before the turn on screen. Whatever ripd says (changed outside the
+    /// agent, nested repositories skipped, files it does not cover) is shown as the CLI prints it;
+    /// a refusal for files changed outside the agent asks again, and a yes then overwrites them.
+    fn diff_restore(&mut self, d: &mut Diff, force: bool) {
+        d.note.clear();
+        let turn = d.turn();
+        let Some(v) = self.call(
+            "snapshots.restore",
+            json!({"thread": d.thread, "turn": turn, "force": force}),
+        ) else {
+            return;
+        };
+        let Ok(r) = serde_json::from_value::<SnapshotRestored>(v) else {
+            self.status = "unreadable answer to the restore".into();
+            return;
+        };
+        d.note = restore_notes(&r);
+        if r.restored {
+            d.note
+                .insert(0, format!("restored {} file(s)", r.files.len()));
+            let id = super::hosts::short(&d.thread);
+            let host = self
+                .host_of(&d.thread)
+                .map_or(String::new(), |i| format!("--host {} ", self.peers[i].name));
+            let tree: String = r.safety.chars().take(12).collect();
+            d.note.push(format!(
+                "undo with: rip {host}snapshots restore {id} --tree {tree}"
+            ));
+            self.diff_load(d);
+        } else {
+            d.note.insert(0, "nothing was changed".into());
+            d.ask = Some(Ask {
+                text: "Overwrite those files anyway?".into(),
+                force: true,
+            });
+        }
+    }
+
+    /// A click in the view does what its key does.
+    pub(super) fn diff_act(&mut self, a: Act) {
+        let Some(Overlay::Diff(mut d)) = self.overlay.take() else {
+            return;
+        };
+        let code = match a {
+            Act::Close => KeyCode::Esc,
+            Act::Prev => KeyCode::Left,
+            Act::Next => KeyCode::Right,
+            Act::Yes => KeyCode::Char('y'),
+            Act::No => KeyCode::Char('n'),
+            Act::File(i) => {
+                d.cursor = i;
+                KeyCode::Enter
+            }
+        };
+        self.overlay = self.diff_key(d, super::key_of(code)).map(Overlay::Diff);
+    }
+}

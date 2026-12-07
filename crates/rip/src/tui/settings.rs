@@ -7,7 +7,7 @@
 use super::{
     Hit,
     icons::{Icon, icon},
-    theme::{self as th, Rgb},
+    theme as th,
     ui::{clip, hints, wrap},
 };
 use ratatui::{
@@ -49,7 +49,7 @@ impl Row {
 
 const ON_OFF: &[&str] = &["on", "off"];
 
-pub const ROWS: [Row; 20] = [
+pub const ROWS: [Row; 23] = [
     Row {
         section: "Appearance",
         key: "tools",
@@ -72,7 +72,15 @@ pub const ROWS: [Row; 20] = [
         name: "Color mode",
         kind: Kind::Choice(&["auto", "truecolor", "256", "16"]),
         default: "auto",
-        tip: "auto reads COLORTERM; pick 256 or 16 if the colours look off.",
+        tip: "Cyberpunk and Home: auto reads COLORTERM; 256 or 16 if colours are off.",
+    },
+    Row {
+        section: "Appearance",
+        key: "theme",
+        name: "Theme",
+        kind: Kind::Choice(&["terminal", "cyberpunk"]),
+        default: "terminal",
+        tip: "terminal: your terminal's own colours. cyberpunk: neon. Home stays neon.",
     },
     Row {
         section: "Appearance",
@@ -153,6 +161,22 @@ pub const ROWS: [Row; 20] = [
         kind: Kind::Choice(&["0", "1", "3", "7", "14", "30", "90"]),
         default: "7",
         tip: "Finished threads idle this many days leave the resume list (0 = never).",
+    },
+    Row {
+        section: "Threads",
+        key: "worktree_ttl_days",
+        name: "Worktree cleanup (days)",
+        kind: Kind::Choice(&["0", "3", "8", "14", "30"]),
+        default: "8",
+        tip: "Worktrees go once merged or idle this long; dirty ones stay (0 = never).",
+    },
+    Row {
+        section: "Threads",
+        key: "rx_close_idle_mins",
+        name: "Close agent windows after",
+        kind: Kind::Choice(&["0", "5", "10", "15", "30", "60"]),
+        default: "10",
+        tip: "Idle minutes before an agent's Rex window closes (0 = never).",
     },
     Row {
         section: "Notifications",
@@ -358,61 +382,56 @@ mod tests;
 
 /// The widest the layer gets; on a narrower terminal it takes the whole width.
 const WIDE: u16 = 76;
+/// Columns of padding inside the frame, left and right.
+const PAD: u16 = 2;
 
-fn value_color(v: &str) -> Rgb {
-    match v {
-        "on" => th::OK,
-        "off" => th::MUTED,
-        _ => th::ACCENT,
-    }
-}
-
-/// ` ‣ Name ·········· value › ` in `w` columns; the name gives way when the line is too short.
-/// The picked row is lifted off the list by a lighter background and cyan, bold text.
-fn row_line(r: &Row, value: &str, (on, dim): (bool, bool), w: usize) -> Line<'static> {
-    let tail = value.chars().count() + 3;
-    let name = clip(r.name, w.saturating_sub(3 + tail + 3).max(1));
-    let gap = w.saturating_sub(3 + name.chars().count() + tail);
-    let dots = format!(" {} ", "·".repeat(gap.saturating_sub(2)));
-    let neon = th::ACCENT.fg();
-    let mark = if on { neon } else { th::MUTED.fg() };
+/// `› Name            value ›` in `w` columns; the name gives way when the line is too short. The
+/// picked row is lifted off the list (the colours swapped in the terminal theme); only there the
+/// marker and the value are in the accent. `arrows` close the row (` ›`, ` ‹ ›`).
+pub fn line(
+    name: &str,
+    value: &str,
+    (on, dim): (bool, bool),
+    w: usize,
+    arrows: &str,
+) -> Line<'static> {
+    let tail = value.chars().count() + arrows.chars().count();
+    let name = clip(name, w.saturating_sub(2 + tail + 1).max(1));
+    let gap = w.saturating_sub(2 + name.chars().count() + tail);
+    let mark = if on {
+        th::ACCENT.fg().bold()
+    } else {
+        th::MUTED.fg()
+    };
+    let text = if dim { th::MUTED } else { th::TEXT };
     let line = Line::from(vec![
         Span::styled(
-            format!(" {} ", if on { icon(Icon::Select) } else { " ".into() }),
+            format!("{} ", if on { icon(Icon::Select) } else { " ".into() }),
             mark,
         ),
+        Span::styled(name, if on { text.fg().bold() } else { text.fg() }),
+        Span::raw(" ".repeat(gap)),
         Span::styled(
-            name,
+            value.to_string(),
             match (on, dim) {
-                (true, _) => neon.bold(),
+                (true, _) => th::ACCENT.fg().bold(),
                 (_, true) => th::MUTED.fg(),
                 _ => th::TEXT.fg(),
             },
         ),
-        Span::styled(dots, th::DIM.fg()),
-        Span::styled(
-            value.to_string(),
-            if dim { th::MUTED } else { value_color(value) }
-                .fg()
-                .add_modifier(if on {
-                    Modifier::BOLD
-                } else {
-                    Modifier::empty()
-                }),
-        ),
-        Span::styled(" › ", mark),
+        Span::styled(arrows.to_string(), th::MUTED.fg()),
     ]);
-    if on {
-        line.style(Style::new().bg(th::HILITE.bg_color()))
-    } else {
-        line
-    }
+    if on { th::lift(line) } else { line }
 }
 
+fn row_line(r: &Row, value: &str, state: (bool, bool), w: usize) -> Line<'static> {
+    line(r.name, value, state, w, " ›")
+}
+
+/// `Appearance ──────────`: the section's name, then a rule to the edge.
 fn heading(name: &str, w: usize) -> Line<'static> {
-    let rule = w.saturating_sub(name.chars().count() + 6);
+    let rule = w.saturating_sub(name.chars().count() + 1);
     Line::from(vec![
-        Span::styled(" ── ", th::BORDER.fg()),
         Span::styled(name.to_string(), th::MUTED.fg().bold()),
         Span::styled(format!(" {}", "─".repeat(rule)), th::BORDER.fg()),
     ])
@@ -436,17 +455,19 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
             wrap(
                 &mut rows,
                 r.tip,
-                (w as usize).saturating_sub(3),
+                (w as usize).saturating_sub(2 + 2 * PAD as usize + 1),
                 Style::new(),
-                " ",
+                "",
             );
             rows.len()
         })
         .max()
         .unwrap_or(2)
         .clamp(2, 3);
-    // Border, search, a gap and the tip, hint, and a row for each setting and each heading.
-    let want = (2 + 1 + 1 + tip_rows + 1 + ROWS.len() + sections.0) as u16;
+    // Border, a blank row, search and its rule, a heading and a row for each setting with a blank
+    // between sections, a gap, the tip and the hint.
+    let list_h = ROWS.len() + 2 * sections.0 - 1;
+    let want = (2 + 1 + 2 + list_h + 1 + tip_rows + 1) as u16;
     let h = screen.height.min(want);
     let layer = Rect::new(
         screen.x + (screen.width - w) / 2,
@@ -460,17 +481,25 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         .border_type(BorderType::Rounded)
         .border_style(th::BORDER_FOCUS.fg())
         .title(Line::styled(" Settings ", th::TEXT.fg().bold()))
-        .title(Line::styled(" [×] ", th::MUTED.fg()).right_aligned());
-    let inner = block.inner(layer);
+        .title(Line::styled(" [x] ", th::MUTED.fg()).right_aligned());
+    let frame = block.inner(layer);
     f.render_widget(block, layer);
-    // The ` [×] ` in the top border (right-aligned inside the corner).
+    // The ` [x] ` in the top border (right-aligned inside the corner).
     let mut hit = hits.borrow_mut();
     hit.push((
         Rect::new(layer.right().saturating_sub(6), layer.y, 5, 1),
         Hit::SettingsClose,
     ));
+    // Padding: two columns each side, a blank row on top.
+    let inner = Rect::new(
+        frame.x + PAD,
+        frame.y + 1,
+        frame.width.saturating_sub(2 * PAD),
+        frame.height.saturating_sub(1),
+    );
     let iw = inner.width as usize;
-    let [search_a, list_a, tip_a, hint_a] = Layout::vertical([
+    let [search_a, rule_a, list_a, tip_a, hint_a] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(1 + tip_rows as u16),
@@ -484,9 +513,9 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
     let count = if vis.is_empty() {
         String::new()
     } else {
-        format!("{}/{} ", sel + 1, vis.len())
+        format!("{}/{}", sel + 1, vis.len())
     };
-    let room = iw.saturating_sub(3 + count.chars().count());
+    let room = iw.saturating_sub(2 + count.chars().count());
     let n = s.filter.chars().count();
     let shown: String = s.filter.chars().skip(n.saturating_sub(room)).collect();
     let field = if s.filter.is_empty() && !s.typing {
@@ -494,21 +523,29 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
     } else {
         Span::raw(format!(" {shown}"))
     };
-    let used = 2 + field.width();
+    let used = 1 + field.width();
     f.render_widget(
         Line::from(vec![
-            Span::styled(" /", th::ACCENT.fg().bold()),
+            Span::styled(
+                "/",
+                if s.typing {
+                    th::ACCENT.fg().bold()
+                } else {
+                    th::MUTED.fg()
+                },
+            ),
             field,
             Span::raw(" ".repeat(iw.saturating_sub(used + count.chars().count()))),
             Span::styled(count, th::MUTED.fg()),
         ]),
         search_a,
     );
+    f.render_widget(Line::styled("─".repeat(iw), th::BORDER.fg()), rule_a);
     if s.typing {
-        f.set_cursor_position((search_a.x + 3 + shown.chars().count() as u16, search_a.y));
+        f.set_cursor_position((search_a.x + 2 + shown.chars().count() as u16, search_a.y));
     }
 
-    // The list: a heading before the first row of each section.
+    // The list: a heading before the first row of each section, a blank row between sections.
     let (mut lines, mut at, mut head_before, mut last) = (vec![], 0, false, "");
     let mut row_at = vec![];
     let notify_off = ROWS
@@ -519,6 +556,9 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         let r = &ROWS[i];
         let new = r.section != last;
         if new {
+            if !lines.is_empty() {
+                lines.push(Line::default());
+            }
             lines.push(heading(r.section, iw));
             last = r.section;
         }
@@ -531,7 +571,7 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         lines.push(row_line(r, &s.values[i], (pos == sel, dim), iw));
     }
     if lines.is_empty() {
-        lines.push(Line::styled(" no matching settings", th::MUTED.fg()));
+        lines.push(Line::styled("no matching settings", th::MUTED.fg()));
     }
     let rows = list_a.height as usize;
     let mut first = (at + 1).saturating_sub(rows);
@@ -547,23 +587,21 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
     let edge = list_a.right().saturating_sub(1);
     if first > 0 && list_a.height > 0 {
         f.render_widget(
-            Line::styled("▲", th::ACCENT.fg()),
+            Line::styled("▲", th::MUTED.fg()),
             Rect::new(edge, list_a.y, 1, 1),
         );
     }
     if first + rows < total && list_a.height > 0 {
         f.render_widget(
-            Line::styled("▼", th::ACCENT.fg()),
+            Line::styled("▼", th::MUTED.fg()),
             Rect::new(edge, list_a.bottom() - 1, 1, 1),
         );
     }
+    // A row is tapped across the whole width of the frame, padding included.
     for (pos, &line) in row_at.iter().enumerate() {
         if (first..first + rows).contains(&line) {
             let y = list_a.y + (line - first) as u16;
-            hit.push((
-                Rect::new(list_a.x, y, list_a.width, 1),
-                Hit::SettingsRow(pos),
-            ));
+            hit.push((Rect::new(frame.x, y, frame.width, 1), Hit::SettingsRow(pos)));
         }
     }
     drop(hit);
@@ -571,7 +609,7 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
     if let Some(&i) = vis.get(sel) {
         let mut tip = vec![];
         let style = th::MUTED.fg().add_modifier(Modifier::ITALIC);
-        wrap(&mut tip, ROWS[i].tip, iw.saturating_sub(1), style, " ");
+        wrap(&mut tip, ROWS[i].tip, iw.saturating_sub(1), style, "");
         tip.truncate(tip_rows);
         f.render_widget(
             Paragraph::new(tip),
@@ -596,22 +634,11 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
     };
     f.render_widget(
         if status.is_empty() && !s.note.is_empty() {
-            Line::styled(
-                format!(" {}", clip(&s.note, iw.saturating_sub(1))),
-                th::WARNING.fg().bold(),
-            )
+            Line::styled(clip(&s.note, iw), th::WARNING.fg().bold())
         } else if status.is_empty() {
-            Line::from(
-                [Span::raw(" ")]
-                    .into_iter()
-                    .chain(hints(keys, iw.saturating_sub(1)).spans)
-                    .collect::<Vec<_>>(),
-            )
+            hints(keys, iw)
         } else {
-            Line::styled(
-                format!(" {}", clip(status, iw.saturating_sub(1))),
-                th::ERROR.fg(),
-            )
+            Line::styled(clip(status, iw), th::ERROR.fg())
         },
         hint_a,
     );

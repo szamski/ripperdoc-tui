@@ -1,0 +1,227 @@
+# The TUI
+
+`rip` (or `rip tui`) opens the terminal UI. It is a single column and works from 40 columns × 20 rows, so it fits a phone terminal.
+
+```sh
+rip                         # Home, against this machine and every saved host
+rip tui --thread 3f2a       # open a thread directly (an id or a unique prefix)
+rip --host mini             # only the host "mini" (see hosts.md)
+```
+
+## Layout
+
+- **Home**: the logo, a menu (arrows + Enter) and a prompt. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
+- **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to cycle it, or click the agent/model to change them.
+- **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, `/help`, tool output, `/usage`, `/queue`, `/search` and the T3 import.
+
+The header warns about usage from 70% of a rate-limit window. At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` shows the full picture, including the energy estimate (`eco` in [configuration](configuration.md)).
+
+Tool calls between two agent messages collapse into one line (`◈ Ran 3 commands, edited 2 files`). Click it, or press `Ctrl+t`, to unfold. Subagents get one line each (`⧉`).
+
+## Keys
+
+This table matches `crates/rip/src/tui/keys.rs`. The footer, `/help` and this page all come from the same list.
+
+### Prompt
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | send; in a turn it queues (or steers: Settings) |
+| `Shift+Enter` | new line (also `Alt+Enter`, `Ctrl+j`) |
+| `Ctrl+c` | clear the prompt (`Ctrl+z` brings it back); empty: stop a turn, twice quit |
+| `Ctrl+z` | undo the last edit of the prompt |
+| `Ctrl+y` | paste what `Ctrl+w`, `Ctrl+u`, `Ctrl+k` or `Alt+d` cut last |
+| `↑` `↓` | an empty prompt recalls your earlier messages |
+| `Alt+←` `→` | a word at a time; `Ctrl+a` / `Ctrl+e`: line start / end |
+| `Ctrl+w` `u` `k` | cut a word, to the line start, to the line end |
+| `Ctrl+v` | an image or the text from the clipboard |
+| `Ctrl+x` | remove the last chip, or take the last queued message back |
+| `Alt+e` | write the prompt in `$VISUAL` / `$EDITOR` (`/edit`) |
+| `?` | this list (on an empty prompt) |
+| `Tab` | complete the word: `/` commands, `$` skills, `@` files |
+| `↑` `↓` | move in the list |
+| `Esc` | close the list |
+
+### Thread
+
+| Key | What it does |
+| --- | --- |
+| `Esc` | back to Home |
+| `Esc Esc` | stop the turn (the second `Esc` within 0.8 s) |
+| `Ctrl+s` | send now, cutting the turn short |
+| `PgUp` `PgDn` | the transcript (also `Alt+↑` `↓` and the wheel) |
+| `Ctrl+u` `d` | half a page up, down (empty prompt) |
+| `Ctrl+e` | the end of the transcript |
+| `[` `]` | your previous, next message (empty prompt; also `Ctrl+↑` `↓`) |
+| `Ctrl+t` | fold or unfold all tool groups |
+| `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
+| click | a tool line opens the full output of its turn (`/output`) |
+| `Shift+Tab` | the next permission mode |
+| `F2` | Settings: theme, colours, cleanup (`/settings`) |
+| `Ctrl+o` | the Orchestrate form (`/orchestrate`) |
+| `Ctrl+p` | agent, model and effort |
+| `Ctrl+r` | pick a thread |
+| `Ctrl+n` | a new thread |
+| `Alt+n` | the next thread that needs you (`/next`) |
+| `Ctrl+g` | wheel and touch scrolling on or off |
+| `Ctrl+q` | leave at once (`Ctrl+c` twice does too) |
+
+### Approval
+
+| Key | What it does |
+| --- | --- |
+| `1`-`4` | allow once, always allow, deny, deny with a reason |
+| `↑↓` `Enter` | move to an option and answer it |
+| `[` `]` | another request, when several wait (also `←` `→`) |
+| letter | typing starts the reason of a deny; a letter never answers |
+| `y` | save the rule of "always allow" |
+| `Esc` | back out of the rule or the reason |
+| `Enter` | send the reason with the deny |
+
+### Question
+
+| Key | What it does |
+| --- | --- |
+| `↑↓` | between the options |
+| `1`-`9` | an option |
+| `Enter` | the next question, then send |
+| `Esc Esc` | skip the question |
+
+### Home
+
+| Key | What it does |
+| --- | --- |
+| `↑↓` `Enter` | the menu above the prompt |
+| `Shift+Tab` | the permission mode of the next thread |
+| `Ctrl+p` | agent, model, folder (and host) of the next thread |
+| `Ctrl+o` | the Orchestrate form (`/orchestrate`) |
+| `Ctrl+t` | import T3 Code threads (in a thread it folds tools) |
+| `F2` | Settings: theme, colours, cleanup (`/settings`) |
+
+### Thread picker
+
+`Ctrl+r` opens it. Type to filter; threads are grouped by project.
+
+| Key | What it does |
+| --- | --- |
+| `Tab` | show or hide archived threads |
+| `Ctrl+a` | archive or unarchive the selected thread |
+| `Ctrl+d` | delete the selected thread (asks `y` first) |
+
+In the T3 import list (`Ctrl+t` on Home), space marks one thread, `a` marks all, `Enter` imports.
+
+## Slash commands
+
+Type `/` in the prompt to open the list. Commands marked "thread" only work inside a thread. The agent's own commands and skills (`$name`) appear in the same popup.
+
+| Command | Thread only | What it does |
+| --- | --- | --- |
+| `/attach PATH` | | attach an image or a file |
+| `/settings` | | open the settings: theme, colours, cleanup, … (`F2`) |
+| `/help` | | keys and commands (also `?`) |
+| `/new` | | a new thread (`Ctrl+n`) |
+| `/resume` | | pick a thread (`Ctrl+r`) |
+| `/home` | yes | back to Home (`Esc`) |
+| `/next` | | the next thread that needs you (`Alt+n`) |
+| `/model` | | agent, model and effort (`Ctrl+p`) |
+| `/mode` | | the next permission mode (`Shift+Tab`) |
+| `/tools` | yes | fold or unfold the tool groups (`Ctrl+t`) |
+| `/output` | yes | the full output of the tools of the last turn |
+| `/steer TEXT` | yes | send TEXT now, cutting the turn short (`Ctrl+s`) |
+| `/queue [clear]` | yes | the queued messages; `clear` drops them |
+| `/diff` | yes | what the thread changed, per turn (`F3`) |
+| `/undo` | yes | the diff view on the last turn; `u` puts it back |
+| `/fork [TURN]` | yes | a new thread from this conversation |
+| `/search TEXT` | | find a message in all threads |
+| `/copy` | yes | copy the last reply to the clipboard |
+| `/usage` | | what this thread used, and the limits |
+| `/edit` | | write a prompt in `$VISUAL` / `$EDITOR` (`Alt+e`) |
+| `/orchestrate` | | start an orchestration (`Ctrl+o`) |
+| `/import` | | import T3 Code threads |
+| `/mouse` | | wheel and touch scrolling on or off (`Ctrl+g`) |
+| `/quit` | | leave (`Ctrl+q`) |
+
+## Completion
+
+The last word of the prompt opens a popup (at most 8 rows, fuzzy match):
+
+- `/` lists commands: the TUI's own and the agent's.
+- `$` lists the agent's skills and inserts `/name `.
+- `@` (at the start or after a space) picks a file in the thread's directory (`git ls-files`, or a directory walk outside git), plus the agent's MCP servers.
+
+`Tab` or `Enter` accepts. While the popup is open, `↑↓` (or `Ctrl+p` / `Ctrl+n`) move in it. `Esc` closes it until the text changes.
+
+## Approvals
+
+When an agent wants to run a tool, a card replaces the status line:
+
+| Key | Option |
+| --- | --- |
+| `1` | Allow once |
+| `2` | Always allow: shows the rule it would save (e.g. `Bash(cargo test:*)`); `y` saves it |
+| `3` | Deny |
+| `4` | Deny with a reason: type it, then `Enter` |
+
+You can also tap a row, or use `↑↓` + `Enter`. Typing a letter starts the reason of a deny, so a stray key never approves anything. `Esc` does not dismiss a card. If several requests wait, `[` `]` switch between them.
+Grok and other ACP agents only offer Allow and Deny. Rules are covered in [agents-and-permissions.md](agents-and-permissions.md#always-allow-rules).
+
+## Esc and Ctrl+C
+
+In a thread:
+
+| | Agent idle | Agent working | Approval waiting |
+| --- | --- | --- | --- |
+| `Esc` | back to Home (the draft is kept) | the first press arms; a second within 0.8 s stops the turn | does nothing |
+| `Ctrl+c` | clears the prompt if it has text (`Ctrl+z` restores it); on an empty prompt, press twice to quit | clears the prompt if it has text, otherwise stops the turn | same as agent working |
+
+`Ctrl+q` always quits at once. Quitting never stops the agents: they keep running in `ripd`.
+On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). While the completion popup is open, `Esc` only closes the popup.
+
+## Drafts and history
+
+- Home and every thread keep their own unsent draft.
+- `↑` on an empty prompt recalls earlier messages: this thread's first, then those from all threads. `↑↓` walk through them; editing ends the walk.
+- `Ctrl+z` undoes prompt edits. `Ctrl+y` yanks the last cut.
+
+## Working with a running agent
+
+- **Queue**: `Enter` while the agent works queues the message (or steers, if `follow_up=steer`). The queue shows above the prompt. `Ctrl+x` takes the last message back, and `/queue` lists them all (`x` removes, `e` edits, `Enter` steers with that entry).
+- **Steer**: `Ctrl+s` or `/steer TEXT` interrupts the turn and sends the message at once.
+- **Stop**: `Esc Esc`, or `Ctrl+c` on an empty prompt. After a stop the queue is paused; press `Enter` on the empty prompt to resume it.
+
+## Diff, undo, fork, search, copy
+
+- **Diff** (`F3`, `/diff`): shows what the thread changed, all turns first. `←` `→` (or `[` `]`) walk the turns. `Tab`/`n` and `Shift+Tab`/`p` move between files, and `Enter`/`Space` folds a file. `u` restores the files to before the turn shown, which also undoes every later turn. It asks `y/N` first and warns about files edited outside the agent. `Esc`/`q` closes the view.
+- **Undo** (`/undo`): the diff view on the newest turn.
+- **Fork** (`/fork [TURN]`): a new thread with the conversation up to that turn.
+- **Search** (`/search TEXT`): every word must match, and the last word matches as a prefix.
+- **Copy** (`/copy`, or `y` in a text layer): copies through OSC 52, so it works over ssh and in Rex if the terminal allows it (up to about 70 kB).
+
+Details: [worktrees-and-undo.md](worktrees-and-undo.md).
+
+## Attachments
+
+Paste or type an image path into the prompt and it becomes a chip (`[img: name]`). You can also use `/attach PATH`, or `Ctrl+v` to attach the clipboard image (macOS). `Ctrl+x` removes the last chip.
+From the shell: `rip send <thread> "look at this" --attach shot.png`.
+
+## Mouse
+
+Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options and the caption. To select text, hold Shift (Option on macOS), or turn capture off with `Ctrl+g` (saved as `mouse=off`).
+
+## On a phone (about 45 columns)
+
+The TUI is built and tested at 45 columns. Some tips:
+
+- Keep the theme at `terminal`: it uses your terminal's own colours, so light and dark mobile themes both stay readable.
+- Tap instead of typing: approval options, question options, picker rows and the caption are all tappable as whole rows.
+- `Alt+n` (or `/next`) jumps to the next thread that needs you.
+- A finger drag scrolls where the terminal turns it into wheel events.
+- At narrow widths the header drops whole items (it never cuts one in half), and the footer shows fewer keys. `?` still lists them all.
+- The logo switches to a 44×4 version at 45 columns or less, and to a single line below that.
+- Rex mobile has no file picker for terminals. Copy files with `rex cp FILE :dir/` from a computer, then attach the host path.
+
+See [rex.md](rex.md#rex-mobile) for the Rex side.
+
+## Reduced motion and colour
+
+The Home logo animates. It stays still with `anim=off`, `RIPPERDOC_NO_ANIM=1`, `RIPPERDOC_REDUCED_MOTION=1`, `NO_COLOR`, `TERM=dumb`, or no TTY. See [configuration.md](configuration.md).

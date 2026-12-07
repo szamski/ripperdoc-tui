@@ -5,7 +5,7 @@
 
 use super::{
     icons::{Icon, icon},
-    theme as th,
+    keys, theme as th,
     ui::clip,
 };
 use ratatui::{
@@ -34,13 +34,6 @@ const KEEP: usize = 50;
 const FILES: usize = 5000;
 /// How long a listing is trusted: a new file shows up within this time.
 const TTL: Duration = Duration::from_secs(30);
-
-/// Commands of the TUI itself (typed as `/name`, handled before anything is sent).
-const OWN: [(&str, &str, bool); 3] = [
-    ("attach", "PATH · attach an image or a file", false),
-    ("settings", "open the settings (also F2)", false),
-    ("queue", "clear · drop the queued messages", true),
-];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -300,14 +293,19 @@ fn agent_list(st: &mut State, src: &Sources) -> Vec<AgentCommand> {
 }
 
 fn commands(st: &mut State, src: &Sources) -> Vec<Entry> {
-    let own = OWN
-        .iter()
-        .filter(|(_, _, thread)| !thread || src.thread)
-        .map(|(n, d, _)| entry(format!("/{n}"), (*d).into(), format!("/{n} "), n));
+    // Commands of the TUI itself (`keys::CMDS`, typed as `/name`, handled before anything is sent).
+    let own = keys::CMDS.iter().filter(|c| !c.3 || src.thread).map(|c| {
+        let detail = if c.1.is_empty() {
+            c.2.into()
+        } else {
+            format!("{} · {}", c.1, c.2)
+        };
+        entry(format!("/{}", c.0), detail, format!("/{} ", c.0), c.0)
+    });
     let agent = agent_list(st, src);
     let agent = agent
         .iter()
-        .filter(|c| !OWN.iter().any(|(n, _, _)| *n == c.name))
+        .filter(|c| keys::command(&c.name).is_none())
         .map(command_row);
     own.chain(agent).collect()
 }
@@ -830,18 +828,18 @@ mod tests {
         let (a, mut st) = (agent(), State::default());
         let p = st.popup("/", &src(&a, "/nonexistent", false)).unwrap();
         let labels: Vec<&str> = p.rows.iter().map(|e| e.label.as_str()).collect();
-        // `/queue` is for threads; the agent's `attach` is shadowed by ours.
+        // The commands of a thread are for threads; the agent's `attach` is shadowed by ours.
         assert_eq!(
-            labels,
-            [
-                "/attach",
-                "/settings",
-                "/context",
-                "/swiftui-expert-skill",
-                "/always-approve"
-            ]
+            &labels[..3],
+            ["/attach", "/settings", "/help"],
+            "{labels:?}"
         );
-        assert_eq!(p.rows[4].detail, "[on|off] Toggle");
+        assert_eq!(
+            &labels[labels.len() - 3..],
+            ["/context", "/swiftui-expert-skill", "/always-approve"]
+        );
+        assert!(!labels.contains(&"/queue") && !labels.contains(&"/undo"));
+        assert_eq!(p.rows.last().unwrap().detail, "[on|off] Toggle");
         let p = st.popup("/", &src(&a, "/nonexistent", true)).unwrap();
         assert!(p.rows.iter().any(|e| e.label == "/queue"));
         let p = st.popup("/ctx", &src(&a, "/nonexistent", true)).unwrap();

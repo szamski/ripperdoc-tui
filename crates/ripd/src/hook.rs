@@ -104,6 +104,14 @@ pub async fn serve(hub: &Arc<Hub>, mut stream: TcpStream, token: &str) {
     let _ = stream.write_all(head.as_bytes()).await;
     let _ = stream.write_all(body.as_bytes()).await;
     let _ = stream.shutdown().await;
+    // An answer that comes before the body was read (401, 404, 413 ...) must not close on unread
+    // input: that is a reset, which can swallow the answer itself. Take what is still coming, but
+    // only a little and only for a moment (nothing is held: the slot is already free).
+    let _ = timeout(
+        Duration::from_millis(250),
+        tokio::io::copy(&mut (&mut stream).take(1 << 20), &mut tokio::io::sink()),
+    )
+    .await;
 }
 
 fn err(code: u16, msg: &str) -> (u16, Value) {

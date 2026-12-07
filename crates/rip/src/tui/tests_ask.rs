@@ -185,16 +185,15 @@ fn the_card_renders_at_120_and_45_columns() {
     for want in [
         "Format",
         "1/2",
-        "✕ skip",
+        "Esc Esc:skip",
         "How should I format the output of the report?",
-        "❯ 1 ( ) Summary",
+        "1 ( ) Summary",
         "2 ( ) Detailed",
         "3 ( ) Table",
         "Brief overview of the key points only",
         "Other…",
-        "↵ next",
-        "Waiting for your answer",
-        "answer the question above",
+        "Enter:next",
+        "type your own answer",
     ] {
         assert!(text.contains(want), "lacks {want:?}\n{text}");
     }
@@ -211,21 +210,28 @@ fn the_card_renders_at_120_and_45_columns() {
     // A phone: the same card, narrower, and still in full on 24 rows.
     let text = render(&mut a, 45, 24);
     for want in [
-        "Format", "1/2", "Summary", "Detailed", "Table", "Other", "↵ next", "skip",
+        "Format",
+        "1/2",
+        "Summary",
+        "Detailed",
+        "Table",
+        "Other",
+        "Enter:next",
+        "skip",
     ] {
         assert!(text.contains(want), "lacks {want:?}\n{text}");
     }
     // On 20 rows it makes room for itself by dropping descriptions (and shortening the question).
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("Summary") && text.contains("Other") && text.contains("↵ next"),
+        text.contains("Summary") && text.contains("Other") && text.contains("Enter:next"),
         "{text}"
     );
     assert!(!text.contains("Brief overview"), "{text}");
     // Even 40x20 keeps the highlighted row and the button.
     let text = render(&mut a, 40, 20);
     assert!(
-        text.contains("Summary") && text.contains("↵ next"),
+        text.contains("Summary") && text.contains("Enter:next"),
         "{text}"
     );
 }
@@ -252,7 +258,7 @@ fn a_long_list_scrolls_with_the_highlight_when_rows_run_out() {
         "{text}"
     );
     // The only question: the button submits.
-    assert!(text.contains("✓ submit"), "{text}");
+    assert!(text.contains("Enter:submit"), "{text}");
 }
 
 #[test]
@@ -263,7 +269,7 @@ fn a_single_choice_by_number_and_a_multi_select_by_space_then_enter_submit_every
     a.key(key(KeyCode::Char('2')));
     let text = render(&mut a, 120, 30);
     assert!(
-        text.contains("2/2") && text.contains("Which sections?") && text.contains("✓ submit"),
+        text.contains("2/2") && text.contains("Which sections?") && text.contains("Enter:submit"),
         "{text}"
     );
     assert!(
@@ -319,7 +325,7 @@ fn clicks_pick_tick_focus_other_and_skip() {
     click_on(&mut a, &text, "Other…");
     assert!(render(&mut a, 100, 30).contains("Other: ▏"));
     let text = render(&mut a, 100, 30);
-    click_on(&mut a, &text, "✓ submit");
+    click_on(&mut a, &text, "Enter:submit");
     let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(method, "approval.answer");
     assert_eq!(params["answers"], json!([["Table"], ["Outro"]]));
@@ -327,7 +333,7 @@ fn clicks_pick_tick_focus_other_and_skip() {
     // `[skip]` declines: a deny with a reason, like esc esc.
     let (mut a, rx, _) = asking(one());
     let text = render(&mut a, 45, 24);
-    click_on(&mut a, &text, "✕ skip");
+    click_on(&mut a, &text, "Esc Esc:skip");
     let (method, params) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(method, "approval.respond");
     assert_eq!(params["decision"], "deny");
@@ -338,10 +344,10 @@ fn clicks_pick_tick_focus_other_and_skip() {
 fn esc_has_to_be_pressed_twice_to_skip_and_other_keys_disarm_it() {
     let (mut a, rx, _) = asking(one());
     a.key(key(KeyCode::Esc));
-    assert!(render(&mut a, 45, 24).contains("esc again to skip"));
+    assert!(render(&mut a, 45, 24).contains("Esc again to skip"));
     assert!(rx.try_recv().is_err());
     a.key(key(KeyCode::Down));
-    assert!(!render(&mut a, 45, 24).contains("esc again"));
+    assert!(!render(&mut a, 45, 24).contains("Esc again"));
     a.key(key(KeyCode::Esc));
     assert!(rx.try_recv().is_err());
     a.key(key(KeyCode::Esc));
@@ -399,7 +405,7 @@ fn card_keys_follow_the_questions() {
     assert_eq!(press(&mut c, &[KeyCode::Char('1')]), Out::Stay);
     press(&mut c, &[KeyCode::BackTab]);
     assert!(
-        c.view(100, 30).lines[1]
+        c.view(100, 30).lines[2]
             .spans
             .iter()
             .any(|s| s.content.contains("How should"))

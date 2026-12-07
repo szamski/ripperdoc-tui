@@ -46,7 +46,7 @@ fn headings_and_inline_styles() {
     }
     let l = render(src, 45);
     let h = style_of(&l, "Title");
-    assert!(h.add_modifier.contains(Modifier::BOLD) && h.fg == Some(th::ACCENT.color()));
+    assert!(h.add_modifier.contains(Modifier::BOLD) && h.fg == Some(th::TEXT.color()));
     assert!(h.add_modifier.contains(Modifier::UNDERLINED));
     assert!(style_of(&l, "bold").add_modifier.contains(Modifier::BOLD));
     assert!(
@@ -60,7 +60,8 @@ fn headings_and_inline_styles() {
             .contains(Modifier::CROSSED_OUT)
     );
     let code = style_of(&l, "code");
-    assert!(code.bg.is_some() && code.fg.is_some());
+    // One colour, no band behind it.
+    assert!(code.bg.is_none() && code.fg.is_some());
     assert!(style_of(&l, "Third").add_modifier.contains(Modifier::BOLD));
 }
 
@@ -178,20 +179,20 @@ fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
     assert_eq!(
         rows(src, 45),
         [
-            " rust",
-            " fn main() {",
-            "     let greeting = \"hello there\"; println!(↩",
-            " \"{}\", greeting);",
-            " }",
+            "│ rust",
+            "│ fn main() {",
+            "│     let greeting = \"hello there\"; println!↩",
+            "│ (\"{}\", greeting);",
+            "│ }",
         ]
     );
     assert_eq!(
         rows(src, 100),
         [
-            " rust",
-            " fn main() {",
-            "     let greeting = \"hello there\"; println!(\"{}\", greeting);",
-            " }",
+            "│ rust",
+            "│ fn main() {",
+            "│     let greeting = \"hello there\"; println!(\"{}\", greeting);",
+            "│ }",
         ]
     );
     // Every row is as wide as the screen, so the background is one block.
@@ -204,9 +205,9 @@ fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
     assert_eq!(fg("fn"), Some(th::ERROR.blend(th::TEXT, 0.2).color()));
     assert_eq!(fg("\"s\""), Some(th::OK.color()));
     assert_eq!(fg("// c"), Some(th::MUTED.color()));
-    assert!(style_of(&l, "fn").bg.is_some());
+    assert!(style_of(&l, "fn").bg.is_none());
     // No language: no label row.
-    assert_eq!(rows("```\nplain\n```", 45), [" plain"]);
+    assert_eq!(rows("```\nplain\n```", 45), ["│ plain"]);
 }
 
 #[test]
@@ -302,14 +303,32 @@ fn a_message_that_is_still_streaming_renders_as_far_as_it_got() {
     // An unclosed fence is a code block up to the end.
     assert_eq!(
         rows("Intro\n\n```rust\nlet x = 1;", 45),
-        ["Intro", "", " rust", " let x = 1;"]
+        ["Intro", "", "│ rust", "│ let x = 1;"]
     );
     // Unclosed emphasis stays literal; half a table is a paragraph; a lone fence opens a block.
     assert_eq!(rows("**not closed yet", 45), ["**not closed yet"]);
     assert_eq!(rows("| a | b", 45), ["| a | b"]);
-    assert_eq!(rows("text\n\n```", 45), ["text", "", ""]);
+    assert_eq!(rows("text\n\n```", 45), ["text", "", "│"]);
     assert_eq!(rows("", 45), Vec::<String>::new());
     assert_eq!(rows("\n\n", 45), Vec::<String>::new());
     // A header with its separator but no row yet.
     assert_eq!(rows("| a | b |\n|---|---|", 45), ["a │ b", "──┼──"]);
+}
+
+#[test]
+fn the_cyberpunk_theme_keeps_the_band_behind_code_and_the_terminal_theme_has_none() {
+    let src = "```rust\nfn x() {}\n```\n\n`inline`";
+    let cyber = th::scoped(th::Theme::Cyberpunk, || render(src, 45));
+    // The code rows are one block as wide as the screen, with the band behind them.
+    let code = cyber.iter().find(|l| l.to_string().contains("fn")).unwrap();
+    assert!(
+        code.width() == 45 && style_of(&cyber, "fn").bg.is_some(),
+        "{cyber:?}"
+    );
+    let term = th::scoped(th::Theme::Terminal, || render(src, 45));
+    assert!(
+        term.iter()
+            .flat_map(|l| &l.spans)
+            .all(|s| s.style.bg.is_none())
+    );
 }

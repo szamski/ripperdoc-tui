@@ -1,6 +1,9 @@
+mod activity;
 mod conn;
+mod doctor;
 mod find;
 mod gt;
+mod hostcmd;
 mod life;
 mod mcp;
 mod orch;
@@ -9,7 +12,10 @@ mod resume;
 mod routine;
 mod rules;
 mod rxhome;
+mod service;
+mod setup;
 mod tui;
+mod watch;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
@@ -25,6 +31,10 @@ struct Args {
     /// local socket; the daemon is never auto-started.
     #[arg(long, global = true, env = "RIPPERDOC_REMOTE")]
     remote: Option<String>,
+    /// Use a saved host (`rip host add`) instead of the local socket; `local` is this machine.
+    /// Routines, threads and everything else the command touches are on that host's ripd.
+    #[arg(long, global = true, value_name = "NAME", conflicts_with = "remote")]
+    host: Option<String>,
     /// Token of the remote ripd (`rip token` on its host). Prefer the env var: arguments are
     /// visible in the process list.
     #[arg(long, global = true, env = "RIPPERDOC_TOKEN", hide_env_values = true)]
@@ -59,6 +69,32 @@ enum Cli {
     /// Bring in conversations from another tool.
     #[command(subcommand)]
     Import(ImportCmd),
+    /// The other machines whose ripd you use: add, list, remove.
+    #[command(subcommand)]
+    Host(hostcmd::HostCmd),
+    /// Run ripd in the background at login: a launchd agent (macOS) or a systemd user unit.
+    #[command(subcommand)]
+    Service(service::ServiceCmd),
+    /// Check this install (versions, ripd, claude, terminal, Rex, hosts, service): ✓ / ! / ✗ with
+    /// a one-line fix each. Read-only: starts no ripd and no agent. Exit 1 when something fails.
+    Doctor {
+        /// Print the checks as JSON: {ok, checks: [{id, level, message, fix}]}.
+        #[arg(long)]
+        json: bool,
+    },
+    /// First-run help: without arguments a checklist; `rip setup skill` installs the guided-setup
+    /// skill into Claude Code.
+    Setup {
+        #[command(subcommand)]
+        cmd: Option<setup::SetupCmd>,
+    },
+    /// Notify about threads that need you or finished, without a TUI open: sets the Rex block
+    /// status (OSC 7501) when run in Rex, else a macOS notification. Runs until stopped.
+    Watch {
+        /// This machine and every saved host (default: only the selected one).
+        #[arg(long, conflicts_with = "host")]
+        all_hosts: bool,
+    },
     /// Manage threads.
     #[command(subcommand)]
     Thread(ThreadCmd),
@@ -104,6 +140,10 @@ enum Cli {
         /// Include archived threads.
         #[arg(long)]
         archived: bool,
+        /// This machine and every saved host as one list, with a host column (an offline host is
+        /// shown as offline); with --json each row gets a "host" field.
+        #[arg(long, conflicts_with = "host")]
+        all_hosts: bool,
     },
     /// Hide a thread from the lists; `rip unarchive`, or a message sent to it, brings it back.
     /// ripd also archives threads that have been idle and finished for `auto_archive_days`.
@@ -238,7 +278,9 @@ enum ImportCmd {
 
 #[derive(Subcommand)]
 enum WorktreeCmd {
-    /// List them with their thread. Nothing removes a worktree automatically.
+    /// List them with their thread. ripd also sweeps them hourly: a worktree goes when its branch is
+    /// merged or its thread has been idle for `worktree_ttl_days` (default 8, 0 = never); one with
+    /// uncommitted work is never removed.
     Ls,
 }
 
@@ -255,12 +297,12 @@ enum Dec {
     Deny,
 }
 
-/// The subcommand name, skipping the global `--remote`/`--token` options (and their values).
+/// The subcommand name, skipping the global `--remote`/`--host`/`--token` options (and their values).
 fn subcommand() -> Option<String> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "--remote" | "--token" => {
+            "--remote" | "--host" | "--token" => {
                 args.next();
             }
             _ if a.starts_with('-') => {}
@@ -290,11 +332,25 @@ fn main() -> Result<()> {
     {
         return rxhome::run(app, window, owner, log, *idle_exit); // local pane: ignores --remote
     }
-    let local_only = matches!(args.cmd, Some(Cli::Token { .. } | Cli::Daemon { .. }));
+    // These work on this machine's ripperdoc home (or, `watch`, choose their own targets).
+    let local_only = matches!(
+        args.cmd,
+        Some(
+            Cli::Token { .. }
+                | Cli::Daemon { .. }
+                | Cli::Host(_)
+                | Cli::Service(_)
+                | Cli::Doctor { .. }
+                | Cli::Setup { .. }
+        )
+    );
+    if local_only && (args.remote.is_some() || args.host.is_some()) {
+        bail!("this command works on the local ripperdoc home, not with --remote / --host");
+    }
+    if let Some(name) = &args.host {
+        conn::select_host(name)?;
+    }
     if let Some(url) = &args.remote {
-        if local_only {
-            bail!("this command works on the local ripperdoc home, not with --remote");
-        }
         let token = args.token.as_deref().filter(|t| !t.is_empty()).ok_or_else(|| {
             anyhow!("--remote needs a token: pass --token or set RIPPERDOC_TOKEN (`rip token` on the remote host prints it)")
         })?;
@@ -313,6 +369,11 @@ fn main() -> Result<()> {
             println!("{}", t.trim());
             Ok(())
         }
+        Cli::Host(cmd) => hostcmd::run(cmd, args.token.as_deref()),
+        Cli::Service(cmd) => service::run(cmd),
+        Cli::Doctor { json } => std::process::exit(doctor::run(json)?),
+        Cli::Setup { cmd } => setup::run(cmd),
+        Cli::Watch { all_hosts } => watch::run(all_hosts),
         Cli::Worktree(WorktreeCmd::Ls) => {
             for t in Conn::open()?.threads()? {
                 if let Some(w) = t.worktree {
@@ -382,7 +443,7 @@ fn main() -> Result<()> {
                 Prov::Grok => conn::grok(),
                 Prov::Acp => Provider::Acp { command },
             };
-            let cwd = cwd.map_or_else(std::env::current_dir, |p| p.canonicalize())?;
+            let cwd = conn::host_path(&cwd.map_or_else(std::env::current_dir, Ok)?)?;
             let t = Conn::open()?.call(
                 "thread.create",
                 json!({"provider": provider, "cwd": cwd, "prompt": prompt,
@@ -412,7 +473,12 @@ fn main() -> Result<()> {
         Cli::Archive { thread } => life::archive(&thread, true),
         Cli::Unarchive { thread } => life::archive(&thread, false),
         Cli::Rm { thread, yes, force } => life::rm(&thread, yes, force),
-        Cli::Ls { json, archived } => {
+        Cli::Ls {
+            json,
+            archived,
+            all_hosts: true,
+        } => hostcmd::ls_all(json, archived),
+        Cli::Ls { json, archived, .. } => {
             let mut threads: Vec<Thread> =
                 serde_json::from_value(Conn::open()?.call("thread.list", json!({}))?)?;
             threads.retain(|t| archived || t.archived_at.is_none());
@@ -423,26 +489,7 @@ fn main() -> Result<()> {
                 return Ok(());
             }
             for t in threads {
-                let provider = match &t.provider {
-                    Provider::Claude { .. } => "claude".to_string(),
-                    Provider::Acp { command } => format!("acp:{}", command.join(" ")),
-                };
-                println!(
-                    "{}  {:<17} {}  {}{}{}{}",
-                    &t.id[..8],
-                    serde_json::to_value(t.state)?.as_str().unwrap_or("?"),
-                    t.cwd,
-                    provider,
-                    t.worktree
-                        .map_or(String::new(), |w| format!("  worktree:{}", w.branch)),
-                    if t.archived_at.is_some() {
-                        "  archived"
-                    } else {
-                        ""
-                    },
-                    t.imported_from
-                        .map_or(String::new(), |i| format!("  {}:\"{}\"", i.source, i.title))
-                );
+                println!("{}", ls_line(&t)?);
             }
             Ok(())
         }
@@ -608,9 +655,35 @@ fn import_t3(all: bool, list: bool, all_projects: bool, ids: Vec<String>) -> Res
     Ok(())
 }
 
-/// One element of `rip ls --json`; the title is what the TUI would show, minus the first-prompt
-/// fallback (that needs the events; ripd sets `title` from it anyway).
-fn ls_json_row(t: &Thread) -> serde_json::Value {
+/// One line of `rip ls`.
+fn ls_line(t: &Thread) -> Result<String> {
+    let provider = match &t.provider {
+        Provider::Claude { .. } => "claude".to_string(),
+        Provider::Acp { command } => format!("acp:{}", command.join(" ")),
+    };
+    Ok(format!(
+        "{}  {:<17} {}  {}{}{}{}",
+        &t.id[..8],
+        serde_json::to_value(t.state)?.as_str().unwrap_or("?"),
+        t.cwd,
+        provider,
+        t.worktree
+            .as_ref()
+            .map_or(String::new(), |w| format!("  worktree:{}", w.branch)),
+        if t.archived_at.is_some() {
+            "  archived"
+        } else {
+            ""
+        },
+        t.imported_from
+            .as_ref()
+            .map_or(String::new(), |i| format!("  {}:\"{}\"", i.source, i.title))
+    ))
+}
+
+/// What a thread is called in a list or a notification, minus the first-prompt fallback (that
+/// needs the events; ripd sets `title` from it anyway), on one line.
+fn thread_title(t: &Thread) -> String {
     let title = match (&t.title, &t.imported_from, &t.role) {
         (Some(title), ..) => title.clone(),
         (_, Some(i), _) => i.title.clone(),
@@ -621,9 +694,14 @@ fn ls_json_row(t: &Thread) -> serde_json::Value {
             |w| w.branch.clone(),
         ),
     };
+    title.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// One element of `rip ls --json`.
+fn ls_json_row(t: &Thread) -> serde_json::Value {
     json!({
         "id": t.id,
-        "title": title.split_whitespace().collect::<Vec<_>>().join(" "),
+        "title": thread_title(t),
         "cwd": t.cwd,
         "state": t.state,
         "agent": match &t.provider {
@@ -716,5 +794,19 @@ mod tests {
             ),
             (Some("sonnet"), Some("high"), Some("full-access"))
         );
+    }
+
+    #[test]
+    fn import_t3_has_no_built_in_zone_and_worktree_help_names_the_sweep() {
+        let args = Args::try_parse_from(["rip", "routine", "import-t3", "x.sqlite"]).unwrap();
+        let Some(Cli::Routine(crate::routine::RoutineCmd::ImportT3 { tz, .. })) = args.cmd else {
+            panic!("not routine import-t3")
+        };
+        assert_eq!(tz, None);
+        let help = Args::try_parse_from(["rip", "worktree", "ls", "--help"])
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(help.contains("worktree_ttl_days") && !help.contains("Nothing removes"));
     }
 }

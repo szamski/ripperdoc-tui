@@ -84,7 +84,7 @@ pub fn clear() {
     }
 }
 
-/// `rip [--remote URL] [tui --thread ID]`. The remote token is never part of it (it would be
+/// `rip [--host NAME | --remote URL] [tui --thread ID]`. The remote token is never part of it (it would be
 /// stored by the terminal): a resumed remote session needs RIPPERDOC_TOKEN in its environment.
 fn argv(thread: Option<&str>) -> Vec<String> {
     let exe = std::env::current_exe()
@@ -93,7 +93,10 @@ fn argv(thread: Option<&str>) -> Vec<String> {
         .and_then(|p| p.to_str().map(String::from))
         .unwrap_or_else(|| "rip".into());
     let mut v = vec![exe];
-    if let Some(url) = crate::conn::remote_url() {
+    // A saved host reopens by name (its token stays in the hosts file); an ad-hoc remote by URL.
+    if let Some(name) = crate::conn::host_name() {
+        v.extend(["--host".into(), name]);
+    } else if let Some(url) = crate::conn::remote_url() {
         v.extend(["--remote".into(), url]);
     }
     if let Some(id) = thread {

@@ -1,4 +1,4 @@
-//! Thread lifecycle (archive, delete, auto-archive) and the threads that agents create and
+//! Thread lifecycle (archive, delete, auto-archive; worktree cleanup is `sweep.rs`) and the threads that agents create and
 //! message through their MCP tools (`thread_create`, `thread_send`, `thread_read`).
 //!
 //! An archived thread is only hidden by the clients (`Thread::archived_at`): nothing else about it
@@ -11,7 +11,7 @@
 use super::*;
 use rip_proto::MAX_SPAWN_DEPTH;
 
-/// How often ripd looks for threads to archive.
+/// How often ripd looks for threads to archive and worktrees to remove.
 const AUTO_ARCHIVE_EVERY: Duration = Duration::from_secs(3600);
 /// How many messages one thread may send to another in an hour (two agents answering each other
 /// would otherwise spend the user's limits until someone stops them).
@@ -82,6 +82,9 @@ impl Hub {
                 tick.tick().await;
                 if let Err(e) = hub.auto_archive(now_ms()) {
                     eprintln!("ripd: auto-archive: {e:#}");
+                }
+                if let Err(e) = hub.sweep_worktrees(now_ms()).await {
+                    eprintln!("ripd: worktree sweep: {e:#}");
                 }
             }
         });
@@ -237,7 +240,7 @@ impl Hub {
     /// `(worktree, branch)` outcomes. Only a worktree under ripd's own `worktrees/` is ever
     /// touched, and never one with uncommitted or untracked files (`git worktree remove` without
     /// `--force` would refuse as well). The branch goes only when git calls it merged.
-    async fn remove_worktree(
+    pub(super) async fn remove_worktree(
         &self,
         id: &str,
         w: &Worktree,
@@ -520,9 +523,11 @@ mod tests {
             let (hub, cwd, parent) = (hub.clone(), home.display().to_string(), parent.clone());
             tokio::spawn(async move {
                 hub.create(rip_proto::CreateParams {
-                    // An agent that never answers keeps its thread Running.
+                    // An agent that never answers keeps its thread Running, for as long as ripd
+                    // holds its stdin (a `sleep` would end on its own, and under load the creates
+                    // can take longer than that: a finished child frees its slot, correctly).
                     provider: Provider::Acp {
-                        command: vec!["sleep".into(), "5".into()],
+                        command: vec!["sh".into(), "-c".into(), "while read l; do :; done".into()],
                     },
                     cwd,
                     prompt: Some("go".into()),

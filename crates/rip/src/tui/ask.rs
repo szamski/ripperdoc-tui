@@ -6,9 +6,9 @@
 
 use super::{
     Hit,
-    icons::{Icon, icon},
+    card::{self, View},
     theme as th,
-    ui::{fit, wrap},
+    ui::wrap,
 };
 use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
@@ -45,13 +45,6 @@ pub enum Out {
     Submit(Vec<Vec<String>>),
     /// Do not answer.
     Skip,
-}
-
-/// The card as lines, and what a click on each part does: (x, row, width, hit) with the row
-/// counted from the card's top.
-pub struct View {
-    pub lines: Vec<Line<'static>>,
-    pub hits: Vec<(u16, u16, u16, Hit)>,
 }
 
 impl Card {
@@ -235,18 +228,13 @@ impl Card {
     }
 
     fn build(&self, w: usize, desc: bool, qmax: usize, window: Option<usize>) -> View {
-        let band = |c: th::Rgb| c.on(th::BAND);
-        let surface = th::TEXT.on(th::BAND);
-        let cw = w.saturating_sub(2);
+        let cw = card::room(w);
         let q = self.q();
-        let rail = || Span::styled(format!("{} ", icon(Icon::Rail)), band(th::ACCENT));
-        let row = |spans: Vec<Span<'static>>| {
-            Line::from(std::iter::once(rail()).chain(spans).collect::<Vec<_>>()).style(surface)
-        };
-        let mut lines: Vec<Line<'static>> = vec![];
+        let color = th::ACCENT;
+        let mut lines: Vec<Line<'static>> = vec![card::pad(color)];
         let mut hits = vec![];
 
-        // The header, and `[skip]` at its right end.
+        // The header, and which question of how many.
         let name = if q.header.is_empty() {
             "Question"
         } else {
@@ -257,27 +245,17 @@ impl Card {
         } else {
             String::new()
         };
-        let skip = fit(
-            &[" ✕ skip ", " ✕ "],
-            cw.saturating_sub(name.width() + count.width() + 1),
-        );
-        let gap = cw.saturating_sub(name.width() + count.width() + skip.width());
-        hits.push((
-            (2 + cw - skip.width().min(cw)) as u16,
-            0,
-            skip.width() as u16,
-            Hit::AskSkip,
+        lines.push(card::row(
+            color,
+            vec![
+                Span::styled(super::ui::clip(name, cw), th::TEXT.fg().bold()),
+                Span::styled(count, th::MUTED.fg()),
+            ],
         ));
-        lines.push(row(vec![
-            Span::styled(name.to_string(), band(th::ACCENT).bold()),
-            Span::styled(count, band(th::MUTED)),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(skip, th::BG.on(th::MUTED)),
-        ]));
 
         // The question, wrapped; more than `qmax` rows end in `…`.
         let mut text = vec![];
-        wrap(&mut text, &q.question, cw, band(th::TEXT).bold(), "");
+        wrap(&mut text, &q.question, cw, th::TEXT.fg(), "");
         let cut = text.len() > qmax;
         for (i, l) in text.into_iter().take(qmax).enumerate() {
             let s = l
@@ -290,7 +268,7 @@ impl Card {
             } else {
                 s
             };
-            lines.push(row(vec![Span::styled(s, band(th::TEXT).bold())]));
+            lines.push(card::row(color, vec![Span::styled(s, th::TEXT.fg())]));
         }
 
         // The options, then "Other".
@@ -313,7 +291,6 @@ impl Card {
         };
         for i in from..to {
             let here = i == self.sel;
-            let ptr = if here { icon(Icon::Select) } else { " ".into() };
             let start = lines.len() as u16;
             let (label, on) = if i < n {
                 (q.options[i].label.clone(), self.picks[self.cur][i])
@@ -325,24 +302,20 @@ impl Card {
             } else {
                 " ".into()
             };
-            let mark = Span::styled(
-                format!("{ptr} {digit} {} ", boxes(on)),
-                if on { band(th::OK) } else { band(th::MUTED) },
+            let mark = (
+                format!("{} ", boxes(on)),
+                if on { th::OK } else { th::MUTED },
             );
-            let room = cw.saturating_sub(8);
-            let body: Vec<Span<'static>> = if i < n {
-                let st = if here {
-                    band(th::ACCENT).bold()
-                } else {
-                    band(th::TEXT)
-                };
-                vec![Span::styled(super::ui::clip(&label, room), st)]
+            let room = cw.saturating_sub(6);
+            let mut parts = vec![mark];
+            if i < n {
+                parts.push((super::ui::clip(&label, room), th::TEXT));
             } else {
                 let text = &self.other[self.cur];
-                let (lead, st) = if here || !text.is_empty() {
-                    ("Other: ", band(th::ACCENT))
+                let (lead, role) = if here || !text.is_empty() {
+                    ("Other: ", th::TEXT)
                 } else {
-                    ("Other…", band(th::MUTED))
+                    ("Other…", th::MUTED)
                 };
                 let have = room.saturating_sub(lead.width() + usize::from(here));
                 let shown: String = {
@@ -355,22 +328,19 @@ impl Card {
                         })
                         .collect()
                 };
-                let mut v = vec![
-                    Span::styled(lead.to_string(), st),
-                    Span::styled(shown, band(th::TEXT)),
-                ];
+                parts.push((lead.to_string(), role));
+                parts.push((shown, th::TEXT));
                 if here {
-                    v.push(Span::styled("▏", band(th::ACCENT)));
+                    parts.push(("▏".into(), th::ACCENT));
                 }
-                v
-            };
-            lines.push(row(std::iter::once(mark).chain(body).collect()));
+            }
+            lines.push(card::option(color, here, &digit, &parts, w));
             if desc && i < n && !q.options[i].description.trim().is_empty() {
                 let mut d = vec![];
                 wrap(
                     &mut d,
                     q.options[i].description.trim(),
-                    cw.saturating_sub(8),
+                    cw.saturating_sub(6),
                     Style::new(),
                     "",
                 );
@@ -382,14 +352,14 @@ impl Card {
                         .map(|s| s.content.as_ref())
                         .collect::<String>();
                     let s = if cut && k == 1 {
-                        super::ui::clip(&format!("{s}…"), cw.saturating_sub(8))
+                        super::ui::clip(&format!("{s}…"), cw.saturating_sub(6))
                     } else {
                         s
                     };
-                    lines.push(row(vec![
-                        Span::raw("        "),
-                        Span::styled(s, th::MUTED.recede(0.3).on(th::BAND)),
-                    ]));
+                    lines.push(card::row(
+                        color,
+                        vec![Span::raw("      "), Span::styled(s, th::MUTED.fg())],
+                    ));
                 }
             }
             for r in start..lines.len() as u16 {
@@ -397,55 +367,49 @@ impl Card {
             }
         }
 
-        // The button that goes on, and what the keys are (or why Enter did nothing).
+        // What the keys are: `Enter:next  Esc Esc:skip` (or why Enter did nothing).
         let last = self.cur + 1 == self.qs.len();
-        let button = fit(
-            &[
-                if last { " ✓ submit " } else { " ↵ next " },
-                if last { " ✓ " } else { " ↵ " },
-            ],
-            cw,
-        );
-        let room = cw.saturating_sub(button.width() + 1);
-        let (say, st) = if let Some(h) = self.hint {
-            (fit(&[h, ""], room), band(th::WARNING).bold())
+        let go = if last { "Enter:submit" } else { "Enter:next" };
+        let skip = "Esc Esc:skip";
+        let say = if let Some(h) = self.hint {
+            Some(h)
         } else if self.armed {
-            (
-                fit(&["esc again to skip", "esc: skip", ""], room),
-                band(th::WARNING).bold(),
-            )
-        } else if multi {
-            (
-                fit(
-                    &[
-                        "↑↓ · 1-9/space tick · type: other · esc esc skip",
-                        "↑↓ · space tick · esc esc skip",
-                        "space ticks",
-                        "",
-                    ],
-                    room,
-                ),
-                band(th::MUTED),
-            )
+            Some("Esc again to skip")
         } else {
-            (
-                fit(
-                    &[
-                        "↑↓ · 1-9 pick · type: other · esc esc skip",
-                        "↑↓ · 1-9 · esc esc skip",
-                        "1-9 picks",
-                        "",
-                    ],
-                    room,
-                ),
-                band(th::MUTED),
-            )
+            None
         };
-        hits.push((2, lines.len() as u16, button.width() as u16, Hit::AskNext));
-        lines.push(row(vec![
-            Span::styled(button, th::BG.on(th::OK).bold()),
-            Span::styled(format!(" {say}"), st),
-        ]));
+        let row = if let Some(say) = say {
+            vec![Span::styled(
+                super::ui::clip(say, cw),
+                th::WARNING.fg().bold(),
+            )]
+        } else {
+            let key = |k: &str, d: &str| {
+                vec![
+                    Span::styled(k.to_string(), th::SECONDARY.fg().bold()),
+                    Span::styled(format!(":{d}"), th::MUTED.fg()),
+                ]
+            };
+            let (a, b) = go.split_once(':').unwrap_or((go, ""));
+            let (c, d) = skip.split_once(':').unwrap_or((skip, ""));
+            hits.push((
+                card::LEAD as u16,
+                lines.len() as u16,
+                go.width() as u16,
+                Hit::AskNext,
+            ));
+            hits.push((
+                (card::LEAD + go.width() + 2) as u16,
+                lines.len() as u16,
+                skip.width() as u16,
+                Hit::AskSkip,
+            ));
+            let mut v = key(a, b);
+            v.push(Span::raw("  "));
+            v.extend(key(c, d));
+            v
+        };
+        lines.push(card::row(color, row));
         View { lines, hits }
     }
 }

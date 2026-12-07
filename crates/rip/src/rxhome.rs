@@ -1,20 +1,27 @@
 //! `rip rx-home APP WINDOW OWNER LOG`: the status pane the `rx` shell wrapper keeps at the top of a
-//! Rex window. `rx` appends `S <id> <epoch> <command>` when a command starts and
-//! `E <id> <epoch> <rc>` when it ends to LOG; this pane lists the last commands that fit, newest at
-//! the bottom: spinner and live time while running, then a tick or a cross with the duration. It
-//! exits when the OWNER pid (the agent) is gone, or on `q` / `ctrl+c`. With `--idle-exit SECS` it
-//! also exits once no command has run for SECS seconds (`closing in 42s` shows in the last minute).
+//! Rex window. `rx` appends `S <id> <epoch> <command>` when a command starts, `E <id> <epoch> <rc>`
+//! when it ends and, for a failed one, `X <id> <epoch> <base64 last line>` to LOG (older logs
+//! without `X` work too). The pane shows who it is, what the agent is doing now, a rule with the
+//! counts and the history, newest first (see `draw`).
+//!
+//! The pane closes when nobody has run a command for the idle time of the setting
+//! `rx_close_idle_mins` (read on every tick, so a change reaches open panes; 0 = never; without the
+//! key `--idle-exit SECS` is the fallback, then 10 minutes), `DONE_GRACE` seconds after the OWNER
+//! pid (the agent) is gone, or at once on `q` / `ctrl+c`.
+
+mod label;
 
 use crate::tui::{
     chat::{SPIN, duration},
-    logo::{neon_rgb, paint, truecolor},
+    theme as th,
     ui::clip,
 };
 use anyhow::{Result, anyhow};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use ratatui::{
     Frame,
     crossterm::event::{self, Event as Term, KeyCode, KeyEventKind, KeyModifiers},
-    style::{Color, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -24,14 +31,25 @@ use std::{
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+use unicode_width::UnicodeWidthStr;
+
+/// The setting (`$RIPPERDOC_HOME/config`) and its default, in minutes.
+pub const CLOSE_KEY: &str = "rx_close_idle_mins";
+pub const DEFAULT_CLOSE_MINS: u64 = 10;
+/// Seconds an exited agent's pane stays (`DONE`) before it closes.
+const DONE_GRACE: i64 = 15;
+/// Under this many seconds the countdown turns yellow.
+const WARN: i64 = 60;
 
 /// One command of the log; `end` is `(epoch, exit code)` once its `E` line is in.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Cmd {
     pub id: String,
     pub start: i64,
     pub text: String,
     pub end: Option<(i64, i32)>,
+    /// The last line of its output, when `rx` logged one (`X`).
+    pub err: Option<String>,
 }
 
 /// Control characters (a stray ESC in a command) must never reach the terminal.
@@ -43,12 +61,12 @@ fn clean(s: &str) -> String {
         .to_string()
 }
 
-/// The commands of a log in order of appearance. Lenient: a line that is not a well-formed `S`/`E`
-/// is skipped, an `E` of an unknown id is ignored, an `E` may come before its `S`, and the last
-/// line is ignored while it has no newline yet (rx is still writing it).
+/// The commands of a log in order of appearance. Lenient: a line that is not a well-formed
+/// `S`/`E`/`X` is skipped, an `E` or `X` of an unknown id is ignored, they may come before their
+/// `S`, and the last line is ignored while it has no newline yet (rx is still writing it).
 pub fn parse(log: &str) -> Vec<Cmd> {
     let done = log.rfind('\n').map_or("", |i| &log[..i]);
-    let (mut cmds, mut ends) = (vec![], HashMap::new());
+    let (mut cmds, mut ends, mut errs) = (vec![], HashMap::new(), HashMap::new());
     for line in done.lines() {
         let mut p = line.splitn(4, ' ');
         let (kind, id) = (p.next(), p.next());
@@ -61,10 +79,21 @@ pub fn parse(log: &str) -> Vec<Cmd> {
                 start: at,
                 text: clean(p.next().unwrap_or("")),
                 end: None,
+                err: None,
             }),
             (Some("E"), Some(id)) => {
                 if let Some(rc) = p.next().and_then(|r| r.trim().parse().ok()) {
                     ends.insert(id, (at, rc));
+                }
+            }
+            (Some("X"), Some(id)) => {
+                let text = p
+                    .next()
+                    .and_then(|b| STANDARD.decode(b.trim()).ok())
+                    .map(|b| clean(&String::from_utf8_lossy(&b)))
+                    .filter(|t| !t.is_empty());
+                if let Some(t) = text {
+                    errs.insert(id, t.chars().take(300).collect::<String>());
                 }
             }
             _ => {}
@@ -72,22 +101,57 @@ pub fn parse(log: &str) -> Vec<Cmd> {
     }
     for c in &mut cmds {
         c.end = ends.get(c.id.as_str()).copied();
+        c.err = errs.remove(c.id.as_str());
     }
     cmds
 }
 
-pub struct View<'a> {
-    pub window: &'a str,
-    pub app: &'a str,
-    pub owner: &'a str,
-    pub cmds: &'a [Cmd],
-    /// Unix seconds.
-    pub now: i64,
-    /// Animation step: spinner frame and gradient drift.
-    pub tick: u64,
-    pub truecolor: bool,
-    /// Seconds until the idle exit, once it is under a minute away.
-    pub closing: Option<i64>,
+/// What the pane says the agent is up to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Phase {
+    /// A command has no `E` line yet.
+    Running,
+    /// Nothing runs and the newest finished command failed.
+    Failed,
+    Idle,
+    /// The agent (owner pid) is gone.
+    Done,
+}
+
+/// The newest finished command (latest end; the later line wins a tie).
+fn last_done(cmds: &[Cmd]) -> Option<&Cmd> {
+    cmds.iter()
+        .filter(|c| c.end.is_some())
+        .max_by_key(|c| c.end.map(|e| e.0))
+        .and_then(|best| {
+            let at = best.end.map(|e| e.0);
+            cmds.iter().rev().find(|c| c.end.map(|e| e.0) == at)
+        })
+}
+
+pub fn phase(cmds: &[Cmd], gone: bool) -> Phase {
+    if gone {
+        Phase::Done
+    } else if cmds.iter().any(|c| c.end.is_none()) {
+        Phase::Running
+    } else if last_done(cmds).is_some_and(|c| c.end.is_some_and(|e| e.1 != 0)) {
+        Phase::Failed
+    } else {
+        Phase::Idle
+    }
+}
+
+/// How long to wait before closing an idle pane: the setting if it holds a number of minutes
+/// (0 = never), else the flag, else the default.
+pub fn close_after(cfg: Option<&str>, flag: Option<u64>) -> Option<u64> {
+    match cfg
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|m| *m <= 10_080)
+    {
+        Some(0) => None,
+        Some(m) => Some(m * 60),
+        None => flag.or(Some(DEFAULT_CLOSE_MINS * 60)),
+    }
 }
 
 /// Seconds left before an idle pane closes; `None` while a command runs. The idle time counts from
@@ -107,91 +171,428 @@ pub fn idle_left(cmds: &[Cmd], now: i64, born: i64, idle: u64) -> Option<i64> {
     Some(idle as i64 - (now - since))
 }
 
-const MARK: &str = "╶┤ RIPPERDOC ├╴";
-const HEADER: usize = 2;
-/// ` `, 4 for the icon (`✕127`), ` `, 5 for the duration (`2m05s`), 2 spaces.
-const PREFIX: usize = 13;
+/// The tones of the pane. The default is the terminal's own ANSI palette; the cyberpunk theme gets
+/// the brand's.
+pub struct Palette {
+    ok: Style,
+    fail: Style,
+    run: Style,
+    fg: Style,
+    muted: Style,
+    dim: Style,
+    mark1: Style,
+    mark2: Style,
+    attn: Style,
+}
 
-fn header(v: &View, w: usize) -> [Line<'static>; HEADER] {
-    let mut top = vec![];
-    let mut room = w;
-    if w >= MARK.chars().count() + 6 {
-        for (x, c) in MARK.chars().enumerate() {
-            let rgb = neon_rgb(x, 0, v.tick as f32 * 0.4);
-            top.push(Span::styled(
-                c.to_string(),
-                Style::new().fg(paint(rgb, v.truecolor)).bold(),
-            ));
+impl Palette {
+    pub fn ansi() -> Self {
+        let c = |c: Color| Style::new().fg(c);
+        Self {
+            ok: c(Color::Green),
+            fail: c(Color::Red),
+            run: c(Color::Cyan),
+            fg: Style::new(),
+            muted: Style::new().add_modifier(Modifier::DIM),
+            dim: c(Color::DarkGray),
+            mark1: c(Color::Magenta),
+            mark2: c(Color::Yellow),
+            attn: c(Color::Yellow),
         }
-        top.push(Span::raw("  "));
-        room = w.saturating_sub(MARK.chars().count() + 2);
     }
-    top.push(Span::styled(
-        clip(&clean(v.window), room),
-        Style::new().bold(),
-    ));
-    let sub = format!("{} · pid {}", clean(v.app), clean(v.owner));
-    let note = v
-        .closing
-        .map_or(String::new(), |s| format!(" · closing in {s}s"));
-    [
-        Line::from(top),
-        Line::from(vec![
-            Span::styled(
-                clip(&sub, w.saturating_sub(note.chars().count())),
-                Style::new().dark_gray(),
-            ),
-            Span::styled(clip(&note, w), Style::new().fg(Color::Yellow).dim()),
-        ]),
-    ]
+
+    pub fn brand() -> Self {
+        th::scoped(th::Theme::Cyberpunk, || {
+            let c = |r: th::Role| Style::new().fg(r.color());
+            Self {
+                ok: c(th::OK),
+                fail: c(th::ERROR),
+                run: c(th::ACCENT),
+                fg: c(th::TEXT),
+                muted: c(th::MUTED),
+                dim: c(th::DIM),
+                mark1: c(th::ERROR),
+                mark2: c(th::BRAND),
+                attn: c(th::WARNING),
+            }
+        })
+    }
 }
 
-/// ` ✓    12s  cargo test`: the same colours as the thread view (cyan running, green done, red
-/// failed; the program bold and dim, its arguments dark grey).
-fn row(c: &Cmd, v: &View, w: usize) -> Line<'static> {
-    let (icon, color, secs) = match c.end {
-        None => (
-            SPIN[v.tick as usize % SPIN.len()].to_string(),
-            Color::Cyan,
-            v.now - c.start,
-        ),
-        Some((at, 0)) => ("✓".into(), Color::Green, at - c.start),
-        Some((at, rc)) => (format!("✕{rc}"), Color::Red, at - c.start),
+pub struct View<'a> {
+    pub window: &'a str,
+    pub app: &'a str,
+    pub cmds: &'a [Cmd],
+    /// Unix seconds.
+    pub now: i64,
+    /// Offset of local time from UTC, seconds (for the clock times).
+    pub tz: i64,
+    /// Start of the pane.
+    pub born: i64,
+    /// Animation step: the spinner frame.
+    pub tick: u64,
+    pub pal: &'a Palette,
+    /// The idle close in seconds (`None`: never) and what is left of it.
+    pub idle: Option<u64>,
+    pub left: Option<i64>,
+    /// Seconds until the pane closes after the agent is gone.
+    pub grace: Option<i64>,
+    /// `$HOME`, shown as `~` in directories.
+    pub home: &'a str,
+}
+
+type Seg = (String, Style);
+
+fn seg(t: impl Into<String>, s: Style) -> Seg {
+    (t.into(), s)
+}
+
+fn width(segs: &[Seg]) -> usize {
+    segs.iter().map(|(t, _)| t.width()).sum()
+}
+
+/// One row of `w` columns: `left`, a fill, `right`; the left is cut with an ellipsis when they
+/// do not fit together, the right is dropped when it alone does not fit.
+fn row(w: usize, left: Vec<Seg>, right: Vec<Seg>, fill: &str, fill_style: Style) -> Line<'static> {
+    let right = if width(&right) >= w { vec![] } else { right };
+    let r = width(&right);
+    let mut out = vec![];
+    let mut room = w.saturating_sub(r + 1);
+    for (t, s) in left {
+        if room == 0 {
+            break;
+        }
+        let t = if t.width() > room { clip(&t, room) } else { t };
+        room = room.saturating_sub(t.width());
+        out.push((t, s));
+    }
+    let gap = w.saturating_sub(width(&out) + r);
+    out.push((fill.repeat(gap), fill_style));
+    out.extend(right);
+    Line::from(
+        out.into_iter()
+            .filter(|(t, _)| !t.is_empty())
+            .map(|(t, s)| Span::styled(t, s))
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// `0:21`, `3:12`, `1:02:03`.
+fn clock(secs: i64) -> String {
+    let s = secs.max(0);
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s % 3600 / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+fn dur(secs: i64) -> String {
+    duration(Duration::from_secs(secs.max(0) as u64))
+}
+
+fn hhmm(epoch: i64, tz: i64) -> String {
+    let s = (epoch + tz).rem_euclid(86_400);
+    format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+}
+
+/// Ten cells, `▰` for what is left of `total`.
+fn bar(left: i64, total: i64) -> String {
+    let n = if total <= 0 {
+        0
+    } else {
+        ((left.clamp(0, total) * 10 + total - 1) / total) as usize
     };
-    let time = duration(Duration::from_secs(secs.max(0) as u64));
-    let text = clip(&c.text, w.saturating_sub(PREFIX));
-    let (prog, args) = text.split_once(' ').unwrap_or((&text, ""));
-    Line::from(vec![
-        Span::styled(format!(" {icon:<4}"), Style::new().fg(color).bold()),
-        Span::styled(format!(" {time:>5}  "), Style::new().dark_gray()),
-        Span::styled(prog.to_string(), Style::new().bold().dim()),
-        Span::styled(
-            if args.is_empty() {
-                String::new()
-            } else {
-                format!(" {args}")
-            },
-            Style::new().dark_gray(),
-        ),
-    ])
+    format!("{}{}", "▰".repeat(n), "▱".repeat(10 - n))
 }
 
+/// `15m` or `1h` for the setting in seconds.
+fn mins(secs: u64) -> String {
+    if secs.is_multiple_of(3600) {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}m", secs.div_ceil(60))
+    }
+}
+
+fn chip(v: &View, ph: Phase, compact: bool, last_rc: i32) -> Vec<Seg> {
+    let p = v.pal;
+    let first = v.cmds.iter().map(|c| c.start).min().unwrap_or(v.born);
+    let last_end = last_done(v.cmds)
+        .and_then(|c| c.end)
+        .map_or(v.born, |e| e.0);
+    match (ph, compact) {
+        (Phase::Running, false) => vec![
+            seg("● RUNNING ", p.run.add_modifier(Modifier::BOLD)),
+            seg(format!("{} ", dur(v.now - first)), p.run),
+        ],
+        (Phase::Running, true) => vec![
+            seg("● RUN ", p.run.add_modifier(Modifier::BOLD)),
+            seg(clock(v.now - first), p.run),
+        ],
+        (Phase::Idle, false) => vec![
+            seg("○ IDLE ", p.muted.add_modifier(Modifier::BOLD)),
+            seg(format!("{} ", dur(v.now - last_end.max(v.born))), p.muted),
+        ],
+        (Phase::Idle, true) => vec![
+            seg("○ IDLE ", p.muted.add_modifier(Modifier::BOLD)),
+            seg(clock(v.now - last_end.max(v.born)), p.muted),
+        ],
+        (Phase::Failed, false) => vec![
+            seg("✕ LAST CMD FAILED ", p.fail.add_modifier(Modifier::BOLD)),
+            seg(format!("{} ago ", dur(v.now - last_end)), p.fail),
+        ],
+        (Phase::Failed, true) => vec![
+            seg("✕ FAIL ", p.fail.add_modifier(Modifier::BOLD)),
+            seg(last_rc.to_string(), p.fail),
+        ],
+        (Phase::Done, false) => vec![
+            seg("■ DONE ", p.attn.add_modifier(Modifier::BOLD)),
+            seg(format!("{} ", dur(last_end - first)), p.attn),
+        ],
+        (Phase::Done, true) => vec![seg("■ DONE", p.attn.add_modifier(Modifier::BOLD))],
+    }
+}
+
+/// The pane, top to bottom: the identity row (mark, window title, app and the state chip), what is
+/// happening now, a rule with the counts and the idle-close setting, then the history, newest first.
+/// At under 80 columns the chip is short and the directory and time columns are gone.
 pub fn draw(f: &mut Frame, v: &View) {
     let (w, h) = (f.area().width as usize, f.area().height as usize);
-    let mut lines: Vec<Line> = header(v, w).into();
-    let fit = h.saturating_sub(HEADER);
-    let shown = &v.cmds[v.cmds.len().saturating_sub(fit)..];
-    if shown.is_empty() {
-        lines.push(Line::styled(" no commands yet", Style::new().dark_gray()));
+    let compact = w < 80;
+    let p = v.pal;
+    let bold = Modifier::BOLD;
+    let ph = phase(v.cmds, v.grace.is_some());
+    let last = last_done(v.cmds);
+    let last_rc = last.and_then(|c| c.end).map_or(0, |e| e.1);
+    let label_of = |c: &Cmd| label::label(&c.text, v.home);
+    let mut rows: Vec<Line> = vec![];
+
+    // Row 0: identity and state.
+    let mut left = if compact {
+        vec![seg("▞ ", p.mark1.add_modifier(bold))]
+    } else {
+        vec![
+            seg(" ▞ ", p.mark1.add_modifier(bold)),
+            seg("RIPPERDOC", p.mark2.add_modifier(bold)),
+            seg("  ", p.dim),
+        ]
+    };
+    left.push(seg(clean(v.window), p.fg.add_modifier(bold)));
+    let mut right = vec![];
+    if !compact {
+        right.push(seg(format!("{} · ", clean(v.app)), p.muted));
     }
-    lines.extend(shown.iter().map(|c| row(c, v, w)));
-    f.render_widget(Paragraph::new(lines), f.area());
+    right.extend(chip(v, ph, compact, last_rc));
+    rows.push(row(w, left, right, " ", p.dim));
+
+    // Row 1: now.
+    let (mut left, mut right): (Vec<Seg>, Vec<Seg>) = (vec![], vec![]);
+    let lead = |s: &str, st: Style| {
+        seg(
+            if compact {
+                format!("{s} ")
+            } else {
+                format!(" {s} ")
+            },
+            st,
+        )
+    };
+    match ph {
+        Phase::Running => {
+            let c = v.cmds.iter().rev().find(|c| c.end.is_none());
+            let l = c.map(&label_of).unwrap_or_default();
+            left.push(lead(
+                SPIN[v.tick as usize % SPIN.len()],
+                p.run.add_modifier(bold),
+            ));
+            left.push(seg(l.label.clone(), p.fg.add_modifier(bold)));
+            if let (false, Some(ctx)) = (compact, &l.ctx) {
+                left.push(seg(format!("   in {ctx}"), p.dim));
+            }
+            let live = c.map_or(0, |c| v.now - c.start);
+            right.push(seg(
+                if compact {
+                    clock(live)
+                } else {
+                    format!("{} ", clock(live))
+                },
+                p.run,
+            ));
+        }
+        Phase::Idle => {
+            left.push(lead("○", p.muted));
+            left.push(seg("waiting for the agent", p.muted));
+            if let (false, Some(c)) = (compact, last) {
+                let (l, e) = (label_of(c), c.end.unwrap_or((0, 0)));
+                left.push(seg("   last ", p.dim));
+                left.push(seg(l.label, p.muted));
+                left.push(seg(format!(" ✓ {}", dur(e.0 - c.start)), p.muted));
+            }
+            if let (Some(l), Some(total)) = (v.left, v.idle) {
+                let st = if l < WARN { p.attn } else { p.muted };
+                if compact {
+                    right.push(seg(format!("closes {}", short_left(l)), st));
+                } else {
+                    right.push(seg(format!("auto-close in {} ", dur(l)), st));
+                    right.push(seg(format!("{} ", bar(l, total as i64)), st));
+                }
+            }
+        }
+        Phase::Failed => {
+            let c = last;
+            let l = c.map(&label_of).unwrap_or_default();
+            let e = c.and_then(|c| c.end).unwrap_or((0, last_rc));
+            let secs = c.map_or(0, |c| e.0 - c.start);
+            left.push(lead("✕", p.fail.add_modifier(bold)));
+            left.push(seg(l.label.clone(), p.fg.add_modifier(bold)));
+            if !compact {
+                let more = c
+                    .and_then(|c| c.err.clone())
+                    .or_else(|| l.ctx.as_ref().map(|x| format!("in {x}")));
+                let mut t = format!("   exit {} · {}", e.1, dur(secs));
+                if let Some(m) = more {
+                    t.push_str(&format!(" · {m}"));
+                }
+                left.push(seg(t, p.fail));
+                right.push(seg(format!("{} ", hhmm(e.0, v.tz)), p.dim));
+            } else {
+                right.push(seg(dur(secs), p.fail));
+            }
+        }
+        Phase::Done => {
+            let first = v.cmds.iter().map(|c| c.start).min().unwrap_or(v.born);
+            let end = last.and_then(|c| c.end).map_or(first, |e| e.0);
+            left.push(lead("■", p.attn.add_modifier(bold)));
+            left.push(seg("agent exited", p.fg.add_modifier(bold)));
+            if !compact {
+                let n = v.cmds.len();
+                left.push(seg(
+                    format!(
+                        "   {n} command{} in {}",
+                        if n == 1 { "" } else { "s" },
+                        dur(end - first)
+                    ),
+                    p.muted,
+                ));
+            }
+            let g = v.grace.unwrap_or(0);
+            if compact {
+                right.push(seg(format!("closing {g}s"), p.attn.add_modifier(bold)));
+            } else {
+                right.push(seg(format!("closing in {g}s "), p.attn.add_modifier(bold)));
+                right.push(seg(format!("{} ", bar(g, DONE_GRACE)), p.attn));
+            }
+        }
+    }
+    rows.push(row(w, left, right, " ", p.dim));
+
+    // Row 2: the rule with the counts and the setting.
+    let (ok, bad) = v
+        .cmds
+        .iter()
+        .filter_map(|c| c.end)
+        .fold(
+            (0, 0),
+            |(o, b), e| if e.1 == 0 { (o + 1, b) } else { (o, b + 1) },
+        );
+    let mut right = vec![
+        seg(format!(" ✓ {ok} "), p.ok),
+        seg(format!("✕ {bad} "), if bad > 0 { p.fail } else { p.muted }),
+    ];
+    if !compact {
+        let setting = v.idle.map_or("idle-close off".to_string(), |s| {
+            format!("{} idle-close", mins(s))
+        });
+        right.push(seg(format!("· {setting} "), p.dim));
+    }
+    rows.push(row(w, vec![seg(" ", p.dim)], right, "─", p.dim));
+
+    // The history, newest first (what is running is in the row above).
+    let fit = h.saturating_sub(rows.len());
+    let shown: Vec<&Cmd> = v
+        .cmds
+        .iter()
+        .rev()
+        .filter(|c| c.end.is_some())
+        .take(fit)
+        .collect();
+    if v.cmds.is_empty() {
+        rows.push(Line::styled(" no commands yet", p.dim));
+    }
+    for c in shown {
+        let (at, rc) = c.end.unwrap_or((c.start, 0));
+        let l = label_of(c);
+        let fail = rc != 0;
+        let icon = if fail {
+            format!("✕{rc}")
+        } else {
+            "✓".into()
+        };
+        let ic = if fail {
+            p.fail.add_modifier(bold)
+        } else {
+            p.ok
+        };
+        let text = if fail {
+            p.fg.add_modifier(bold)
+        } else {
+            p.muted
+        };
+        let time = dur(at - c.start);
+        let mut left = if compact {
+            vec![
+                seg(format!("{} ", icon.chars().next().unwrap_or(' ')), ic),
+                seg(format!("{time:>3} "), p.muted),
+            ]
+        } else {
+            vec![
+                seg("  ", p.dim),
+                seg(format!("{icon:<4}"), ic),
+                seg(format!("{time:>5}  "), p.muted),
+            ]
+        };
+        left.push(seg(l.label.clone(), text));
+        let mut right = vec![];
+        if !compact {
+            let place = label::place(&l);
+            if !place.is_empty() {
+                left.push(seg(format!("  {place}"), p.dim));
+            }
+            right.push(seg(format!("{} ", hhmm(at, v.tz)), p.dim));
+        }
+        rows.push(row(w, left, right, " ", p.dim));
+    }
+    rows.truncate(h);
+    f.render_widget(Paragraph::new(rows), f.area());
+}
+
+/// `10m` or `42s`: what is left, short.
+fn short_left(secs: i64) -> String {
+    if secs >= 60 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}s", secs.max(0))
+    }
 }
 
 fn epoch() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Seconds east of UTC at `epoch`, local time.
+fn tz_offset(epoch: i64) -> i64 {
+    let t = epoch as libc::time_t;
+    // SAFETY: `localtime_r` fills the zeroed `tm` we own; `t` is a plain value.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm
+    };
+    #[allow(clippy::useless_conversion)] // c_long is 32 bits on some targets
+    i64::from(tm.tm_gmtoff)
 }
 
 /// `kill(pid, 0)`: EPERM still means the process exists.
@@ -232,31 +633,50 @@ fn event_loop(
     window: &str,
     owner: Option<i32>,
     log: &Path,
-    idle: Option<u64>,
+    flag: Option<u64>,
 ) -> Result<()> {
-    let (start, tc) = (Instant::now(), truecolor());
-    let owner_s = owner.map_or("none".into(), |p| p.to_string());
-    let born = epoch();
+    let start = Instant::now();
+    let (born, home) = (epoch(), std::env::var("HOME").unwrap_or_default());
+    let cfg_home = rip_proto::home_dir();
+    let mut gone_at: Option<i64> = None;
     loop {
+        let now = epoch();
         if owner.is_some_and(|p| !alive(p)) {
+            gone_at.get_or_insert(now);
+        }
+        let grace = gone_at.map(|g| DONE_GRACE - (now - g));
+        if grace.is_some_and(|g| g < 0) {
             return Ok(());
         }
         let text = std::fs::read(log).unwrap_or_default();
         let cmds = parse(&String::from_utf8_lossy(&text));
-        let now = epoch();
+        // The settings are read on every tick: a change reaches the panes that are open.
+        let idle = close_after(
+            rip_proto::config_value(&cfg_home, CLOSE_KEY).as_deref(),
+            flag,
+        );
         let left = idle.and_then(|i| idle_left(&cmds, now, born, i));
         if left.is_some_and(|l| l < 0) {
             return Ok(());
         }
+        let pal = if rip_proto::config_value(&cfg_home, "theme").as_deref() == Some("cyberpunk") {
+            Palette::brand()
+        } else {
+            Palette::ansi()
+        };
         let view = View {
             window,
             app,
-            owner: &owner_s,
             cmds: &cmds,
             now,
+            tz: tz_offset(now),
+            born,
             tick: start.elapsed().as_millis() as u64 / 200,
-            truecolor: tc,
-            closing: left.filter(|l| *l < 60),
+            pal: &pal,
+            idle,
+            left,
+            grace,
+            home: &home,
         };
         term.draw(|f| draw(f, &view))?;
         // Faster while something runs (spinner, live time), slow when idle.
@@ -287,196 +707,4 @@ fn event_loop(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use ratatui::{Terminal, backend::TestBackend};
-
-    fn cmd(id: &str, start: i64, text: &str, end: Option<(i64, i32)>) -> Cmd {
-        Cmd {
-            id: id.into(),
-            start,
-            text: text.into(),
-            end,
-        }
-    }
-
-    #[test]
-    fn parse_pairs_starts_and_ends() {
-        let log = "S 1.10 100 cargo test -p rip\nS 2.11 105 ls\nE 1.10 160 0\nE 2.11 106 2\nS 3.12 200 sleep 9\n";
-        assert_eq!(
-            parse(log),
-            vec![
-                cmd("1.10", 100, "cargo test -p rip", Some((160, 0))),
-                cmd("2.11", 105, "ls", Some((106, 2))),
-                cmd("3.12", 200, "sleep 9", None),
-            ]
-        );
-    }
-
-    #[test]
-    fn parse_missing_or_empty_log_is_empty() {
-        assert!(parse("").is_empty());
-        let none = std::fs::read(Path::new("/nonexistent/rx-home.log")).unwrap_or_default();
-        assert!(parse(&String::from_utf8_lossy(&none)).is_empty());
-    }
-
-    #[test]
-    fn parse_ignores_the_partial_last_line() {
-        assert!(parse("S 1.1 100 cargo te").is_empty());
-        let c = parse("S 1.1 100 ls\nE 1.1 105");
-        assert_eq!(c, vec![cmd("1.1", 100, "ls", None)]);
-        // Once the newline lands the end counts.
-        let c = parse("S 1.1 100 ls\nE 1.1 105 0\n");
-        assert_eq!(c[0].end, Some((105, 0)));
-    }
-
-    #[test]
-    fn parse_unknown_ids_and_garbage_are_skipped() {
-        let log = "E 9.9 5 1\nnonsense\nS only-two\nS x notanumber cmd\nX 1 2 3\nS 1.1 100 ls\nE 1.1 abc\n\n";
-        assert_eq!(parse(log), vec![cmd("1.1", 100, "ls", None)]);
-    }
-
-    #[test]
-    fn parse_end_before_start_still_pairs() {
-        let c = parse("E 1.1 150 3\nS 1.1 100 make\n");
-        assert_eq!(c, vec![cmd("1.1", 100, "make", Some((150, 3)))]);
-    }
-
-    #[test]
-    fn parse_keeps_command_spaces_and_strips_controls() {
-        let c = parse("S 1.1 100 echo  a\x1b[31mb\tc\n");
-        assert_eq!(c[0].text, "echo  a [31mb c");
-    }
-
-    fn render(cmds: &[Cmd], w: u16, h: u16) -> (Vec<String>, Terminal<TestBackend>) {
-        render_closing(cmds, w, h, None)
-    }
-
-    fn render_closing(
-        cmds: &[Cmd],
-        w: u16,
-        h: u16,
-        closing: Option<i64>,
-    ) -> (Vec<String>, Terminal<TestBackend>) {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        let v = View {
-            window: "Etap 11a",
-            app: "claude-code",
-            owner: "4242",
-            cmds,
-            now: 1000,
-            tick: 0,
-            truecolor: true,
-            closing,
-        };
-        term.draw(|f| draw(f, &v)).unwrap();
-        let buf = term.backend().buffer().clone();
-        let rows = (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect();
-        (rows, term)
-    }
-
-    fn sample() -> Vec<Cmd> {
-        vec![
-            cmd("1", 900, "cargo fmt --check", Some((901, 0))),
-            cmd(
-                "2",
-                910,
-                "cargo clippy --workspace --all-targets -- -D warnings",
-                Some((970, 101)),
-            ),
-            cmd("3", 980, "cargo test -p rip", None),
-        ]
-    }
-
-    #[test]
-    fn renders_at_40_cols() {
-        let (rows, term) = render(&sample(), 40, 6);
-        assert!(rows.iter().all(|r| r.chars().count() == 40));
-        let t: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
-        assert_eq!(t[0], "╶┤ RIPPERDOC ├╴  Etap 11a");
-        assert_eq!(t[1], "claude-code · pid 4242");
-        assert_eq!(t[2], " ✓       1s  cargo fmt --check");
-        assert_eq!(t[3], " ✕101 1m00s  cargo clippy --workspace -…");
-        assert_eq!(t[4], " ⠋      20s  cargo test -p rip");
-        assert_eq!(t[5], "");
-        let buf = term.backend().buffer();
-        assert_eq!(buf[(1, 2)].fg, Color::Green);
-        assert_eq!(buf[(1, 3)].fg, Color::Red);
-        assert_eq!(buf[(1, 4)].fg, Color::Cyan);
-        // The mark is a gradient, not one colour.
-        assert_ne!(buf[(0, 0)].fg, buf[(5, 0)].fg);
-    }
-
-    #[test]
-    fn renders_at_100_cols_and_keeps_the_newest_rows() {
-        let many: Vec<Cmd> = (0..10)
-            .map(|i| cmd(&i.to_string(), 900, &format!("step {i}"), Some((905, 0))))
-            .collect();
-        let (rows, _) = render(&many, 100, 5);
-        assert_eq!(rows[0].trim_end(), "╶┤ RIPPERDOC ├╴  Etap 11a");
-        assert_eq!(rows[1].trim_end(), "claude-code · pid 4242");
-        // 3 rows fit under the header: the last three commands, newest at the bottom.
-        assert_eq!(rows[2].trim_end(), " ✓       5s  step 7");
-        assert_eq!(rows[4].trim_end(), " ✓       5s  step 9");
-        let (rows, _) = render(&sample(), 100, 6);
-        assert_eq!(
-            rows[3].trim_end(),
-            " ✕101 1m00s  cargo clippy --workspace --all-targets -- -D warnings"
-        );
-    }
-
-    #[test]
-    fn empty_log_and_tiny_panes_do_not_panic() {
-        let (rows, _) = render(&[], 40, 4);
-        assert_eq!(rows[2].trim_end(), " no commands yet");
-        for (w, h) in [(1, 1), (8, 2), (16, 3), (40, 1)] {
-            render(&sample(), w, h);
-        }
-    }
-
-    #[test]
-    fn idle_left_counts_from_the_last_end_or_the_start() {
-        // Nothing ever ran: from the start of the pane.
-        assert_eq!(idle_left(&[], 1000, 700, 900), Some(600));
-        assert_eq!(idle_left(&[], 1601, 700, 900), Some(-1));
-        // The newest end wins, not the last line.
-        let done = [
-            cmd("1", 900, "a", Some((950, 0))),
-            cmd("2", 800, "b", Some((920, 1))),
-        ];
-        assert_eq!(idle_left(&done, 1000, 0, 900), Some(850));
-        // A stale log (last end long before the pane started) counts from the pane's start.
-        assert_eq!(idle_left(&done, 5000, 4990, 900), Some(890));
-        assert_eq!(idle_left(&done, 1000, 940, 900), Some(850));
-        // Exactly SECS ago is still open; one more second closes it.
-        assert_eq!(idle_left(&done, 1850, 0, 900), Some(0));
-        assert_eq!(idle_left(&done, 1851, 0, 900), Some(-1));
-        // A running command (even an old one) keeps the pane open.
-        let busy = [
-            cmd("1", 100, "a", Some((110, 0))),
-            cmd("2", 120, "sleep", None),
-        ];
-        assert_eq!(idle_left(&busy, 99999, 0, 900), None);
-    }
-
-    #[test]
-    fn closing_note_shows_in_the_header_only_when_given() {
-        let (rows, _) = render_closing(&sample(), 40, 4, Some(42));
-        assert_eq!(
-            rows[1].trim_end(),
-            "claude-code · pid 4242 · closing in 42s"
-        );
-        let (rows, _) = render_closing(&sample(), 24, 4, Some(5));
-        assert_eq!(rows[1].trim_end(), "claude-… · closing in 5s");
-        let (rows, _) = render(&sample(), 40, 4);
-        assert_eq!(rows[1].trim_end(), "claude-code · pid 4242");
-    }
-
-    #[test]
-    fn osc_app_is_sanitised() {
-        assert_eq!(osc_app("claude-code"), "claude-code");
-        assert_eq!(osc_app("a;b:c\x1b\\d"), "abcd");
-    }
-}
+mod tests;

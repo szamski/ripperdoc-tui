@@ -101,7 +101,7 @@ fn render(a: &mut App, w: u16, h: u16) -> Vec<String> {
 fn slash_popup_accepts_with_tab_and_enter() {
     let (mut a, _l) = app();
     open(&mut a, State::Idle);
-    type_str(&mut a, "/co");
+    type_str(&mut a, "/con");
     a.key(key(KeyCode::Tab));
     assert_eq!(a.input, "/context ");
     // The space ended the word: no popup, so Enter sends rather than completes.
@@ -137,7 +137,7 @@ fn esc_closes_the_popup_and_is_not_the_first_half_of_esc_esc() {
     type_str(&mut a, "/co");
     assert!(a.popup().is_some());
     a.key(key(KeyCode::Esc));
-    assert!(a.popup().is_none() && !a.armed);
+    assert!(a.popup().is_none() && a.armed.is_none());
     assert_eq!(a.input, "/co", "the text stays");
     // Typing on brings the popup back; Esc with none is the usual arming.
     a.key(key(KeyCode::Char('n')));
@@ -146,7 +146,10 @@ fn esc_closes_the_popup_and_is_not_the_first_half_of_esc_esc() {
     a.key(key(KeyCode::Backspace));
     a.input.clear();
     a.key(key(KeyCode::Esc));
-    assert!(a.armed, "without a popup Esc arms the stop as before");
+    assert!(
+        a.armed.is_some(),
+        "without a popup Esc arms the stop as before"
+    );
 }
 
 #[test]
@@ -216,7 +219,7 @@ fn popup_is_drawn_above_the_prompt_in_a_thread_and_on_home_at_100_and_45_columns
             .rposition(|r| r.contains("❯ /"))
             .expect("prompt");
         assert!(top < sel && sel < input, "{w}x{h}\n{}", rows.join("\n"));
-        assert!(rows.iter().any(|r| r.contains("/context")));
+        assert!(rows.iter().any(|r| r.contains("/help")));
         for r in &rows {
             assert!(r.chars().count() <= w as usize);
         }

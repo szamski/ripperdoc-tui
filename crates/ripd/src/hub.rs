@@ -32,6 +32,7 @@ mod routines;
 pub use routines::Hook;
 mod search;
 mod snapshot;
+mod sweep;
 mod switch;
 
 /// A message on its way to an agent: the user's text and the files already copied for it.
@@ -1665,6 +1666,17 @@ impl Hub {
     ) -> Result<bool> {
         if self.deleting.lock().unwrap().contains(id) {
             bail!("thread is being deleted");
+        }
+        // The sweep (`hub/sweep.rs`) or the user removed the worktree: there is nowhere to run.
+        let t = load(db, id)?;
+        if let Some(w) = &t.worktree
+            && !Path::new(&t.cwd).is_dir()
+        {
+            bail!(
+                "the worktree of this thread was removed ({}); its commits are on branch {}. Start a new thread from the repository",
+                w.path,
+                w.branch
+            );
         }
         let (t, titled) = self.begin_turn(db, id, &m)?;
         self.snap_recorded(db, id, snap);

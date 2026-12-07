@@ -35,6 +35,23 @@ fn dead_after() -> Duration {
         .map_or(Duration::from_secs(45), Duration::from_millis)
 }
 
+/// `--help` / `--version`: the text to print, the daemon is not started.
+pub fn info_flag(arg: &str) -> Option<String> {
+    let v = env!("CARGO_PKG_VERSION");
+    match arg {
+        "--version" | "-V" => Some(format!("ripd {v}")),
+        "--help" | "-h" => Some(format!(
+            "ripd {v}: the ripperdoc daemon (started by `rip`, or by `rip service install`)\n\n\
+             usage: ripd [--ws 127.0.0.1:PORT]\n\n\
+             \x20 --ws ADDR   also listen for WebSocket clients on ADDR (loopback only; or RIPPERDOC_WS)\n\
+             \x20 --version   print the version\n\
+             \x20 --help      print this\n\n\
+             home: $RIPPERDOC_HOME (default ~/.local/share/ripperdoc); see docs/hosts.md"
+        )),
+        _ => None,
+    }
+}
+
 /// `--ws ADDR` / `--ws=ADDR` / `RIPPERDOC_WS`. Loopback only: the token travels in clear over
 /// `ws://`, so remote access goes through a TLS terminator (`tailscale serve`).
 pub fn addr_from_args() -> Result<Option<SocketAddr>> {
@@ -44,7 +61,7 @@ pub fn addr_from_args() -> Result<Option<SocketAddr>> {
         match a.strip_prefix("--ws=") {
             Some(v) => addr = Some(v.into()),
             None if a == "--ws" => addr = Some(args.next().context("--ws needs an address")?),
-            None => bail!("unknown argument: {a} (usage: ripd [--ws 127.0.0.1:PORT])"),
+            None => bail!("unknown argument: {a} (try `ripd --help`)"),
         }
     }
     let Some(addr) = addr else { return Ok(None) };
@@ -53,7 +70,7 @@ pub fn addr_from_args() -> Result<Option<SocketAddr>> {
         .with_context(|| format!("--ws expects IP:PORT, got '{addr}'"))?;
     if !addr.ip().is_loopback() {
         bail!(
-            "--ws must be a loopback address, got {addr}; expose it with `tailscale serve` (see README)"
+            "--ws must be a loopback address, got {addr}; expose it with `tailscale serve` (see docs/hosts.md)"
         );
     }
     Ok(Some(addr))

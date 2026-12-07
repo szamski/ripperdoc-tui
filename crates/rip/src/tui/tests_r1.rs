@@ -328,11 +328,11 @@ fn the_thread_header_tells_the_link_and_the_draft_survives_a_reconnect() {
     open(&mut a, id, State::Idle);
     a.set_input("unsent text".into());
     assert!(
-        render(&mut a, 80, 24)
+        !render(&mut a, 80, 24)
             .lines()
             .next()
             .unwrap()
-            .contains("connected")
+            .contains("reconnecting")
     );
     a.connected = false;
     for w in [45u16, 120] {

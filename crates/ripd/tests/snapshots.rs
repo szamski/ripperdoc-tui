@@ -276,3 +276,32 @@ fn a_home_inside_the_project_is_never_snapshotted() {
     assert!(files.iter().all(|p| !p.starts_with("home")), "{files:?}");
     assert!(files.contains(&"a.txt".to_string()), "{files:?}");
 }
+
+#[test]
+fn turn_zero_is_everything_since_the_first_snapshot() {
+    let root = dir("cumul");
+    let home = root.join("home");
+    let _d = start(&home);
+    let proj = repo(&root, "proj");
+    let t = create(&home, &proj);
+    assert!(
+        try_call(&home, "snapshots.diff", json!({"thread": t, "turn": 0}))
+            .unwrap_err()
+            .contains("no snapshots")
+    );
+    turn(&home, &t, "edit:a.txt=one");
+    turn(&home, &t, "edit:a.txt=two");
+    turn(&home, &t, "edit:b.txt=bee");
+    for n in 1..=3 {
+        ended(&home, &t, n);
+    }
+    // a.txt changed in two turns but is one file, with its final content, and b.txt is in too.
+    let all = call(&home, "snapshots.diff", json!({"thread": t, "turn": 0}));
+    assert_eq!(all["turn"], 0);
+    assert_eq!(paths(&all), [s("A", "a.txt"), s("A", "b.txt")]);
+    let diff = all["diff"].as_str().unwrap();
+    assert!(diff.contains("+two") && !diff.contains("+one"), "{diff}");
+    // The turn after the first sees only its own change.
+    let t2 = call(&home, "snapshots.diff", json!({"thread": t, "turn": 2}));
+    assert_eq!(paths(&t2), [s("M", "a.txt")]);
+}

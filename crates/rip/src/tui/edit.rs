@@ -95,15 +95,70 @@ fn vertical(s: &str, at: usize, up: bool) -> usize {
     to
 }
 
-/// Removes `from..to`; the cursor goes to the start of the gap.
-fn cut(from: usize, to: usize, s: &mut String) -> usize {
+/// Removes `from..to`; the cursor goes to the start of the gap. A kill (`Some`) keeps what it cut
+/// for `ctrl+y`.
+fn cut(from: usize, to: usize, s: &mut String, kill: Option<&mut String>) -> usize {
+    if let Some(k) = kill.filter(|_| from < to) {
+        *k = s[from..to].to_string();
+    }
     s.replace_range(from..to, "");
     from
 }
 
-/// Applies an editing key. `false` when the key is not one (the caller handles it); a plain
-/// character is inserted. Alt chords that are not editing are never text.
+/// Whether `at` is on the first line of `s`, or on its last.
+pub fn on_first_line(s: &str, at: usize) -> bool {
+    !s[..clamp(s, at)].contains('\n')
+}
+
+pub fn on_last_line(s: &str, at: usize) -> bool {
+    !s[clamp(s, at)..].contains('\n')
+}
+
+/// Runs `editor` (a shell command, `$VISUAL` / `$EDITOR`) on a private file holding `text` and
+/// returns what the file holds afterwards, without the final newline the editors add. Waits for
+/// the editor, so the caller has to give the terminal back first.
+pub fn run_editor(editor: &str, text: &str) -> std::io::Result<String> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "rip-prompt-{}-{}.md",
+        std::process::id(),
+        N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    // The prompt may hold anything: only this user reads the file.
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)?;
+    f.write_all(text.as_bytes())?;
+    drop(f);
+    let ran = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&path)
+        .status();
+    let back = std::fs::read_to_string(&path);
+    let _ = std::fs::remove_file(&path);
+    if !ran?.success() {
+        return Err(std::io::Error::other(format!(
+            "{editor} did not finish well"
+        )));
+    }
+    Ok(back?.trim_end_matches('\n').to_string())
+}
+
+/// `apply_kill` for the tests, which have no kill ring.
+#[cfg(test)]
 pub fn apply(s: &mut String, at: &mut usize, k: KeyEvent) -> bool {
+    apply_kill(s, at, k, &mut String::new())
+}
+
+/// Applies an editing key. `false` when the key is not one (the caller handles it); a plain
+/// character is inserted. Alt chords that are not editing are never text. `kill` gets what
+/// ctrl+w / ctrl+u / ctrl+k / alt+d cut.
+pub fn apply_kill(s: &mut String, at: &mut usize, k: KeyEvent, kill: &mut String) -> bool {
     let m = k.modifiers;
     let (ctrl, alt) = (
         m.contains(KeyModifiers::CONTROL),
@@ -119,15 +174,17 @@ pub fn apply(s: &mut String, at: &mut usize, k: KeyEvent) -> bool {
         (KeyCode::End, ..) | (KeyCode::Char('e'), true, false) => line_span(s, i).1,
         (KeyCode::Up, false, false) => vertical(s, i, true),
         (KeyCode::Down, false, false) => vertical(s, i, false),
-        (KeyCode::Backspace, false, false) => cut(prev(s, i), i, s),
-        (KeyCode::Backspace, ..) | (KeyCode::Char('w'), true, false) => cut(word_back(s, i), i, s),
-        (KeyCode::Delete, false, false) => cut(i, next(s, i), s),
-        (KeyCode::Char('d'), false, true) => cut(i, word_fwd(s, i), s),
-        (KeyCode::Char('u'), true, false) => cut(line_span(s, i).0, i, s),
+        (KeyCode::Backspace, false, false) => cut(prev(s, i), i, s, None),
+        (KeyCode::Backspace, ..) | (KeyCode::Char('w'), true, false) => {
+            cut(word_back(s, i), i, s, Some(kill))
+        }
+        (KeyCode::Delete, false, false) => cut(i, next(s, i), s, None),
+        (KeyCode::Char('d'), false, true) => cut(i, word_fwd(s, i), s, Some(kill)),
+        (KeyCode::Char('u'), true, false) => cut(line_span(s, i).0, i, s, Some(kill)),
         (KeyCode::Char('k'), true, false) => {
             let end = line_span(s, i).1;
             // At the end of a line it joins the next one.
-            cut(i, if end == i { next(s, i) } else { end }, s)
+            cut(i, if end == i { next(s, i) } else { end }, s, Some(kill))
         }
         (KeyCode::Char(c), false, false) => {
             let mut b = [0; 4];
@@ -247,5 +304,16 @@ mod tests {
         assert!(!apply(&mut s, &mut i, c('z')));
         assert!(apply(&mut s, &mut i, k(KeyCode::Char('ł'))));
         assert_eq!((s.as_str(), i), ("xł", 3));
+    }
+
+    #[test]
+    fn kills_are_kept_for_the_yank_and_rows_are_told_apart() {
+        let (mut s, mut i, mut kill) = ("one two three".to_string(), 13, String::new());
+        apply_kill(&mut s, &mut i, c('w'), &mut kill);
+        assert_eq!((s.as_str(), kill.as_str()), ("one two ", "three"));
+        apply_kill(&mut s, &mut i, c('u'), &mut kill);
+        assert_eq!((s.as_str(), kill.as_str()), ("", "one two "));
+        assert!(on_first_line("a\nb", 1) && !on_first_line("a\nb", 2));
+        assert!(on_last_line("a\nb", 2) && !on_last_line("a\nb", 1));
     }
 }

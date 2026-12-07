@@ -38,6 +38,10 @@ pub enum RoutineCmd {
     Ls {
         #[arg(long)]
         json: bool,
+        /// This machine and every saved host, with a host column (an offline host is shown as
+        /// offline); with --json each routine gets a "host" field.
+        #[arg(long, conflicts_with = "host")]
+        all_hosts: bool,
     },
     /// Delete a routine (the threads of its runs stay).
     Rm { id: String },
@@ -72,9 +76,10 @@ pub enum RoutineCmd {
     ImportT3 {
         path: PathBuf,
         /// The time zone T3 read its fixed times in (T3 does not store it; its server clock
-        /// decides). Given to every imported `--at` routine.
-        #[arg(long, default_value = "Europe/Warsaw")]
-        tz: String,
+        /// decides). Given to every imported `--at` routine. Default: `routine_tz` of ripd's
+        /// config, else the local time of the host of ripd (TZ / /etc/localtime, UTC if unset).
+        #[arg(long)]
+        tz: Option<String>,
     },
 }
 
@@ -281,7 +286,78 @@ fn next(r: &Routine) -> String {
     }
 }
 
+/// One routine of `rip routine ls`.
+fn ls_line(r: &Routine) -> String {
+    format!(
+        "{:<8} {:<3} {:<28} {:<20} next {}  last {} {}  runs {}  {}",
+        r.id,
+        if r.enabled { "on" } else { "off" },
+        r.title.chars().take(28).collect::<String>(),
+        describe(r),
+        next(r),
+        local(r.last_run_at),
+        r.last_status.as_deref().unwrap_or(""),
+        r.run_count,
+        r.cwd
+    )
+}
+
+/// `rip routine ls --all-hosts`: the routines of this machine and every saved host (each lives
+/// and fires on its own ripd), host first; a host that does not answer is shown as offline.
+fn ls_all(json: bool) -> Result<()> {
+    let mut rows: Vec<(String, Routine)> = Vec::new();
+    let mut offline: Vec<(String, String)> = Vec::new();
+    let targets = crate::conn::all_targets()?;
+    for (t, r) in crate::conn::on_each(&targets, true, |c| {
+        Ok(serde_json::from_value::<Vec<Routine>>(
+            c.call("routine.list", json!({}))?,
+        )?)
+    }) {
+        match r {
+            Ok(list) => rows.extend(list.into_iter().map(|r| (t.label(), r))),
+            Err(e) => offline.push((t.label(), format!("{e:#}"))),
+        }
+    }
+    if json {
+        let out: Vec<Value> = rows
+            .iter()
+            .map(|(h, r)| {
+                let mut v = serde_json::to_value(r)?;
+                v["host"] = json!(h);
+                Ok(v)
+            })
+            .collect::<Result<_>>()?;
+        for (h, why) in &offline {
+            eprintln!("host {h}: offline ({why})");
+        }
+        println!("{}", serde_json::to_string(&out)?);
+        return Ok(());
+    }
+    let w = rows
+        .iter()
+        .map(|(h, _)| h.len())
+        .chain(offline.iter().map(|(h, _)| h.len()))
+        .max()
+        .unwrap_or(0);
+    for (h, r) in &rows {
+        println!("{h:<w$}  {}", ls_line(r));
+    }
+    for (h, why) in &offline {
+        println!("{h:<w$}  offline  ({why})");
+    }
+    let all: Vec<Routine> = rows.into_iter().map(|(_, r)| r).collect();
+    hook_hint(&all);
+    Ok(())
+}
+
 pub fn run(cmd: RoutineCmd) -> Result<()> {
+    if let RoutineCmd::Ls {
+        json,
+        all_hosts: true,
+    } = cmd
+    {
+        return ls_all(json);
+    }
     let mut c = Conn::open()?;
     match cmd {
         RoutineCmd::Add {
@@ -301,7 +377,7 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
             let thread = keep.as_deref().map(|t| c.resolve(t)).transpose()?;
             let r: Routine = serde_json::from_value(c.call(
                 "routine.add",
-                json!({"title": title, "prompt": prompt, "cwd": cwd.canonicalize()?, "provider": provider.name(),
+                json!({"title": title, "prompt": prompt, "cwd": crate::conn::host_path(&cwd)?, "provider": provider.name(),
                     "model": model, "permission_mode": permission_mode, "schedule": schedule,
                     "thread_mode": if thread.is_some() { ThreadMode::Continue } else { ThreadMode::FreshSession },
                     "thread": thread, "enabled": !disabled}),
@@ -309,24 +385,13 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
             println!("{}  {}  next {}", r.id, describe(&r), next(&r));
             hook_hint(std::slice::from_ref(&r));
         }
-        RoutineCmd::Ls { json } => {
+        RoutineCmd::Ls { json, .. } => {
             let all: Vec<Routine> = serde_json::from_value(c.call("routine.list", json!({}))?)?;
             if json {
                 println!("{}", serde_json::to_string(&all)?);
             }
             for r in all.iter().filter(|_| !json) {
-                println!(
-                    "{:<8} {:<3} {:<28} {:<20} next {}  last {} {}  runs {}  {}",
-                    r.id,
-                    if r.enabled { "on" } else { "off" },
-                    r.title.chars().take(28).collect::<String>(),
-                    describe(r),
-                    next(r),
-                    local(r.last_run_at),
-                    r.last_status.as_deref().unwrap_or(""),
-                    r.run_count,
-                    r.cwd
-                );
+                println!("{}", ls_line(r));
             }
             if !json {
                 hook_hint(&all);
@@ -359,7 +424,7 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
             let id = resolve(&mut c, &id)?;
             let r: Routine = serde_json::from_value(c.call(
                 "routine.edit",
-                json!({"id": id, "title": title, "prompt": prompt, "cwd": cwd.map(|p| p.canonicalize()).transpose()?,
+                json!({"id": id, "title": title, "prompt": prompt, "cwd": cwd.map(|p| crate::conn::host_path(&p)).transpose()?,
                     "provider": provider.map(|p| p.name()), "model": model, "permission_mode": permission_mode,
                     "schedule": when.schedule()?}),
             )?)?;

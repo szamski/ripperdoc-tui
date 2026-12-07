@@ -308,6 +308,11 @@ fn a_webhook_needs_the_token_applies_its_filters_and_runs_a_request_once() {
 
     assert_eq!(post(port, &hook, None, "{}").0, 401);
     assert_eq!(post(port, &hook, Some("nope"), "{}").0, 401);
+    // A refusal is answered before the body is read; the answer must still arrive, not a reset.
+    let big = "x".repeat(300_000);
+    for _ in 0..5 {
+        assert_eq!(post(port, &hook, None, &big).0, 401);
+    }
     assert_eq!(post(port, "/hook/nothere", tok, "{}").0, 404);
     assert_eq!(
         post(port, &hook, tok, r#"{"request_id":"y-1"}"#),

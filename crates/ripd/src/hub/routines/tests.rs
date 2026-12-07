@@ -4,7 +4,7 @@
 
 use super::*;
 use rip_proto::Provider;
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Instant};
 
 fn home(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("routines-{name}-{}", std::process::id()));
@@ -824,13 +824,13 @@ async fn delegated_modes_are_checked_and_an_agent_cannot_fan_out_without_end() {
 }
 
 /// R2-2: a request that gives up (its timeout, a hung-up sender) used to cancel the run it was in
-/// the middle of, after the dedupe key was taken. The run is its own task now: here it is stuck
-/// on the database for longer than the request waits, answered 202, and still happens.
-/// A task that waits for the db blocks its worker thread (std mutex), and the request's timer is
-/// driven by a free worker. `Hub::open` starts two such tasks (auto-archive, queue flush) that may
-/// run only once the lock is held here, and the webhook task is a third: with fewer than four
-/// workers the 50 ms wait could not fire before the run (which fails: no such directory) ended,
-/// and the answer was that failure's 500 instead of 202.
+/// the middle of, after the dedupe key was taken. The run is its own task now: here the request
+/// is dropped while the run is stuck on the database, and the run still happens.
+/// No timer may be involved: a task stuck on the database blocks its worker thread (std mutex),
+/// and when that worker is the one driving tokio's timers (a parked worker does not take the
+/// driver over) no timer fires until the lock is let go, whatever its duration. So the request
+/// is given up by dropping it, not by a wait that runs out. (The 202 `accepted` answer of a wait
+/// that runs out is the one line of `dispatch` this does not run.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_that_gives_up_does_not_cancel_its_run() {
     let dir = home("detach");
@@ -841,22 +841,38 @@ async fn a_request_that_gives_up_does_not_cancel_its_run() {
     )
     .unwrap();
     let (held, locked) = std::sync::mpsc::channel();
+    let (given_up, release) = std::sync::mpsc::channel::<()>();
     let holder = {
         let hub = hub.clone();
         std::thread::spawn(move || {
             let _db = hub.db.lock().unwrap();
             held.send(()).unwrap();
-            std::thread::sleep(Duration::from_millis(1000));
+            // Until the request is dropped (a cap only so a broken test cannot hang).
+            let _ = release.recv_timeout(Duration::from_secs(30));
         })
     };
     locked.recv().unwrap();
     let ctx = json!({"body": {"id": "k"}, "headers": {}, "query": {}});
-    let (code, body) =
-        crate::hook::dispatch(&hub, "w".into(), ctx, Duration::from_millis(50)).await;
-    assert_eq!((code, &body["status"]), (202, &json!("accepted")), "{body}");
+    let mut request = Box::pin(crate::hook::dispatch(
+        &hub,
+        "w".into(),
+        ctx,
+        Duration::from_secs(60),
+    ));
+    // One poll starts the run's task; the answer cannot come while the database is locked.
+    std::future::poll_fn(|cx| {
+        assert!(request.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(request);
+    given_up.send(()).unwrap();
     holder.join().unwrap();
-    tokio::time::sleep(Duration::from_millis(300)).await;
     // The run happened (and failed on the missing directory, which still counts as a run).
+    let until = Instant::now() + Duration::from_secs(30);
+    while runs(&hub, "w").0 == 0 && Instant::now() < until {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(runs(&hub, "w").0, 1);
 }
 

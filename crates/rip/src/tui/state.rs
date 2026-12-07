@@ -28,6 +28,19 @@ pub fn write_key(home: &Path, key: &str, value: &str) -> io::Result<()> {
     rip_proto::write_config(home, key, value)
 }
 
+/// The marker of the one-time first-run hint on Home.
+const WELCOMED: &str = "welcomed";
+
+/// Has the first-run hint been seen (dismissed, or the TUI quit once)?
+pub fn welcomed(home: &Path) -> bool {
+    home.join(WELCOMED).exists()
+}
+
+pub fn set_welcomed(home: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(home)?;
+    std::fs::write(home.join(WELCOMED), "")
+}
+
 pub fn read_mode(home: &Path) -> Option<String> {
     read_key(home, "permission_mode").filter(|m| MODES.contains(&m.as_str()))
 }

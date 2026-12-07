@@ -1,0 +1,106 @@
+# Rex
+
+[Rex](https://www.superlogical.com/rex) is a terminal with a scripting API, program status and a mobile client. Ripperdoc works in any terminal; in Rex it does more.
+
+## What the TUI tells Rex
+
+| Escape | What it carries |
+| --- | --- |
+| OSC 2 | the window title: the open thread's title |
+| OSC 7501 (program status) | `app=` the agent, `title=` the thread, `msg=` what it is doing; state `working`, `blocked` (`kind=permission` or `kind=question`), `done`, `error`, or `idle` |
+| OSC 7577 (program resume) | how to bring the pane back after Rex restarts: `rip [--remote URL] tui --thread ID` in the thread's directory |
+
+Rex turns `blocked`, `done` and `error` into system notifications according to its own settings. That is why the TUI sends no notifications of its own inside Rex.
+OSC 7577 is only used when Rex passes `OSC7577_TOKEN` to the pane. `rip` removes the token from its environment at startup, and ripd strips it from the agents it starts.
+
+## Key mode
+
+`contrib/rex/ripperdoc.lua` adds a key mode for opening threads from the keyboard. Load it from Rex's `init.lua`, adjusting the path to wherever you cloned the repository:
+
+```lua
+dofile(os.getenv("HOME") .. "/code/ripperdoc-tui/contrib/rex/ripperdoc.lua")
+```
+
+Then run:
+
+```sh
+rex config reload
+```
+
+Press `cmd+shift+r` (change `ENTER_KEY` at the top of the file), then one key. The mode ends after that key.
+
+| Key | Action |
+| --- | --- |
+| `n` / `shift+n` | new thread (`rip`) in a split to the right / in a new tab, in the current pane's directory |
+| `t` / `shift+t` | pick a thread (newest first) and open it (`rip tui --thread ID`) in a split / a new tab |
+| `w` | `rip watch --all-hosts` in a new tab |
+| `esc` | leave the mode |
+
+The script runs `~/.local/bin/rip`, because `rex.exec` has no login `PATH`. Either link `rip` there or set `RIP_BIN` in Rex's environment:
+
+```sh
+ln -s ~/.cargo/bin/rip ~/.local/bin/rip
+```
+
+The picker reads `rip ls --json`.
+
+## The `rx` wrapper
+
+`contrib/rex/rx` is a shell wrapper that agents run their commands through: `rx 'cargo test'`. The command runs in a pane under the window's status pane. `rx` prints the output and exits with the command's status. Nothing installs it, so put it on your `PATH` yourself:
+
+```sh
+install -m 755 contrib/rex/rx ~/.local/bin/rx
+```
+
+It needs `rex` and `jq`. When Rex is not available it runs the command locally and says so on stderr.
+
+| Variable | Meaning | Default |
+| --- | --- | --- |
+| `RX_SESSION` | Rex session | `ripperdoc` |
+| `RX_WINDOW` | window name (wins over ripd's) | the thread title from ripd, else `agent` |
+| `RX_APP` | the `app=` reported, i.e. which agent icon Rex shows | `claude-code` |
+| `RX_OWNER` | pid whose exit closes the window | the first non-shell parent |
+
+ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE` and `RIPPERDOC_RX_APP` for its agents. These take priority over `RX_SESSION` and `RX_APP`, while `RX_WINDOW` beats `RIPPERDOC_RX_WINDOW`.
+
+For long-running commands (servers, watchers), `rx --bg LABEL 'COMMAND'` starts the command in a labelled pane and prints its block id.
+
+## The status pane (`rip rx-home`)
+
+Each `rx` window has a home pane, `rip rx-home`, which `rx` starts for you. It shows:
+
+- a state chip: `● RUNNING`, `✕ LAST CMD FAILED`, `○ IDLE` or `■ DONE`;
+- what is running now, with its directory and elapsed time;
+- for a failed command, its exit code and last output line;
+- the command history, newest first, with human-readable labels.
+
+The pane closes its window:
+
+- `rx_close_idle_mins` minutes after the last command (Settings → "Close agent windows after": 0, 5, 10, 15, 30 or 60; default 10; 0 = never). Open panes pick up changes, because the setting is read on every tick;
+- 15 seconds after the owner process exits;
+- immediately when you press `q`.
+
+Colours follow the terminal's palette, or the brand colours with `theme=cyberpunk`.
+
+## Rex mobile
+
+The TUI is designed for a phone at about 45 columns. See [tui.md](tui.md#on-a-phone-about-45-columns) for tips. Rex-specific points:
+
+- Rex mobile has no file picker for terminals. Use `rex cp FILE :dir/` from a computer with the Rex CLI, then attach the host path with `/attach`. `rex open FILE` goes the other way.
+- Notifications come from Rex (OSC 7501), so set them up in Rex's settings.
+- Approvals and questions are tappable rows.
+
+## `rip watch`: notifications without the TUI
+
+```sh
+rip watch                 # threads of this machine (or of --host NAME)
+rip watch --all-hosts     # this machine and every saved host
+```
+
+`rip watch` follows the thread lists and notifies you when a thread needs you, ends a turn or fails. In Rex it sets its own pane's status (OSC 7501), and Rex shows the notification. Anywhere else it uses a macOS notification (`osascript`). It follows the `notify*` settings, and `RIPPERDOC_NO_NOTIFY=1` silences system notifications.
+
+Keep it in its own Rex tab. The key mode's `w` opens one. A pane has only one status, so if several threads need you at once, only the last one shows. A turn that ended while a host was unreachable is not announced.
+
+## The icon
+
+Rex draws a window's icon from its built-in agent glyphs, so the status pane only reports `app=`. `docs/assets/glyph-r.svg` (and its `currentColor` variant) is a one-colour mark for multiplexers and anything else that needs one.

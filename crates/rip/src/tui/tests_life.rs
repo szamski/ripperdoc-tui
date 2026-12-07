@@ -131,7 +131,7 @@ fn the_picker_groups_threads_under_their_project_and_hides_the_archived() {
         );
         assert!(!text.contains("beta old"), "{w} cols:\n{text}");
         assert!(
-            text.contains("3 threads") && text.contains("1 archived"),
+            text.contains("3 sessions") && text.contains("1 archived"),
             "{w}:\n{text}"
         );
     }
@@ -162,7 +162,7 @@ fn tab_shows_the_archived_threads_and_tab_again_hides_them() {
         panic!("closed")
     };
     assert!(a.picked_in(p).is_empty());
-    assert!(render(&mut a, 45, 24).contains("no matching threads"));
+    assert!(render(&mut a, 45, 24).contains("no matching sessions"));
 }
 
 #[test]
@@ -341,7 +341,7 @@ fn a_thread_an_agent_made_says_who_made_it() {
     let row = narrow.lines().find(|l| l.contains("child job")).unwrap();
     assert!(row.contains('↳') && !row.contains("from"), "{narrow}");
     let wide = render(&mut a, 120, 24);
-    assert!(wide.contains("↳ from parent job"), "{wide}");
+    assert!(wide.contains("from parent job"), "{wide}");
 
     // The open thread names its creator in the header.
     a.sub = Some(Sub {

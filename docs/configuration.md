@@ -1,0 +1,91 @@
+# Configuration
+
+## Where things live
+
+Everything is kept in the **ripperdoc home**: `$RIPPERDOC_HOME`, else `$XDG_DATA_HOME/ripperdoc`, else `~/.local/share/ripperdoc` (also on macOS). The directory is chmod 700.
+
+<a id="files"></a>
+
+| File | What it is |
+| --- | --- |
+| `config` | settings, one `key=value` per line |
+| `ripd.db` | SQLite: threads, events, queue, routines, rules, snapshots index |
+| `ripd.sock` | the unix socket clients connect to |
+| `ripd.lock` | held by the running ripd; a second ripd on the same home exits |
+| `ripd.log` | the daemon's output |
+| `token`, `hook_token` | WebSocket and webhook tokens (chmod 600; see [hosts.md](hosts.md#tokens)) |
+| `hosts` | saved hosts, `NAME URL TOKEN` per line (chmod 600) |
+| `search.db` | full-text index; a cache, rebuilt when missing |
+| `snapshots/` | hidden git repositories for undo |
+| `worktrees/` | worktrees made for threads |
+| `attachments/` | copies of attached files (max 20 MB each) |
+
+## The config file
+
+The TUI writes `$RIPPERDOC_HOME/config` when you change something in Settings (`F2` or `/settings`). You can also edit it by hand. An invalid value counts as the default.
+
+In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` goes back, `d` resets a row, `/` filters, and `Esc` closes. Changes apply at once.
+
+| Key | Values | Default | Read by | Meaning |
+| --- | --- | --- | --- | --- |
+| `tools` | `collapsed`, `open` | `collapsed` | TUI | tool calls and subagents as one line each, or in full (`Ctrl+t`) |
+| `anim` | `on`, `off` | `on` | TUI | the Home logo animation |
+| `color` | `auto`, `truecolor`, `256`, `16` | `auto` | TUI | colour depth for the cyberpunk theme and Home; `auto` reads `COLORTERM` |
+| `theme` | `terminal`, `cyberpunk` | `terminal` | TUI, `rx-home` | see [Themes](#themes) |
+| `icons` | `unicode`, `nerd`, `ascii` | `unicode` | TUI | `nerd` needs a Nerd Font; `RIP_ICONS` overrides |
+| `mouse` | `on`, `off` | `on` | TUI | mouse capture (`Ctrl+g`) |
+| `scroll_lines` | `1`-`10` | `3` | TUI | lines per wheel notch and per arrow press |
+| `follow_up` | `queue`, `steer` | `queue` | TUI | what `Enter` does while the agent works |
+| `permission_mode` | `default`, `acceptEdits`, `auto`, `plan`, `full-access` | `default` | TUI | mode of new threads |
+| `agent` | `claude`, `grok` | `claude` | TUI | agent of new threads |
+| `auto_title` | `on`, `off` | `on` | ripd | title a new thread from its first message (a short `claude` call using haiku) |
+| `auto_resume` | `on`, `off` | `on` | ripd | continue a turn stopped by a usage limit at the reset |
+| `snapshots` | `on`, `off` | `on` | ripd | snapshot the working tree around each turn (undo) |
+| `auto_archive_days` | `0`, `1`, `3`, `7`, `14`, `30`, `90` | `7` | ripd | archive finished threads idle this long (0 = never); imported T3 threads are left alone |
+| `worktree_ttl_days` | `0`, `3`, `8`, `14`, `30` | `8` | ripd | remove clean worktrees idle this long (0 = never) |
+| `rx_close_idle_mins` | `0`, `5`, `10`, `15`, `30`, `60` | `10` | `rx-home` | close an agent's Rex window after this many idle minutes (0 = never) |
+| `notify` | `on`, `off` | `on` | TUI, `rip watch`, ripd | notifications at all |
+| `notify_sound` | `on`, `off` | `on` | TUI, `rip watch`, ripd | the Glass sound of macOS notifications (in Rex, Rex's own setting decides) |
+| `notify_needs` | `on`, `off` | `on` | TUI, `rip watch`, ripd | an approval or question waits |
+| `notify_done` | `on`, `off` | `on` | TUI, `rip watch`, ripd | a turn ended |
+| `notify_error` | `on`, `off` | `on` | TUI, `rip watch`, ripd | a turn failed |
+| `eco` | `on`, `off` | `on` | TUI | energy estimate in the header |
+| `eco_mix` | `auto`, `USA`, `WOR`, `POL` | `auto` | ripd | electricity mix of the estimate: the provider's own, USA, world average, Poland |
+| `routine_tz` | an IANA zone | unset | ripd | zone for `--at` routines without `--tz`; not in Settings, so edit the file |
+
+Keys read by ripd (`auto_title`, `auto_resume`, `snapshots`, `auto_archive_days`, `worktree_ttl_days`, `eco_mix`) are stored in **ripd's** config, on the machine running ripd. When the TUI is connected to a remote host, it changes them there. The other keys stay in the config of the machine running the TUI.
+
+## Themes
+
+| Theme | Look |
+| --- | --- |
+| `terminal` (default) | only your terminal's own colours: default foreground, the ANSI palette, dim and reverse. Never RGB, so every terminal theme, light or dark, stays readable. |
+| `cyberpunk` | RGB: dark `#111113` background, cyan accent, yellow brand, magenta glitches, reduced to 256 or 16 colours if the terminal can't show true colour. |
+
+Home and the logo keep the cyberpunk look in both themes.
+
+## Environment variables
+
+| Variable | Used by | Meaning |
+| --- | --- | --- |
+| `RIPPERDOC_HOME` | all | the ripperdoc home (see above) |
+| `RIPPERDOC_REMOTE` | `rip` | same as `--remote URL` |
+| `RIPPERDOC_TOKEN` | `rip` | token for `--remote` / `rip host add` (safer than `--token`) |
+| `RIPPERDOC_WS` | `ripd` | same as `--ws 127.0.0.1:PORT` |
+| `RIPPERDOC_IDLE_SECS` | `ripd` | seconds before an idle agent process is stopped (default 600; it resumes on the next message) |
+| `RIPPERDOC_T3_DB` | `ripd` | T3 Code database (default `~/.t3/userdata/statev2.sqlite`) |
+| `CLAUDE_CONFIG_DIR` | `ripd` | where Claude session files are looked for when importing T3 threads (default `~/.claude`) |
+| `RIPPERDOC_REPO` | `rip reload` | the ripperdoc repository to build from |
+| `RIPPERDOC_RIP_BIN` | `ripd` | the `rip` binary ripd gives agents (default: the `rip` next to `ripd`) |
+| `RIPPERDOC_NO_NOTIFY` | TUI, `rip watch`, ripd | any value other than empty or `0` silences system notifications |
+| `RIPPERDOC_NO_ANIM` | TUI | still logo |
+| `RIPPERDOC_REDUCED_MOTION` | TUI | still logo (`0` does not count) |
+| `NO_COLOR` | TUI | still, bold, uncoloured logo |
+| `TERM=dumb` | TUI | same as `NO_COLOR` for the logo |
+| `COLORTERM` | TUI | `truecolor` / `24bit` enables true colour when `color=auto` |
+| `RIP_ICONS` | TUI | `unicode`, `nerd` or `ascii`; overrides the `icons` setting |
+| `VISUAL`, `EDITOR` | TUI | editor for `Alt+e` / `/edit` |
+| `RIP_BIN` | `ripperdoc.lua` | the `rip` the Rex key mode runs (default `~/.local/bin/rip`) |
+| `RX_SESSION`, `RX_WINDOW`, `RX_APP`, `RX_OWNER` | `rx` | see [rex.md](rex.md#the-rx-wrapper) |
+
+ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_APP` and `RX_OWNER` for the agents it starts, so that `rx` places their commands in the right Rex window.

@@ -1,6 +1,7 @@
 //! Domain types and JSON-RPC 2.0 messages shared by `ripd` and `rip`.
 
 pub mod ask;
+pub mod hosts;
 pub mod notify;
 pub mod orch;
 pub mod routine;
@@ -103,8 +104,9 @@ pub enum Role {
     },
 }
 
-/// A git worktree ripd created for a thread (`git worktree add -b <branch> <path>`).
-/// Nothing removes it automatically: it holds the thread's work.
+/// A git worktree ripd created for a thread (`git worktree add -b <branch> <path>`). It holds the
+/// thread's work, so it goes only when clean: on delete, or by ripd's hourly sweep once its branch
+/// is merged or the thread idle for `worktree_ttl_days` (see `hub/sweep.rs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Worktree {
     pub path: String,
@@ -718,7 +720,8 @@ pub struct SearchHit {
     pub role: String,
 }
 
-/// `snapshots.diff`; `turn` is the 1-based number of a user message of the thread.
+/// `snapshots.diff`; `turn` is the 1-based number of a user message of the thread, or 0 for
+/// everything the thread changed since its first snapshot (up to the end of its last turn).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct SnapshotTurnParams {
     pub thread: ThreadId,
@@ -825,7 +828,7 @@ pub fn config_value(home: &Path, key: &str) -> Option<String> {
 
 /// The keys ripd reads from the config and lets a client change (`config.get` / `config.set`):
 /// (key, default, allowed values). Everything else in the file belongs to the TUI.
-pub const CONFIG_KEYS: [(&str, &str, &[&str]); 5] = [
+pub const CONFIG_KEYS: [(&str, &str, &[&str]); 6] = [
     ("auto_title", "on", &["on", "off"]),
     // Snapshots of the working tree around each turn (`snapshots.*`, undo).
     ("snapshots", "on", &["on", "off"]),
@@ -839,6 +842,9 @@ pub const CONFIG_KEYS: [(&str, &str, &[&str]); 5] = [
     ),
     // A turn that failed on a usage limit gets "Continue where you left off." at the reset.
     ("auto_resume", "on", &["on", "off"]),
+    // ripd removes the clean worktree of a thread once its branch is merged, or the thread has
+    // been idle this many days; 0 = never remove one by itself.
+    ("worktree_ttl_days", "8", &["0", "3", "8", "14", "30"]),
 ];
 
 /// Whether `config.set` may store `value` under `key`.

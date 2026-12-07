@@ -41,6 +41,13 @@ use tokio::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Before the home is touched: these start nothing.
+    if let Some(a) = std::env::args().nth(1)
+        && let Some(text) = ws::info_flag(&a)
+    {
+        println!("{text}");
+        return Ok(());
+    }
     let home = home_dir();
     std::fs::create_dir_all(&home)?;
     // The socket has no auth; the directory permissions are the access control.
@@ -53,21 +60,35 @@ async fn main() -> Result<()> {
         .create(true)
         .append(true)
         .open(&lock_path)?;
-    match lock.try_lock() {
-        Ok(()) => {
-            // Only for humans and tests: the lock itself, not this pid, is what excludes a second ripd.
-            lock.set_len(0)?;
-            writeln!(&lock, "{}", std::process::id())?;
+    // After a reload the exec keeps the pid, but a child forked a moment before it (an agent, a
+    // `git` of the snapshots) still shares the lock's file description until it execs, so the
+    // lock can read as taken for a few milliseconds. Only when the file names our own pid is the
+    // holder known to be that child, and only then do we wait; a second ripd fails at once.
+    let mut waited = 0;
+    loop {
+        match lock.try_lock() {
+            Ok(()) => {
+                // Only for humans and tests: the lock itself, not this pid, is what excludes a second ripd.
+                lock.set_len(0)?;
+                writeln!(&lock, "{}", std::process::id())?;
+                break;
+            }
+            Err(TryLockError::WouldBlock) => {
+                let holder = std::fs::read_to_string(&lock_path).unwrap_or_default();
+                if holder.trim() == std::process::id().to_string() && waited < 100 {
+                    waited += 1;
+                    std::thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                bail!(
+                    "ripd is already running for {} (pid {}; lock {})",
+                    home.display(),
+                    holder.trim(),
+                    lock_path.display()
+                )
+            }
+            Err(TryLockError::Error(e)) => return Err(e.into()),
         }
-        Err(TryLockError::WouldBlock) => bail!(
-            "ripd is already running for {} (pid {}; lock {})",
-            home.display(),
-            std::fs::read_to_string(&lock_path)
-                .unwrap_or_default()
-                .trim(),
-            lock_path.display()
-        ),
-        Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let sock = socket_path();
     // Bound before the old socket is touched, so a taken port leaves a failed start harmless.
@@ -245,7 +266,7 @@ fn parse_or_default<T: serde::de::DeserializeOwned + Default>(params: Value) -> 
 /// `pid` stays across a reload (exec), `boot` does not.
 fn daemon_status(hub: &Hub, st: &DaemonState) -> Value {
     json!({"pid": std::process::id(), "boot": hub.boot, "draining": st.draining,
-        "active_turns": st.active_turns, "error": st.error})
+        "active_turns": st.active_turns, "error": st.error, "version": env!("CARGO_PKG_VERSION")})
 }
 
 async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> {

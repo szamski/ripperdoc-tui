@@ -1,0 +1,493 @@
+//! The keys and commands in one place: the footer, `/help` and the slash popup all read these
+//! tables, so what is shown is what the key handler does. `Bind` is a key (the long sentence is
+//! for `/help`, the short one for the footer), `CMDS` the commands the TUI handles itself.
+
+/// Where the prompt is, as far as the keys go; the footer shows the keys of one of these.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Ctx {
+    Home,
+    /// A thread that waits for a message.
+    Idle,
+    /// A thread in a turn.
+    Busy,
+    /// An approval waits: digits and arrows answer.
+    Approval,
+    /// A question card owns the keyboard.
+    Ask,
+    /// The completion list is open.
+    Popup,
+    /// The rule of "always allow" waits for a yes.
+    Always,
+    /// The prompt takes the reason of a deny.
+    Reason,
+}
+
+/// What decides the context: the same facts the key handler looks at, in the order it looks.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Facts {
+    pub home: bool,
+    pub popup: bool,
+    pub always: bool,
+    pub reason: bool,
+    pub asking: bool,
+    pub pending: bool,
+    pub busy: bool,
+}
+
+impl Facts {
+    pub fn ctx(self) -> Ctx {
+        match self {
+            Facts { always: true, .. } => Ctx::Always,
+            Facts { reason: true, .. } => Ctx::Reason,
+            Facts { asking: true, .. } => Ctx::Ask,
+            Facts { popup: true, .. } => Ctx::Popup,
+            Facts { home: true, .. } => Ctx::Home,
+            Facts { pending: true, .. } => Ctx::Approval,
+            Facts { busy: true, .. } => Ctx::Busy,
+            _ => Ctx::Idle,
+        }
+    }
+}
+
+/// Facts that change a word of the footer.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Flags {
+    pub claude: bool,
+    pub mouse: bool,
+    /// Enter steers a working thread instead of queueing (Settings).
+    pub steer: bool,
+    /// More than one request waits.
+    pub many: bool,
+}
+
+/// `id`, key, footer word, `/help` sentence.
+pub(super) struct Bind(
+    pub &'static str,
+    pub &'static str,
+    pub &'static str,
+    pub &'static str,
+);
+
+pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
+    (
+        "Prompt",
+        &[
+            Bind(
+                "send",
+                "Enter",
+                "send",
+                "send; in a turn it queues (or steers: Settings)",
+            ),
+            Bind(
+                "newline",
+                "Shift+Enter",
+                "newline",
+                "new line (also Alt+Enter, Ctrl+j)",
+            ),
+            Bind(
+                "clear",
+                "Ctrl+c",
+                "clear",
+                "clear the prompt (Ctrl+z brings it back); empty: stop a turn, twice quit",
+            ),
+            Bind("undo", "Ctrl+z", "undo", "undo the last edit of the prompt"),
+            Bind(
+                "yank",
+                "Ctrl+y",
+                "yank",
+                "paste what Ctrl+w, Ctrl+u, Ctrl+k or Alt+d cut last",
+            ),
+            Bind(
+                "history",
+                "↑ ↓",
+                "history",
+                "an empty prompt recalls your earlier messages",
+            ),
+            Bind(
+                "move",
+                "Alt+← →",
+                "word",
+                "a word at a time; Ctrl+a / Ctrl+e: line start / end",
+            ),
+            Bind(
+                "cut",
+                "Ctrl+w u k",
+                "cut",
+                "cut a word, to the line start, to the line end",
+            ),
+            Bind(
+                "paste",
+                "Ctrl+v",
+                "paste",
+                "an image or the text from the clipboard",
+            ),
+            Bind(
+                "unqueue",
+                "Ctrl+x",
+                "unqueue",
+                "remove the last chip, or take the last queued message back",
+            ),
+            Bind(
+                "edit",
+                "Alt+e",
+                "edit",
+                "write the prompt in $VISUAL / $EDITOR (/edit)",
+            ),
+            Bind("help", "?", "help", "this list (on an empty prompt)"),
+            Bind(
+                "popup_accept",
+                "Tab",
+                "accept",
+                "complete the word: / commands, $ skills, @ files",
+            ),
+            Bind("popup_move", "↑ ↓", "pick", "move in the list"),
+            Bind("popup_close", "Esc", "close", "close the list"),
+        ],
+    ),
+    (
+        "Thread",
+        &[
+            Bind("home", "Esc", "home", "back to Home"),
+            Bind(
+                "stop",
+                "Esc Esc",
+                "stop",
+                "stop the turn (the second Esc within 0.8 s)",
+            ),
+            Bind(
+                "steer",
+                "Ctrl+s",
+                "steer",
+                "send now, cutting the turn short",
+            ),
+            Bind(
+                "scroll",
+                "PgUp PgDn",
+                "scroll",
+                "the transcript (also Alt+↑ ↓ and the wheel)",
+            ),
+            Bind(
+                "half",
+                "Ctrl+u d",
+                "half",
+                "half a page up, down (empty prompt)",
+            ),
+            Bind("bottom", "Ctrl+e", "bottom", "the end of the transcript"),
+            Bind(
+                "turns",
+                "[ ]",
+                "turns",
+                "your previous, next message (empty prompt; also Ctrl+↑ ↓)",
+            ),
+            Bind("tools", "Ctrl+t", "tools", "fold or unfold all tool groups"),
+            Bind(
+                "diff",
+                "F3",
+                "diff",
+                "what the thread changed, per turn: ←→ turns, u puts a turn back (/diff, /undo)",
+            ),
+            Bind(
+                "output",
+                "click",
+                "output",
+                "a tool line opens the full output of its turn (/output)",
+            ),
+            Bind("mode", "Shift+Tab", "mode", "the next permission mode"),
+            Bind(
+                "settings",
+                "F2",
+                "settings",
+                "Settings: theme, colours, cleanup (/settings)",
+            ),
+            Bind(
+                "orch",
+                "Ctrl+o",
+                "orchestrate",
+                "the Orchestrate form (/orchestrate)",
+            ),
+            Bind("agent", "Ctrl+p", "agent", "agent, model and effort"),
+            Bind("threads", "Ctrl+r", "threads", "pick a thread"),
+            Bind("new", "Ctrl+n", "new", "a new thread"),
+            Bind(
+                "next",
+                "Alt+n",
+                "next",
+                "the next thread that needs you (/next)",
+            ),
+            Bind(
+                "mouse",
+                "Ctrl+g",
+                "mouse",
+                "wheel and touch scrolling on or off",
+            ),
+            Bind(
+                "quit",
+                "Ctrl+q",
+                "quit",
+                "leave at once (Ctrl+c twice does too)",
+            ),
+        ],
+    ),
+    (
+        "Approval",
+        &[
+            Bind(
+                "appr_answer",
+                "1-4",
+                "answer",
+                "allow once, always allow, deny, deny with a reason",
+            ),
+            Bind(
+                "appr_move",
+                "↑↓ Enter",
+                "choose",
+                "move to an option and answer it",
+            ),
+            Bind(
+                "appr_pick",
+                "[ ]",
+                "pick",
+                "another request, when several wait (also ← →)",
+            ),
+            Bind(
+                "appr_why",
+                "letter",
+                "reason",
+                "typing starts the reason of a deny; a letter never answers",
+            ),
+            Bind(
+                "always_yes",
+                "y",
+                "save",
+                "save the rule of \"always allow\"",
+            ),
+            Bind(
+                "cancel",
+                "Esc",
+                "cancel",
+                "back out of the rule or the reason",
+            ),
+            Bind(
+                "reason_send",
+                "Enter",
+                "send",
+                "send the reason with the deny",
+            ),
+        ],
+    ),
+    (
+        "Question",
+        &[
+            Bind("ask_move", "↑↓", "move", "between the options"),
+            Bind("ask_pick", "1-9", "pick", "an option"),
+            Bind("ask_next", "Enter", "next", "the next question, then send"),
+            Bind("ask_skip", "Esc Esc", "skip", "skip the question"),
+        ],
+    ),
+    (
+        "Home",
+        &[
+            Bind("menu", "↑↓ Enter", "menu", "the menu above the prompt"),
+            Bind(
+                "home_mode",
+                "Shift+Tab",
+                "mode",
+                "the permission mode of the next thread",
+            ),
+            Bind(
+                "home_agent",
+                "Ctrl+p",
+                "agent",
+                "agent, model, folder (and host) of the next thread",
+            ),
+            Bind(
+                "home_orch",
+                "Ctrl+o",
+                "orchestrate",
+                "the Orchestrate form (/orchestrate)",
+            ),
+            Bind(
+                "home_import",
+                "Ctrl+t",
+                "import",
+                "import T3 Code threads (in a thread it folds tools)",
+            ),
+            Bind(
+                "home_settings",
+                "F2",
+                "settings",
+                "Settings: theme, colours, cleanup (/settings)",
+            ),
+        ],
+    ),
+    (
+        "Thread picker",
+        &[
+            Bind(
+                "pick_archived",
+                "Tab",
+                "archived",
+                "show or hide archived threads",
+            ),
+            Bind(
+                "pick_archive",
+                "Ctrl+a",
+                "archive",
+                "archive or unarchive the selected thread",
+            ),
+            Bind(
+                "pick_delete",
+                "Ctrl+d",
+                "delete",
+                "delete the selected thread (asks y first)",
+            ),
+        ],
+    ),
+];
+
+fn find(id: &str) -> &'static Bind {
+    SECTIONS
+        .iter()
+        .flat_map(|(_, b)| b.iter())
+        .find(|b| b.0 == id)
+        .unwrap_or_else(|| panic!("no key {id}"))
+}
+
+/// The footer of `ctx`, most important first (the caller cuts what does not fit).
+pub(super) fn footer(ctx: Ctx, f: Flags) -> Vec<(&'static str, &'static str)> {
+    let ids: &[&str] = match ctx {
+        Ctx::Popup => &["popup_accept", "popup_move", "popup_close"],
+        Ctx::Always => &["always_yes", "cancel"],
+        Ctx::Reason => &["reason_send", "cancel"],
+        Ctx::Ask => &["ask_move", "ask_pick", "ask_next", "ask_skip"],
+        Ctx::Approval if f.many => &["appr_answer", "appr_move", "appr_pick", "quit"],
+        Ctx::Approval => &["appr_answer", "appr_move", "quit"],
+        Ctx::Busy if f.claude => &["stop", "steer", "send", "tools", "mode", "help", "quit"],
+        Ctx::Busy => &["stop", "steer", "send", "tools", "help", "quit"],
+        Ctx::Idle if f.claude => &[
+            "home", "help", "mouse", "tools", "mode", "threads", "history", "quit",
+        ],
+        Ctx::Idle => &[
+            "home", "help", "mouse", "tools", "threads", "history", "quit",
+        ],
+        Ctx::Home if f.claude => &[
+            "home_mode",
+            "home_agent",
+            "help",
+            "home_import",
+            "home_orch",
+            "quit",
+        ],
+        Ctx::Home => &["home_agent", "help", "home_import", "home_orch", "quit"],
+    };
+    ids.iter()
+        .map(|id| {
+            let b = find(id);
+            let word = match *id {
+                "send" if f.steer => "steer",
+                "send" if ctx == Ctx::Busy => "queue",
+                "mouse" if f.mouse => "mouse:on",
+                "mouse" => "mouse:off",
+                _ => b.2,
+            };
+            (b.1, word)
+        })
+        .collect()
+}
+
+/// A command of the TUI itself, typed as `/name`: arguments, what it does, thread only.
+pub(super) struct Cmd(
+    pub &'static str,
+    pub &'static str,
+    pub &'static str,
+    pub bool,
+);
+
+pub(super) const CMDS: &[Cmd] = &[
+    Cmd("attach", "PATH", "attach an image or a file", false),
+    Cmd(
+        "settings",
+        "",
+        "open the settings: theme, colours, cleanup, … (F2)",
+        false,
+    ),
+    Cmd("help", "", "keys and commands (also ?)", false),
+    Cmd("new", "", "a new thread (Ctrl+n)", false),
+    Cmd("resume", "", "pick a thread (Ctrl+r)", false),
+    Cmd("home", "", "back to Home (Esc)", true),
+    Cmd("next", "", "the next thread that needs you (Alt+n)", false),
+    Cmd("model", "", "agent, model and effort (Ctrl+p)", false),
+    Cmd("mode", "", "the next permission mode (Shift+Tab)", false),
+    Cmd("tools", "", "fold or unfold the tool groups (Ctrl+t)", true),
+    Cmd(
+        "output",
+        "",
+        "the full output of the tools of the last turn",
+        true,
+    ),
+    Cmd(
+        "steer",
+        "TEXT",
+        "send TEXT now, cutting the turn short (Ctrl+s)",
+        true,
+    ),
+    Cmd(
+        "queue",
+        "clear",
+        "the queued messages; clear drops them",
+        true,
+    ),
+    Cmd("diff", "", "what the thread changed, per turn (F3)", true),
+    Cmd(
+        "undo",
+        "",
+        "the diff view on the last turn; u puts it back",
+        true,
+    ),
+    Cmd("fork", "TURN", "a new thread from this conversation", true),
+    Cmd("search", "TEXT", "find a message in all threads", false),
+    Cmd("copy", "", "copy the last reply to the clipboard", true),
+    Cmd("usage", "", "what this thread used, and the limits", false),
+    Cmd(
+        "edit",
+        "",
+        "write a prompt in $VISUAL / $EDITOR (Alt+e)",
+        false,
+    ),
+    Cmd("orchestrate", "", "start an orchestration (Ctrl+o)", false),
+    Cmd("import", "", "import T3 Code threads", false),
+    Cmd(
+        "mouse",
+        "",
+        "wheel and touch scrolling on or off (Ctrl+g)",
+        false,
+    ),
+    Cmd("quit", "", "leave (Ctrl+q)", false),
+];
+
+pub(super) fn command(name: &str) -> Option<&'static Cmd> {
+    CMDS.iter().find(|c| c.0 == name)
+}
+
+/// What `/help` shows: every key of the table by section, then the commands.
+pub(super) fn help_text() -> String {
+    let mut out = String::new();
+    for (title, binds) in SECTIONS {
+        out.push_str(&format!("{title}\n"));
+        for Bind(_, key, _, what) in *binds {
+            out.push_str(&format!("  {key:<12} {what}\n"));
+        }
+        out.push('\n');
+    }
+    out.push_str("Commands\n");
+    for Cmd(name, arg, what, thread) in CMDS {
+        let head = if arg.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("/{name} {arg}")
+        };
+        let only = if *thread { " (in a thread)" } else { "" };
+        out.push_str(&format!("  {head:<18} {what}{only}\n"));
+    }
+    out
+}

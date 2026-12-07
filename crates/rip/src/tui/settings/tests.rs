@@ -135,6 +135,10 @@ fn rows_have_valid_defaults_and_unique_keys() {
         assert_eq!(r.default, default);
         assert!(ok.iter().all(|v| r.valid(v)));
     }
+    // The pane that closes agent windows reads this key and agrees on its default.
+    let close = &ROWS[index(crate::rxhome::CLOSE_KEY)];
+    assert_eq!(close.default, crate::rxhome::DEFAULT_CLOSE_MINS.to_string());
+    assert!(!remote(close.key) && close.valid("0") && close.valid("60") && !close.valid("7"));
 }
 
 #[test]
@@ -217,6 +221,16 @@ fn slash_filters_rows_by_section_and_name() {
 }
 
 #[test]
+fn the_theme_row_starts_on_terminal_and_toggles_to_cyberpunk_and_back() {
+    let mut s = model();
+    let t = index("theme");
+    assert_eq!(s.values[t], "terminal");
+    assert!(matches!(s.step(t, 1), Outcome::Set("theme", v) if v == "cyberpunk"));
+    assert!(matches!(s.step(t, 1), Outcome::Set("theme", v) if v == "terminal"));
+    assert!(ROWS[t].valid("terminal") && ROWS[t].valid("cyberpunk") && !ROWS[t].valid("neon"));
+}
+
+#[test]
 fn settings_open_from_the_prompt_and_f2_and_close_with_esc() {
     let (mut a, _) = app();
     type_text(&mut a, "/settings");
@@ -268,8 +282,10 @@ fn each_setting_acts_and_is_kept_in_the_config() {
     );
     theme::set_mode("auto");
 
-    // The icons row sets the icons, saved like the others (only the row's model is pressed here:
-    // the set is global, and the other tests draw with it).
+    // The theme and icons rows set global state the other tests draw with, so only the rows'
+    // models are pressed here (`Outcome::Set` is checked on the model).
+    press(&mut a, KeyCode::Down);
+    assert!(saved(&a, "theme").is_none());
     press(&mut a, KeyCode::Down);
     assert!(saved(&a, "icons").is_none());
 
@@ -406,45 +422,54 @@ fn layer_over_a_thread_at_100x32() {
     a.current = Some("thread-0001".into());
     a.threads = vec![thread(State::Idle, Some("Fix the build"))];
     goto(&mut a, "mouse");
-    let out = render(&mut a, 100, 40);
+    let out = render(&mut a, 100, 42);
     // The thread stays visible above and below the layer, which is centred and 76 wide.
-    assert!(out[0].starts_with("  /p/proj") && out[0].contains("Fix the build"));
-    assert!(out.iter().any(|r| r.contains("│ ❯ message")), "{out:#?}");
+    assert!(out[0].starts_with("  /p/proj"), "{out:#?}");
+    assert!(out.iter().any(|r| r.contains("│ ❯ messag")), "{out:#?}");
     let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let pad = " ".repeat(12);
     let want = [
-        "╭ Settings ─────────────────────────────────────────────────────────── [×] ╮",
-        "│ / to search                                                         5/20 │",
-        "│ ── Appearance ────────────────────────────────────────────────────────── │",
-        "│   Tool call density ········································ collapsed › │",
-        "│   Animated logo ··················································· on › │",
-        "│   Color mode ···················································· auto › │",
-        "│   Icons ······················································ unicode › │",
-        "│ ── Mouse ─────────────────────────────────────────────────────────────── │",
-        "│ ❯ Capture mouse ··················································· on › │",
-        "│   Scroll lines ····················································· 3 › │",
-        "│ ── Editor & Input ────────────────────────────────────────────────────── │",
-        "│   Follow-up while working ······································ queue › │",
-        "│   Permission mode (new) ······································ default › │",
-        "│   Agent (new threads) ········································· claude › │",
-        "│ ── Threads ───────────────────────────────────────────────────────────── │",
-        "│   Auto title ····················································· off › │",
-        "│   Resume after limit ·············································· on › │",
-        "│   Snapshots ······················································· on › │",
-        "│   Auto-archive (days) ·············································· 7 › │",
-        "│ ── Notifications ─────────────────────────────────────────────────────── │",
-        "│   Notifications ··················································· on › │",
-        "│   Sound ··························································· on › │",
-        "│   When it needs you ··············································· on › │",
-        "│   When a turn ends ················································ on › │",
-        "│   When it fails ··················································· on › │",
-        "│ ── Usage ─────────────────────────────────────────────────────────────── │",
-        "│   Eco estimate ···················································· on › │",
-        "│   Electricity mix ··············································· auto › │",
+        "╭ Settings ─────────────────────────────────────────────────────────── [x] ╮",
         "│                                                                          │",
-        "│ Wheel scrolls the transcript. Off lets you select text freely. Also      │",
-        "│ ctrl+g.                                                                  │",
-        "│ ↑↓:nav │ Esc:close │ Space:toggle │ Enter:edit │ /:search │ d:reset      │",
+        "│  / to search                                                       6/23  │",
+        "│  ──────────────────────────────────────────────────────────────────────  │",
+        "│  Appearance ───────────────────────────────────────────────────────────  │",
+        "│    Tool call density                                        collapsed ›  │",
+        "│    Animated logo                                                   on ›  │",
+        "│    Color mode                                                    auto ›  │",
+        "│    Theme                                                     terminal ›  │",
+        "│    Icons                                                      unicode ›  │",
+        "│                                                                          │",
+        "│  Mouse ────────────────────────────────────────────────────────────────  │",
+        "│  ❯ Capture mouse                                                   on ›  │",
+        "│    Scroll lines                                                     3 ›  │",
+        "│                                                                          │",
+        "│  Editor & Input ───────────────────────────────────────────────────────  │",
+        "│    Follow-up while working                                      queue ›  │",
+        "│    Permission mode (new)                                      default ›  │",
+        "│    Agent (new threads)                                         claude ›  │",
+        "│                                                                          │",
+        "│  Threads ──────────────────────────────────────────────────────────────  │",
+        "│    Auto title                                                     off ›  │",
+        "│    Resume after limit                                              on ›  │",
+        "│    Snapshots                                                       on ›  │",
+        "│    Auto-archive (days)                                              7 ›  │",
+        "│    Worktree cleanup (days)                                          8 ›  │",
+        "│    Close agent windows after                                       10 ›  │",
+        "│                                                                          │",
+        "│  Notifications ────────────────────────────────────────────────────────  │",
+        "│    Notifications                                                   on ›  │",
+        "│    Sound                                                           on ›  │",
+        "│    When it needs you                                               on ›  │",
+        "│    When a turn ends                                                on ›  │",
+        "│    When it fails                                                   on ›  │",
+        "│                                                                          │",
+        "│  Usage ────────────────────────────────────────────────────────────────  │",
+        "│    Eco estimate                                                    on ▼  │",
+        "│                                                                          │",
+        "│  Wheel scrolls the transcript. Off lets you select text freely. Also     │",
+        "│  ctrl+g.                                                                 │",
+        "│  ↑↓:nav │ Esc:close │ Space:toggle │ Enter:edit │ /:search │ d:reset     │",
         "╰──────────────────────────────────────────────────────────────────────────╯",
     ];
     for (i, line) in want.iter().enumerate() {
@@ -459,41 +484,46 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     let (mut a, _) = app();
     goto(&mut a, "agent");
     // 45 columns: the layer takes the whole width, the long names and values still fit.
-    let out = render(&mut a, 45, 36);
+    let out = render(&mut a, 45, 38);
     let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let want = [
-        "╭ Settings ──────────────────────────── [×] ╮",
-        "│ / to search                          9/20 │",
-        "│ ── Appearance ─────────────────────────── │",
-        "│   Tool call density ········· collapsed › │",
-        "│   Animated logo ···················· on › │",
-        "│   Color mode ····················· auto › │",
-        "│   Icons ······················· unicode › │",
-        "│ ── Mouse ──────────────────────────────── │",
-        "│   Capture mouse ···················· on › │",
-        "│   Scroll lines ······················ 3 › │",
-        "│ ── Editor & Input ─────────────────────── │",
-        "│   Follow-up while working ······· queue › │",
-        "│   Permission mode (new) ······· default › │",
-        "│ ❯ Agent (new threads) ·········· claude › │",
-        "│ ── Threads ────────────────────────────── │",
-        "│   Auto title ······················ off › │",
-        "│   Resume after limit ··············· on › │",
-        "│   Snapshots ························ on › │",
-        "│   Auto-archive (days) ··············· 7 › │",
-        "│ ── Notifications ──────────────────────── │",
-        "│   Notifications ···················· on › │",
-        "│   Sound ···························· on › │",
-        "│   When it needs you ················ on › │",
-        "│   When a turn ends ················· on › │",
-        "│   When it fails ···················· on › │",
-        "│ ── Usage ──────────────────────────────── │",
-        "│   Eco estimate ····················· on › │",
-        "│   Electricity mix ················ auto › │",
+        "╭ Settings ──────────────────────────── [x] ╮",
         "│                                           │",
-        "│ Who answers in a new thread. ctrl+p on    │",
-        "│ Home picks one for this session only.     │",
-        "│ ↑↓:nav │ Esc:close │ Space:toggle         │",
+        "│  / to search                       10/23  │",
+        "│  ───────────────────────────────────────  │",
+        "│  Appearance ────────────────────────────  │",
+        "│    Tool call density         collapsed ›  │",
+        "│    Animated logo                    on ›  │",
+        "│    Color mode                     auto ›  │",
+        "│    Theme                      terminal ›  │",
+        "│    Icons                       unicode ›  │",
+        "│                                           │",
+        "│  Mouse ─────────────────────────────────  │",
+        "│    Capture mouse                    on ›  │",
+        "│    Scroll lines                      3 ›  │",
+        "│                                           │",
+        "│  Editor & Input ────────────────────────  │",
+        "│    Follow-up while working       queue ›  │",
+        "│    Permission mode (new)       default ›  │",
+        "│  ❯ Agent (new threads)          claude ›  │",
+        "│                                           │",
+        "│  Threads ───────────────────────────────  │",
+        "│    Auto title                      off ›  │",
+        "│    Resume after limit               on ›  │",
+        "│    Snapshots                        on ›  │",
+        "│    Auto-archive (days)               7 ›  │",
+        "│    Worktree cleanup (days)           8 ›  │",
+        "│    Close agent windows after        10 ›  │",
+        "│                                           │",
+        "│  Notifications ─────────────────────────  │",
+        "│    Notifications                    on ›  │",
+        "│    Sound                            on ›  │",
+        "│    When it needs you                on ▼  │",
+        "│                                           │",
+        "│  Who answers in a new thread. ctrl+p on   │",
+        "│  Home picks one for this session only.    │",
+        "│                                           │",
+        "│  ↑↓:nav │ Esc:close │ Space:toggle        │",
         "╰───────────────────────────────────────────╯",
     ];
     for (i, line) in want.iter().enumerate() {
@@ -501,17 +531,17 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     }
     // Twelve rows: the list scrolls to keep the selected row, and the search line shows where.
     let want = [
-        "╭ Settings ──────────────────────────── [×] ╮",
-        "│ / to search                          9/20 │",
-        "│   Scroll lines ······················ 3 ›▲│",
-        "│ ── Editor & Input ─────────────────────── │",
-        "│   Follow-up while working ······· queue › │",
-        "│   Permission mode (new) ······· default › │",
-        "│ ❯ Agent (new threads) ·········· claude ›▼│",
+        "╭ Settings ──────────────────────────── [x] ╮",
         "│                                           │",
-        "│ Who answers in a new thread. ctrl+p on    │",
-        "│ Home picks one for this session only.     │",
-        "│ ↑↓:nav │ Esc:close │ Space:toggle         │",
+        "│  / to search                       10/23  │",
+        "│  ───────────────────────────────────────  │",
+        "│    Permission mode (new)       default ▲  │",
+        "│  ❯ Agent (new threads)          claude ▼  │",
+        "│                                           │",
+        "│  Who answers in a new thread. ctrl+p on   │",
+        "│  Home picks one for this session only.    │",
+        "│                                           │",
+        "│  ↑↓:nav │ Esc:close │ Space:toggle        │",
         "╰───────────────────────────────────────────╯",
     ];
     assert_eq!(render(&mut a, 45, 12), want);
@@ -536,7 +566,7 @@ fn clicks_select_a_row_and_the_cross_closes_the_layer() {
     a.click(Position::new(0, 29));
     assert!(a.overlay.is_some());
     let out = render(&mut a, 100, 32);
-    a.click(at(&out, "[×]"));
+    a.click(at(&out, "[x]"));
     assert!(a.overlay.is_none());
 }
 
@@ -565,19 +595,20 @@ fn the_tip_of_every_row_is_whole_on_a_phone() {
 fn the_notification_details_recede_while_notifications_are_off() {
     let (mut a, _s) = app();
     let fg_of = |a: &mut App, word: &str| {
-        let mut term = Terminal::new(TestBackend::new(45, 36)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(45, 48)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
-        (0..36)
+        (0..48)
             .find_map(|y| {
                 let row: Vec<&str> = (0..45).map(|x| buf[(x, y)].symbol()).collect();
                 let at = row.join("").find(word)?;
-                Some(buf[(row.join("")[..at].chars().count() as u16, y)].fg)
+                let c = &buf[(row.join("")[..at].chars().count() as u16, y)];
+                Some((c.fg, c.modifier))
             })
             .unwrap_or_else(|| panic!("no {word:?} on screen"))
     };
     a.open_settings();
-    let muted = th::MUTED.fg().fg.unwrap();
+    let muted = (th::MUTED.fg().fg.unwrap(), th::MUTED.fg().add_modifier);
     assert_ne!(fg_of(&mut a, "When it fails"), muted);
     let Some(Overlay::Settings(s)) = &mut a.overlay else {
         panic!("closed")
@@ -585,5 +616,47 @@ fn the_notification_details_recede_while_notifications_are_off() {
     s.values[index("notify")] = "off".into();
     assert_eq!(fg_of(&mut a, "When it fails"), muted);
     // The master switch itself stays as it is.
-    assert_ne!(fg_of(&mut a, "Notifications ·"), muted);
+    assert_ne!(fg_of(&mut a, "Notifications  "), muted);
+}
+
+/// The setup skill ships a table of every key (`rip setup skill` embeds it): a new, renamed or
+/// re-defaulted row must reach it.
+#[test]
+fn the_setup_skills_key_table_matches_the_settings_rows() {
+    let doc =
+        include_str!("../../../../../contrib/skills/ripperdoc-setup/references/config-keys.md");
+    for row in &ROWS {
+        let cell = |c: &str| format!("| `{}` |", c);
+        let line = doc
+            .lines()
+            .find(|l| l.starts_with(&cell(row.key)))
+            .unwrap_or_else(|| panic!("config-keys.md has no row for `{}`", row.key));
+        assert!(
+            line.contains(&format!("| `{}` |", row.default)),
+            "default of `{}` is not `{}` in: {line}",
+            row.key,
+            row.default
+        );
+        let side = if remote(row.key) {
+            "| ripd |"
+        } else {
+            "| TUI |"
+        };
+        assert!(line.contains(side), "{line}");
+        let values: Vec<&str> = match row.kind {
+            Kind::Choice(o) => o.to_vec(),
+            Kind::Num(..) => vec![],
+        };
+        for v in values {
+            assert!(
+                line.contains(v),
+                "`{}`: value {v} missing in {line}",
+                row.key
+            );
+        }
+    }
+    for (key, ..) in rip_proto::CONFIG_KEYS {
+        assert!(doc.contains(&format!("| `{key}` |")), "{key}");
+    }
+    assert!(doc.contains("| `routine_tz` |"));
 }

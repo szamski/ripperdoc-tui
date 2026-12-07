@@ -734,9 +734,22 @@ impl Hub {
     }
 
     /// `snapshots.diff`: what the turn changed. A turn that has not ended is compared with the
-    /// work tree as it is now.
+    /// work tree as it is now. Turn 0 is everything since the thread's first snapshot: from the
+    /// state before its first turn to where its newest turn or restore left the files.
     pub async fn snapshots_diff(&self, id: &str, turn: u64) -> Result<SnapshotDiff> {
-        let e = self.turn_entry(id, turn)?;
+        let e = if turn == 0 {
+            let all = self.snapshots_list(id)?;
+            let first = all
+                .iter()
+                .find(|e| e.kind == "turn")
+                .ok_or_else(|| anyhow!("no snapshots for this thread"))?;
+            SnapshotEntry {
+                after: all.last().and_then(|e| e.after.clone()),
+                ..first.clone()
+            }
+        } else {
+            self.turn_entry(id, turn)?
+        };
         let sh = self.shadow(&self.thread(id)?)?;
         let _g = self.snap_lock.lock().await;
         let to = match e.after {

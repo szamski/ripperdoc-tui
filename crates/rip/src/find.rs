@@ -143,7 +143,7 @@ pub fn snapshots(cmd: SnapshotCmd) -> Result<()> {
 
 /// What a restore did not cover (stderr): files changed outside the agent, nested repositories
 /// it left alone, and ripd's warnings (git-ignored and big files).
-fn restore_notes(r: &SnapshotRestored) -> Vec<String> {
+pub(crate) fn restore_notes(r: &SnapshotRestored) -> Vec<String> {
     let mut v: Vec<String> = r
         .conflicts
         .iter()

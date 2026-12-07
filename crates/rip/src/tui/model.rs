@@ -3,8 +3,7 @@
 //! of options, the chosen one in brackets; `App::apply_model` sends it to ripd (`thread.switch`).
 
 use super::{
-    Hit,
-    theme::{self as th},
+    Hit, settings, theme as th,
     ui::{clip, hints, short_path, wrap},
 };
 use ratatui::{
@@ -12,17 +11,52 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent},
     layout::Rect,
     style::{Modifier, Style},
-    text::{Line, Span},
+    text::Line,
     widgets::{Block, BorderType, Clear, Paragraph},
 };
 use rip_proto::{CLAUDE_EFFORTS, CLAUDE_MODELS, Provider, Thread, orch::ProviderChoice};
 use std::cell::RefCell;
-use unicode_width::UnicodeWidthStr;
 
 const DEFAULT: &str = "default";
-const LABELS: [&str; 6] = ["Agent", "Model", "Effort", "Mode", "Worktree", "Dir"];
 const OFF_ON: [&str; 2] = ["off", "on"];
 const WIDE: u16 = 60;
+
+/// What a row of the layer sets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Agent,
+    Model,
+    Effort,
+    Mode,
+    Worktree,
+    Host,
+    Dir,
+}
+
+impl Kind {
+    fn label(self) -> &'static str {
+        match self {
+            Kind::Agent => "Agent",
+            Kind::Model => "Model",
+            Kind::Effort => "Effort",
+            Kind::Mode => "Mode",
+            Kind::Worktree => "Worktree",
+            Kind::Host => "Host",
+            Kind::Dir => "Dir",
+        }
+    }
+}
+
+/// The machines a new thread can start on (see `App::host_choices`): the first is the session's
+/// own. A machine that does not answer is listed but cannot be picked.
+pub struct Hosts {
+    pub list: Vec<(String, bool)>,
+    /// Index in `list` of the machine new threads go to now, and its folder when it is a saved host.
+    pub at: usize,
+    pub dir: Option<String>,
+    /// The folders of each machine.
+    pub dirs: Vec<Vec<String>>,
+}
 
 pub struct Pick {
     pub thread: String,
@@ -38,9 +72,12 @@ pub struct Pick {
     mode: String,
     /// The next new thread works in a git worktree of its own (Home's layer only).
     worktree: bool,
-    /// Over `--remote`: the project folders ripd knows (the local cwd means nothing there).
+    /// Over `--remote` or on a saved host: the project folders ripd knows (the local cwd means
+    /// nothing there).
     dirs: Vec<String>,
     dir: usize,
+    /// More than one machine: the Host row, and the folders of each (`dirs` is the picked one's).
+    hosts: Option<Hosts>,
 }
 
 pub enum Act {
@@ -96,6 +133,7 @@ impl Pick {
             worktree: false,
             dirs: vec![],
             dir: 0,
+            hosts: None,
         }
     }
 
@@ -149,21 +187,55 @@ impl Pick {
             worktree,
             dirs,
             dir,
+            hosts: None,
         }
     }
 
+    /// Offer the machines of `h` (`None`: there is only this one).
+    pub fn with_hosts(mut self, h: Option<Hosts>) -> Self {
+        if let Some(h) = h {
+            self.dirs = h.dirs[h.at].clone();
+            self.dir = h
+                .dir
+                .as_ref()
+                .and_then(|d| self.dirs.iter().position(|x| x == d))
+                .unwrap_or(0);
+            self.hosts = Some(h);
+        }
+        self
+    }
+
+    /// The saved host new threads go to: its index among them (`None`: the session's machine).
+    pub fn host(&self) -> Option<usize> {
+        self.hosts.as_ref().and_then(|h| h.at.checked_sub(1))
+    }
     /// The layer of Home (see `for_new`), not of a thread.
     pub fn for_next(&self) -> bool {
         self.next
     }
 
-    /// Rows of the layer: the thread's has no Mode (shift+tab does that).
-    fn rows(&self) -> usize {
-        match (self.next, self.dirs.is_empty()) {
-            (false, _) => 3,
-            (true, true) => 5,
-            (true, false) => 6,
+    /// The rows of the layer: the thread's has no Mode (shift+tab does that).
+    fn kinds(&self) -> Vec<Kind> {
+        use Kind::*;
+        if !self.next {
+            return vec![Agent, Model, Effort];
         }
+        let mut v = vec![Agent, Model, Effort, Mode, Worktree];
+        if self.hosts.is_some() {
+            v.push(Host);
+        }
+        if !self.dirs.is_empty() {
+            v.push(Dir);
+        }
+        v
+    }
+
+    fn rows(&self) -> usize {
+        self.kinds().len()
+    }
+
+    fn kind(&self, row: usize) -> Kind {
+        self.kinds().get(row).copied().unwrap_or(Kind::Agent)
     }
 
     /// Whether the next new thread gets a worktree of its own.
@@ -171,7 +243,7 @@ impl Pick {
         self.worktree
     }
 
-    /// The folder the next new thread starts in (only over `--remote`).
+    /// The folder the next new thread starts in (only over `--remote` or on a saved host).
     pub fn dir(&self) -> Option<&str> {
         self.dirs.get(self.dir).map(String::as_str)
     }
@@ -191,32 +263,69 @@ impl Pick {
 
     /// The options of a row; grok has its own default model and no effort to choose.
     fn options(&self, row: usize) -> Vec<String> {
-        match row {
-            0 => self.agents.iter().map(|a| a.to_string()).collect(),
-            5 => self.dirs.clone(),
-            4 => OFF_ON.map(String::from).to_vec(),
-            3 if self.claude() => super::state::MODES.iter().map(|m| m.to_string()).collect(),
-            3 => vec![DEFAULT.into(), rip_proto::FULL_ACCESS.into()],
+        match self.kind(row) {
+            Kind::Agent => self.agents.iter().map(|a| a.to_string()).collect(),
+            Kind::Dir => self.dirs.clone(),
+            Kind::Host => self
+                .hosts
+                .iter()
+                .flat_map(|h| &h.list)
+                .map(|(n, up)| {
+                    if *up {
+                        n.clone()
+                    } else {
+                        format!("{n} (offline)")
+                    }
+                })
+                .collect(),
+            Kind::Worktree => OFF_ON.map(String::from).to_vec(),
+            Kind::Mode if self.claude() => {
+                super::state::MODES.iter().map(|m| m.to_string()).collect()
+            }
+            Kind::Mode => vec![DEFAULT.into(), rip_proto::FULL_ACCESS.into()],
             _ if !self.claude() => vec![DEFAULT.into()],
-            1 => self.models.clone(),
+            Kind::Model => self.models.clone(),
             _ => self.efforts.clone(),
         }
     }
 
     fn at(&self, row: usize) -> usize {
-        match row {
-            0 => self.agent,
-            5 => self.dir,
-            4 => usize::from(self.worktree),
-            3 => self
-                .options(3)
+        match self.kind(row) {
+            Kind::Agent => self.agent,
+            Kind::Dir => self.dir,
+            Kind::Host => self.hosts.as_ref().map_or(0, |h| h.at),
+            Kind::Worktree => usize::from(self.worktree),
+            Kind::Mode => self
+                .options(row)
                 .iter()
                 .position(|m| *m == self.mode)
                 .unwrap_or(0),
             _ if !self.claude() => 0,
-            1 => self.model,
+            Kind::Model => self.model,
             _ => self.effort,
         }
+    }
+
+    /// The option `d` steps from the one picked in `row`; a machine that does not answer is
+    /// stepped over (and stays where it is when none does).
+    fn step_to(&self, row: usize, d: isize) -> usize {
+        let n = self.options(row).len().max(1);
+        let cur = self.at(row);
+        let mut i = cur;
+        for _ in 0..n {
+            i = (i as isize + d).rem_euclid(n as isize) as usize;
+            if self.kind(row) != Kind::Host || self.up(i) {
+                return i;
+            }
+        }
+        cur
+    }
+
+    fn up(&self, host: usize) -> bool {
+        self.hosts
+            .as_ref()
+            .and_then(|h| h.list.get(host))
+            .is_some_and(|(_, up)| *up)
     }
 
     pub fn set(&mut self, row: usize, i: usize) {
@@ -224,13 +333,23 @@ impl Pick {
         if i >= self.options(row).len() {
             return;
         }
-        match row {
-            0 => self.agent = i,
-            5 => self.dir = i,
-            4 => self.worktree = i == 1,
-            3 => self.mode = self.options(3)[i].clone(),
+        match self.kind(row) {
+            Kind::Agent => self.agent = i,
+            Kind::Dir => self.dir = i,
+            Kind::Host if self.up(i) => {
+                if let Some(h) = &mut self.hosts {
+                    h.at = i;
+                    self.dirs = h.dirs[i].clone();
+                    self.dir = 0;
+                }
+                // The Dir row may have come or gone.
+                self.row = self.row.min(self.rows() - 1);
+            }
+            Kind::Host => {}
+            Kind::Worktree => self.worktree = i == 1,
+            Kind::Mode => self.mode = self.options(row)[i].clone(),
             _ if !self.claude() => {}
-            1 => self.model = i,
+            Kind::Model => self.model = i,
             _ => self.effort = i,
         }
     }
@@ -251,8 +370,7 @@ impl Pick {
                 } else {
                     1
                 };
-                let n = self.options(self.row).len();
-                self.set(self.row, step(self.at(self.row), n, d));
+                self.set(self.row, self.step_to(self.row, d));
             }
             _ => {}
         }
@@ -301,7 +419,15 @@ impl Pick {
                 (false, _) => "The next new thread starts grok, with its own default model.",
                 _ => "The next new thread starts like this (this session; the mode is kept).",
             };
-            return (text.into(), th::MUTED.fg().add_modifier(Modifier::ITALIC));
+            let on = self
+                .hosts
+                .as_ref()
+                .filter(|h| h.at > 0)
+                .map_or(String::new(), |h| format!(" On {}.", h.list[h.at].0));
+            return (
+                format!("{text}{on}"),
+                th::MUTED.fg().add_modifier(Modifier::ITALIC),
+            );
         }
         if busy {
             return (
@@ -330,40 +456,10 @@ pub fn draw(
 ) {
     let screen = f.area();
     th::fade(f.buffer_mut(), screen, 0.55);
-    // Border, a gap, the rows, the button, two lines of note, a gap, the hint.
+    // Border, a blank row, the rows, a gap, the button, two lines of note, the hint.
     let n = p.rows();
     let w = screen.width.min(WIDE);
-    let iw = w.saturating_sub(2) as usize;
-    // Columns before the options of a row: the marker and the label (Home's has a longer one).
-    let lead = if p.next { 10 } else { 8 };
-    // The options of a row flow onto further lines when they are wider than the layer: all of
-    // them stay in view, whatever is chosen.
-    let flow: Vec<Vec<Vec<(usize, String)>>> = (0..n)
-        .map(|row| {
-            let (opts, cur) = (p.options(row), p.at(row));
-            let mut lines: Vec<Vec<(usize, String)>> = vec![vec![]];
-            let mut x = lead;
-            for (i, o) in opts.iter().enumerate() {
-                let o = if row == 5 {
-                    short_path(o, 28)
-                } else {
-                    o.clone()
-                };
-                let text = if i == cur { format!("[{o}]") } else { o };
-                let text = clip(&text, iw.saturating_sub(lead));
-                let wd = text.width();
-                if x > lead && x + wd > iw {
-                    lines.push(vec![]);
-                    x = lead;
-                }
-                lines.last_mut().expect("a line").push((i, text));
-                x += wd + 1;
-            }
-            lines
-        })
-        .collect();
-    let extra: usize = flow.iter().map(|l| l.len() - 1).sum();
-    let h = screen.height.min(8 + (n + extra) as u16);
+    let h = screen.height.min(8 + n as u16);
     let layer = Rect::new(
         screen.x + (screen.width - w) / 2,
         screen.y + (screen.height - h) / 2,
@@ -383,60 +479,56 @@ pub fn draw(
             },
             th::TEXT.fg().bold(),
         ))
-        .title(Line::styled(" [×] ", th::MUTED.fg()).right_aligned());
-    let inner = block.inner(layer);
+        .title(Line::styled(" [x] ", th::MUTED.fg()).right_aligned());
+    let frame = block.inner(layer);
     f.render_widget(block, layer);
     let mut hit = hits.borrow_mut();
     hit.push((
         Rect::new(layer.right().saturating_sub(6), layer.y, 5, 1),
         Hit::SettingsClose,
     ));
+    // Padding, like Settings: two columns each side, a blank row on top.
+    let inner = Rect::new(
+        frame.x + 2,
+        frame.y + 1,
+        frame.width.saturating_sub(4),
+        frame.height.saturating_sub(1),
+    );
+    let iw = inner.width as usize;
 
-    let mut y = inner.y + 1;
-    for (row, label) in LABELS.iter().enumerate().take(n) {
-        let focus = p.row == row;
-        let dim = matches!(row, 1 | 2) && !p.claude();
-        let cur = p.at(row);
-        for (li, line) in flow[row].iter().enumerate() {
-            if y >= inner.bottom() {
-                break;
-            }
-            let mut spans = vec![if li > 0 {
-                Span::raw(" ".repeat(lead))
+    // `Label ········ value ‹ ›`: ←→ changes it, a tap on the arrow does, a tap on the rest goes on.
+    let mut y = inner.y;
+    for row in 0..n {
+        let kind = p.kind(row);
+        let label = kind.label();
+        let dim = matches!(kind, Kind::Model | Kind::Effort) && !p.claude();
+        let (opts, cur) = (p.options(row), p.at(row));
+        let value = opts.get(cur).map_or(String::new(), |o| {
+            if kind == Kind::Dir {
+                short_path(o, 28)
             } else {
-                Span::styled(
-                    format!("{}{label:<w$}", if focus { "▸" } else { " " }, w = lead - 1),
-                    if focus {
-                        th::ACCENT.fg().bold()
-                    } else {
-                        th::MUTED.fg()
-                    },
-                )
-            }];
-            let mut x = lead;
-            for (i, text) in line {
-                let wd = text.width();
-                let st = match (*i == cur, dim) {
-                    (true, _) => th::TEXT.fg().bold(),
-                    (_, true) => th::MUTED.fg(),
-                    _ => th::SECONDARY.fg(),
-                };
-                spans.push(Span::styled(text.clone(), st));
-                hit.push((
-                    Rect::new(inner.x + x as u16, y, wd as u16, 1),
-                    Hit::ModelOpt(row, *i),
-                ));
-                x += wd + 1;
-                spans.push(Span::raw(" "));
+                o.clone()
             }
-            f.render_widget(Line::from(spans), Rect::new(inner.x, y, inner.width, 1));
-            y += 1;
-        }
+        });
+        let at = Rect::new(inner.x, y, inner.width, 1);
+        f.render_widget(
+            settings::line(label, &value, (p.row == row, dim), iw, " ‹ ›"),
+            at,
+        );
+        let (prev, next) = (p.step_to(row, -1), p.step_to(row, 1));
+        // The row is tapped across the frame's width: `‹` goes back, anywhere else forward.
+        hit.push((
+            Rect::new(frame.x, y, frame.width, 1),
+            Hit::ModelOpt(row, next),
+        ));
+        let back = Rect::new(inner.right().saturating_sub(4), y, 2, 1);
+        hit.push((back, Hit::ModelOpt(row, prev)));
+        y += 1;
     }
     // The button for those who do not press Enter.
-    let (btn, by) = (if p.next { "[ Save ]" } else { "[ Switch ]" }, y);
+    let (btn, by) = (if p.next { "[ Save ]" } else { "[ Switch ]" }, y + 1);
     if by < inner.bottom() && iw > btn.len() + 1 {
-        let r = Rect::new(inner.x + 1, by, btn.len() as u16, 1);
+        let r = Rect::new(inner.x + 2, by, btn.len() as u16, 1);
         f.render_widget(Line::styled(btn, th::ACCENT.fg().bold()), r);
         hit.push((r, Hit::ModelApply));
     }
@@ -444,7 +536,7 @@ pub fn draw(
 
     let (text, style) = p.note(t, busy);
     let mut note = vec![];
-    wrap(&mut note, &text, iw.saturating_sub(1), style, " ");
+    wrap(&mut note, &text, iw.saturating_sub(1), style, "");
     note.truncate(2);
     let note_a = Rect::new(inner.x, by + 1, inner.width, 2);
     f.render_widget(Paragraph::new(note), note_a.intersection(inner));
@@ -452,28 +544,17 @@ pub fn draw(
     let foot = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
     f.render_widget(
         if status.is_empty() {
-            Line::from(
-                [Span::raw(" ")]
-                    .into_iter()
-                    .chain(
-                        hints(
-                            &[
-                                ("←→", "change"),
-                                ("↑↓", "row"),
-                                ("Enter", if p.next { "save" } else { "switch" }),
-                                ("Esc", "close"),
-                            ],
-                            iw.saturating_sub(1),
-                        )
-                        .spans,
-                    )
-                    .collect::<Vec<_>>(),
+            hints(
+                &[
+                    ("←→", "change"),
+                    ("↑↓", "row"),
+                    ("Enter", if p.next { "save" } else { "switch" }),
+                    ("Esc", "close"),
+                ],
+                iw,
             )
         } else {
-            Line::styled(
-                format!(" {}", clip(status, iw.saturating_sub(1))),
-                th::ERROR.fg(),
-            )
+            Line::styled(clip(status, iw), th::ERROR.fg())
         },
         foot,
     );

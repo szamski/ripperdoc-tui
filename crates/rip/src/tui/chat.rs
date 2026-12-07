@@ -5,8 +5,7 @@
 use super::{
     App, Hit, Screen,
     icons::{self, Icon, icon},
-    local_ms, md,
-    theme::{self as th, Rgb},
+    local_ms, md, theme as th,
     tools::{self, Status, Subs, is_agent_call, summary_in},
     ui::{approval_what, brief, clip, error_text, flat, fmt_tokens_short, wrap},
 };
@@ -16,7 +15,11 @@ use ratatui::{
 };
 use rip_proto::{Event, EventKind, State, pending_approvals};
 use serde_json::Value;
-use std::time::{Duration, Instant};
+use std::{
+    cell::RefCell,
+    collections::HashSet,
+    time::{Duration, Instant},
+};
 use unicode_width::UnicodeWidthStr;
 
 pub(crate) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -30,11 +33,12 @@ fn call_mark() -> String {
 fn sub_mark() -> String {
     format!("{} ", icon(Icon::Subagent))
 }
-/// What agent work is set in under the user's message.
-const IND: usize = 2;
+/// What agent work is set in under the user's message: the column the user's text, the agent's
+/// and the cards' content all start at.
+const IND: usize = 3;
 
 /// The bullet of work in progress: a wave of brightness running over time (`tick`, 10 a second).
-fn wave(tick: u64) -> Rgb {
+fn wave(tick: u64) -> th::Role {
     let b = (tick as f32 * 0.3).sin().powi(2);
     th::BG.blend(th::ACCENT, 0.3 + 0.7 * b)
 }
@@ -105,10 +109,12 @@ pub(super) struct Sent {
 pub(super) struct Cache {
     pub(super) w: usize,
     /// What the lines were made with besides the width: the lines go stale when it changes.
-    sig: (bool, usize, i64),
+    sig: (bool, usize, usize, i64, u8, u8),
     /// Events turned into `lines` so far.
     pub(super) n: usize,
     lines: Vec<Line<'static>>,
+    /// Where the collapsed tool groups of `lines` start: (line, seq of the group's first event).
+    marks: Vec<(usize, u64)>,
     last: Blk,
     /// `(seq of the event the thinking came before, how long)`; kept when the lines are redone.
     thoughts: Vec<(u64, Duration)>,
@@ -252,6 +258,14 @@ struct Ctx<'a> {
     live: Option<&'a str>,
     /// The animation clock (10 a second): the bullet of the group being written waves.
     tick: u64,
+    /// The agent works on this thread (a turn runs, or the message is on its way).
+    busy: bool,
+    /// An approval waits: the group it belongs to says so.
+    waiting: bool,
+    /// Groups shown in full on their own (a click on their line), against `open`.
+    unfolded: &'a HashSet<u64>,
+    /// Where the collapsed groups put their line: the click that unfolds one finds it here.
+    marks: &'a RefCell<Vec<(usize, u64)>>,
 }
 
 /// One stored event (`AgentText` runs are glued by the caller).
@@ -308,7 +322,7 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
             out.push(Line::from(vec![
                 Span::styled(glyph, st),
                 Span::styled(clip(first, room), st),
-                Span::styled(tail, th::DIM.fg()),
+                Span::styled(tail, th::FAINT.fg()),
             ]));
         }
         EventKind::Error => {
@@ -321,16 +335,17 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
                 Style::new(),
                 "",
             );
-            let st = th::ERROR
-                .blend(th::TEXT, 0.4)
-                .on(th::BG.blend(th::ERROR, 0.2));
+            // The cross in the error colour, the text plain: no band.
             for (i, r) in rows.iter().enumerate() {
                 let lead = if i == 0 {
-                    format!("{} ", icon(Icon::Cross))
+                    Span::styled(format!("{} ", icon(Icon::Cross)), th::ERROR.fg().bold())
                 } else {
-                    "  ".into()
+                    Span::raw("  ")
                 };
-                out.push(padded(vec![Span::styled(format!("{lead}{r}"), st)], w, st));
+                out.push(Line::from(vec![
+                    lead,
+                    Span::styled(r.to_string(), th::TEXT.fg()),
+                ]));
             }
         }
         EventKind::Info => {
@@ -368,9 +383,10 @@ fn outcome(all: &[Event], req: &Event) -> Option<bool> {
 fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     sep(out, last, Blk::Tool);
     let pending = pending_approvals(c.all).iter().any(|p| p.seq == ev.seq);
+    // Pending it is the one thing that asks for the user; answered it is history.
     let mut st = th::WARNING.fg();
     if !pending {
-        st = st.dim();
+        st = th::MUTED.fg();
     } else if Some(ev.seq) == c.chosen {
         st = st.bold();
     }
@@ -391,20 +407,21 @@ fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     let Some(allowed) = outcome(c.all, ev) else {
         return;
     };
-    let (text, color) = match (allowed, ask) {
-        (true, false) => ("✓ allowed", th::OK),
-        (false, false) => ("✕ denied", th::ERROR),
-        (true, true) => ("✓ answered", th::OK),
-        (false, true) => ("✕ skipped", th::ERROR),
+    let (check, cross) = (icon(Icon::Check), icon(Icon::Cross));
+    let text = match (allowed, ask) {
+        (true, false) => format!("{check} allowed"),
+        (false, false) => format!("{cross} denied"),
+        (true, true) => format!("{check} answered"),
+        (false, true) => format!("{cross} skipped"),
     };
     let used = out[from..].last().map_or(0, Line::width);
     if used + 2 + text.width() <= c.w {
         out[from..]
             .last_mut()
             .unwrap()
-            .push_span(Span::styled(format!("  {text}"), color.fg()));
+            .push_span(Span::styled(format!("  {text}"), th::MUTED.fg()));
     } else {
-        out.push(Line::styled(format!("  {text}"), color.fg()));
+        out.push(Line::styled(format!("  {text}"), th::MUTED.fg()));
     }
 }
 
@@ -426,7 +443,7 @@ fn sub_line(s: &tools::Sub, w: usize, now: i64) -> Line<'static> {
         Status::Running => ("running", th::ACCENT),
         Status::Done => ("done", th::OK),
         Status::Failed => ("failed", th::ERROR),
-        Status::Stopped => ("stopped", th::DIM),
+        Status::Stopped => ("stopped", th::FAINT),
     };
     let n = s.tools();
     let rest = format!(
@@ -491,7 +508,8 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
         return;
     }
     sep(out, last, Blk::Tool);
-    if c.open {
+    let id = evs[0].seq;
+    if c.open != c.unfolded.contains(&id) {
         for e in evs {
             if let Some(s) = home(e) {
                 out.push(sub_line(s, c.w, c.now));
@@ -526,6 +544,7 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
         }
         return;
     }
+    c.marks.borrow_mut().push((out.len(), id));
     if !names.is_empty() {
         // A failure stays in view: the sentence gives way to it.
         let failure = if failed > 0 {
@@ -534,7 +553,15 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
             String::new()
         };
         // Something runs in the group: its sentence is in the present tense and its bullet waves.
-        let running = growing && c.live.is_some();
+        // A call that has no result yet counts as running too (it may wait for an approval).
+        let unfinished = evs.iter().any(|e| {
+            regular(e)
+                && e.payload["id"].as_str().is_some_and(|id| {
+                    !evs.iter()
+                        .any(|r| r.kind == EventKind::ToolResult && r.payload["id"] == id)
+                })
+        });
+        let running = growing && (c.live.is_some() || c.waiting || (c.busy && unfinished));
         let text = clip(
             &summary_in(&names, running),
             c.w.saturating_sub(2 + failure.width()),
@@ -548,23 +575,26 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
             Span::styled(failure, th::ERROR.fg()),
         ];
         // The group still being written says what the agent does this moment.
-        let detail = c
-            .live
-            .filter(|_| growing)
-            .map(|now| format!(" · now: {}", now.replacen(": ", " ", 1)));
+        let detail = if growing && c.waiting {
+            Some(" · Waiting for approval".to_string())
+        } else {
+            c.live
+                .filter(|_| growing)
+                .map(|now| format!(" · now: {}", now.replacen(": ", " ", 1)))
+        };
         let used: usize = spans.iter().map(Span::width).sum();
         let hint = "   ctrl+t";
         let room = c.w.saturating_sub(used);
         match detail {
             Some(d) if d.width() + hint.width() <= room => {
                 spans.push(Span::styled(d, th::MUTED.fg()));
-                spans.push(Span::styled(hint, th::DIM.fg()));
+                spans.push(Span::styled(hint, th::FAINT.fg()));
             }
             Some(d) if room >= 12 => {
                 spans.push(Span::styled(clip(&d, room), th::MUTED.fg()));
             }
             None if hint.width() <= room => {
-                spans.push(Span::styled(hint, th::DIM.fg()));
+                spans.push(Span::styled(hint, th::FAINT.fg()));
             }
             _ => {}
         }
@@ -681,7 +711,12 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                     .count();
                 thoughts(out, last, c, evs[i].seq, evs[j - 1].seq);
                 let from = out.len();
-                group(out, last, &evs[i..j], &ci, tail && j == evs.len());
+                // The last group still grows, an approval request after it or not.
+                let growing = tail
+                    && evs[j..].iter().all(|e| {
+                        matches!(e.kind, EventKind::ApprovalRequest | EventKind::StateChanged)
+                    });
+                group(out, last, &evs[i..j], &ci, growing);
                 indent(out, from);
                 for e in &evs[i..j] {
                     worked(out, last, e, c);
@@ -805,19 +840,9 @@ impl App {
             .cur()
             .is_some_and(|t| t.state == State::AwaitingApproval)
             && !self.sent.contains_key(id);
+        // The card (approval or question) is the one signal that something waits.
         if waiting {
-            let what = if self.asking() {
-                "Waiting for your answer"
-            } else {
-                "Waiting for approval"
-            };
-            return Some((
-                Line::from(vec![
-                    Span::styled(format!("{} ", icon(Icon::Bullet)), th::ACCENT.fg()),
-                    Span::styled(clip(what, w.saturating_sub(2)), th::WARNING.fg()),
-                ]),
-                false,
-            ));
+            return None;
         }
         if !self.working(id) {
             return None;
@@ -922,7 +947,7 @@ impl App {
             .rev()
             .find(|e| e.kind != EventKind::StateChanged)
             .is_some_and(tool);
-        if approval.is_none() && ends_in_tools {
+        if ends_in_tools {
             while cut > 0 && (tool(&evs[cut - 1]) || evs[cut - 1].kind == EventKind::StateChanged) {
                 cut -= 1;
             }
@@ -935,8 +960,12 @@ impl App {
         // Elapsed times of subagents that run are in the cached lines too: they go stale each second.
         let sig = (
             self.tools_open,
+            self.groups_open.get(&id).map_or(0, HashSet::len),
             subs.events,
             if subs.running > 0 { now / 1000 } else { 0 },
+            // The styles are in the lines.
+            th::theme() as u8,
+            th::mode() as u8,
         );
         let cache = self.chat.entry(id.clone()).or_default();
         if let Some(d) = thought {
@@ -953,18 +982,19 @@ impl App {
             };
         }
         let marks = cache.thoughts.clone();
+        let busy = self.sent.contains_key(&id)
+            || self
+                .threads
+                .iter()
+                .any(|t| t.id == id && t.state == State::Running);
         let live = self
             .act
             .get(&id)
             .filter(|a| a.status == "tool")
             .and_then(|a| a.detail.as_deref())
-            .filter(|_| {
-                self.sent.contains_key(&id)
-                    || self
-                        .threads
-                        .iter()
-                        .any(|t| t.id == id && t.state == State::Running)
-            });
+            .filter(|_| busy);
+        let none = HashSet::new();
+        let gmarks = RefCell::new(vec![]);
         let ctx = Ctx {
             w,
             all: evs,
@@ -975,6 +1005,11 @@ impl App {
             now,
             live,
             tick: self.tick,
+            busy,
+            waiting: self.act.get(&id).is_some_and(|a| a.status == "approval")
+                || !pending_approvals(evs).is_empty(),
+            unfolded: self.groups_open.get(&id).unwrap_or(&none),
+            marks: &gmarks,
         };
         run(
             &mut cache.lines,
@@ -987,6 +1022,7 @@ impl App {
             },
             false,
         );
+        cache.marks.extend(gmarks.take());
         cache.n = cut;
         let mut tail = vec![];
         let mut last = cache.last;
@@ -1035,6 +1071,13 @@ impl App {
         let base = cache.lines.len();
         let total = base + tail.len();
         self.view_h = h;
+        self.turns = super::viewer::turn_rows(cache.lines.iter().chain(tail.iter()));
+        self.group_rows = cache
+            .marks
+            .iter()
+            .copied()
+            .chain(gmarks.take().into_iter().map(|(l, s)| (l + base, s)))
+            .collect();
         // History being read stays put: what arrives at the bottom moves the offset along (not
         // when the width changed, where the counts are not comparable).
         if self.scroll > 0 && !resized && self.anchor.0 == id {

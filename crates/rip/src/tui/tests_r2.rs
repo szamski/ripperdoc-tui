@@ -161,14 +161,14 @@ fn a_delete_names_the_worktree_and_an_empty_list_says_so() {
     a.overlay = Some(Overlay::Picker(Picker::default()));
     let text = render(&mut a, 45, 24);
     assert!(
-        text.contains("no threads yet") && !text.contains("no matching"),
+        text.contains("no sessions yet") && !text.contains("no matching"),
         "{text}"
     );
     a.upsert(thread("aaaa0001-1", "/w/alpha", "alpha one", 1));
     for c in "zzz".chars() {
         press(&mut a, KeyCode::Char(c));
     }
-    assert!(render(&mut a, 45, 24).contains("no matching threads"));
+    assert!(render(&mut a, 45, 24).contains("no matching sessions"));
     for _ in 0..3 {
         press(&mut a, KeyCode::Backspace);
     }
@@ -221,7 +221,7 @@ fn the_request_and_the_rule_to_save_are_wrapped_whole_before_confirming() {
             "{w}x{h} request:\n{text}"
         );
     }
-    a.key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE));
+    a.key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
     let rule = a.rule().unwrap();
     assert!(rule.len() > 90, "{rule}");
     for (w, h) in [(40, 24), (45, 24), (45, 36)] {
@@ -310,24 +310,27 @@ fn every_option_of_the_agent_layer_is_in_view_at_40_columns() {
     )));
     for w in [40, 45] {
         let screen = render(&mut a, w, 36);
-        let flat = squeezed(&screen);
-        for o in rip_proto::CLAUDE_MODELS
-            .iter()
-            .chain(rip_proto::CLAUDE_EFFORTS.iter())
-            .chain(state::MODES.iter())
-        {
-            assert!(flat.contains(o), "{w} cols lacks {o}\n{screen}");
+        // Every row, with its value and the arrows, fits.
+        for row in ["Agent", "Model", "Effort", "Mode", "Worktree", "Dir"] {
+            let l = screen.lines().find(|l| l.contains(row));
+            assert!(
+                l.is_some_and(|l| l.contains("‹ ›")),
+                "{w} cols: {row}\n{screen}"
+            );
         }
-        assert!(screen.contains("Worktree"), "{w}\n{screen}");
+        assert!(
+            screen.lines().all(|l| l.chars().count() <= usize::from(w)),
+            "{w}\n{screen}"
+        );
     }
-    // Clicking an option that had wrapped still picks it (the last effort).
+    // The `‹` of the effort row goes back: from the first, round to the last.
     let screen = render(&mut a, 40, 36);
     let (y, line) = screen
         .lines()
         .enumerate()
-        .find(|(_, l)| l.contains("max"))
+        .find(|(_, l)| l.contains("Effort"))
         .unwrap();
-    let col = line[..line.find("max").unwrap()].chars().count();
+    let col = line[..line.find('‹').unwrap()].chars().count();
     a.mouse_event(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
         column: col as u16,

@@ -1,0 +1,186 @@
+//! The approval card: what the agent wants to do and the ways to answer, one per row, where the
+//! status row would be. Every option row is tapped whole (`Hit::Allow`, `Always`, `Deny`, `Why`,
+//! and `Confirm` / `Cancel` while a rule or a reason is in the making). The picked row is `opt`.
+
+use super::{
+    Choice, Hit,
+    card::{self, View},
+    theme as th,
+    ui::{clip, fit, fold},
+};
+use ratatui::text::Span;
+use unicode_width::UnicodeWidthStr;
+
+/// What the card is made of.
+pub struct Req<'a> {
+    /// What every pending request wants, oldest first, and the one in front.
+    pub pend: &'a [String],
+    pub sel: usize,
+    pub choice: Option<Choice>,
+    /// Always allow and a reason exist (the Claude adapter).
+    pub rich: bool,
+    /// What "always allow" would save for the request in front.
+    pub rule: Option<String>,
+    /// The picked option row.
+    pub opt: usize,
+}
+
+/// `(label, what a tap does)` of the options of a card in its state.
+fn options(r: &Req) -> Vec<(String, Hit)> {
+    let rule = r.rule.clone().unwrap_or_default();
+    match r.choice {
+        None if r.rich => vec![
+            ("Allow once".into(), Hit::Allow),
+            (format!("Always allow {rule}"), Hit::Always),
+            ("Deny".into(), Hit::Deny),
+            ("Deny with reason".into(), Hit::Why),
+        ],
+        None => vec![
+            ("Allow once".into(), Hit::Allow),
+            ("Deny".into(), Hit::Deny),
+        ],
+        Some(Choice::Always) => vec![
+            ("Save rule".into(), Hit::Confirm),
+            ("Cancel".into(), Hit::Cancel),
+        ],
+        Some(Choice::Reason) => vec![
+            ("Send".into(), Hit::Confirm),
+            ("Cancel".into(), Hit::Cancel),
+        ],
+    }
+}
+
+/// The key of option `i`: a digit, or what the key of the state is.
+fn key(r: &Req, i: usize) -> String {
+    match (r.choice, i) {
+        (None, i) => (i + 1).to_string(),
+        (Some(Choice::Always), 0) => "y".into(),
+        (Some(Choice::Reason), 0) => "Enter".into(),
+        _ => "Esc".into(),
+    }
+}
+
+/// The card in `w` columns: the request wrapped over at most `tall` rows, then the options.
+/// `roomy`: a blank row between them.
+pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
+    let cw = card::room(w);
+    let color = th::WARNING;
+    let mut lines = vec![card::pad(color)];
+    let mut hits = vec![];
+    let n = r.pend.len();
+    let sel = r.sel.min(n.saturating_sub(1));
+    let wrapped = |text: &str| {
+        let mut rows = fold(text, cw.max(1));
+        if rows.len() > tall {
+            rows.truncate(tall);
+            rows[tall - 1].push('…');
+        }
+        rows
+    };
+
+    // The title, and `[ ] pick` at its right end when there is more than one request.
+    let title = match (r.choice, n) {
+        (Some(Choice::Always), _) => "always allow?".to_string(),
+        (Some(Choice::Reason), _) => "deny, say why".to_string(),
+        (None, 0 | 1) => "approval".to_string(),
+        (None, n) => format!("approvals {}/{n}", sel + 1),
+    };
+    let pick = if n > 1 && r.choice.is_none() {
+        fit(
+            &["[ ] pick", "[ ]", ""],
+            cw.saturating_sub(title.width() + 1),
+        )
+    } else {
+        String::new()
+    };
+    let gap = cw.saturating_sub(title.width() + pick.width());
+    lines.push(card::row(
+        color,
+        vec![
+            Span::styled(title, th::TEXT.fg().bold()),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(pick, th::MUTED.fg()),
+        ],
+    ));
+
+    // What is asked, or what is about to be saved.
+    match r.choice {
+        Some(Choice::Always) => {
+            for t in wrapped(r.rule.as_deref().unwrap_or_default()) {
+                lines.push(card::row(
+                    color,
+                    vec![Span::styled(t, th::TEXT.fg().bold())],
+                ));
+            }
+        }
+        Some(Choice::Reason) => {
+            let what = r.pend.get(sel).map_or("", String::as_str);
+            lines.push(card::row(
+                color,
+                vec![Span::styled(clip(what, cw), th::TEXT.fg().bold())],
+            ));
+            lines.push(card::row(
+                color,
+                vec![Span::styled(
+                    fit(
+                        &[
+                            "type the reason below · Enter sends · Esc cancels",
+                            "type the reason · Enter sends",
+                            "Enter sends",
+                        ],
+                        cw,
+                    ),
+                    th::MUTED.fg(),
+                )],
+            ));
+        }
+        None => {
+            // The window of requests that keeps the one in front in view; it wraps, the others
+            // are one row each.
+            let shown = n.min(if tall >= 4 { 4 } else { 2 });
+            let first = (sel + 1).saturating_sub(shown);
+            for (i, what) in r.pend.iter().enumerate().take(first + shown).skip(first) {
+                let rows = if i == sel {
+                    wrapped(what)
+                } else {
+                    vec![clip(what, cw.saturating_sub(2))]
+                };
+                if n > 1 {
+                    for k in 0..rows.len() {
+                        hits.push((0, (lines.len() + k) as u16, w as u16, Hit::Approval(i)));
+                    }
+                }
+                for (k, t) in rows.into_iter().enumerate() {
+                    let mark = match (n > 1, i == sel, k) {
+                        (true, true, 0) => "▸ ",
+                        (true, ..) => "  ",
+                        _ => "",
+                    };
+                    let st = if i == sel {
+                        th::TEXT.fg()
+                    } else {
+                        th::MUTED.fg()
+                    };
+                    lines.push(card::row(
+                        color,
+                        vec![Span::styled(format!("{mark}{t}"), st)],
+                    ));
+                }
+            }
+        }
+    }
+    if roomy {
+        lines.push(card::row(color, vec![]));
+    }
+
+    // The options: full-width rows, the first one picked unless the cursor moved.
+    let opts = options(r);
+    let picked = r.opt.min(opts.len() - 1);
+    for (i, (label, hit)) in opts.iter().enumerate() {
+        let label = clip(label, cw.saturating_sub(2));
+        let parts = [(label, th::TEXT)];
+        hits.push((0, lines.len() as u16, w as u16, *hit));
+        lines.push(card::option(color, i == picked, &key(r, i), &parts, w));
+    }
+    View { lines, hits }
+}

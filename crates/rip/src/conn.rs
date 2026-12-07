@@ -1,8 +1,10 @@
 //! Blocking JSON-RPC connection to ripd: the local unix socket (which starts the daemon if it is
-//! not running), or, after `set_remote`, a WebSocket to a remote ripd (never autostarted).
+//! not running), or a WebSocket to a remote ripd (never autostarted). Where to is a [`Target`]:
+//! `Conn::open_to` takes one explicitly (multi-host clients keep one per machine), and
+//! `Conn::open` / `attach` use the process's `current()` one, set by `--remote` / `--host`.
 
 use anyhow::{Context, Result, anyhow, bail};
-use rip_proto::{Provider, Rpc, Thread, home_dir, socket_path};
+use rip_proto::{Provider, Rpc, Thread, home_dir, hosts, socket_path};
 use serde_json::{Value, json};
 use std::{
     fs::{self, OpenOptions},
@@ -28,23 +30,194 @@ const DEAD_AFTER: Duration = Duration::from_secs(45);
 const CONNECT: Duration = Duration::from_secs(8);
 const HANDSHAKE: Duration = Duration::from_secs(10);
 
-/// `--remote` of this process; every `Conn::open` goes there instead of the unix socket.
-static REMOTE: OnceLock<(Uri, String)> = OnceLock::new();
+/// A ripd this client can reach: the unix socket of this machine, or a saved/ad-hoc remote.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Target {
+    Local,
+    /// `name` is the host's name in `$RIPPERDOC_HOME/hosts`; empty for an ad-hoc `--remote`.
+    Remote {
+        name: String,
+        uri: Uri,
+        token: String,
+    },
+}
 
-pub fn set_remote(url: &str, token: &str) -> Result<()> {
-    let uri: Uri = url
-        .parse()
-        .with_context(|| format!("invalid --remote '{url}'"))?;
-    if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none() {
-        bail!("--remote must look like ws://host[:port] or wss://host[:port], got '{url}'");
+// A token must not end up in a log or a panic message.
+impl std::fmt::Debug for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Target::Local => f.write_str("Local"),
+            Target::Remote { name, uri, .. } => write!(f, "Remote({name:?}, {uri})"),
+        }
     }
-    let _ = REMOTE.set((uri, token.into()));
+}
+
+impl Target {
+    pub fn remote(name: &str, url: &str, token: &str) -> Result<Self> {
+        let uri: Uri = url
+            .parse()
+            .with_context(|| format!("invalid url '{url}'"))?;
+        if !matches!(uri.scheme_str(), Some("ws" | "wss")) || uri.host().is_none() {
+            bail!("expected ws://host[:port] or wss://host[:port], got '{url}'");
+        }
+        Ok(Target::Remote {
+            name: name.into(),
+            uri,
+            token: token.into(),
+        })
+    }
+
+    pub fn from_host(h: &hosts::Host) -> Result<Self> {
+        Self::remote(&h.name, &h.url, &h.token).with_context(|| format!("host '{}'", h.name))
+    }
+
+    /// What a list shows in its host column: `local`, the host's name, or the address of an
+    /// ad-hoc `--remote`.
+    pub fn label(&self) -> String {
+        match self {
+            Target::Local => hosts::LOCAL.into(),
+            Target::Remote { name, .. } if !name.is_empty() => name.clone(),
+            Target::Remote { uri, .. } => {
+                uri.authority().map_or("remote".into(), |a| a.to_string())
+            }
+        }
+    }
+
+    pub fn is_remote(&self) -> bool {
+        matches!(self, Target::Remote { .. })
+    }
+}
+
+/// `local` first, then the hosts in file order. Pure, so selection is tested without a file.
+pub fn targets_of(saved: &[hosts::Host]) -> Result<Vec<Target>> {
+    let mut v = vec![Target::Local];
+    for h in saved {
+        v.push(Target::from_host(h)?);
+    }
+    Ok(v)
+}
+
+/// The target a `--host NAME` names (`local` is always this machine).
+pub fn resolve(saved: &[hosts::Host], name: &str) -> Result<Target> {
+    if name == hosts::LOCAL {
+        return Ok(Target::Local);
+    }
+    match saved.iter().find(|h| h.name == name) {
+        Some(h) => Target::from_host(h),
+        None => bail!(
+            "no host '{name}' (saved: {}); add it with `rip host add {name} wss://... --token ...`",
+            saved
+                .iter()
+                .map(|h| h.name.as_str())
+                .chain([hosts::LOCAL])
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn saved_hosts() -> Result<Vec<hosts::Host>> {
+    hosts::load(&home_dir()).map_err(|e| anyhow!(e))
+}
+
+/// This machine and every saved host: what a multi-host client (`--all-hosts`, the TUI's merged
+/// list) connects to.
+pub fn all_targets() -> Result<Vec<Target>> {
+    targets_of(&saved_hosts()?)
+}
+
+/// The target of this process: what `--remote` / `--host` chose, else the local socket.
+static SELECTED: OnceLock<Target> = OnceLock::new();
+
+pub fn select(t: Target) {
+    let _ = SELECTED.set(t);
+}
+
+pub fn current() -> Target {
+    SELECTED.get().cloned().unwrap_or(Target::Local)
+}
+
+/// `--remote URL --token T`: an ad-hoc remote that is not saved.
+pub fn set_remote(url: &str, token: &str) -> Result<()> {
+    select(Target::remote("", url, token).with_context(|| format!("invalid --remote '{url}'"))?);
     Ok(())
 }
 
-/// The `--remote` of this process, as `set_remote` parsed it.
+/// `--host NAME`: a saved host (or `local`).
+pub fn select_host(name: &str) -> Result<()> {
+    select(resolve(&saved_hosts()?, name)?);
+    Ok(())
+}
+
+/// The URL of the selected remote, as parsed (`None` for local).
 pub fn remote_url() -> Option<String> {
-    REMOTE.get().map(|(uri, _)| uri.to_string())
+    match current() {
+        Target::Remote { uri, .. } => Some(uri.to_string()),
+        Target::Local => None,
+    }
+}
+
+/// The name of the selected saved host, for commands that reopen this session (`rip --host NAME`).
+pub fn host_name() -> Option<String> {
+    match current() {
+        Target::Remote { name, .. } if !name.is_empty() => Some(name),
+        _ => None,
+    }
+}
+
+/// Runs `f` on a fresh connection to each target at the same time (an offline host costs its
+/// connect timeout once, not once per host before it); each answer or failure is paired with its
+/// target, in the order of `targets`. A failing host never fails the others. `start`: a local
+/// ripd that is not running is started (like `rip ls`), else it counts as offline.
+pub fn on_each<T: Send>(
+    targets: &[Target],
+    start: bool,
+    f: impl Fn(&mut Conn) -> Result<T> + Sync,
+) -> Vec<(Target, Result<T>)> {
+    let f = &f;
+    std::thread::scope(|s| {
+        let work: Vec<_> = targets
+            .iter()
+            .map(|t| {
+                s.spawn(move || {
+                    let c = if start {
+                        Conn::open_to(t)
+                    } else {
+                        Conn::attach_to(t)
+                    };
+                    c.and_then(|mut c| f(&mut c))
+                })
+            })
+            .collect();
+        targets
+            .iter()
+            .cloned()
+            .zip(work.into_iter().map(|h| {
+                h.join()
+                    .unwrap_or_else(|_| Err(anyhow!("connection worker panicked")))
+            }))
+            .collect()
+    })
+}
+
+/// Every target's thread list: the building block of a merged list.
+pub fn threads_everywhere() -> Result<Vec<(Target, Result<Vec<Thread>>)>> {
+    Ok(on_each(&all_targets()?, true, Conn::threads))
+}
+
+/// A path on the machine of `target`: this machine's is made absolute and canonical, a remote's
+/// must already be absolute (this machine cannot see its files).
+pub fn host_path(p: &Path) -> Result<std::path::PathBuf> {
+    if current().is_remote() {
+        if !p.is_absolute() {
+            bail!(
+                "'{}' is on the remote host: give an absolute path there",
+                p.display()
+            );
+        }
+        return Ok(p.to_path_buf());
+    }
+    Ok(p.canonicalize()?)
 }
 
 /// An error answer from ripd; the code tells `rip orch` which exit code it maps to.
@@ -61,6 +234,18 @@ impl std::fmt::Display for RpcFail {
 }
 
 impl std::error::Error for RpcFail {}
+
+/// A remote ripd answered 401: unlike an offline host, retrying cannot fix it.
+#[derive(Debug)]
+pub struct TokenRejected;
+
+impl std::fmt::Display for TokenRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("remote ripd rejected the token (401); check --token / RIPPERDOC_TOKEN (a saved host: `rip host add NAME URL --token ...` replaces it)")
+    }
+}
+
+impl std::error::Error for TokenRejected {}
 
 pub fn grok() -> Provider {
     Provider::Acp {
@@ -241,7 +426,7 @@ fn remote_with(uri: &Uri, token: &str, ping: Duration, dead: Duration) -> Result
         .with_header("Authorization", format!("Bearer {token}"));
     let (ws, _) = client_tls(req, tcp).map_err(|e| match e {
         HandshakeError::Failure(tungstenite::Error::Http(r)) if r.status() == 401 => {
-            anyhow!("remote ripd rejected the token (401); check --token / RIPPERDOC_TOKEN")
+            anyhow!(TokenRejected)
         }
         HandshakeError::Failure(e) => anyhow!("websocket handshake with {uri}: {e}"),
         HandshakeError::Interrupted(_) => anyhow!("websocket handshake interrupted"),
@@ -271,17 +456,34 @@ fn is_timeout(e: &std::io::Error) -> bool {
 
 impl Conn {
     pub fn open() -> Result<Self> {
-        match REMOTE.get() {
-            Some((uri, token)) => remote(uri, token),
-            None => Self::on(connect()?),
-        }
+        Self::open_to(&current())
     }
 
     /// Like `open` but never starts a daemon: for reconnecting, where a restart is someone else's call.
     pub fn attach() -> Result<Self> {
-        match REMOTE.get() {
-            Some((uri, token)) => remote(uri, token),
-            None => Self::open_at(&socket_path()),
+        Self::attach_to(&current())
+    }
+
+    /// The local socket (starting ripd when it is not running), or a WebSocket to a remote ripd.
+    pub fn open_to(t: &Target) -> Result<Self> {
+        match t {
+            Target::Local => Self::on(connect()?),
+            Target::Remote { .. } => Self::attach_to(t),
+        }
+    }
+
+    /// `open_to` without ever starting a daemon.
+    pub fn attach_to(t: &Target) -> Result<Self> {
+        match t {
+            Target::Local => Self::open_at(&socket_path()),
+            Target::Remote { name, uri, token } => {
+                let c = remote(uri, token);
+                if name.is_empty() {
+                    c
+                } else {
+                    c.with_context(|| format!("host '{name}'"))
+                }
+            }
         }
     }
 
@@ -545,5 +747,68 @@ mod tests {
         assert!(format!("{e:#}").contains("127.0.0.1:1"), "{e:#}");
         let uri: Uri = "ws://[::1]:1".parse().unwrap();
         assert!(remote(&uri, "t").is_err());
+    }
+
+    fn saved() -> Vec<hosts::Host> {
+        hosts::parse("mikrus wss://m.ts.net:8443 tok1\nmini ws://127.0.0.1:7878 tok2\n").unwrap()
+    }
+
+    #[test]
+    fn a_host_name_picks_its_target_and_local_is_always_there() {
+        let h = saved();
+        assert_eq!(resolve(&h, "local").unwrap(), Target::Local);
+        let t = resolve(&h, "mini").unwrap();
+        assert_eq!(t.label(), "mini");
+        assert!(t.is_remote());
+        let Target::Remote { uri, token, .. } = t else {
+            panic!()
+        };
+        assert_eq!(
+            (uri.to_string().as_str(), token.as_str()),
+            ("ws://127.0.0.1:7878/", "tok2")
+        );
+        let e = resolve(&h, "nope").unwrap_err().to_string();
+        assert!(
+            e.contains("mikrus, mini, local") && e.contains("rip host add"),
+            "{e}"
+        );
+        // Even with no file, `local` resolves.
+        assert_eq!(resolve(&[], "local").unwrap(), Target::Local);
+    }
+
+    #[test]
+    fn all_targets_start_with_local_then_the_hosts_in_order() {
+        let t = targets_of(&saved()).unwrap();
+        assert_eq!(
+            t.iter().map(Target::label).collect::<Vec<_>>(),
+            ["local", "mikrus", "mini"]
+        );
+        assert_eq!(targets_of(&[]).unwrap(), [Target::Local]);
+    }
+
+    #[test]
+    fn an_ad_hoc_remote_is_labelled_by_its_address_and_hides_the_token() {
+        let t = Target::remote("", "wss://box.ts.net:8443", "s3cret").unwrap();
+        assert_eq!(t.label(), "box.ts.net:8443");
+        assert!(!format!("{t:?}").contains("s3cret"));
+        assert!(Target::remote("", "http://x", "t").is_err());
+    }
+
+    #[test]
+    fn on_each_pairs_every_target_with_its_own_outcome() {
+        let (up, h) = server(|mut ws| {
+            let _ = ws.read();
+        });
+        let dead = Target::remote("dead", "ws://127.0.0.1:1", "t").unwrap();
+        let live = Target::remote("live", &up.to_string(), "t").unwrap();
+        let out = on_each(&[dead, live], false, |_| Ok(7));
+        assert_eq!(out[0].0.label(), "dead");
+        assert!(
+            out[0].1.is_err(),
+            "refused connection is an error of that host only"
+        );
+        assert_eq!(out[1].0.label(), "live");
+        assert_eq!(*out[1].1.as_ref().unwrap(), 7);
+        h.join().unwrap();
     }
 }
