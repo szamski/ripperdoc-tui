@@ -9,6 +9,15 @@ use std::{collections::BTreeMap, str::FromStr};
 pub const CODE_NOT_FOUND: i64 = -32004;
 pub const CODE_NOT_INIT: i64 = -32010;
 
+/// A program name: ripd keeps `reports/<name>` and `briefs/<name>` under its home, so the name is
+/// a single safe path component (ASCII letters, digits, `-` `_` `.`; no leading dot, 64 at most).
+pub fn valid_program_name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && !s.starts_with('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+}
+
 /// A string-backed enum that accepts values it does not know: `orch` takes any unit state and
 /// inbox status, so a closed enum would break playbooks that use their own words.
 macro_rules! open_enum {

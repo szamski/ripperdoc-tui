@@ -2686,6 +2686,11 @@ impl Hub {
                         )
                         .optional()?
                         .flatten();
+                    // A name becomes a directory of ripd's home: check it where a program is made
+                    // (programs already there keep working under the names they have).
+                    if matches!(c.op, Op::Init) {
+                        orch::slug(p)?;
+                    }
                     (p.clone(), coord)
                 }
                 (None, None) => return Err(orch::user("orch needs a program or a thread")),

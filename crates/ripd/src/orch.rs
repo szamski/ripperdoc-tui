@@ -360,8 +360,16 @@ pub fn inbox_insert(
     }))
 }
 
+/// The program name, as a directory name of ripd's `reports/` and `briefs/` (see
+/// `rip_proto::orch::valid_program_name`); every way of naming a new program goes through here.
 pub fn slug(v: &str) -> Result<String> {
-    line(v, "program")
+    let v = line(v, "program")?;
+    if !rip_proto::orch::valid_program_name(&v) {
+        return Err(user(format!(
+            "program name {v:?} is not allowed: use 1-64 letters, digits, - _ . (no leading dot, no slashes)"
+        )));
+    }
+    Ok(v)
 }
 
 pub fn track(t: Option<String>) -> Result<String> {
@@ -1068,6 +1076,28 @@ mod tests {
         assert!(matches!(check("bbb"), LedgerCheck::Missing(m) if m.verdict == "NOT-VERIFIED"));
         let c: Counts = serde_json::from_value(call(&db, Op::LedgerSummary).unwrap()).unwrap();
         assert_eq!(count_line(&c), "unit-test-verified=1");
+    }
+
+    #[test]
+    fn program_names_are_single_path_components() {
+        for bad in [
+            "",
+            "  ",
+            ".",
+            "..",
+            "../x",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "a b",
+            "é",
+            &"x".repeat(65),
+        ] {
+            assert!(slug(bad).is_err(), "{bad:?}");
+        }
+        for ok in ["main", "p-1_2.x", &"x".repeat(64)] {
+            assert_eq!(slug(ok).unwrap(), ok);
+        }
     }
 
     #[test]
