@@ -1,5 +1,6 @@
 mod activity;
 mod conn;
+mod demo;
 mod doctor;
 mod find;
 mod gt;
@@ -51,6 +52,13 @@ enum Cli {
         #[arg(long)]
         thread: Option<String>,
     },
+    /// The TUI on a scripted conversation, for screen recordings: its own throwaway ripd and
+    /// home, three fake agents at work on a sample project; nothing of yours shows, nothing is
+    /// left behind. Type any prompt and the agent plays its next scene.
+    Demo,
+    /// The scripted agent of `rip demo` (ACP on stdio); started by ripd, not by hand.
+    #[command(hide = true)]
+    DemoAgent { scenario: String },
     /// Run the daemon in the foreground (same as the `ripd` binary); arguments go to ripd,
     /// e.g. `rip daemon --ws 127.0.0.1:7878`.
     Daemon {
@@ -332,12 +340,16 @@ fn main() -> Result<()> {
     {
         return rxhome::run(app, window, owner, log, *idle_exit); // local pane: ignores --remote
     }
+    if let Some(Cli::DemoAgent { scenario }) = &args.cmd {
+        return demo::agent(scenario); // an ACP agent: no ripd connection of its own
+    }
     // These work on this machine's ripperdoc home (or, `watch`, choose their own targets).
     let local_only = matches!(
         args.cmd,
         Some(
             Cli::Token { .. }
                 | Cli::Daemon { .. }
+                | Cli::Demo
                 | Cli::Host(_)
                 | Cli::Service(_)
                 | Cli::Doctor { .. }
@@ -369,6 +381,8 @@ fn main() -> Result<()> {
             println!("{}", t.trim());
             Ok(())
         }
+        Cli::Demo => demo::run(),
+        Cli::DemoAgent { .. } => unreachable!("handled above"),
         Cli::Host(cmd) => hostcmd::run(cmd, args.token.as_deref()),
         Cli::Service(cmd) => service::run(cmd),
         Cli::Doctor { json } => std::process::exit(doctor::run(json)?),
