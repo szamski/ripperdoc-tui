@@ -3,11 +3,15 @@
 //! top of them, so a stored message replaces its live copy without a flicker or a duplicate.
 
 use super::{
-    App, Hit, Screen,
+    App, Screen,
+    blocks::{self, Delivery, THOUGHT_KEY, Thought},
     icons::{self, Icon, icon},
-    local_ms, md, theme as th,
+    layout::{band_line, spinner_span},
+    local_ms, md,
+    status::TurnStat,
+    theme as th,
     tools::{self, Status, Subs, is_agent_call, summary_in},
-    ui::{approval_what, brief, clip, error_text, flat, fmt_tokens_short, wrap},
+    ui::{approval_what, brief, clip, error_text, flat, wrap},
 };
 use ratatui::{
     style::Style,
@@ -17,15 +21,12 @@ use rip_proto::{Event, EventKind, State, pending_approvals};
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
 
-/// What opens a line a click folds or unfolds: a tool group, a tool call (opened), a subagent.
-fn group_mark() -> String {
-    format!("{} ", icon(Icon::ToolGroup))
-}
+/// What opens a line a click shows the output of: a tool call (opened), a subagent.
 fn call_mark() -> String {
     format!("{} ", icon(Icon::Tool))
 }
@@ -36,11 +37,8 @@ fn sub_mark() -> String {
 /// and the cards' content all start at.
 pub(super) const IND: usize = 3;
 
-/// The bullet of work in progress: a wave of brightness running over time (`tick`, 10 a second).
-fn wave(tick: u64) -> th::Role {
-    let b = (tick as f32 * 0.3).sin().powi(2);
-    th::BG.blend(th::ACCENT, 0.3 + 0.7 * b)
-}
+/// The most of a thought that is kept to be opened (bytes).
+const STORY: usize = 12_000;
 
 /// What ripd streams for the open thread and has not stored (yet): the text of the message being
 /// written and the tail of the thinking.
@@ -48,6 +46,8 @@ fn wave(tick: u64) -> th::Role {
 pub(super) struct Live {
     pub text: String,
     pub think: String,
+    /// What of the thinking was seen, bounded: the body of the `Thought` band when it is opened.
+    pub story: String,
     /// When the thinking that is going on began; `None` once something else follows it.
     since: Option<Instant>,
     /// Time spent thinking so far, not counting what is going on now.
@@ -60,6 +60,15 @@ impl Live {
     fn thought(&self) -> Option<Duration> {
         let d = self.spent + self.since.map_or(Duration::ZERO, |s| s.elapsed());
         (!d.is_zero()).then_some(d)
+    }
+
+    /// `Thought` as the band shows it: how long and what was seen, for the event `at`.
+    fn thought_at(&self, at: u64) -> Option<Thought> {
+        self.thought().map(|dur| Thought {
+            at,
+            dur,
+            text: self.story.clone(),
+        })
     }
 
     pub(super) fn push(&mut self, kind: &str, text: &str) {
@@ -75,6 +84,14 @@ impl Live {
             }
             "thinking" => {
                 self.since.get_or_insert_with(Instant::now);
+                self.story.push_str(text);
+                let cut = self.story.len().saturating_sub(STORY);
+                if cut > 0 {
+                    let at = (cut..)
+                        .find(|i| self.story.is_char_boundary(*i))
+                        .unwrap_or(0);
+                    self.story.drain(..at);
+                }
                 self.think.push_str(text);
                 // Only the last words are ever shown.
                 let cut = self.think.len().saturating_sub(300);
@@ -108,15 +125,42 @@ pub(super) struct Sent {
 pub(super) struct Cache {
     pub(super) w: usize,
     /// What the lines were made with besides the width: the lines go stale when it changes.
-    sig: (bool, usize, usize, i64, u8, u8, u64),
+    sig: (bool, usize, usize, i64, u8, u8, u64, usize, Option<u64>),
     /// Events turned into `lines` so far.
     pub(super) n: usize,
     lines: Vec<Line<'static>>,
-    /// Where the collapsed tool groups of `lines` start: (line, seq of the group's first event).
-    marks: Vec<(usize, u64)>,
+    /// Where the blocks of `lines` that a click folds or copies start.
+    marks: Marks,
     last: Blk,
-    /// `(seq of the event the thinking came before, how long)`; kept when the lines are redone.
-    thoughts: Vec<(u64, Duration)>,
+    /// The thinking, against the event it came before; kept when the lines are redone.
+    thoughts: Vec<Thought>,
+}
+
+/// Where things are in the rows built so far (rows of the whole transcript, once added to the base
+/// of the cache).
+#[derive(Default, Clone)]
+pub(super) struct Marks {
+    /// A tool group or a thought: (row of its band, its fold key: the seq of the group's first
+    /// event, or `THOUGHT_KEY | at`).
+    pub folds: Vec<(usize, u64)>,
+    /// The first text row of each message of the user.
+    pub users: Vec<usize>,
+    /// The first text row of each message, the user's and the agent's.
+    pub msgs: Vec<usize>,
+    /// The header row of each code block and the code (`[Copy]` copies it).
+    pub copies: Vec<(usize, String)>,
+}
+
+impl Marks {
+    /// `self` plus `later`, whose rows begin `by` rows further down.
+    fn add(&mut self, later: Marks, by: usize) {
+        self.folds
+            .extend(later.folds.into_iter().map(|(l, k)| (l + by, k)));
+        self.users.extend(later.users.into_iter().map(|l| l + by));
+        self.msgs.extend(later.msgs.into_iter().map(|l| l + by));
+        self.copies
+            .extend(later.copies.into_iter().map(|(l, t)| (l + by, t)));
+    }
 }
 
 /// The kind of block written last: blocks of one kind sit together, the others are set apart by
@@ -138,13 +182,6 @@ fn sep(out: &mut Vec<Line<'static>>, last: &mut Blk, now: Blk) {
     *last = now;
 }
 
-/// `Style` of a full-width row: the text, then spaces up to `w` in the same background.
-fn padded(mut spans: Vec<Span<'static>>, w: usize, bg: Style) -> Line<'static> {
-    let used: usize = spans.iter().map(Span::width).sum();
-    spans.push(Span::styled(" ".repeat(w.saturating_sub(used)), bg));
-    Line::from(spans)
-}
-
 /// `21:50` in local time for a unix-ms timestamp; nothing for an unknown one.
 pub(super) fn clock(ts: i64) -> Option<String> {
     if ts <= 0 {
@@ -157,71 +194,6 @@ pub(super) fn clock(ts: i64) -> Option<String> {
         return None;
     }
     Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
-}
-
-/// The user's message: a full-width band on a slightly lighter row, `❯` in front, the time at the
-/// right end of the first row (wide screens only), attachments as chips under it.
-fn user_block(
-    out: &mut Vec<Line<'static>>,
-    text: &str,
-    chips: &[String],
-    w: usize,
-    steer: bool,
-    at: Option<String>,
-) {
-    // A steering message (it cut the turn short) has a magenta marker and a `↪` in front.
-    let mark = (if steer { th::ERROR } else { th::ACCENT })
-        .on(th::BAND)
-        .bold();
-    let body = th::TEXT.on(th::BAND);
-    let time = at.filter(|_| w >= 66);
-    let reserve = time.as_ref().map_or(0, |t| t.width() + 2);
-    let mut rows = vec![];
-    wrap(
-        &mut rows,
-        text,
-        w.saturating_sub(3 + reserve).max(1),
-        Style::new(),
-        if steer { "↪ " } else { "" },
-    );
-    let mut chip_rows: Vec<String> = vec![];
-    for c in chips {
-        match chip_rows.last_mut() {
-            Some(r) if r.width() + 1 + c.width() + 3 <= w => {
-                r.push(' ');
-                r.push_str(c);
-            }
-            _ => chip_rows.push(c.clone()),
-        }
-    }
-    for (i, r) in rows.into_iter().enumerate() {
-        let lead = if i == 0 {
-            format!(" {} ", icon(Icon::Prompt))
-        } else {
-            "   ".into()
-        };
-        let mut spans = vec![Span::styled(lead, mark), Span::styled(r.to_string(), body)];
-        if let (0, Some(t)) = (i, &time) {
-            let used: usize = spans.iter().map(Span::width).sum();
-            spans.push(Span::styled(
-                " ".repeat(w.saturating_sub(used + t.width() + 1)),
-                body,
-            ));
-            spans.push(Span::styled(t.clone(), th::MUTED.on(th::BAND)));
-        }
-        out.push(padded(spans, w, body));
-    }
-    for r in chip_rows {
-        let chip = th::PATH.on(th::BAND);
-        out.push(padded(
-            vec![
-                Span::styled("   ", mark),
-                Span::styled(clip(&r, w.saturating_sub(3)), chip),
-            ],
-            w,
-            body,
-        ));
-    }
 }
 
 fn chip_names(attachments: &Value) -> Vec<String> {
@@ -246,7 +218,7 @@ struct Ctx<'a> {
     w: usize,
     /// Every stored event of the thread (a turn's start is looked up in it).
     all: &'a [Event],
-    thoughts: &'a [(u64, Duration)],
+    thoughts: &'a [Thought],
     chosen: Option<u64>,
     /// Tool groups and subagent blocks shown in full (`ctrl+t`).
     open: bool,
@@ -263,31 +235,22 @@ struct Ctx<'a> {
     waiting: bool,
     /// Groups shown in full on their own (a click on their line), against `open`.
     unfolded: &'a HashSet<u64>,
-    /// Where the collapsed groups put their line: the click that unfolds one finds it here.
-    marks: &'a RefCell<Vec<(usize, u64)>>,
+    /// Where the bands, messages and code blocks put their rows: a click or a jump finds them here.
+    marks: &'a RefCell<Marks>,
+    /// The steer the agent has not taken yet (its message's `seq`).
+    steer: Option<u64>,
+    /// What the turns the TUI saw used, by the message that began each, and the model to name for
+    /// the ones it did not see.
+    stats: &'a HashMap<u64, TurnStat>,
+    model: Option<&'a str>,
 }
 
 /// One stored event (`AgentText` runs are glued by the caller).
 fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
     let p = &ev.payload;
     match ev.kind {
-        EventKind::UserMsg => {
-            sep(out, last, Blk::User);
-            user_block(
-                out,
-                p["text"].as_str().unwrap_or_default(),
-                &chip_names(&p["attachments"]),
-                w,
-                p["steer"] == true,
-                clock(ev.ts),
-            );
-            // The images of the message under it, a few columns in.
-            for (path, name) in super::image::files(ev) {
-                let from = out.len();
-                out.extend(super::image::block(&path, &name, w.saturating_sub(IND)));
-                indent(out, from);
-            }
-        }
+        // A message of the user is drawn by `user` (it needs to know whether it is delivered).
+        EventKind::UserMsg => {}
         EventKind::AgentText => {
             sep(out, last, Blk::Agent);
             out.extend(md::render(p["text"].as_str().unwrap_or_default(), w));
@@ -430,15 +393,16 @@ fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     }
 }
 
-/// A tool group, tool call or subagent line (not a child of one, nor a message), under the
-/// indent agent work is set in with: the click on it does what ctrl+t does.
+/// A tool call or subagent line (not a child of one, nor a message), under the indent agent work is
+/// set in with: the click on it opens the full output of its turn. (The band of a tool group is a
+/// fold, see `Marks`.)
 pub(super) fn is_fold_line(l: &Line) -> bool {
     l.spans
         .iter()
         .find(|s| !s.content.trim().is_empty())
         .is_some_and(|s| {
             let c = s.content.as_ref();
-            c == group_mark() || c == call_mark() || c == sub_mark()
+            c == call_mark() || c == sub_mark()
         })
 }
 
@@ -514,7 +478,12 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
     }
     sep(out, last, Blk::Tool);
     let id = evs[0].seq;
-    if c.open != c.unfolded.contains(&id) {
+    let open = c.open != c.unfolded.contains(&id);
+    if !names.is_empty() {
+        c.marks.borrow_mut().folds.push((out.len(), id));
+        out.push(group_band(&names, evs, (failed, open, growing), c));
+    }
+    if open {
         for e in evs {
             if let Some(s) = home(e) {
                 out.push(sub_line(s, c.w, c.now));
@@ -547,65 +516,71 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                 event(out, last, e, c.w);
             }
         }
-        return;
+    } else {
+        out.extend(subs.into_iter().map(|s| sub_line(s, c.w, c.now)));
     }
-    c.marks.borrow_mut().push((out.len(), id));
-    if !names.is_empty() {
-        // A failure stays in view: the sentence gives way to it.
-        let failure = if failed > 0 {
-            format!(" · {failed} failed")
-        } else {
-            String::new()
-        };
-        // Something runs in the group: its sentence is in the present tense and its bullet waves.
-        // A call that has no result yet counts as running too (it may wait for an approval).
-        let unfinished = evs.iter().any(|e| {
-            regular(e)
-                && e.payload["id"].as_str().is_some_and(|id| {
-                    !evs.iter()
-                        .any(|r| r.kind == EventKind::ToolResult && r.payload["id"] == id)
-                })
-        });
-        let running = growing && (c.live.is_some() || c.waiting || (c.busy && unfinished));
-        let text = clip(
-            &summary_in(&names, running),
-            c.w.saturating_sub(2 + failure.width()),
-        );
-        let (verb, rest) = text.split_once(' ').unwrap_or((&text, ""));
-        let bullet = if running { wave(c.tick) } else { th::DIM };
-        let mut spans = vec![
-            Span::styled(group_mark(), bullet.fg()),
-            Span::styled(verb.to_string(), th::SECONDARY.fg().bold()),
-            Span::styled(format!(" {rest}"), th::MUTED.fg()),
-            Span::styled(failure, th::ERROR.fg()),
-        ];
-        // The group still being written says what the agent does this moment.
-        let detail = if growing && c.waiting {
-            Some(" · Waiting for approval".to_string())
-        } else {
-            c.live
-                .filter(|_| growing)
-                .map(|now| format!(" · now: {}", now.replacen(": ", " ", 1)))
-        };
+}
+
+/// `› Exploring 5 files, 2 searches, ran 3 commands · 1 failed`, a band a click opens (`⌄`): the
+/// sentence of what the group did, live while it runs (a spinner, the counts that grow, what the
+/// agent does this moment).
+// Ported from grok-build xai-grok-pager/src/scrollback/state/groups.rs (Apache-2.0): a verb run
+// folded to one line with its counts, and `glyphs::chevron` for its state.
+fn group_band(
+    names: &[String],
+    evs: &[Event],
+    (failed, open, growing): (usize, bool, bool),
+    c: &Ctx,
+) -> Line<'static> {
+    // A failure stays in view: the sentence gives way to it.
+    let failure = if failed > 0 {
+        format!(" · {failed} failed")
+    } else {
+        String::new()
+    };
+    // Something runs in the group: its sentence is in the present tense and it has a spinner. A call
+    // that has no result yet counts as running too (it may wait for an approval).
+    let unfinished = evs.iter().any(|e| {
+        e.kind == EventKind::ToolCall
+            && e.payload["parent"].is_null()
+            && !is_agent_call(&e.payload)
+            && e.payload["id"].as_str().is_some_and(|id| {
+                !evs.iter()
+                    .any(|r| r.kind == EventKind::ToolResult && r.payload["id"] == id)
+            })
+    });
+    let running = growing && (c.live.is_some() || c.waiting || (c.busy && unfinished));
+    let lead = if running { 2 } else { 0 };
+    // The band's own width: padding, the chevron and a blank.
+    let room = c.w.saturating_sub(4 + lead + failure.width());
+    let text = clip(&summary_in(names, running), room);
+    let (verb, rest) = text.split_once(' ').unwrap_or((&text, ""));
+    let mut spans = vec![];
+    if running {
+        spans.push(spinner_span(c.tick));
+        spans.push(Span::raw(" "));
+    }
+    spans.extend([
+        Span::styled(verb.to_string(), th::SECONDARY.fg().bold()),
+        Span::styled(format!(" {rest}"), th::MUTED.fg()),
+        Span::styled(failure, th::ERROR.fg()),
+    ]);
+    // The group still being written says what the agent does this moment.
+    let detail = if running && c.waiting {
+        Some(" · Waiting for approval".to_string())
+    } else {
+        c.live
+            .filter(|_| running)
+            .map(|now| format!(" · now: {}", now.replacen(": ", " ", 1)))
+    };
+    if let Some(d) = detail {
         let used: usize = spans.iter().map(Span::width).sum();
-        let hint = "   ctrl+t";
-        let room = c.w.saturating_sub(used);
-        match detail {
-            Some(d) if d.width() + hint.width() <= room => {
-                spans.push(Span::styled(d, th::MUTED.fg()));
-                spans.push(Span::styled(hint, th::FAINT.fg()));
-            }
-            Some(d) if room >= 12 => {
-                spans.push(Span::styled(clip(&d, room), th::MUTED.fg()));
-            }
-            None if hint.width() <= room => {
-                spans.push(Span::styled(hint, th::FAINT.fg()));
-            }
-            _ => {}
+        let left = c.w.saturating_sub(4 + used);
+        if left >= 12 {
+            spans.push(Span::styled(clip(&d, left), th::MUTED.fg()));
         }
-        out.push(Line::from(spans));
     }
-    out.extend(subs.into_iter().map(|s| sub_line(s, c.w, c.now)));
+    band_line(spans, c.w, 1, open)
 }
 
 /// Rows of agent work are set in under the message of the user.
@@ -617,38 +592,29 @@ fn indent(out: &mut [Line<'static>], from: usize) {
     }
 }
 
-/// `◆ Thought for 12.3s`.
-fn thought_line(d: Duration) -> Line<'static> {
-    let t = if d.as_secs() < 60 {
-        format!("{:.1}s", d.as_secs_f32())
-    } else {
-        duration(d)
-    };
-    Line::from(vec![
-        Span::styled(
-            format!("{} ", icon(Icon::Bullet)),
-            th::ACCENT.recede(0.5).fg(),
-        ),
-        Span::styled("Thought", th::MUTED.fg().bold()),
-        Span::styled(format!(" for {t}"), th::MUTED.fg()),
-    ])
+/// A thought as a band (its click target is noted in `marks`), with its body when opened.
+fn thought_rows(out: &mut Vec<Line<'static>>, t: &Thought, c: &Ctx) {
+    let key = THOUGHT_KEY | t.at;
+    c.marks.borrow_mut().folds.push((out.len(), key));
+    out.extend(blocks::thought(
+        t,
+        c.unfolded.contains(&key),
+        c.w.saturating_sub(IND),
+    ));
 }
 
 /// The thoughts that came before events `first..=end`.
 fn thoughts(out: &mut Vec<Line<'static>>, last: &mut Blk, c: &Ctx, first: u64, end: u64) {
-    for (_, d) in c
-        .thoughts
-        .iter()
-        .filter(|(at, _)| (first..=end).contains(at))
-    {
+    for t in c.thoughts.iter().filter(|t| (first..=end).contains(&t.at)) {
         sep(out, last, Blk::Note);
         let from = out.len();
-        out.push(thought_line(*d));
+        thought_rows(out, t, c);
         indent(out, from);
     }
 }
 
-/// `Worked for 36s` after a turn that ended: from the message that started it to the idle state.
+/// `opus-4.7 · 36s · 41 tok/s` after a turn that ended: from the message that started it to the
+/// idle state.
 fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
     if e.kind != EventKind::StateChanged || e.payload["state"] != "idle" || e.ts <= 0 {
         return;
@@ -657,19 +623,68 @@ fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
         .iter()
         .rev()
         .find(|u| u.kind == EventKind::UserMsg && u.payload["steer"] != true);
-    let Some(secs) = start
-        .map(|u| (e.ts - u.ts).max(0) / 1000)
-        .filter(|s| *s >= 1)
+    let Some((u, secs)) = start
+        .map(|u| (u, (e.ts - u.ts).max(0) / 1000))
+        .filter(|(_, s)| *s >= 1)
     else {
         return;
     };
+    let stat = c.stats.get(&u.seq);
+    let model = stat
+        .and_then(|s| s.model.as_deref())
+        .or(c.model)
+        .map(tools::short_model);
     sep(out, last, Blk::Note);
     let from = out.len();
-    out.push(Line::styled(
-        format!("Worked for {}", duration(Duration::from_secs(secs as u64))),
-        th::MUTED.fg().bold(),
+    out.push(blocks::turn_summary(
+        model.as_deref(),
+        secs as u64,
+        stat.map(|s| s.tokens),
     ));
     indent(out, from);
+}
+
+/// A message of the user: the block, and the pictures under it a few columns in.
+fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
+    let p = &ev.payload;
+    sep(out, last, Blk::User);
+    let delivery = if c.steer == Some(ev.seq) {
+        Delivery::Steer
+    } else {
+        Delivery::Sent
+    };
+    let from = out.len();
+    out.extend(blocks::user_block(
+        p["text"].as_str().unwrap_or_default(),
+        &chip_names(&p["attachments"]),
+        c.w,
+        p["steer"] == true,
+        delivery,
+        clock(ev.ts),
+    ));
+    // The first row of text, under the padding.
+    let mut m = c.marks.borrow_mut();
+    m.users.push(from + 1);
+    m.msgs.push(from + 1);
+    drop(m);
+    for (path, name) in super::image::files(ev) {
+        let from = out.len();
+        out.extend(super::image::block(&path, &name, c.w.saturating_sub(IND)));
+        indent(out, from);
+    }
+}
+
+/// A message of the agent: markdown, code blocks with a copy button.
+fn agent(out: &mut Vec<Line<'static>>, last: &mut Blk, text: &str, c: &Ctx) {
+    sep(out, last, Blk::Agent);
+    let from = out.len();
+    let (lines, copies) = md::render_blocks(text, c.w.saturating_sub(IND));
+    out.extend(lines);
+    indent(out, from);
+    let mut m = c.marks.borrow_mut();
+    m.msgs.push(from);
+    m.copies
+        .extend(copies.into_iter().map(|(row, code)| (from + row, code)));
 }
 
 /// Stored events in order; consecutive `AgentText`s (old threads stored one per chunk) are one
@@ -696,10 +711,7 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                     i += 1;
                 }
                 thoughts(out, last, c, evs[j].seq, evs[i - 1].seq);
-                sep(out, last, Blk::Agent);
-                let from = out.len();
-                out.extend(md::render(&text, ci.w));
-                indent(out, from);
+                agent(out, last, &text, c);
             }
             EventKind::ToolCall | EventKind::ToolResult | EventKind::Task => {
                 let j = i + evs[i..]
@@ -744,12 +756,21 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                 indent(out, from);
                 i += 1;
             }
+            EventKind::UserMsg => {
+                thoughts(out, last, c, evs[i].seq, evs[i].seq);
+                user(out, last, &evs[i], c);
+                i += 1;
+            }
             kind => {
                 thoughts(out, last, c, evs[i].seq, evs[i].seq);
                 let from = out.len();
-                let wide = matches!(kind, EventKind::UserMsg | EventKind::Error);
-                event(out, last, &evs[i], if wide { c.w } else { ci.w });
-                if !wide {
+                event(
+                    out,
+                    last,
+                    &evs[i],
+                    if kind == EventKind::Error { c.w } else { ci.w },
+                );
+                if kind != EventKind::Error {
                     indent(out, from);
                 }
                 i += 1;
@@ -788,6 +809,23 @@ fn doing(detail: &str) -> String {
     }
 }
 
+/// The `seq` of a steer that ripd stored and the agent has not taken yet: the last message of the
+/// user is a steer, the thread still works and nothing of the agent follows it (the turn it cut
+/// short ends first).
+fn pending_steer(evs: &[Event], busy: bool) -> Option<u64> {
+    let i = evs
+        .iter()
+        .rposition(|e| e.kind == EventKind::UserMsg)
+        .filter(|_| busy)?;
+    let none_after = !evs[i + 1..].iter().any(|e| {
+        matches!(
+            e.kind,
+            EventKind::AgentText | EventKind::ToolCall | EventKind::ToolResult | EventKind::Task
+        )
+    });
+    (evs[i].payload["steer"] == true && none_after).then_some(evs[i].seq)
+}
+
 impl App {
     pub(super) fn spinner(&self) -> &'static str {
         icons::spinner(self.tick)
@@ -806,7 +844,8 @@ impl App {
     pub(super) fn spinning(&self) -> bool {
         let running = || self.threads.iter().any(|t| t.state == State::Running);
         match (&self.overlay, self.screen) {
-            (Some(super::Overlay::Picker(_)), _) | (None, Screen::Home) => running(),
+            (Some(super::Overlay::Picker(_) | super::Overlay::Orch(_)), _)
+            | (None, Screen::Home) => running(),
             (Some(_), _) => false,
             (None, Screen::Thread) => {
                 self.current.as_deref().is_some_and(|id| self.working(id))
@@ -834,82 +873,6 @@ impl App {
         }
     }
 
-    /// The tokens the turn has added to the context so far (ripd reports the context per message
-    /// of the agent, the sums only when a turn ends): `None` until there is something to show.
-    fn turn_tokens(&self, id: &str) -> Option<u64> {
-        let base = (*self.turn_base.get(id)?)?;
-        let now = self.usage.get(id)?.context_used;
-        Some(now.saturating_sub(base)).filter(|n| *n > 0)
-    }
-
-    /// `⠸ Thinking… 7.9s` left, `1m20s ⇣12.3k [stop]` right: the row above the prompt while a turn
-    /// runs. The second value says the row ends in a `[stop]` button (clickable: `Hit::Stop`).
-    pub(super) fn activity_line(&self, w: usize) -> Option<(Line<'static>, bool)> {
-        let id = self.current.as_ref()?;
-        let waiting = self
-            .cur()
-            .is_some_and(|t| t.state == State::AwaitingApproval)
-            && !self.sent.contains_key(id);
-        // The card (approval or question) is the one signal that something waits.
-        if waiting {
-            return None;
-        }
-        if !self.working(id) {
-            return None;
-        }
-        let act = self.act.get(id);
-        let label = format!("{}…", self.doing_now(id));
-        let since = act
-            .map(|a| a.start)
-            .or_else(|| self.sent.get(id).map(|s| s.at));
-        // How long this thinking has gone on, when we saw it begin; a narrow screen has no room.
-        let phase = self
-            .live
-            .get(id)
-            .and_then(|l| l.since)
-            .filter(|_| label == "Thinking…" && w >= 60)
-            .map_or(String::new(), |s| {
-                format!(" {:.1}s", s.elapsed().as_secs_f32())
-            });
-        let time = since.map_or(String::new(), |s| format!("{} ", duration(s.elapsed())));
-        let tokens = self.turn_tokens(id).map_or(String::new(), |n| {
-            format!("{} {} ", icon(Icon::Tokens), fmt_tokens_short(n))
-        });
-        let right = format!("{time}{tokens}[stop]");
-        let left_room = w.saturating_sub(2 + right.width() + 1);
-        let label = clip(&label, left_room);
-        let phase = if label.width() + phase.width() <= left_room {
-            phase
-        } else {
-            String::new()
-        };
-        let used = 2 + label.width() + phase.width();
-        let gap = w.saturating_sub(used + right.width());
-        let stop = if self.hover == Some(Hit::Stop) {
-            th::ERROR.fg().bold()
-        } else {
-            th::MUTED.fg().bold()
-        };
-        // The command or file of a tool in its own colour, the verb muted.
-        let tool = act.is_some_and(|a| a.status == "tool");
-        let (verb, arg) = match label.split_once(' ') {
-            Some((v, a)) if tool => (format!("{v} "), a.to_string()),
-            _ => (label.clone(), String::new()),
-        };
-        Some((
-            Line::from(vec![
-                Span::styled(format!("{} ", self.spinner()), th::RUNNING.fg().bold()),
-                Span::styled(verb, th::SECONDARY.fg()),
-                Span::styled(arg, th::PATH.fg()),
-                Span::styled(phase, th::MUTED.fg()),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(format!("{time}{tokens}"), th::MUTED.fg()),
-                Span::styled("[stop]", stop),
-            ]),
-            true,
-        ))
-    }
-
     /// The `h` lines of the transcript that are in view, `scroll` lines up from the bottom.
     pub(super) fn chat_lines(&mut self, w: usize, h: usize) -> Vec<Line<'static>> {
         self.chat_rows(w, h, None).0
@@ -930,7 +893,10 @@ impl App {
         let evs = self.events.get(&id).map_or(&[][..], Vec::as_slice);
         // The thinking so far is kept against the event that will come after it (the next `seq`),
         // so it is still there when that event is stored and ripd's stream is dropped.
-        let thought = self.live.get(&id).and_then(Live::thought);
+        let thought = self
+            .live
+            .get(&id)
+            .and_then(|l| l.thought_at(evs.len() as u64 + 1));
         // What is drawn afresh each time: the approvals still pending and everything after them,
         // and the last message (more of it may follow in the same run of events).
         // An approval just answered stays too until its outcome is known (the result of the tool
@@ -978,6 +944,14 @@ impl App {
         }
         let subs = tools::subs(evs);
         let now = self.ripd_now();
+        let busy = self.sent.contains_key(&id)
+            || self
+                .threads
+                .iter()
+                .any(|t| t.id == id && t.state == State::Running);
+        let steer = pending_steer(evs, busy);
+        let no_stats = HashMap::new();
+        let stats = self.tally.stats.get(&id).unwrap_or(&no_stats);
         // Elapsed times of subagents that run are in the cached lines too: they go stale each second.
         let sig = (
             self.tools_open,
@@ -989,11 +963,14 @@ impl App {
             th::mode() as u8,
             // A rendered diagram replaces its code.
             super::image::generation(),
+            // A turn's summary line learns its tokens when ripd reports them.
+            stats.len(),
+            steer,
         );
         let cache = self.chat.entry(id.clone()).or_default();
-        if let Some(d) = thought {
-            cache.thoughts.retain(|(at, _)| *at <= evs.len() as u64);
-            cache.thoughts.push((evs.len() as u64 + 1, d));
+        if let Some(t) = thought {
+            cache.thoughts.retain(|t| t.at <= evs.len() as u64);
+            cache.thoughts.push(t);
         }
         let resized = cache.w != w;
         if resized || cache.n > cut || cache.sig != sig {
@@ -1005,19 +982,24 @@ impl App {
             };
         }
         let marks = cache.thoughts.clone();
-        let busy = self.sent.contains_key(&id)
-            || self
-                .threads
-                .iter()
-                .any(|t| t.id == id && t.state == State::Running);
         let live = self
             .act
             .get(&id)
             .filter(|a| a.status == "tool")
             .and_then(|a| a.detail.as_deref())
             .filter(|_| busy);
+        let model = self
+            .usage
+            .get(&id)
+            .and_then(|u| u.model.as_deref())
+            .or_else(|| {
+                self.threads
+                    .iter()
+                    .find(|t| t.id == id)
+                    .and_then(|t| t.model.as_deref())
+            });
         let none = HashSet::new();
-        let gmarks = RefCell::new(vec![]);
+        let gmarks = RefCell::new(Marks::default());
         let ctx = Ctx {
             w,
             all: evs,
@@ -1033,6 +1015,9 @@ impl App {
                 || !pending_approvals(evs).is_empty(),
             unfolded: self.groups_open.get(&id).unwrap_or(&none),
             marks: &gmarks,
+            steer,
+            stats,
+            model,
         };
         run(
             &mut cache.lines,
@@ -1045,48 +1030,73 @@ impl App {
             },
             false,
         );
-        cache.marks.extend(gmarks.take());
+        cache.marks.add(gmarks.take(), 0);
         cache.n = cut;
         let mut tail = vec![];
         let mut last = cache.last;
         run(&mut tail, &mut last, &evs[cut..], &ctx, true);
         if let Some(s) = self.sent.get(&id) {
             sep(&mut tail, &mut last, Blk::User);
-            user_block(&mut tail, &s.text, &s.chips, w, false, clock(local_ms()));
+            let at = tail.len() + 1;
+            tail.extend(blocks::user_block(
+                &s.text,
+                &s.chips,
+                w,
+                false,
+                Delivery::Sent,
+                clock(local_ms()),
+            ));
+            let mut m = gmarks.borrow_mut();
+            m.users.push(at);
+            m.msgs.push(at);
+        }
+        // The messages that wait in the queue, as they will look when they are sent.
+        let mut queued = vec![];
+        for (i, q) in self
+            .queue
+            .get(&id)
+            .into_iter()
+            .flat_map(|q| &q.items)
+            .enumerate()
+        {
+            sep(&mut tail, &mut last, Blk::User);
+            let chips: Vec<String> = q
+                .attachments
+                .iter()
+                .map(|a| {
+                    format!(
+                        "[{}: {}]",
+                        if a.is_image() { "img" } else { "file" },
+                        a.name
+                    )
+                })
+                .collect();
+            let block = blocks::user_block(&q.text, &chips, w, false, Delivery::Queued, None);
+            queued.push((tail.len(), block.len(), i));
+            tail.extend(block);
         }
         if let Some(l) = self.live.get(&id) {
-            let from = tail.len();
-            if let Some(d) = l.thought().filter(|_| l.since.is_none()) {
+            let at = evs.len() as u64 + 1;
+            if let Some(t) = l.thought_at(at).filter(|_| l.since.is_none()) {
                 sep(&mut tail, &mut last, Blk::Note);
-                tail.push(thought_line(d));
+                let from = tail.len();
+                thought_rows(&mut tail, &t, &ctx);
+                indent(&mut tail, from);
             }
             if !l.text.trim().is_empty() {
-                sep(&mut tail, &mut last, Blk::Agent);
-                tail.extend(md::render(&l.text, w.saturating_sub(IND)));
-            } else if !l.think.trim().is_empty() {
+                agent(&mut tail, &mut last, &l.text, &ctx);
+            } else if l.since.is_some() && !l.think.trim().is_empty() {
                 // The last words of what it thinks, dim, behind a thin bar.
                 sep(&mut tail, &mut last, Blk::Note);
-                let words: String = l.think.split_whitespace().collect::<Vec<_>>().join(" ");
-                let mut rows = vec![];
-                wrap(
-                    &mut rows,
-                    &words,
-                    w.saturating_sub(IND + 2).max(1),
-                    Style::new(),
-                    "",
-                );
-                let skip = rows.len().saturating_sub(3);
-                for r in rows.into_iter().skip(skip) {
-                    tail.push(Line::from(vec![
-                        Span::styled(
-                            format!("{} ", icon(Icon::Rail)),
-                            th::ACCENT.recede(0.55).fg(),
-                        ),
-                        Span::styled(r.to_string(), th::MUTED.fg().italic()),
-                    ]));
-                }
+                let from = tail.len();
+                let spent = l.thought().unwrap_or_default();
+                tail.extend(blocks::thinking_live(
+                    &l.think,
+                    w.saturating_sub(IND),
+                    spent,
+                ));
+                indent(&mut tail, from);
             }
-            indent(&mut tail, from);
         }
         if cache.lines.is_empty() && tail.is_empty() {
             tail.push(Line::styled(" no messages yet", th::MUTED.fg()));
@@ -1094,13 +1104,24 @@ impl App {
         let base = cache.lines.len();
         let total = base + tail.len();
         self.view_h = h;
-        self.turns = super::viewer::turn_rows(cache.lines.iter().chain(tail.iter()));
-        self.group_rows = cache
-            .marks
-            .iter()
-            .copied()
-            .chain(gmarks.take().into_iter().map(|(l, s)| (l + base, s)))
+        let mut all = cache.marks.clone();
+        all.add(gmarks.take(), base);
+        self.turns = all.users.clone();
+        self.group_rows = all.folds.clone();
+        self.code_rows = all.copies.clone();
+        self.queued_rows = queued
+            .into_iter()
+            .map(|(l, n, i)| (l + base, n, i))
             .collect();
+        let mut blocks: Vec<usize> = all
+            .msgs
+            .iter()
+            .chain(all.folds.iter().map(|(l, _)| l))
+            .copied()
+            .collect();
+        blocks.sort_unstable();
+        blocks.dedup();
+        self.blocks = blocks;
         // History being read stays put: what arrives at the bottom moves the offset along (not
         // when the width changed, where the counts are not comparable).
         if self.scroll > 0 && !resized && self.anchor.0 == id {

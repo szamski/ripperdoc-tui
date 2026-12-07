@@ -10,17 +10,18 @@ rip --host mini             # only the host "mini" (see hosts.md)
 
 ## Layout
 
-- **Home**: the logo, a menu (arrows + Enter) and a prompt. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
-- **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to cycle it, or click the agent/model to change them.
-- **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, `/help`, tool output, `/usage`, `/queue`, `/search` and the T3 import.
+- **Home**: the logo, a menu (arrows + Enter) and a prompt. From 120 columns the menu stands beside the logo in one box; below that it is under it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
+- **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to pick one from a list (`Shift+Tab` still steps to the next), or click the agent/model to change them.
+- **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, tool output, `/queue`, `/search` and the T3 import.
+- **Cards**: `/help`, `/usage`, the mode list and the agent layer are cards over the screen they were opened from. `/help` lists keys and commands by group; typing filters them, the picked row opens its whole text, `Esc` clears the filter and then closes. `/usage` shows this thread (context, tokens, cost) and each limit window as bars of its use and of the time gone by; `↑↓` scroll, `y` copies it. Clicking the context or limit chips of the header opens it too.
 
-The header of a thread always shows the context size, the account's rate-limit windows (`5h`, `7d`; warm from 80%) and, from 100 columns, the energy estimate of the thread (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` shows the full picture, including the cost.
+The header of a thread always shows the context size, the account's rate-limit windows (`5h`, `7d`; warm from 80%) and, from 100 columns, the energy estimate of the thread (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` (or a click on those chips) shows the full picture, including the cost.
 
 Tool calls between two agent messages collapse into one line (`◈ Ran 3 commands, edited 2 files`). Click it, or press `Ctrl+t`, to unfold. Subagents get one line each (`⧉`).
 
 ## Keys
 
-This table matches `crates/rip/src/tui/keys.rs`. The footer, `/help` and this page all come from the same list.
+These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply; `/help` groups the same list by what the keys do (Conversation, Navigation, Threads, Panes, Settings). The footer, `/help` and this page all come from that list.
 
 ### Prompt
 
@@ -52,14 +53,15 @@ This table matches `crates/rip/src/tui/keys.rs`. The footer, `/help` and this pa
 | `PgUp` `PgDn` | the transcript (also `Alt+↑` `↓` and the wheel) |
 | `Ctrl+u` `d` | half a page up, down (empty prompt) |
 | `Ctrl+e` | the end of the transcript |
-| `[` `]` | your previous, next message (empty prompt; also `Ctrl+↑` `↓`) |
+| `[` `]` | the previous, next block: a message, a thought, a tool group (empty prompt; also `Ctrl+↑` `↓`) |
+| `Enter` | open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same) |
 | `Ctrl+t` | fold or unfold all tool groups |
 | `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
 | `Alt+o` `Alt+v` `Alt+p` `Alt+l` | pop out into a Rex pane: the diff, the file of the last tool call, this thread, its log (`/pop`) |
-| click | a tool line opens the full output of its turn (`/output`) |
-| `Shift+Tab` | the next permission mode |
+| click | a tool line opens the full output of its turn (`/output`); `[Copy]` copies a code block; `[stop]` stops the turn |
+| `Shift+Tab` | the next permission mode; a click on it, or /mode, lists them all |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
-| `Ctrl+o` | the Orchestrate form (`/orchestrate`) |
+| `Ctrl+o` | Orchestrate: start a program or watch one (`/orchestrate`) |
 | `Ctrl+p` | agent, model and effort |
 | `Ctrl+r` | pick a thread |
 | `Ctrl+n` | a new thread |
@@ -93,9 +95,9 @@ This table matches `crates/rip/src/tui/keys.rs`. The footer, `/help` and this pa
 | Key | What it does |
 | --- | --- |
 | `↑↓` `Enter` | the menu above the prompt |
-| `Shift+Tab` | the permission mode of the next thread |
+| `Shift+Tab` | the permission mode of the next thread (a click lists them) |
 | `Ctrl+p` | agent, model, folder (and host) of the next thread |
-| `Ctrl+o` | the Orchestrate form (`/orchestrate`) |
+| `Ctrl+o` | Orchestrate: start a program or watch one (`/orchestrate`) |
 | `Ctrl+t` | import T3 Code threads (in a thread it folds tools) |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
 
@@ -119,13 +121,13 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | --- | --- | --- |
 | `/attach PATH` | | attach an image or a file |
 | `/settings` | | open the settings: theme, colours, cleanup, … (`F2`) |
-| `/help` | | keys and commands (also `?`) |
+| `/help` | | keys and commands, grouped and filterable (also `?`) |
 | `/new` | | a new thread (`Ctrl+n`) |
 | `/resume` | | pick a thread (`Ctrl+r`) |
 | `/home` | yes | back to Home (`Esc`) |
 | `/next` | | the next thread that needs you (`Alt+n`) |
 | `/model` | | agent, model and effort (`Ctrl+p`) |
-| `/mode` | | the next permission mode (`Shift+Tab`) |
+| `/mode` | | pick the permission mode (`Shift+Tab`: the next one) |
 | `/tools` | yes | fold or unfold the tool groups (`Ctrl+t`) |
 | `/output` | yes | the full output of the tools of the last turn |
 | `/steer TEXT` | yes | send TEXT now, cutting the turn short (`Ctrl+s`) |
@@ -138,10 +140,55 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/copy` | yes | copy the last reply to the clipboard |
 | `/usage` | | what this thread used, and the limits |
 | `/edit` | | write a prompt in `$VISUAL` / `$EDITOR` (`Alt+e`) |
-| `/orchestrate` | | start an orchestration (`Ctrl+o`) |
+| `/orchestrate` | | start or watch a program (`Ctrl+o`) |
 | `/import` | | import T3 Code threads |
 | `/mouse` | | wheel and touch scrolling on or off (`Ctrl+g`) |
 | `/quit` | | leave (`Ctrl+q`) |
+
+## Orchestrate
+
+An Orchestrate **program** is one big task done by several agents. A **coordinator** thread reads your task, splits it into **units** (one piece each) and starts a **worker** thread for every unit. When a worker finishes, its report lands in the **inbox**; the coordinator reads the inbox, marks the unit done or failed and starts the next worker. When it needs an answer from you it parks a **gate**, a question with options. You decide the task; the agents do the splitting, the work and the bookkeeping, and everything is kept by ripd (`rip orch` is the same bookkeeping on the command line).
+
+`Ctrl+o` (or `/orchestrate`, or Orchestrate on Home) opens it. With no program yet you get the form; otherwise the list of programs, with "New program" under it (`n`). Inside a coordinator's or a worker's thread, `Ctrl+o` opens the view of its program.
+
+### The form
+
+| Field | What it is | Default |
+| --- | --- | --- |
+| Name | A short name that tells programs apart, e.g. `login-redesign`. Letters, digits, `-`, `_` and `.`; one program per name. | none: required |
+| Agent | The agent that runs the coordinator, which picks the agents of its workers. `←` `→` changes it. | your current agent |
+| Task | What the whole program should get done, in plain words: "move every screen to the new design system, one PR per screen". | none: required |
+| Folder | Where the agents work: the folder `rip` was started in. Shown, not editable. | |
+
+Every field has its explanation under it, and what is wrong is said under the field: nothing is complained about before you press `Enter`, a bad or taken name is told while you type. `Enter` starts the coordinator and shows the program; if ripd refuses, its reason is under the Start button. `Tab` / `↑` `↓` move between fields, `Ctrl+p` switches the agent anywhere, `Esc` goes back.
+
+### The program view
+
+```
+ Orchestrate  login · 1 working · 2 need you
+ Coordinator ─────────────────────────────
+ ● coordinator                          waiting 2m ago
+     idle, waiting for a worker to report
+ Workers · 3 ─────────────────────────────
+ ⠋ u1  Move the login screen …         working 1m02s
+     Running cargo test
+ ● u2  Rewrite the signup form                   done
+     unit done · feat/signup · PR #42
+ ◆ u3                                  needs you 12s
+ Inbox · 1 unread ────────────────────────
+ ✓ u2 → coordinator                              done
+     Signup form rewritten, tests pass.
+ Gates · 2 ───────────────────────────────
+ ◆ g1  Merge the login PR now?                   open
+     options yes|no · default no · answer: rip orch gate resolve g1 <answer>
+```
+
+- **Coordinator**: its state and what it is doing. The program lives as long as this thread.
+- **Workers**: one row per unit: a dot for the thread (a spinner while it works), the unit id, what the unit is for (the GOAL of its brief), the state in a word and how long. The line under it is what the worker does right now (`Running cargo test`), or, once it stopped, the coordinator's score for it: unit state, branch, PR.
+- **Inbox**: reports the coordinator has not read yet. Once it reads them (`inbox_drain`) they leave; the worker's thread keeps its whole answer.
+- **Gates**: questions the coordinator parked for you, and every thread of the program that waits for an approval. A gate is answered with `rip orch gate resolve ID ANSWER`; an approval is answered in the thread.
+
+`↑` `↓` select a row, `Enter` or a click opens its thread (a gate opens the coordinator; an inbox row opens the worker that wrote it), `Esc` goes back to the list. The view reads ripd every two seconds and is live for the threads; a row never changes ripd's data. Without ripd's bookkeeping (`ripd gave no program data` in the header) the coordinator and the workers are still listed from the thread list.
 
 ## Completion
 
@@ -268,7 +315,7 @@ The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` a
 
 ### Spacing: `tui/layout.rs`
 
-`PAD_X` = 2 columns left and right, `PAD_Y` = 1 row above and below a block, `GAP` = 1 blank row between blocks. `pad_x(width)` is 1 below 60 columns (`NARROW`), so a 40-45 column phone keeps its margins and its text. Content never touches the screen edge: inset by `pad_x`.
+`PAD_X` = 2 columns left and right, `PAD_Y` = 1 row above and below a block. `pad_x(width)` is 1 below 60 columns (`NARROW`), so a 40-45 column phone keeps its margins and its text. Content never touches the screen edge: inset by `pad_x`.
 
 | Primitive | What it is |
 | --- | --- |

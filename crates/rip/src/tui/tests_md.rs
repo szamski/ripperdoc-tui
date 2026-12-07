@@ -176,10 +176,19 @@ fn task_lists_quotes_and_rules() {
 #[test]
 fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
     let src = "```rust\nfn main() {\n    let greeting = \"hello there\"; println!(\"{}\", greeting);\n}\n```";
+    // The header row: the language, and `[Copy]` flush right.
+    for w in [45, 100] {
+        let head = rows(src, w).remove(0);
+        assert!(
+            head.starts_with("│ rust ") && head.trim_end().ends_with("[Copy]"),
+            "{head:?}"
+        );
+        assert_eq!(head.chars().count(), w - 1, "{head:?}");
+    }
+    let body = |w| rows(src, w).split_off(1);
     assert_eq!(
-        rows(src, 45),
+        body(45),
         [
-            "│ rust",
             "│ fn main() {",
             "│     let greeting = \"hello there\"; println!↩",
             "│ (\"{}\", greeting);",
@@ -187,9 +196,8 @@ fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
         ]
     );
     assert_eq!(
-        rows(src, 100),
+        body(100),
         [
-            "│ rust",
             "│ fn main() {",
             "│     let greeting = \"hello there\"; println!(\"{}\", greeting);",
             "│ }",
@@ -206,8 +214,13 @@ fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
     assert_eq!(fg("\"s\""), Some(th::OK.color()));
     assert_eq!(fg("// c"), Some(th::MUTED.color()));
     assert!(style_of(&l, "fn").bg.is_none());
-    // No language: no label row.
-    assert_eq!(rows("```\nplain\n```", 45), ["│ plain"]);
+    // No language: the header row only has the button.
+    let plain = rows("```\nplain\n```", 45);
+    assert_eq!(plain.len(), 2);
+    assert!(
+        plain[0].starts_with("│ ") && plain[0].ends_with("[Copy]") && !plain[0].contains("rust")
+    );
+    assert_eq!(plain[1], "│ plain");
 }
 
 #[test]
@@ -301,14 +314,19 @@ fn tables_align_when_they_fit_and_become_records_when_they_do_not() {
 #[test]
 fn a_message_that_is_still_streaming_renders_as_far_as_it_got() {
     // An unclosed fence is a code block up to the end.
-    assert_eq!(
-        rows("Intro\n\n```rust\nlet x = 1;", 45),
-        ["Intro", "", "│ rust", "│ let x = 1;"]
-    );
+    let streamed = rows("Intro\n\n```rust\nlet x = 1;", 45);
+    assert_eq!(streamed.len(), 4);
+    assert!(streamed[2].starts_with("│ rust") && streamed[2].ends_with("[Copy]"));
+    assert_eq!(streamed[3], "│ let x = 1;");
     // Unclosed emphasis stays literal; half a table is a paragraph; a lone fence opens a block.
     assert_eq!(rows("**not closed yet", 45), ["**not closed yet"]);
     assert_eq!(rows("| a | b", 45), ["| a | b"]);
-    assert_eq!(rows("text\n\n```", 45), ["text", "", "│"]);
+    let lone = rows("text\n\n```", 45);
+    assert_eq!(
+        (lone[0].as_str(), lone[1].as_str(), lone[3].as_str()),
+        ("text", "", "│")
+    );
+    assert!(lone[2].ends_with("[Copy]") && lone.len() == 4);
     assert_eq!(rows("", 45), Vec::<String>::new());
     assert_eq!(rows("\n\n", 45), Vec::<String>::new());
     // A header with its separator but no row yet.

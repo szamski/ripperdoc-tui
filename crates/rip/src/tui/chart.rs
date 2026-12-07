@@ -1,19 +1,16 @@
-//! The charts of `/usage`, from what ripd already reports: each limit window's use against the
-//! time that has gone by in it (is the account burning faster than the window passes?), and the
-//! tokens of the open thread by kind. ratatui's own bars, so every terminal draws them, at 40
-//! columns too. There is no history of usage over time in ripd; that is a decision for later.
+//! The bars of `/usage`, from what ripd already reports: each limit window's use against the time
+//! that has gone by in it (is the account burning faster than the window passes?), and the tokens
+//! of the open thread by kind. Plain `█░` cells in lines, so they scroll with the text and every
+//! terminal draws them, at 40 columns too. There is no history of usage over time in ripd; that is
+//! a decision for later.
+//!
+//! The bar is Grok Build's allowance bar (`xai-grok-pager/src/views/usage_modal.rs`
+//! `allowance_lines`, Apache-2.0): a filled part, a dim rest, the percentage after it.
 
-use super::{
-    theme as th,
-    ui::{fmt_tokens, unix_secs},
-};
-use ratatui::{
-    buffer::Buffer,
-    layout::{Direction, Rect},
-    text::Line,
-    widgets::{Bar, BarChart, BarGroup, Widget},
-};
+use super::{theme as th, ui::fmt_tokens};
+use ratatui::text::{Line, Span};
 use rip_proto::{Limit, Usage};
+use unicode_width::UnicodeWidthStr;
 
 /// One bar's worth: the label and the value with the text it shows.
 pub(super) struct Row {
@@ -32,13 +29,6 @@ pub(super) enum Kind {
     Tokens,
 }
 
-#[derive(Default)]
-pub(super) struct Data {
-    /// Two rows per window: use, then time gone by.
-    pub windows: Vec<Row>,
-    pub tokens: Vec<Row>,
-}
-
 /// Seconds a window lasts, by its name (`five_hour`, `seven_day`, `seven_day_opus`).
 fn length(window: &str) -> Option<i64> {
     if window.contains("five_hour") {
@@ -50,7 +40,7 @@ fn length(window: &str) -> Option<i64> {
     }
 }
 
-fn short(window: &str) -> String {
+pub(super) fn short(window: &str) -> String {
     match window {
         "five_hour" => "5h".into(),
         "seven_day" => "7d".into(),
@@ -58,123 +48,87 @@ fn short(window: &str) -> String {
     }
 }
 
-/// The rows for `limits` (windows that have not ended) and `usage`; `now` in unix seconds.
-pub(super) fn data(limits: &[Limit], usage: Option<&Usage>, now: i64) -> Data {
-    let mut d = Data::default();
-    for l in limits.iter().filter(|l| l.resets_at > now) {
-        let used = l.used_pct.clamp(0.0, 100.0);
-        let name = short(&l.window);
-        let gone = length(&l.window)
-            .map(|len| (100.0 * (1.0 - (l.resets_at - now) as f64 / len as f64)).clamp(0.0, 100.0));
-        // A window that is used up faster than it passes is shown in the warning colour.
-        let kind = if gone.is_some_and(|g| used > g + 10.0) {
-            Kind::Ahead
-        } else {
-            Kind::Used
-        };
-        d.windows.push(Row {
-            label: format!("{name} used"),
-            value: used.round() as u64,
-            text: format!("{used:.0}%"),
-            kind,
+/// The widest the filled-and-empty part of a bar gets.
+const BAR: usize = 30;
+
+/// The use and the time gone by of one window (`now` in unix seconds): two rows, or one when the
+/// window's length is not known.
+pub(super) fn window_rows(l: &Limit, now: i64) -> Vec<Row> {
+    let used = l.used_pct.clamp(0.0, 100.0);
+    let gone = length(&l.window)
+        .map(|len| (100.0 * (1.0 - (l.resets_at - now) as f64 / len as f64)).clamp(0.0, 100.0));
+    // A window that is used up faster than it passes is shown in the warning colour.
+    let kind = if gone.is_some_and(|g| used > g + 10.0) {
+        Kind::Ahead
+    } else {
+        Kind::Used
+    };
+    let mut rows = vec![Row {
+        label: "used".into(),
+        value: used.round() as u64,
+        text: format!("{used:.0}%"),
+        kind,
+    }];
+    if let Some(g) = gone {
+        rows.push(Row {
+            label: "time".into(),
+            value: g.round() as u64,
+            text: format!("{g:.0}%"),
+            kind: Kind::Time,
         });
-        if let Some(g) = gone {
-            d.windows.push(Row {
-                label: format!("{name} time"),
-                value: g.round() as u64,
-                text: format!("{g:.0}%"),
-                kind: Kind::Time,
-            });
-        }
     }
-    if let Some(u) = usage {
-        for (label, n) in [
-            ("input", u.input_tokens),
-            ("output", u.output_tokens),
-            ("cache read", u.cache_read_tokens),
-            ("cache write", u.cache_write_tokens),
-        ] {
-            d.tokens.push(Row {
-                label: label.into(),
-                value: n,
-                text: fmt_tokens(n),
-                kind: Kind::Tokens,
-            });
-        }
-    }
-    d
+    rows
 }
 
-/// The rows the charts need (titles included), or 0 when there is nothing to chart.
-pub(super) fn height(d: &Data) -> u16 {
-    let part = |n: usize| if n == 0 { 0 } else { n as u16 + 1 };
-    part(d.windows.len()) + part(d.tokens.len())
+/// The tokens of a thread by kind.
+pub(super) fn token_rows(u: &Usage) -> Vec<Row> {
+    [
+        ("input", u.input_tokens),
+        ("output", u.output_tokens),
+        ("cache read", u.cache_read_tokens),
+        ("cache write", u.cache_write_tokens),
+    ]
+    .into_iter()
+    .map(|(label, n)| Row {
+        label: label.into(),
+        value: n,
+        text: fmt_tokens(n),
+        kind: Kind::Tokens,
+    })
+    .collect()
 }
 
-fn bars(rows: &[Row], area: Rect, buf: &mut Buffer, max: Option<u64>) {
-    let width = rows
-        .iter()
-        .map(|r| r.label.chars().count())
-        .max()
-        .unwrap_or(0);
-    let bars: Vec<Bar> = rows
-        .iter()
+/// `█████░░░░░` of `w` cells: `pct` (0..100) of them filled in `fill`, the rest dim.
+pub(super) fn meter(pct: f64, w: usize, fill: th::Role) -> Vec<Span<'static>> {
+    let on = ((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as usize;
+    vec![
+        Span::styled("█".repeat(on.min(w)), fill.fg()),
+        Span::styled("░".repeat(w - on.min(w)), th::DIM.fg()),
+    ]
+}
+
+/// `rows` as lines of `w` columns: `label ██████░░░░ text`, the labels and the texts aligned. A
+/// bar is scaled to `max` (a percentage: 100), or to the biggest row.
+pub(super) fn rows(rows: &[Row], w: usize, max: Option<u64>) -> Vec<Line<'static>> {
+    let lw = rows.iter().map(|r| r.label.width()).max().unwrap_or(0);
+    let tw = rows.iter().map(|r| r.text.width()).max().unwrap_or(0);
+    let top = max.unwrap_or_else(|| rows.iter().map(|r| r.value).max().unwrap_or(1).max(1));
+    // Label, blank, bar, blank, text.
+    let bar = w.saturating_sub(lw + tw + 2).clamp(4, BAR);
+    rows.iter()
         .map(|r| {
-            let color = match r.kind {
+            let fill = match r.kind {
                 Kind::Used => th::ACCENT,
                 Kind::Ahead => th::WARNING,
                 Kind::Time => th::MUTED,
                 Kind::Tokens => th::SECONDARY,
             };
-            Bar::default()
-                .label(Line::styled(format!("{:>width$}", r.label), th::MUTED.fg()))
-                .value(r.value)
-                .text_value(r.text.clone())
-                .style(color.fg())
-                .value_style(th::TEXT.fg())
+            let mut spans = vec![Span::styled(format!("{:<lw$} ", r.label), th::MUTED.fg())];
+            spans.extend(meter(r.value as f64 * 100.0 / top as f64, bar, fill));
+            spans.push(Span::styled(format!(" {:>tw$}", r.text), th::TEXT.fg()));
+            Line::from(spans)
         })
-        .collect();
-    let mut chart = BarChart::default()
-        .direction(Direction::Horizontal)
-        .bar_width(1)
-        .bar_gap(0)
-        .data(BarGroup::default().bars(&bars));
-    if let Some(m) = max {
-        chart = chart.max(m);
-    }
-    chart.render(area, buf);
-}
-
-/// Draw the charts into `area` (`height(d)` rows or fewer, from the top).
-pub(super) fn draw(buf: &mut Buffer, area: Rect, d: &Data) {
-    let mut y = area.y;
-    let mut part = |title: &str, rows: &[Row], max: Option<u64>| {
-        if rows.is_empty() || y + 1 >= area.bottom() {
-            return;
-        }
-        buf.set_stringn(
-            area.x + 1,
-            y,
-            title,
-            area.width as usize,
-            th::SECONDARY.fg().bold(),
-        );
-        let h = (rows.len() as u16).min(area.bottom().saturating_sub(y + 1));
-        bars(
-            &rows[..h as usize],
-            Rect::new(area.x + 1, y + 1, area.width.saturating_sub(2), h),
-            buf,
-            max,
-        );
-        y += 1 + h;
-    };
-    part("Limit windows: use and time gone by", &d.windows, Some(100));
-    part("Tokens of this thread", &d.tokens, None);
-}
-
-/// The `now` the viewer charts at.
-pub(super) fn now() -> i64 {
-    unix_secs()
+        .collect()
 }
 
 #[cfg(test)]
@@ -196,44 +150,22 @@ mod tests {
     fn a_window_gets_its_use_and_the_time_gone_by() {
         let now = 1_000_000;
         // 1h of the 5h window is left: 80% of it has gone by; 90% is used, ahead of the time.
-        let d = data(&[limit("five_hour", 90.0, 3600, now)], None, now);
+        let d = window_rows(&limit("five_hour", 90.0, 3600, now), now);
         let rows: Vec<_> = d
-            .windows
             .iter()
             .map(|r| (r.label.as_str(), r.value, r.kind))
             .collect();
-        assert_eq!(
-            rows,
-            [("5h used", 90, Kind::Used), ("5h time", 80, Kind::Time)]
-        );
+        assert_eq!(rows, [("used", 90, Kind::Used), ("time", 80, Kind::Time)]);
         // 50% of a week used when 20% of it has gone by is ahead of time.
-        let d = data(
-            &[limit("seven_day", 50.0, 86400 * 7 * 8 / 10, now)],
-            None,
-            now,
-        );
-        assert_eq!(d.windows[0].kind, Kind::Ahead);
-        assert_eq!(d.windows[1].value, 20);
+        let d = window_rows(&limit("seven_day", 50.0, 86400 * 7 * 8 / 10, now), now);
+        assert_eq!(d[0].kind, Kind::Ahead);
+        assert_eq!(d[1].value, 20);
+        // A window of unknown length has no time bar.
+        assert_eq!(window_rows(&limit("monthly", 30.0, 100, now), now).len(), 1);
     }
 
     #[test]
-    fn ended_and_unknown_windows() {
-        let now = 1_000_000;
-        let d = data(
-            &[
-                limit("five_hour", 10.0, -5, now),
-                limit("monthly", 30.0, 100, now),
-            ],
-            None,
-            now,
-        );
-        // The ended one is gone; a window of unknown length has no time bar.
-        assert_eq!(d.windows.len(), 1);
-        assert_eq!(d.windows[0].label, "monthly used");
-    }
-
-    #[test]
-    fn tokens_by_kind_and_the_height_they_need() {
+    fn tokens_by_kind() {
         let u = Usage {
             input_tokens: 12,
             output_tokens: 3400,
@@ -241,29 +173,43 @@ mod tests {
             cache_write_tokens: 0,
             ..Default::default()
         };
-        let d = data(&[], Some(&u), 0);
-        assert_eq!(d.tokens.len(), 4);
-        assert_eq!(d.tokens[2].value, 1_200_000);
-        assert_eq!(height(&d), 5);
-        assert_eq!(height(&Data::default()), 0);
+        let d = token_rows(&u);
+        assert_eq!(d.len(), 4);
+        assert_eq!(d[2].value, 1_200_000);
     }
 
     #[test]
-    fn it_draws_in_40_columns() {
-        let now = 1_000_000;
-        let d = data(&[limit("five_hour", 90.0, 3600, now)], None, now);
-        let area = Rect::new(0, 0, 40, height(&d));
-        let mut buf = Buffer::empty(area);
-        draw(&mut buf, area, &d);
-        let text: String = (0..area.height)
-            .map(|y| {
-                (0..40)
-                    .map(|x| buf[(x, y)].symbol().to_string())
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect();
-        assert!(text.contains("5h used") && text.contains("90%"), "{text}");
-        assert!(text.contains("5h time") && text.contains("80%"), "{text}");
+    fn a_bar_fills_its_share_and_never_overflows() {
+        let text = |l: &Line| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        };
+        let r = rows(
+            &[Row {
+                label: "used".into(),
+                value: 50,
+                text: "50%".into(),
+                kind: Kind::Used,
+            }],
+            40,
+            Some(100),
+        );
+        let t = text(&r[0]);
+        assert_eq!(t.matches('█').count(), t.matches('░').count(), "{t}");
+        assert!(t.width() <= 40 && t.ends_with("50%"), "{t}");
+        // 40 columns, a long label, a value beyond the scale: still within the width.
+        let r = rows(
+            &[Row {
+                label: "cache write".into(),
+                value: 900,
+                text: "1.2M".into(),
+                kind: Kind::Tokens,
+            }],
+            24,
+            Some(100),
+        );
+        assert!(text(&r[0]).width() <= 24, "{}", text(&r[0]));
     }
 }

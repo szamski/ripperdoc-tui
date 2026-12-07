@@ -64,7 +64,7 @@ fn a_click_on_a_footer_hint_does_what_its_key_does() {
     // `?:help` opens the key list, `Ctrl+t:tools` flips the tool groups.
     let (x, y) = row_of(&text, "?:help");
     click(&mut a, x, y);
-    assert!(matches!(a.overlay, Some(Overlay::Viewer(_))));
+    assert!(matches!(a.overlay, Some(Overlay::List(_))));
     a.overlay = None;
     let before = a.tools_open;
     let (x, y) = row_of(&render(&mut a, 120, 24), "Ctrl+t:tools");

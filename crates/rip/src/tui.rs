@@ -7,6 +7,7 @@
 mod approval;
 mod ask;
 mod attach;
+mod blocks;
 mod card;
 mod chart;
 pub(crate) mod chat;
@@ -25,15 +26,23 @@ mod lists;
 pub(crate) mod logo;
 pub(crate) mod md;
 mod mermaid;
+mod modal;
 mod model;
+mod nav;
+mod orch;
 mod popout;
 mod select;
 mod settings;
 mod state;
+mod status;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_ask;
+#[cfg(test)]
+mod tests_b2;
+#[cfg(test)]
+mod tests_blocks;
 #[cfg(test)]
 mod tests_complete;
 #[cfg(test)]
@@ -55,6 +64,8 @@ mod tests_look;
 #[cfg(test)]
 mod tests_md;
 #[cfg(test)]
+mod tests_orch;
+#[cfg(test)]
 mod tests_r1;
 #[cfg(test)]
 mod tests_r2;
@@ -65,6 +76,7 @@ mod tests_welcome;
 pub(crate) mod theme;
 mod tools;
 pub(crate) mod ui;
+mod usage;
 mod viewer;
 
 use crate::activity;
@@ -88,9 +100,7 @@ use ratatui::{
 };
 use rip_proto::{
     Activity, AgentCommands, DaemonState, Decision, Event, EventKind, Limit, Provider, QueueState,
-    Role, State, T3Imported, T3Thread, Thread, Usage,
-    orch::{CoordinatorParams, ProviderChoice},
-    pending_approvals,
+    Role, State, T3Imported, T3Thread, Thread, Usage, orch::ProviderChoice, pending_approvals,
 };
 use serde_json::{Value, json};
 use std::{
@@ -258,7 +268,7 @@ enum Screen {
 enum Overlay {
     Picker(Picker),
     Import(Import),
-    Orch(OrchForm),
+    Orch(orch::Orch),
     Settings(settings::Settings),
     Model(model::Pick),
     Diff(diff::Diff),
@@ -266,6 +276,10 @@ enum Overlay {
     Viewer(viewer::Viewer),
     /// Rows to act on: `/queue`, `/undo`, `/search`.
     Rows(lists::Rows),
+    /// A card with a list over the screen: `/help` and the permission modes.
+    List(modal::List),
+    /// `/usage`: a card over the screen.
+    Usage(usage::Usage),
 }
 
 #[derive(Default)]
@@ -289,14 +303,6 @@ struct Import {
     marked: HashSet<String>,
 }
 
-/// Orchestrate form: slug, provider, prompt (`field` 0, 1, 2).
-struct OrchForm {
-    slug: String,
-    claude: bool,
-    prompt: String,
-    field: usize,
-}
-
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
     New,
@@ -317,11 +323,15 @@ enum Hit {
     Import(usize),
     /// A picture of the transcript (its key in `image`): the full-screen view.
     Image(u64),
-    /// A tool group or subagent line of the transcript (its line, counted from the top of the
+    /// A tool call or subagent line of the transcript (its line, counted from the top of the
     /// transcript): the full output of its turn.
     Tool(usize),
-    /// The `ctrl+t` hint of a collapsed tool group (its line): unfolds that group.
+    /// The band of a tool group or a thought (its line): opens it, or closes it again.
     Fold(usize),
+    /// The `[Copy]` of a code block (the row of its header): copies the code.
+    Copy(usize),
+    /// A message waiting in the queue (its index): the queue layer, on that message.
+    Queued(usize),
     /// The agent / model / permission mode caption.
     Mode,
     Input,
@@ -346,6 +356,10 @@ enum Hit {
     Hint,
     /// The agent and model in the caption of a thread's prompt.
     Model,
+    /// A row of the list card (`modal`): the entry's index.
+    ModalRow(usize),
+    /// The context and limit chips of the header: `/usage`.
+    Usage,
     /// An option (row, index) of the agent layer, and its `[ Switch ]`.
     ModelOpt(usize, usize),
     ModelApply,
@@ -362,6 +376,8 @@ enum Hit {
     /// The card's next / submit button, and its skip button.
     AskNext,
     AskSkip,
+    /// A row of the Orchestrate layer (`orch`): a form field, a program, a row of the program view.
+    Orch(usize),
     /// A hint of the footer (the id of its key in `keys.rs`): does what the key does.
     Key(&'static str),
 }
@@ -751,10 +767,20 @@ struct App {
     /// selection; and the selection (`select`).
     press: Option<(Position, select::Pt)>,
     sel: Option<select::Sel>,
-    /// Where the collapsed tool groups of the last frame start: (line, seq of their first event).
+    /// The bands of the last frame (tool groups, thoughts): (line, fold key).
     group_rows: Vec<(usize, u64)>,
-    /// Per thread, the groups the user unfolded one by one (`ctrl+t` resets them).
+    /// Per thread, the bands the user turned one by one (`ctrl+t` resets them).
     groups_open: HashMap<String, HashSet<u64>>,
+    /// The first rows of the blocks of the last frame (messages and bands), in order: `[` and `]`
+    /// walk them; `block_at` is the one the last jump went to (Enter turns it, when it is a band).
+    blocks: Vec<usize>,
+    block_at: Option<usize>,
+    /// The header rows of the code blocks of the last frame, and their code.
+    code_rows: Vec<(usize, String)>,
+    /// The queued messages of the last frame: (first row, rows, index in the queue).
+    queued_rows: Vec<(usize, usize, usize)>,
+    /// What turns used (the line under a finished answer).
+    tally: status::Tally,
     /// `/edit`: the main loop hands the terminal to the editor.
     edit_req: bool,
     /// Tool groups and subagent blocks are shown in full; `ctrl+t` in a thread, kept in the config.
@@ -873,6 +899,11 @@ impl App {
             sel: None,
             group_rows: vec![],
             groups_open: Default::default(),
+            blocks: vec![],
+            block_at: None,
+            code_rows: vec![],
+            queued_rows: vec![],
+            tally: Default::default(),
             edit_req: false,
             tools_open: false,
             skew: 0,
@@ -930,7 +961,7 @@ impl App {
             for s in std::mem::take(&mut self.emit) {
                 print_now(&s);
             }
-            if self.expire() | image::poll() {
+            if self.expire() | image::poll() | self.orch_poll() {
                 self.dirty = true;
             }
             if std::mem::take(&mut self.edit_req) {
@@ -1269,6 +1300,7 @@ impl App {
         self.act.remove(id);
         self.usage.remove(id);
         self.turn_base.remove(id);
+        self.tally.forget(id);
         self.sent.remove(id);
         self.chat.remove(id);
         self.queue.remove(id);
@@ -1353,6 +1385,7 @@ impl App {
                 if !matches!(t.state, State::Running | State::AwaitingApproval) {
                     self.act.remove(&t.id);
                     self.turn_base.remove(&t.id);
+                    self.turn_end(&t.id);
                 }
                 self.notify_change(&t);
                 self.upsert(*t);
@@ -1369,7 +1402,8 @@ impl App {
                 };
                 if self.act.insert(id.clone(), act).is_none() {
                     let base = self.usage.get(&id).map(|u| u.context_used);
-                    self.turn_base.insert(id, base);
+                    self.turn_base.insert(id.clone(), base);
+                    self.turn_begin(&id);
                 }
             }
             Msg::Activity(id, None) => {
@@ -1380,7 +1414,8 @@ impl App {
                 if let Some(b) = self.turn_base.get_mut(&id) {
                     b.get_or_insert(u.context_used);
                 }
-                self.usage.insert(id, *u);
+                self.usage.insert(id.clone(), *u);
+                self.turn_usage(&id);
             }
             Msg::Limits(l) => self.limits = l,
             Msg::Delta(g, thread, kind, text)
@@ -1758,8 +1793,8 @@ impl App {
                 }
                 KeyCode::Home if self.screen == Screen::Thread => self.scroll = TOP,
                 KeyCode::End if self.screen == Screen::Thread => self.scroll = 0,
-                KeyCode::Up if self.screen == Screen::Thread => self.jump_turn(true),
-                KeyCode::Down if self.screen == Screen::Thread => self.jump_turn(false),
+                KeyCode::Up if self.screen == Screen::Thread => self.jump_block(true),
+                KeyCode::Down if self.screen == Screen::Thread => self.jump_block(false),
                 KeyCode::Char('j') => self.insert("\n"),
                 KeyCode::Char('x') => {
                     if !self.drop_chip() && self.input.is_empty() && self.screen == Screen::Thread {
@@ -1878,6 +1913,7 @@ impl App {
 
     /// Keys of the prompt: text, and the line editor (`edit::apply`); Alt/Ctrl chords are never text.
     fn type_into_input(&mut self, k: KeyEvent) {
+        self.block_at = None;
         self.edit_key(k);
     }
 
@@ -2073,7 +2109,7 @@ impl App {
             "home" => self.go_home(),
             "next" => self.open_next(),
             "model" => self.open_model(),
-            "mode" => self.cycle_mode(),
+            "mode" => self.open_mode(),
             "tools" => self.toggle_tools(),
             "output" => self.open_output(None),
             "steer" => {
@@ -2122,6 +2158,9 @@ impl App {
     /// A paste. A dragged file arrives as its path: an image becomes a chip, other files put the
     /// path in the text. Anything else is text, multi-line included.
     fn paste(&mut self, s: &str) {
+        if let Some(Overlay::Orch(o)) = &mut self.overlay {
+            return o.paste(s);
+        }
         if self.overlay.is_some() {
             return;
         }
@@ -2287,6 +2326,10 @@ impl App {
                 };
                 self.overlay = Some(Overlay::Import(i));
             }
+            Some(Overlay::Orch(mut o)) => {
+                self.orch_wheel(&mut o, up);
+                self.overlay = Some(Overlay::Orch(o));
+            }
             Some(Overlay::Diff(mut d)) => {
                 d.wheel(up, STEP);
                 self.overlay = Some(Overlay::Diff(d));
@@ -2303,6 +2346,14 @@ impl App {
                     (r.sel + 1).min(n)
                 };
                 self.overlay = Some(Overlay::Rows(r));
+            }
+            Some(Overlay::List(mut l)) => {
+                l.step(if up { -(STEP as isize) } else { STEP as isize });
+                self.overlay = Some(Overlay::List(l));
+            }
+            Some(Overlay::Usage(mut u)) => {
+                u.wheel(up, STEP);
+                self.overlay = Some(Overlay::Usage(u));
             }
             o => {
                 self.overlay = o;
@@ -2357,15 +2408,9 @@ impl App {
             }
             Some(Hit::Image(key)) => self.imgview = image::path_of(key),
             Some(Hit::Tool(line)) => self.open_output(Some(line)),
-            // The `ctrl+t` at the end of a collapsed group's line unfolds that group alone.
-            Some(Hit::Fold(line)) => {
-                if let (Some((_, seq)), Some(id)) = (
-                    self.group_rows.iter().find(|(l, _)| *l == line).copied(),
-                    self.current.clone(),
-                ) {
-                    self.groups_open.entry(id).or_default().insert(seq);
-                }
-            }
+            Some(Hit::Fold(line)) => self.toggle_fold(line),
+            Some(Hit::Copy(row)) => self.copy_code(row),
+            Some(Hit::Queued(i)) => self.open_queued(i),
             Some(Hit::Row(i)) => {
                 if let Some(Overlay::Rows(r)) = self.overlay.take() {
                     let next = self.rows_click(r, i).map(Overlay::Rows);
@@ -2374,10 +2419,17 @@ impl App {
                     }
                 }
             }
+            Some(Hit::Orch(i)) => self.orch_click(i),
             Some(Hit::Bar(row)) => {
                 self.scroll = feel::bar_scroll(row, self.view_h.max(2), self.anchor.1);
             }
-            Some(Hit::Mode) => self.cycle_mode(),
+            Some(Hit::Mode) => self.open_mode(),
+            Some(Hit::Usage) => self.open_usage(),
+            Some(Hit::ModalRow(i)) => {
+                if let Some(Overlay::List(l)) = self.overlay.take() {
+                    self.overlay = self.list_click(l, i).map(Overlay::List);
+                }
+            }
             Some(Hit::Model) => self.open_model(),
             Some(Hit::ModelOpt(r, i)) => {
                 if let Some(Overlay::Model(p)) = &mut self.overlay {
@@ -2443,31 +2495,14 @@ impl App {
     /// shift+tab: the next permission mode, for the next new thread (Home) or from the next turn
     /// of the open one (ripd restarts its claude then).
     fn cycle_mode(&mut self) {
-        match self.screen {
-            Screen::Home if self.claude => {
-                self.mode = state::next_mode(&self.mode).into();
-                if let Err(e) = state::write_mode(&self.home, &self.mode) {
-                    self.status = format!("cannot save the mode: {e}");
-                }
-            }
-            Screen::Thread => {
-                let Some(t) = self.cur() else { return };
-                let next = match &t.provider {
-                    Provider::Claude {
-                        permission_mode, ..
-                    } => state::next_mode(permission_mode.as_deref().unwrap_or("default")),
-                    // grok: asks about everything, or never asks.
-                    p if p.full_access() => "default",
-                    _ => rip_proto::FULL_ACCESS,
-                };
-                let id = t.id.clone();
-                self.call(
-                    "thread.configure",
-                    json!({"thread": id, "permission_mode": next}),
-                );
-            }
-            Screen::Home => {}
-        }
+        let Some((modes, now)) = self.mode_state() else {
+            return;
+        };
+        let at = modes
+            .iter()
+            .position(|(m, ..)| *m == now)
+            .map_or(0, |i| i + 1);
+        self.set_mode(modes[at % modes.len()].0);
     }
 
     fn activate(&mut self, item: Item) {
@@ -2610,6 +2645,10 @@ impl App {
                 let o = self.opts()[self.opt.min(self.opts().len() - 1)];
                 self.run_opt(o);
             }
+            // The band the last jump went to opens or closes.
+            KeyCode::Enter if bare && self.input.is_empty() && self.fold_at_cursor() => {
+                self.toggle_fold(self.block_at.unwrap_or_default())
+            }
             KeyCode::Enter if paused && bare => self.resume_queue(),
             KeyCode::Char(c @ '1'..='9')
                 if waiting
@@ -2634,7 +2673,7 @@ impl App {
                 self.opt = 0;
             }
             KeyCode::Char('?') if bare && plain && !waiting => self.open_help(),
-            KeyCode::Char(c @ ('[' | ']')) if bare && plain => self.jump_turn(c == '['),
+            KeyCode::Char(c @ ('[' | ']')) if bare && plain => self.jump_block(c == '['),
             // A letter never answers: it is the first of the reason (the deny is on `4`).
             KeyCode::Char(_) if waiting && plain && self.input.is_empty() => {
                 self.open_choice(Choice::Reason);
@@ -2662,28 +2701,6 @@ impl App {
             Opt::Always => self.open_choice(Choice::Always),
             Opt::Deny => self.answer(Decision::Deny),
             Opt::Reason => self.open_choice(Choice::Reason),
-        }
-    }
-
-    /// `[` / `]` (ctrl+up / down): the view goes to the previous / next message of the user.
-    fn jump_turn(&mut self, prev: bool) {
-        let (total, h) = (self.anchor.1, self.view_h);
-        let top = total.saturating_sub(self.scroll + h);
-        let to = if prev {
-            self.turns.iter().rev().find(|r| **r < top)
-        } else {
-            self.turns.iter().find(|r| **r > top)
-        };
-        // Off the bottom a row of the view goes to the "↓ ctrl+e bottom" hint.
-        let shown = if self.scroll > 0 {
-            h
-        } else {
-            h.saturating_sub(1)
-        };
-        match to {
-            Some(r) => self.scroll = total.saturating_sub(r + shown),
-            None if !prev => self.scroll = 0,
-            None => {}
         }
     }
 
@@ -2734,6 +2751,7 @@ impl App {
             );
         }
         self.scroll = 0;
+        self.block_at = None;
         self.status.clear();
         self.job = Some(Job {
             thread: id,
@@ -2823,16 +2841,6 @@ impl App {
         self.overlay = Some(Overlay::Picker(Picker::default()));
     }
 
-    fn open_orch(&mut self) {
-        self.status.clear();
-        self.overlay = Some(Overlay::Orch(OrchForm {
-            slug: String::new(),
-            claude: self.claude,
-            prompt: String::new(),
-            field: 0,
-        }));
-    }
-
     fn open_import(&mut self) {
         self.status.clear();
         self.refresh_t3();
@@ -2855,6 +2863,8 @@ impl App {
             Overlay::Diff(d) => self.diff_key(d, k).map(Overlay::Diff),
             Overlay::Viewer(v) => self.viewer_key(v, k).map(Overlay::Viewer),
             Overlay::Rows(r) => self.rows_key(r, k).map(Overlay::Rows),
+            Overlay::List(l) => self.list_key(l, k).map(Overlay::List),
+            Overlay::Usage(u) => self.usage_key(u, k).map(Overlay::Usage),
         };
         // A handler that closed itself may have opened another layer (the diff of `/undo`).
         if next.is_some() || self.overlay.is_none() {
@@ -3226,65 +3236,6 @@ impl App {
             _ => {}
         }
         Some(m)
-    }
-
-    fn orch_key(&mut self, mut f: OrchForm, k: KeyEvent) -> Option<OrchForm> {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match k.code {
-            KeyCode::Esc => return None,
-            KeyCode::Char('p') if ctrl => f.claude = !f.claude,
-            KeyCode::Tab | KeyCode::Down => f.field = (f.field + 1) % 3,
-            KeyCode::BackTab | KeyCode::Up => f.field = (f.field + 2) % 3,
-            KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if f.field == 1 => {
-                f.claude = !f.claude
-            }
-            KeyCode::Enter => {
-                if f.slug.trim().is_empty() || f.prompt.trim().is_empty() {
-                    self.status = "slug and prompt are required".into();
-                } else {
-                    let p = CoordinatorParams {
-                        program: f.slug.trim().into(),
-                        provider: if f.claude {
-                            ProviderChoice::Claude
-                        } else {
-                            ProviderChoice::Grok
-                        },
-                        cwd: self.cwd.clone(),
-                        prompt: f.prompt.clone(),
-                        permission_mode: f.claude.then(|| "default".into()),
-                    };
-                    if let Some(t) = self
-                        .call("orch.coordinator", json!(p))
-                        .and_then(|t| serde_json::from_value::<Thread>(t).ok())
-                    {
-                        let id = t.id.clone();
-                        self.upsert(t);
-                        self.open_thread(id);
-                        return None;
-                    }
-                }
-            }
-            KeyCode::Backspace => {
-                match f.field {
-                    0 => f.slug.pop(),
-                    2 => f.prompt.pop(),
-                    _ => None,
-                };
-            }
-            KeyCode::Char(c)
-                if !k
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                match f.field {
-                    0 => f.slug.push(c),
-                    2 => f.prompt.push(c),
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        Some(f)
     }
 }
 

@@ -49,14 +49,21 @@ fn cells(a: Pt, b: Pt, row: usize) -> Option<(usize, usize)> {
 }
 
 /// What a row carries on its left besides the content, in cells: the indent of the transcript
-/// (`IND`, which is also the width of the `❯` of a message), or a gutter mark (`❯ ┃ │`) and the
-/// space after it, as far as they go.
+/// (`IND`), or a gutter mark (`❯ ┃ │`) and the space after it. After the bar of a message (`┃`) the
+/// whole padding of the block goes (as far as the indent); the `│` of a code block takes one space,
+/// the rest is the code's own indentation.
 fn gutter(row: &str) -> usize {
     let lead = row.len() - row.trim_start_matches(' ').len();
     let rest = &row[lead..];
     let mark = rest.chars().next().is_some_and(|c| "❯┃│".contains(c));
     if mark && rest.chars().nth(1) == Some(' ') {
-        lead + 2
+        let blanks = rest.chars().skip(1).take_while(|c| *c == ' ').count();
+        let pad = if rest.starts_with('┃') {
+            blanks.min(IND - 1)
+        } else {
+            1
+        };
+        lead + 1 + pad
     } else {
         lead.min(IND)
     }

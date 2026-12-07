@@ -10,13 +10,8 @@ use std::{
     time::SystemTime,
 };
 
-/// `shift+tab` walks this ring.
+/// The permission modes, in the order `shift+tab` walks them and the mode list shows them.
 pub const MODES: [&str; 5] = ["default", "acceptEdits", "auto", "plan", "full-access"];
-
-pub fn next_mode(cur: &str) -> &'static str {
-    let i = MODES.iter().position(|m| *m == cur);
-    MODES[i.map_or(0, |i| (i + 1) % MODES.len())]
-}
 
 /// `key=value` of the config file (`#` comments).
 fn read_key(home: &Path, key: &str) -> Option<String> {
@@ -184,16 +179,6 @@ pub fn exec_self() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn modes_cycle_through_the_five() {
-        assert_eq!(next_mode("default"), "acceptEdits");
-        assert_eq!(next_mode("acceptEdits"), "auto");
-        assert_eq!(next_mode("auto"), "plan");
-        assert_eq!(next_mode("plan"), "full-access");
-        assert_eq!(next_mode("full-access"), "default");
-        assert_eq!(next_mode("bypassPermissions"), "default");
-    }
 
     #[test]
     fn a_new_thread_starts_in_auto_unless_the_config_says_otherwise() {

@@ -50,7 +50,7 @@ A pure ripd client: a single column, drawn from 40×20 up. Keys, the footer, `/h
 
 ## Orchestrate
 
-`rip orch` is a drop-in for the `orch` CLI of the Orchestrate playbook, with its bookkeeping stored in ripd's SQLite. `Ctrl+o` in the TUI starts a coordinator thread.
+`rip orch` is a drop-in for the `orch` CLI of the Orchestrate playbook, with its bookkeeping stored in ripd's SQLite. `Ctrl+o` in the TUI opens the Orchestrate form (a coordinator thread starts from it) and the view of a running program: coordinator, workers, inbox, gates (see [tui.md](tui.md#orchestrate)).
 
 ## Further reading
 

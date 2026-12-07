@@ -789,12 +789,12 @@ fn scenes() -> Vec<(&'static str, App, UnixListener)> {
         a.overlay = Some(Overlay::Import(Import::default()));
     });
     add("orch", &|a| {
-        a.overlay = Some(Overlay::Orch(OrchForm {
+        a.overlay = Some(Overlay::Orch(orch::Orch::Form(orch::Form {
             slug: MIXED.into(),
-            claude: true,
             prompt: MIXED.into(),
             field: 2,
-        }));
+            ..orch::Form::new(true)
+        })));
     });
     add("settings", &|a| {
         let values = settings::ROWS

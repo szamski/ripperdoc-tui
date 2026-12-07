@@ -2,7 +2,7 @@
 //! being cut mid-word.
 
 use super::{
-    App, Choice, Hit, Import, Item, OrchForm, Overlay, Picker, Screen, approval, complete,
+    App, Choice, Hit, Import, Item, Overlay, Picker, Screen, approval, complete,
     icons::{Icon, icon},
     keys,
     layout::{self, RowState, pad_x, selectable},
@@ -27,6 +27,16 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const CARD: u16 = 72;
 /// The widest the logo is drawn (64 columns, 6 rows).
 const LOGO_W: u16 = 68;
+/// From this width Home is one box with the logo beside the menu (`App::hero_geo`); the logo is
+/// the same size as in the stacked card, so that is where it fits.
+const HERO_MIN: u16 = 120;
+/// The widest the box gets, the logo's width in it, the gap between logo and menu, the padding
+/// inside the box (columns, and rows above and below).
+const HERO_BOX: u16 = 114;
+const HERO_LOGO: u16 = 64;
+const HERO_GAP: u16 = 4;
+const HERO_PAD: u16 = 3;
+const HERO_VPAD: u16 = 1;
 
 /// What the first character of the prompt opens: (key, what), as the home screen's tip.
 pub(super) const TIPS: [(&str, &str); 3] = [("/", "commands"), ("$", "skills"), ("@", "files")];
@@ -287,6 +297,23 @@ impl App {
             self.overlay = Some(Overlay::Model(p));
             return;
         }
+        // Help, `/usage` and the list of modes are cards over the screen they were opened from.
+        if matches!(self.overlay, Some(Overlay::List(_) | Overlay::Usage(_))) {
+            match self.screen {
+                Screen::Home => self.draw_home(f),
+                Screen::Thread => self.draw_thread(f),
+            }
+            self.hits.borrow_mut().clear();
+            self.pop = None;
+            match &mut self.overlay {
+                Some(Overlay::List(l)) => {
+                    super::modal::draw(f, l, self.hover, &self.status, &self.hits)
+                }
+                Some(Overlay::Usage(u)) => super::usage::draw(f, u, &self.hits),
+                _ => {}
+            }
+            return;
+        }
         // The diff view takes the whole screen.
         if let Some(Overlay::Diff(mut d)) = self.overlay.take_if(|o| matches!(o, Overlay::Diff(_)))
         {
@@ -327,6 +354,10 @@ impl App {
         // Header, tip, chips, prompt and the footer take their rows; the card gets the rest.
         let fixed = 1 + 1 + u16::from(chips) + input_h + 1;
         let avail = area.height.saturating_sub(fixed);
+        // Wide screens put the logo and the menu side by side in one box (Grok Build's hero box).
+        if let Some(g) = self.hero_geo(area, inset, n, avail, chips, input_h) {
+            return g;
+        }
         let cw = area.width.min(CARD);
         // At 44-45 columns the hand-hinted 44-column logo has no room for a frame.
         let flat = (44..=45).contains(&area.width);
@@ -390,6 +421,70 @@ impl App {
             foot: Rect::new(inset.x, foot.y, inset.width, 1),
             art,
         }
+    }
+
+    /// Home of a wide screen: the logo on the left of the box, the tagline and the menu on its right,
+    /// the box in the middle of the free rows. `None` when the box does not fit (a stacked card
+    /// then). Ported from grok-build `xai-grok-pager/src/views/welcome/hero_box.rs` (Apache-2.0):
+    /// the box 6 columns narrower than the screen, a row of padding inside it, the logo top-aligned
+    /// in the left column, the menu below the subtitle.
+    fn hero_geo(
+        &self,
+        area: Rect,
+        inset: Rect,
+        n: u16,
+        avail: u16,
+        chips: bool,
+        input_h: u16,
+    ) -> Option<HomeGeo> {
+        if area.width < HERO_MIN {
+            return None;
+        }
+        let art = logo::pick(HERO_LOGO + 4, avail.saturating_sub(4));
+        // The tagline, a blank row and the menu.
+        let inner_h = (art.h as u16).max(2 + n);
+        let box_h = inner_h + 2 + 2 * HERO_VPAD;
+        if box_h > avail || art.w < 20 || art.h < 3 {
+            return None;
+        }
+        let box_w = area.width.saturating_sub(6).min(HERO_BOX);
+        let [header, _, card, _, tip, chips_a, input, foot] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Fill(1),
+            Constraint::Length(box_h),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(u16::from(chips)),
+            Constraint::Length(input_h),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+        let card = column(card, box_w);
+        let content = Rect::new(
+            card.x + 1 + HERO_PAD,
+            card.y + 1 + HERO_VPAD,
+            card.width.saturating_sub(2 + 2 * HERO_PAD),
+            inner_h,
+        );
+        let left = art.w as u16;
+        let right_x = content.x + left + HERO_GAP;
+        let right_w = content.right().saturating_sub(right_x);
+        Some(HomeGeo {
+            header: Rect::new(inset.x, header.y, inset.width, 1),
+            card,
+            flat: false,
+            logo: Rect::new(content.x, content.y, left, art.h as u16),
+            // In line with the labels of the menu (its marker and a blank come first).
+            tagline: Rect::new(right_x + 3, content.y, right_w.saturating_sub(3), 1),
+            menu: (0..n)
+                .map(|i| Rect::new(right_x, content.y + 2 + i, right_w, 1))
+                .collect(),
+            tip: Rect::new(inset.x, tip.y, inset.width, 1),
+            chips: Rect::new(inset.x, chips_a.y, inset.width, chips_a.height),
+            input: Rect::new(inset.x, input.y, inset.width, input.height),
+            foot: Rect::new(inset.x, foot.y, inset.width, 1),
+            art,
+        })
     }
 
     fn draw_home(&self, f: &mut Frame) {
@@ -1059,10 +1154,10 @@ impl App {
             pos,
             agents_a,
             _,
-            work,
             waiting,
             queue_a,
             chips_a,
+            work,
             input,
             foot,
         ] = Layout::vertical([
@@ -1075,10 +1170,11 @@ impl App {
             Constraint::Length(u16::from(
                 area.height >= 24 && (working.is_some() || card.is_some()),
             )),
-            Constraint::Length(u16::from(working.is_some())),
             Constraint::Length(card.as_ref().map_or(0, |c| c.lines.len() as u16)),
             Constraint::Length(u16::from(queued.is_some())),
             Constraint::Length(u16::from(chips.is_some()) + thumbs),
+            // The status line sits right on the prompt.
+            Constraint::Length(u16::from(working.is_some())),
             Constraint::Length(self.input_h(area.width)),
             Constraint::Length(1),
         ])
@@ -1098,19 +1194,27 @@ impl App {
             vec![]
         };
         for (i, l) in lines.iter().enumerate() {
-            if super::chat::is_fold_line(l) {
-                self.hit(
-                    Rect::new(chat.x, chat.y + i as u16, chat.width, 1),
-                    Hit::Tool(first + i),
-                );
-                // The hint at the end of a collapsed group's line folds that group alone.
-                if let Some(h) = l.spans.last().filter(|s| s.content.trim() == "ctrl+t") {
-                    let at = l.width().saturating_sub(h.content.trim().width()) as u16;
-                    self.hit(
-                        Rect::new(chat.x + at, chat.y + i as u16, 6, 1),
-                        Hit::Fold(first + i),
-                    );
-                }
+            let (row, at) = (first + i, chat.y + i as u16);
+            let whole = Rect::new(chat.x, at, chat.width, 1);
+            if self.group_rows.iter().any(|(r, _)| *r == row) {
+                // A band: the whole row opens or closes it.
+                self.hit(whole, Hit::Fold(row));
+            } else if super::chat::is_fold_line(l) {
+                // A tool call or subagent line opens the full output of its turn.
+                self.hit(whole, Hit::Tool(row));
+            }
+            if self.code_rows.iter().any(|(r, _)| *r == row)
+                && let Some(x) = super::nav::button_x(l, super::md::COPY)
+            {
+                let w = super::md::COPY.len() as u16;
+                self.hit(Rect::new(chat.x + x, at, w, 1), Hit::Copy(row));
+            }
+            if let Some(&(_, _, qi)) = self
+                .queued_rows
+                .iter()
+                .find(|(s, n, _)| (*s..s + n).contains(&row))
+            {
+                self.hit(whole, Hit::Queued(qi));
             }
         }
         // The pictures of the transcript: their rows are blank lines, painted over after the text.
@@ -1124,6 +1228,16 @@ impl App {
         f.render_widget(Paragraph::new(lines), chat);
         super::image::paint(f.buffer_mut(), chat, &pics);
         self.sel_paint(f.buffer_mut(), &extents);
+        // The block the last jump went to.
+        if let Some(r) = self
+            .block_at
+            .filter(|r| (first..first + chat.height as usize).contains(r))
+        {
+            th::hover_cells(
+                f.buffer_mut(),
+                Rect::new(chat.x, chat.y + (r - first) as u16, chat.width, 1),
+            );
+        }
         if off_bottom && self.scroll > 0 {
             let new = self.anchor.1.saturating_sub(self.bottom);
             let text = if new > 0 {
@@ -1257,7 +1371,7 @@ impl App {
         f.render_widget(line, foot);
     }
 
-    /// `≡ queued (2): first words…` above the prompt; a held queue says how to go on.
+    /// Above the prompt: a failed turn that waits for a limit to reset, or a queue that is held.
     fn queue_line(&self, w: usize) -> Option<Line<'static>> {
         let id = self.current.as_ref()?;
         // `⏸ limit — resumes at 14:40`: a failed turn that ripd will continue after the reset.
@@ -1272,30 +1386,17 @@ impl App {
             );
             return Some(Line::styled(clip(&text, w), th::WARNING.fg().bold()));
         }
+        // The messages that wait are drawn in the transcript, as the messages they will be.
         let q = self.queue.get(id)?;
-        let first = q.items.first()?;
-        let n = q.items.len();
-        let one = first.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if q.paused {
+        if q.paused && !q.items.is_empty() {
             let head = format!(
-                "{} queue paused ({n}) — Enter to resume",
-                icon(Icon::Paused)
+                "{} queue paused ({}) — Enter to resume",
+                icon(Icon::Paused),
+                q.items.len()
             );
             return Some(Line::styled(clip(&head, w), th::WARNING.fg().bold()));
         }
-        let head = format!("{} queued ({n}): ", icon(Icon::Queue));
-        let hint = " · ctrl+x";
-        let room = w.saturating_sub(head.width());
-        let (text, hint) = if one.width() + hint.width() <= room {
-            (one, hint)
-        } else {
-            (clip(&one, room), "")
-        };
-        Some(Line::from(vec![
-            Span::styled(head, th::WARNING.fg()),
-            Span::styled(text, th::WARNING.recede(0.4).fg()),
-            Span::styled(hint, th::MUTED.fg()),
-        ]))
+        None
     }
 
     /// `⎇ main ~/.t/projects/rip  Fix the tests` left, the context chip right once ripd reports
@@ -1328,9 +1429,9 @@ impl App {
             branch.as_deref(),
             &format!("{from}{role}{label}"),
             self.context_chip()
-                .map(|c| (2, c, None))
+                .map(|c| (2, c, Some(Hit::Usage)))
                 .into_iter()
-                .chain(self.usage_chip(w, false).map(|c| (3, c, None)))
+                .chain(self.usage_chip(w, false).map(|c| (3, c, Some(Hit::Usage))))
                 .chain(self.warning_chip().map(|c| (0, c, None)))
                 .chain(self.need_chip().map(|c| (1, c, Some(Hit::Need))))
                 .chain(self.host_chip(&t.id))
@@ -1499,19 +1600,15 @@ impl App {
                     "space · a all · enter · esc",
                 ]
             }
-            Some(Overlay::Orch(o)) => {
-                self.draw_orch(f, o, head, body);
-                &[
-                    "tab field · enter start · esc cancel",
-                    "tab · enter start · esc",
-                ]
-            }
+            Some(Overlay::Orch(o)) => self.draw_orch(f, o, head, body),
             Some(
                 Overlay::Settings(_)
                 | Overlay::Model(_)
                 | Overlay::Diff(_)
                 | Overlay::Viewer(_)
-                | Overlay::Rows(_),
+                | Overlay::Rows(_)
+                | Overlay::List(_)
+                | Overlay::Usage(_),
             )
             | None => &[],
         };
@@ -1838,61 +1935,6 @@ impl App {
             }));
         }
         f.render_widget(Paragraph::new(lines), body);
-    }
-
-    fn draw_orch(&self, f: &mut Frame, o: &OrchForm, head: Rect, body: Rect) {
-        let w = body.width as usize;
-        f.render_widget(bar("Orchestrate", "coordinator thread", w), head);
-        let row = |i: usize, label: &str, val: &str| {
-            let s = if i == o.field {
-                th::ACCENT.fg()
-            } else {
-                Style::new()
-            };
-            let room = w.saturating_sub(11);
-            let val = tail(val, room);
-            Line::from(vec![
-                Span::styled(format!(" {label:<9}"), s.bold()),
-                Span::styled(val, s),
-            ])
-        };
-        let lines = vec![
-            Line::styled(
-                format!(" in {}", short_path(&self.cwd, w.saturating_sub(4))),
-                th::MUTED.fg(),
-            ),
-            Line::default(),
-            row(0, "slug", &o.slug),
-            row(
-                1,
-                "provider",
-                if o.claude { "< claude >" } else { "< grok >" },
-            ),
-            row(2, "prompt", &o.prompt),
-            Line::default(),
-            Line::styled(
-                format!(
-                    " {}",
-                    fit(
-                        &[
-                            "one coordinator per slug · ctrl+p provider",
-                            "ctrl+p provider"
-                        ],
-                        w.saturating_sub(1)
-                    )
-                ),
-                th::MUTED.fg(),
-            ),
-        ];
-        f.render_widget(Paragraph::new(lines), body);
-        let text = [o.slug.as_str(), "", o.prompt.as_str()][o.field];
-        if o.field != 1 {
-            let room = w.saturating_sub(11);
-            f.set_cursor_position((
-                body.x + 10 + text.width().min(room) as u16,
-                body.y + 2 + o.field as u16,
-            ));
-        }
     }
 }
 

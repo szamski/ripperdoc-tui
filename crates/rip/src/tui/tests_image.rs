@@ -401,7 +401,7 @@ fn mmdc_renders_into_the_cache_and_a_failure_is_remembered() {
 }
 
 #[test]
-fn usage_shows_the_charts_when_there_is_room_and_not_when_there_is_none() {
+fn usage_shows_the_bars_and_scrolls_when_the_screen_is_short() {
     let (mut a, _l) = app();
     a.upsert(thread("t1"));
     a.screen = Screen::Thread;
@@ -427,16 +427,21 @@ fn usage_shows_the_charts_when_there_is_room_and_not_when_there_is_none() {
     };
     let tall = draw(&mut a, 40);
     assert!(
-        tall.contains("5h used") && tall.contains("42%") && tall.contains("5h time"),
+        tall.contains("used")
+            && tall.contains("42%")
+            && tall.contains("time")
+            && tall.contains('█'),
         "{tall}"
     );
-    // The text of the limits is still there.
     assert!(tall.contains("resets in"), "{tall}");
-    let short = draw(&mut a, 12);
+    // A short screen shows the top; the rest is a scroll away.
+    let short = draw(&mut a, 10);
     assert!(
-        !short.contains("5h used") && short.contains("resets in"),
+        short.contains("claude 5h") && !short.contains("allowed"),
         "{short}"
     );
+    a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+    assert!(draw(&mut a, 10).contains("allowed"));
 }
 
 /// Stage 1 x stage 2: the link and hover pass leaves the cells of a picture alone (a link there

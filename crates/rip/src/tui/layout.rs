@@ -1,10 +1,9 @@
 //! Spacing and the primitives screens are built from (stage B builds on these, not on `Style`s).
 //!
 //! # Scale
-//! `PAD_X` (2 columns left and right of content), `PAD_Y` (1 row above and below a block), `GAP` (1
-//! blank row between blocks). Below 60 columns (`NARROW`) the horizontal padding is 1 (`pad_x`), so a
-//! 40-45 column phone terminal keeps its margins without losing the text. Grok Build uses the same
-//! numbers (`xai-grok-pager-render/src/appearance/config.rs`: `outer_hpad` 2, `block_pad` 2,
+//! `PAD_X` (2 columns left and right of content), `PAD_Y` (1 row above and below a block). Below 60
+//! columns (`NARROW`) the horizontal padding is 1 (`pad_x`), so a 40-45
+//! column phone terminal keeps its margins without losing the text. Grok Build uses the same numbers (`xai-grok-pager-render/src/appearance/config.rs`: `outer_hpad` 2, `block_pad` 2,
 //! `outer_vpad` 1).
 //!
 //! # Colours
@@ -25,9 +24,6 @@
 //! - `card`: a popup: cleared, raised, framed, padded.
 //! - `spinner_span`: the one spinner (`icons::spinner`: `glyphs::braille_spinner_frames`).
 
-// The primitives of stage B are written and tested before the screens that use them.
-#![allow(dead_code)]
-
 use super::{
     icons::{self, Icon, icon},
     theme as th,
@@ -45,25 +41,12 @@ use unicode_width::UnicodeWidthStr;
 pub const PAD_X: u16 = 2;
 /// Rows of padding above and below a block.
 pub const PAD_Y: u16 = 1;
-/// Blank rows between blocks.
-pub const GAP: u16 = 1;
 /// Below this width paddings are 1.
 pub const NARROW: u16 = 60;
 
 /// Columns of padding left and right at width `w`.
 pub fn pad_x(w: u16) -> u16 {
     if w >= NARROW { PAD_X } else { 1 }
-}
-
-/// `area` without the horizontal padding.
-pub fn inset(area: Rect) -> Rect {
-    let p = pad_x(area.width);
-    Rect::new(
-        area.x + p,
-        area.y,
-        area.width.saturating_sub(2 * p),
-        area.height,
-    )
 }
 
 fn blanks(n: usize) -> Span<'static> {

@@ -1,13 +1,11 @@
-//! A scrollable text layer: `/help`, the full output of a turn's tools, `/usage`. Esc closes it,
+//! A scrollable text layer: the full output of a turn's tools. Esc closes it,
 //! `y` copies all of it to the clipboard (OSC 52, which also works over ssh; Rex ignores it, so
 //! `copy_out` hands the text to the clipboard tool of the machine too). The
 //! layer that lists things to act on (`/queue`, `/undo`, `/search`) is `lists`.
 
 use super::{
-    App, Hit, Overlay, STEP,
-    icons::{Icon, icon},
-    keys, lists, theme as th,
-    ui::{bar, clip, fit, fmt_tokens, fmt_wh, reset_in, unix_secs, wrap},
+    App, Hit, Overlay, STEP, lists, theme as th,
+    ui::{bar, clip, fit, wrap},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ratatui::{
@@ -38,8 +36,6 @@ pub(super) struct Viewer {
     total: usize,
     h: usize,
     pub note: String,
-    /// Bars above the text (`/usage`).
-    pub chart: Option<super::chart::Data>,
 }
 
 impl Viewer {
@@ -51,7 +47,6 @@ impl Viewer {
             total: 0,
             h: 10,
             note: String::new(),
-            chart: None,
         }
     }
 
@@ -73,24 +68,6 @@ pub(super) fn osc52(text: &str) -> String {
 /// A line of a layer is a heading when it starts at the left edge.
 fn heading(l: &str) -> bool {
     !l.is_empty() && !l.starts_with(' ')
-}
-
-/// A line of the transcript that opens a message of the user: `❯` first.
-pub(super) fn is_user_line(l: &Line) -> bool {
-    let mark = icon(Icon::Prompt);
-    l.spans
-        .iter()
-        .find(|s| !s.content.trim().is_empty())
-        .is_some_and(|s| s.content.trim() == mark)
-}
-
-/// Where in `lines` the user's messages start.
-pub(super) fn turn_rows<'a>(lines: impl Iterator<Item = &'a Line<'static>>) -> Vec<usize> {
-    lines
-        .enumerate()
-        .filter(|(_, l)| is_user_line(l))
-        .map(|(i, _)| i)
-        .collect()
 }
 
 /// The clipboard tools, the first one that starts wins.
@@ -190,72 +167,21 @@ impl App {
     }
 
     pub(super) fn open_help(&mut self) {
-        self.overlay = Some(Overlay::Viewer(Viewer::new("Keys", keys::help_text())));
+        self.overlay = Some(Overlay::List(super::modal::List::help()));
     }
 
     /// `/usage`: this thread's tokens, cost and context, and the limit windows of the account.
     pub(super) fn open_usage(&mut self) {
-        let mut t = String::new();
-        if let Some(u) = self.current.as_ref().and_then(|id| self.usage.get(id)) {
-            t.push_str("This thread\n");
-            if let Some(m) = &u.model {
-                t.push_str(&format!("  model    {m}\n"));
-            }
-            if let Some(max) = u.context_window.filter(|m| *m > 0) {
-                t.push_str(&format!(
-                    "  context  {} / {} ({:.0}%)\n",
-                    fmt_tokens(u.context_used),
-                    fmt_tokens(max),
-                    u.context_used as f64 * 100.0 / max as f64
-                ));
-            }
-            t.push_str(&format!(
-                "  tokens   in {} · out {} · cache read {} · written {}\n",
-                fmt_tokens(u.input_tokens),
-                fmt_tokens(u.output_tokens),
-                fmt_tokens(u.cache_read_tokens),
-                fmt_tokens(u.cache_write_tokens)
-            ));
-            if u.cost_usd > 0.0 {
-                t.push_str(&format!(
-                    "  cost     ${:.2} at list prices (not a bill on a subscription)\n",
-                    u.cost_usd
-                ));
-            }
-            if let Some(e) = u.eco.filter(|_| self.eco) {
-                t.push_str(&format!(
-                    "  energy   ~{} Wh (estimate)\n",
-                    fmt_wh((e.wh_min + e.wh_max) / 2.0)
-                ));
-            }
-            t.push('\n');
-        }
-        t.push_str("Limits\n");
-        let now = unix_secs();
-        let mut any = false;
-        for l in self.limits.iter().filter(|l| l.resets_at > now) {
-            any = true;
-            t.push_str(&format!(
-                "  {} {}  {:.0}% used · resets in {} · {}{}\n",
-                l.provider,
-                l.window.replace('_', " "),
-                l.used_pct,
-                reset_in(l.resets_at - now),
-                l.status.replace('_', " "),
-                if l.overage { " · overage" } else { "" }
-            ));
-        }
-        if !any {
-            t.push_str("  none reported\n");
-        }
-        let mut v = Viewer::new("Usage", t);
-        let d = super::chart::data(
-            &self.limits,
-            self.current.as_ref().and_then(|id| self.usage.get(id)),
-            super::chart::now(),
-        );
-        v.chart = Some(d).filter(|d| super::chart::height(d) > 0);
-        self.overlay = Some(Overlay::Viewer(v));
+        let thread = self
+            .current
+            .as_ref()
+            .and_then(|id| self.usage.get(id))
+            .cloned();
+        self.overlay = Some(Overlay::Usage(super::usage::Usage::new(
+            thread,
+            self.limits.clone(),
+            self.eco,
+        )));
     }
 
     /// The tool calls and results of the turn that holds line `at` of the transcript (the last
@@ -362,17 +288,6 @@ impl App {
         let w = area.width as usize;
         match self.overlay.take() {
             Some(Overlay::Viewer(mut v)) => {
-                // The charts go above the text when the screen has room for both.
-                let body = match v.chart.as_ref().map(|d| (super::chart::height(d), d)) {
-                    Some((h, d)) if body.height >= h + 10 => {
-                        let [top, rest] =
-                            Layout::vertical([Constraint::Length(h + 1), Constraint::Fill(1)])
-                                .areas(body);
-                        super::chart::draw(f.buffer_mut(), top, d);
-                        rest
-                    }
-                    _ => body,
-                };
                 let rows = rows_of(&v.text, w.saturating_sub(2));
                 (v.total, v.h) = (rows.len(), body.height as usize);
                 v.top = v.top.min(v.max());

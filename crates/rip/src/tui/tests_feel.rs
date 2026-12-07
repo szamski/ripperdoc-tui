@@ -601,34 +601,44 @@ fn a_question_mark_on_an_empty_prompt_and_slash_help_open_the_keys() {
     let (mut a, _l) = app();
     open(&mut a, "f700aa11-2", State::Idle);
     typed(&mut a, "?");
-    let Some(Overlay::Viewer(v)) = &a.overlay else {
+    let Some(Overlay::List(l)) = &a.overlay else {
         panic!("no help")
     };
-    assert!(v.text.contains("Ctrl+z") && v.text.contains("/undo"));
+    let keys = l.visible().len();
     for (w, h) in [(40, 20), (45, 24), (100, 30)] {
         let text = render(&mut a, w, h);
         assert!(
-            text.contains("Keys") && text.contains("[×]") && text.contains("Prompt"),
+            text.contains("Keys and commands")
+                && text.contains("[x]")
+                && text.contains("Conversation"),
             "{w}\n{text}"
         );
     }
-    // Paging, `y` and Esc.
+    // The arrows move the picked row, typing filters, Esc clears the filter and then closes.
     press(&mut a, KeyCode::PageDown);
-    let Some(Overlay::Viewer(v)) = &a.overlay else {
+    let Some(Overlay::List(l)) = &a.overlay else {
         panic!()
     };
-    assert!(v.top > 0);
+    assert!(l.sel > 1 && keys > 50);
+    typed(&mut a, "undo");
+    assert!(render(&mut a, 100, 30).contains("Ctrl+z"));
+    press(&mut a, KeyCode::Esc);
+    assert!(a.overlay.is_some());
     press(&mut a, KeyCode::Esc);
     assert!(a.overlay.is_none());
     // The close box works with a finger.
     a.input = "/help".into();
     press(&mut a, KeyCode::Enter);
     let text = render(&mut a, 45, 20);
-    let col = text.lines().next().unwrap().find("[×]").unwrap();
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("[x]"))
+        .unwrap();
     a.mouse_event(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: col as u16 + 1,
-        row: 0,
+        column: line[..line.find("[x]").unwrap()].chars().count() as u16 + 1,
+        row: row as u16,
         modifiers: KeyModifiers::NONE,
     });
     assert!(a.overlay.is_none());
@@ -638,7 +648,7 @@ fn a_question_mark_on_an_empty_prompt_and_slash_help_open_the_keys() {
     a.input.clear();
     a.go_home();
     typed(&mut a, "?");
-    assert!(matches!(a.overlay, Some(Overlay::Viewer(_))));
+    assert!(matches!(a.overlay, Some(Overlay::List(_))));
     // With an approval waiting a letter is the start of a reason, `?` too.
     a.overlay = None;
     let id = "f700aa11-3";
@@ -667,10 +677,10 @@ fn the_commands_do_what_their_keys_do() {
     run(&mut a, "/mouse");
     assert_ne!(a.mouse, before);
     run(&mut a, "/usage");
-    let Some(Overlay::Viewer(v)) = &a.overlay else {
+    let Some(Overlay::Usage(u)) = &a.overlay else {
         panic!("no usage")
     };
-    assert!(v.text.contains("Limits"));
+    assert!(u.text().contains("Limits"));
     a.overlay = None;
     // A word after a command without arguments is a message that starts with a slash.
     a.input = "/new feature in the parser".into();
@@ -809,9 +819,13 @@ fn copy_sends_the_last_reply_as_an_osc_52_sequence() {
     assert_eq!(a.status, "copied 3 lines");
     // `y` in a text layer copies all of it.
     a.emit.clear();
-    a.open_help();
+    a.open_usage();
+    let Some(Overlay::Usage(u)) = &a.overlay else {
+        panic!()
+    };
+    let want = viewer::osc52(&u.text());
     press(&mut a, KeyCode::Char('y'));
-    assert_eq!(a.emit, [viewer::osc52(&keys::help_text())]);
+    assert_eq!(a.emit, [want]);
     assert!(render(&mut a, 60, 20).contains("copied"));
     // Big texts are cut on a char boundary, whatever the terminal accepts.
     let big = "ł".repeat(100_000);
@@ -975,16 +989,19 @@ fn brackets_jump_between_the_users_messages() {
     let text = render(&mut a, 45, 16);
     assert!(text.contains("answer 12"), "{text}");
     assert_eq!(a.turns.len(), 12);
-    // `[` puts the previous message on the first row of the view, again and again.
-    let first_row = |t: &str| t.lines().nth(1).unwrap().trim().to_string();
-    typed(&mut a, "[");
-    assert_eq!(first_row(&render(&mut a, 45, 16)), "❯ q10");
-    typed(&mut a, "[");
-    assert_eq!(first_row(&render(&mut a, 45, 16)), "❯ q9");
-    // `]` goes forward, and past the last one it ends at the bottom.
+    // `[` puts the previous block (a message of the user or of the agent) on the first row of the
+    // view, again and again; `]` goes forward.
+    let first_row = |a: &mut App| render(a, 45, 16).lines().nth(1).unwrap().trim().to_string();
+    let mut seen = vec![];
+    for _ in 0..4 {
+        typed(&mut a, "[");
+        seen.push(first_row(&mut a));
+    }
+    assert_eq!(seen, ["┃ q11", "answer 10", "┃ q10", "answer 9"]);
     typed(&mut a, "]");
-    assert_eq!(first_row(&render(&mut a, 45, 16)), "❯ q10");
-    for _ in 0..3 {
+    assert_eq!(first_row(&mut a), seen[2]);
+    // Past the last block it ends at the bottom.
+    for _ in 0..8 {
         typed(&mut a, "]");
         render(&mut a, 45, 16);
     }

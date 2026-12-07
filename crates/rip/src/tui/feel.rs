@@ -275,7 +275,10 @@ impl App {
                 .iter()
                 .rev()
                 .find(|(r, _)| r.contains(at))
-                && !matches!(h, Hit::Input | Hit::Bar(_) | Hit::Menu(_) | Hit::Image(_))
+                && !matches!(
+                    h,
+                    Hit::Input | Hit::Bar(_) | Hit::Menu(_) | Hit::Image(_) | Hit::ModalRow(_)
+                )
             {
                 th::hover_cells(f.buffer_mut(), *r);
             }
@@ -452,7 +455,7 @@ impl App {
             "help" => self.open_help(),
             "mouse" => self.toggle_mouse(),
             "tools" => self.toggle_tools(),
-            "mode" | "home_mode" => self.cycle_mode(),
+            "mode" | "home_mode" => self.open_mode(),
             "threads" => self.open_picker(),
             "quit" => self.quit = true,
             "home_agent" => self.open_model(),

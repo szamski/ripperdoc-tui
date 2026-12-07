@@ -235,7 +235,7 @@ fn sgr(c: Color, bg: bool) -> String {
 }
 
 /// `buf` as text with ANSI colours (`cat` it in a terminal).
-fn ansi(buf: &Buffer) -> String {
+pub(super) fn ansi(buf: &Buffer) -> String {
     let a = buf.area;
     let mut out = String::new();
     for y in 0..a.height {

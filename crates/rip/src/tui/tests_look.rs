@@ -12,7 +12,7 @@ use ratatui::{
 use rip_proto::{Role, State};
 use std::{os::unix::net::UnixListener, sync::atomic::Ordering};
 
-fn app() -> (App, UnixListener) {
+pub(super) fn app() -> (App, UnixListener) {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("rk{}-{n}.sock", std::process::id()));
@@ -52,7 +52,7 @@ pub(super) fn thread(id: &str, state: State, title: &str, updated_at: i64) -> Th
     }
 }
 
-fn ev(thread: &str, seq: u64, kind: EventKind, payload: Value) -> Event {
+pub(super) fn ev(thread: &str, seq: u64, kind: EventKind, payload: Value) -> Event {
     Event {
         thread: thread.into(),
         seq,
@@ -62,7 +62,7 @@ fn ev(thread: &str, seq: u64, kind: EventKind, payload: Value) -> Event {
     }
 }
 
-fn open(a: &mut App, id: &str, state: State) {
+pub(super) fn open(a: &mut App, id: &str, state: State) {
     a.upsert(thread(id, state, "fix the build", 0));
     a.screen = Screen::Thread;
     a.current = Some(id.into());
@@ -110,7 +110,7 @@ fn request(id: &str, seq: u64, tool: &str, input: Value, qs: Option<Value>) -> E
     ev(id, seq, EventKind::ApprovalRequest, p)
 }
 
-fn limit(window: &str, pct: f64, status: &str) -> rip_proto::Limit {
+pub(super) fn limit(window: &str, pct: f64, status: &str) -> rip_proto::Limit {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -126,8 +126,9 @@ fn limit(window: &str, pct: f64, status: &str) -> rip_proto::Limit {
 }
 
 /// The main screens, by name.
-pub(super) const SCENES: [&str; 8] = [
-    "home", "thread", "approval", "ask", "settings", "picker", "agent", "limit",
+pub(super) const SCENES: [&str; 11] = [
+    "home", "thread", "approval", "ask", "settings", "picker", "agent", "limit", "help", "usage",
+    "mode",
 ];
 
 pub(super) fn scene(name: &str) -> (App, UnixListener) {
@@ -178,6 +179,30 @@ pub(super) fn scene(name: &str) -> (App, UnixListener) {
             )));
         }
         "limit" => a.net(Msg::Limits(vec![limit("five_hour", 100.0, "rejected")])),
+        "help" => a.open_help(),
+        "mode" => a.open_mode(),
+        "usage" => {
+            a.limits = vec![
+                limit("five_hour", 82.0, "allowed_warning"),
+                limit("seven_day", 18.0, "allowed"),
+            ];
+            a.usage.insert(
+                id.into(),
+                rip_proto::Usage {
+                    provider: "claude".into(),
+                    model: Some("claude-opus-4-7".into()),
+                    input_tokens: 12_400,
+                    output_tokens: 3_400,
+                    cache_read_tokens: 1_200_000,
+                    cache_write_tokens: 40_000,
+                    cost_usd: 0.42,
+                    context_used: 46_000,
+                    context_window: Some(256_000),
+                    eco: None,
+                },
+            );
+            a.open_usage();
+        }
         "home" => a.screen = Screen::Home,
         _ => {}
     }

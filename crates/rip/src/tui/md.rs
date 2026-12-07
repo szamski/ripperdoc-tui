@@ -24,6 +24,12 @@ fn gutter() -> bool {
 type Seg = (String, Style);
 
 pub(crate) fn render(src: &str, w: usize) -> Vec<Line<'static>> {
+    render_blocks(src, w).0
+}
+
+/// `render`, and the code blocks it drew: the row of each one's header (where its `[Copy]` is) and
+/// its code.
+pub(crate) fn render_blocks(src: &str, w: usize) -> (Vec<Line<'static>>, Vec<(usize, String)>) {
     let mut r = Renderer {
         w: w.max(1),
         ..Default::default()
@@ -39,8 +45,11 @@ pub(crate) fn render(src: &str, w: usize) -> Vec<Line<'static>> {
     if r.blank {
         r.out.pop();
     }
-    r.out
+    (r.out, r.copies)
 }
+
+/// The button on the header row of a code block.
+pub(crate) const COPY: &str = "[Copy]";
 
 /// A container that puts something in front of each of its lines (a quote bar, a list marker).
 struct Ctx {
@@ -81,6 +90,7 @@ struct Renderer {
     lists: Vec<Option<u64>>,
     code: Option<Code>,
     table: Option<Table>,
+    copies: Vec<(usize, String)>,
 }
 
 impl Renderer {
@@ -343,7 +353,7 @@ impl Renderer {
         // the right one carries the `↩` of a wrapped line.
         let lead = if gutter() { 2 } else { 1 };
         let inner = self.avail().saturating_sub(lead + 1).max(1);
-        let bg = th::BAND.bg_style();
+        let bg = th::RAISED.bg_style();
         let row = |spans: Vec<Span<'static>>, more: bool| {
             let used: usize = spans.iter().map(Span::width).sum();
             let mut v = vec![if gutter() {
@@ -360,10 +370,19 @@ impl Renderer {
             });
             v
         };
-        if !c.lang.is_empty() {
-            let label = Span::styled(clip_to(&c.lang, inner), bg.patch(dim()).italic());
-            self.emit(row(vec![label], false));
+        // The header row: the language left, `[Copy]` right (a click copies the code).
+        let button = inner >= COPY.len() + 2;
+        let room = inner.saturating_sub(if button { COPY.len() + 1 } else { 0 });
+        let label = clip_to(&c.lang, room);
+        let mut head = vec![Span::styled(label.clone(), bg.patch(dim()).italic())];
+        if button {
+            let fill = inner.saturating_sub(label.width() + COPY.len());
+            head.push(Span::styled(" ".repeat(fill), bg));
+            head.push(Span::styled(COPY, bg.patch(th::MUTED.fg()).bold()));
         }
+        self.copies
+            .push((self.out.len(), c.text.trim_end_matches('\n').to_string()));
+        self.emit(row(head, false));
         let mut hl = Hl::new(&c.lang);
         for line in c.text.trim_end_matches('\n').split('\n') {
             let rows = split_width(hl.line(&line.replace('\t', "    "), bg), inner);

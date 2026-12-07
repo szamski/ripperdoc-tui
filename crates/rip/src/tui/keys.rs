@@ -70,7 +70,7 @@ pub(super) struct Bind(
 
 pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
     (
-        "Prompt",
+        "Conversation",
         &[
             Bind(
                 "send",
@@ -133,7 +133,35 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "edit",
                 "write the prompt in $VISUAL / $EDITOR (/edit)",
             ),
-            Bind("help", "?", "help", "this list (on an empty prompt)"),
+            Bind(
+                "steer",
+                "Ctrl+s",
+                "steer",
+                "in a turn, the follow-up Enter does not do: queue it (or steer, when Settings make Enter queue)",
+            ),
+            Bind(
+                "stop",
+                "Esc Esc",
+                "stop",
+                "stop the turn (the second Esc within 0.8 s)",
+            ),
+            Bind(
+                "output",
+                "click",
+                "output",
+                "a tool line opens the full output of its turn (/output); [Copy] copies a code block; [stop] stops the turn",
+            ),
+            Bind(
+                "select",
+                "drag",
+                "copy",
+                "select text and copy it (Esc or a click lets go; Ctrl+g off: the terminal selects)",
+            ),
+        ],
+    ),
+    (
+        "Completion",
+        &[
             Bind(
                 "popup_accept",
                 "Tab",
@@ -145,21 +173,9 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
         ],
     ),
     (
-        "Thread",
+        "Navigation",
         &[
             Bind("home", "Esc", "home", "back to Home"),
-            Bind(
-                "stop",
-                "Esc Esc",
-                "stop",
-                "stop the turn (the second Esc within 0.8 s)",
-            ),
-            Bind(
-                "steer",
-                "Ctrl+s",
-                "steer",
-                "in a turn, the follow-up Enter does not do: queue it (or steer, when Settings make Enter queue)",
-            ),
             Bind(
                 "scroll",
                 "PgUp PgDn",
@@ -174,12 +190,42 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind("bottom", "Ctrl+e", "bottom", "the end of the transcript"),
             Bind(
-                "turns",
+                "blocks",
                 "[ ]",
-                "turns",
-                "your previous, next message (empty prompt; also Ctrl+↑ ↓)",
+                "blocks",
+                "the previous, next block: a message, a thought, a tool group (empty prompt; also Ctrl+↑ ↓)",
+            ),
+            Bind(
+                "fold",
+                "Enter",
+                "fold",
+                "open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same)",
             ),
             Bind("tools", "Ctrl+t", "tools", "fold or unfold all tool groups"),
+        ],
+    ),
+    (
+        "Threads",
+        &[
+            Bind("threads", "Ctrl+r", "threads", "pick a thread"),
+            Bind("new", "Ctrl+n", "new", "a new thread"),
+            Bind(
+                "next",
+                "Alt+n",
+                "next",
+                "the next thread that needs you (/next)",
+            ),
+            Bind(
+                "orch",
+                "Ctrl+o",
+                "orchestrate",
+                "Orchestrate: start a program or watch one (/orchestrate)",
+            ),
+        ],
+    ),
+    (
+        "Panes",
+        &[
             Bind(
                 "diff",
                 "F3",
@@ -210,19 +256,18 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "pop log",
                 "rip tail of this thread in a Rex pane (/pop log)",
             ),
+        ],
+    ),
+    (
+        "Settings",
+        &[
             Bind(
-                "output",
-                "click",
-                "output",
-                "a tool line opens the full output of its turn (/output)",
+                "mode",
+                "Shift+Tab",
+                "mode",
+                "the next permission mode; a click on it, or /mode, lists them all",
             ),
-            Bind(
-                "select",
-                "drag",
-                "copy",
-                "select text and copy it (Esc or a click lets go; Ctrl+g off: the terminal selects)",
-            ),
-            Bind("mode", "Shift+Tab", "mode", "the next permission mode"),
+            Bind("agent", "Ctrl+p", "agent", "agent, model and effort"),
             Bind(
                 "settings",
                 "F2",
@@ -230,26 +275,12 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "Settings: theme, colours, cleanup (/settings)",
             ),
             Bind(
-                "orch",
-                "Ctrl+o",
-                "orchestrate",
-                "the Orchestrate form (/orchestrate)",
-            ),
-            Bind("agent", "Ctrl+p", "agent", "agent, model and effort"),
-            Bind("threads", "Ctrl+r", "threads", "pick a thread"),
-            Bind("new", "Ctrl+n", "new", "a new thread"),
-            Bind(
-                "next",
-                "Alt+n",
-                "next",
-                "the next thread that needs you (/next)",
-            ),
-            Bind(
                 "mouse",
                 "Ctrl+g",
                 "mouse",
                 "wheel and touch scrolling on or off",
             ),
+            Bind("help", "?", "help", "this list (on an empty prompt)"),
             Bind(
                 "quit",
                 "Ctrl+q",
@@ -322,7 +353,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "home_mode",
                 "Shift+Tab",
                 "mode",
-                "the permission mode of the next thread",
+                "the permission mode of the next thread (a click lists them)",
             ),
             Bind(
                 "home_agent",
@@ -334,7 +365,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "home_orch",
                 "Ctrl+o",
                 "orchestrate",
-                "the Orchestrate form (/orchestrate)",
+                "Orchestrate: start a program or watch one (/orchestrate)",
             ),
             Bind(
                 "home_import",
@@ -455,7 +486,12 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd("home", "", "back to Home (Esc)", true),
     Cmd("next", "", "the next thread that needs you (Alt+n)", false),
     Cmd("model", "", "agent, model and effort (Ctrl+p)", false),
-    Cmd("mode", "", "the next permission mode (Shift+Tab)", false),
+    Cmd(
+        "mode",
+        "",
+        "pick the permission mode (Shift+Tab: the next one)",
+        false,
+    ),
     Cmd("tools", "", "fold or unfold the tool groups (Ctrl+t)", true),
     Cmd(
         "output",
@@ -504,7 +540,12 @@ pub(super) const CMDS: &[Cmd] = &[
         "write a prompt in $VISUAL / $EDITOR (Alt+e)",
         false,
     ),
-    Cmd("orchestrate", "", "start an orchestration (Ctrl+o)", false),
+    Cmd(
+        "orchestrate",
+        "",
+        "start or watch a program (Ctrl+o)",
+        false,
+    ),
     Cmd("import", "", "import T3 Code threads", false),
     Cmd(
         "mouse",
@@ -519,17 +560,15 @@ pub(super) fn command(name: &str) -> Option<&'static Cmd> {
     CMDS.iter().find(|c| c.0 == name)
 }
 
-/// What `/help` shows: every key of the table by section, then the commands.
-pub(super) fn help_text() -> String {
-    let mut out = String::new();
+/// What `/help` lists: (group, key, what), every key of the table by section, then the commands.
+/// The footer reads the same table, so the two cannot disagree.
+pub(super) fn help_rows() -> Vec<(&'static str, String, String)> {
+    let mut out = vec![];
     for (title, binds) in SECTIONS {
-        out.push_str(&format!("{title}\n"));
         for Bind(_, key, _, what) in *binds {
-            out.push_str(&format!("  {key:<12} {what}\n"));
+            out.push((*title, key.to_string(), what.to_string()));
         }
-        out.push('\n');
     }
-    out.push_str("Commands\n");
     for Cmd(name, arg, what, thread) in CMDS {
         let head = if arg.is_empty() {
             format!("/{name}")
@@ -537,7 +576,17 @@ pub(super) fn help_text() -> String {
             format!("/{name} {arg}")
         };
         let only = if *thread { " (in a thread)" } else { "" };
-        out.push_str(&format!("  {head:<18} {what}{only}\n"));
+        out.push(("Commands", head, format!("{what}{only}")));
+    }
+    out
+}
+
+/// `help_rows` as plain text (the tests read it).
+#[cfg(test)]
+pub(super) fn help_text() -> String {
+    let mut out = String::new();
+    for (group, key, what) in help_rows() {
+        out.push_str(&format!("{group}  {key}  {what}\n"));
     }
     out
 }

@@ -96,15 +96,16 @@ fn a_drag_over_two_partial_rows_copies_them_without_the_gutter() {
     assert_eq!(a.status, "copied 3 lines");
     assert_eq!(lit(&mut a, 45, 20), ["line of the answer", "second"]);
 
-    // Starting on the `❯` row from its first cell: the mark and the indent are not copied.
+    // Starting on the message's row from its first cell: the bar and the padding are not copied
+    // (the padding row under it and the gap before the reply are two blank rows).
     let (_, yu) = find(&screen, "hello there");
     a.emit.clear();
     down(&mut a, 1, yu);
     drag(&mut a, x1 + 5, y1);
     up(&mut a, x1 + 5, y1);
-    let want = "hello there\n\nfirst line of the answer\n\nsecond";
+    let want = "hello there\n\n\nfirst line of the answer\n\nsecond";
     assert_eq!(a.emit, [osc(want)]);
-    assert_eq!(a.status, "copied 5 lines");
+    assert_eq!(a.status, "copied 6 lines");
 }
 
 #[test]
@@ -168,8 +169,10 @@ fn a_press_without_movement_is_a_click_and_copies_nothing() {
     down(&mut a, x, y);
     drag(&mut a, x + 4, y);
     up(&mut a, x + 4, y);
-    assert!(matches!(a.overlay, Some(Overlay::Viewer(_))) && a.sel.is_none());
+    // The band is a button: it opens (no selection, nothing copied).
+    assert!(a.overlay.is_none() && a.sel.is_none());
     assert!(a.emit.is_empty());
+    assert!(render(&mut a, 60, 20).contains("Bash  ls"));
 }
 
 #[test]
