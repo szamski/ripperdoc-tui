@@ -20,7 +20,7 @@
 //!   (`scrollback/blocks/user.rs` `prompt_band_color_for`: the `bg_light` band behind a prompt).
 //! - `left_bar_block`: a dim `┃` bar and indented content (`scrollback/blocks/thinking.rs`
 //!   `body_rail_span`; `glyphs::accent_bar`).
-//! - `band_line`: a summary line on the band with a chevron (`glyphs::chevron`, `chevron_down`).
+//! - `band_line`: a summary line (no fill) with a chevron (`glyphs::chevron`, `chevron_down`).
 //! - `card`: a popup: cleared, raised, framed, padded.
 //! - `spinner_span`: the one spinner (`icons::spinner`: `glyphs::braille_spinner_frames`).
 
@@ -218,7 +218,8 @@ pub fn band_line(spans: Vec<Span<'static>>, w: usize, pad: usize, expanded: bool
     ];
     all.extend(body);
     all.push(blanks(w.saturating_sub(2 * pad + 2 + used) + pad));
-    Line::from(all).style(th::BAND.bg_style())
+    // No fill: in the conversation only the person's own message sits on a surface.
+    Line::from(all)
 }
 
 /// The frame and the padded inside of a popup (`card`).

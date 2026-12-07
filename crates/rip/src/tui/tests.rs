@@ -671,12 +671,14 @@ fn a_thread_shows_its_mode_and_attachments_in_the_transcript() {
         let text = render(&mut a, w, h);
         for want in [
             "what is this?",
-            "[img: red.png]",
+            "red.png",
             "[file: x.bin]",
             "claude · default · plan",
         ] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
+        // The picture under the block names it; no `[img: …]` chip on top of that.
+        assert!(!text.contains("[img: red.png]"), "{w}x{h}\n{text}");
     }
     a.current = Some(grok.into());
     assert!(render(&mut a, 45, 24).contains("grok · acp"));

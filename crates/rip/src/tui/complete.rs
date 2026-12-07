@@ -51,8 +51,10 @@ pub struct Trigger {
     pub query: String,
 }
 
-/// What the last word of `input` asks for. `/` only counts as the first character of the input,
-/// and a word with a `/` after it is a path (a dragged file), not a command.
+/// What the last word of `input` asks for. `/` starts a command at the start of the input and,
+/// mid-sentence, after whitespace (then only the agent's commands and skills, which are text the
+/// agent reads; the TUI's own commands work at the start only). A word with a `/` after it is a
+/// path (a dragged file), not a command.
 pub fn trigger(input: &str) -> Option<Trigger> {
     let start = input
         .char_indices()
@@ -61,7 +63,7 @@ pub fn trigger(input: &str) -> Option<Trigger> {
         .map_or(0, |(i, c)| i + c.len_utf8());
     let mut word = input[start..].chars();
     let kind = match word.next()? {
-        '/' if start == 0 => Kind::Command,
+        '/' => Kind::Command,
         '$' => Kind::Skill,
         '@' => Kind::File,
         _ => return None,
@@ -194,7 +196,7 @@ impl State {
             (self.last, self.sel) = (input.into(), 0);
         }
         let mut rows = match t.kind {
-            Kind::Command => commands(self, src),
+            Kind::Command => commands(self, src, t.start == 0),
             Kind::Skill => skills(self, src),
             Kind::File => files(self, src),
         };
@@ -293,16 +295,20 @@ fn agent_list(st: &mut State, src: &Sources) -> Vec<AgentCommand> {
     list
 }
 
-fn commands(st: &mut State, src: &Sources) -> Vec<Entry> {
-    // Commands of the TUI itself (`keys::CMDS`, typed as `/name`, handled before anything is sent).
-    let own = keys::CMDS.iter().filter(|c| !c.3 || src.thread).map(|c| {
-        let detail = if c.1.is_empty() {
-            c.2.into()
-        } else {
-            format!("{} · {}", c.1, c.2)
-        };
-        entry(format!("/{}", c.0), detail, format!("/{} ", c.0), c.0)
-    });
+fn commands(st: &mut State, src: &Sources, at_start: bool) -> Vec<Entry> {
+    // Commands of the TUI itself (`keys::CMDS`, typed as `/name`, handled before anything is sent):
+    // only at the start of the input, where they are run.
+    let own = keys::CMDS
+        .iter()
+        .filter(|c| at_start && (!c.3 || src.thread))
+        .map(|c| {
+            let detail = if c.1.is_empty() {
+                c.2.into()
+            } else {
+                format!("{} · {}", c.1, c.2)
+            };
+            entry(format!("/{}", c.0), detail, format!("/{} ", c.0), c.0)
+        });
     let agent = agent_list(st, src);
     let agent = agent
         .iter()
@@ -692,11 +698,13 @@ mod tests {
     }
 
     #[test]
-    fn slash_only_at_the_start_and_not_for_paths() {
+    fn slash_starts_a_word_and_not_for_paths() {
         assert_eq!(t("/"), Some((Kind::Command, 0, "".into())));
         assert_eq!(t("/con"), Some((Kind::Command, 0, "con".into())));
-        assert_eq!(t("fix /con"), None);
-        assert_eq!(t(" /con"), None);
+        assert_eq!(t("fix /con"), Some((Kind::Command, 4, "con".into())));
+        assert_eq!(t(" /con"), Some((Kind::Command, 1, "con".into())));
+        assert_eq!(t("fix src/con"), None);
+        assert_eq!(t("see /usr/bin"), None);
         assert_eq!(t("/attach x"), None);
         assert_eq!(t("/Users/me/pic.png"), None);
         assert_eq!(
@@ -812,6 +820,19 @@ mod tests {
             cwd,
             remote: false,
         }
+    }
+
+    #[test]
+    fn mid_sentence_slash_lists_only_the_agents_commands() {
+        let (a, mut st) = (agent(), State::default());
+        let p = st.popup("use /", &src(&a, "/nonexistent", true)).unwrap();
+        assert_eq!(p.start, 4);
+        let labels: Vec<&str> = p.rows.iter().map(|e| e.label.as_str()).collect();
+        assert!(
+            !labels.contains(&"/settings") && !labels.contains(&"/queue"),
+            "{labels:?}"
+        );
+        assert!(labels.contains(&"/context"), "{labels:?}");
     }
 
     #[test]

@@ -654,9 +654,14 @@ fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
         Delivery::Sent
     };
     let from = out.len();
+    // A picture drawn under the block (preview, or its name when it cannot be drawn) needs no
+    // `[img: …]` chip as well.
+    let pics = super::image::files(ev);
+    let mut chips = chip_names(&p["attachments"]);
+    chips.retain(|c| !pics.iter().any(|(_, n)| *c == format!("[img: {n}]")));
     out.extend(blocks::user_block(
         p["text"].as_str().unwrap_or_default(),
-        &chip_names(&p["attachments"]),
+        &chips,
         c.w,
         p["steer"] == true,
         delivery,
@@ -667,7 +672,7 @@ fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     m.users.push(from + 1);
     m.msgs.push(from + 1);
     drop(m);
-    for (path, name) in super::image::files(ev) {
+    for (path, name) in pics {
         let from = out.len();
         out.extend(super::image::block(&path, &name, c.w.saturating_sub(IND)));
         indent(out, from);
