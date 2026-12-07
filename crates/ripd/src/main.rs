@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use hub::Hub;
 use rip_proto::{
     AnswerParams, ApprovalParams, ConfigSetParams, ConfigureParams, CreateParams, DaemonState,
-    ForkParams, QueueRemoveParams, ReloadParams, Rpc, SearchParams, SendParams,
+    ForkParams, QueueRemoveParams, ReloadParams, RexParam, Rpc, SearchParams, SendParams,
     SnapshotRestoreParams, SnapshotTurnParams, SubscribeParams, T3ImportParams, T3ListParams,
     Thread, ThreadParams, home_dir,
     orch::{CODE_NOT_FOUND, CODE_NOT_INIT, CoordinatorParams, OrchCall},
@@ -271,9 +271,15 @@ fn daemon_status(hub: &Hub, st: &DaemonState) -> Value {
 
 async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> {
     Ok(match method {
-        "thread.create" => serde_json::to_value(hub.create(parse::<CreateParams>(params)?).await?)?,
+        "thread.create" => {
+            let rex: RexParam = parse(params.clone())?;
+            let p = parse::<CreateParams>(params)?;
+            serde_json::to_value(hub.create_at(p, rex.rex.as_deref()).await?)?
+        }
         "thread.send" => {
+            let rex: RexParam = parse(params.clone())?;
             let p: SendParams = parse(params)?;
+            hub.set_rex(&p.thread, rex.rex.as_deref());
             let text = match &p.from {
                 Some(from) => hub.relay_text(from, &p.thread, &p.text)?,
                 None => p.text,

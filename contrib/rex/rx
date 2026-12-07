@@ -4,7 +4,8 @@
 # Prints its output and exits with its status. The finished pane stays visible
 # until the next command in that window finishes (state in ~/.cache/rx).
 # RIPPERDOC_RX_SESSION/_APP (set by ripd for its agents) take priority; RX_WINDOW beats
-# RIPPERDOC_RX_WINDOW.
+# RIPPERDOC_RX_WINDOW. The session of the rip client the user works in (RIPPERDOC_RX_SESSION_FILE)
+# beats them all while that client's Rex block exists.
 # The window keeps a home pane: it lists the window's commands live (running
 # with elapsed time, finished with exit code and duration) and reports $RX_APP
 # (OSC 7501 app=, default claude-code), so Rex shows that agent's icon.
@@ -18,7 +19,7 @@
 # older panes.
 # rx --bg LABEL 'COMMAND' starts a long-running COMMAND (server, watch, test daemon) in a
 # pane labelled LABEL in the same session/window and prints its block id; stop it with
-# `rex block close -s SESSION BLOCK` (session = the folder name under ripd).
+# `rex block close -s SESSION BLOCK` (session = the rip client's, else the folder name, under ripd).
 # Rex down → runs locally and says so on stderr.
 osc_def='printf "\033]7501;state=%s:app=%s\033\\\\" "$1" "$2"'
 osc() { printf '\033]7501;state=%s:app=%s\033\\' "$1" "$2"; }
@@ -63,6 +64,14 @@ if ! rex whoami >/dev/null 2>&1; then
   exec sh -c "$*"
 fi
 session=${RIPPERDOC_RX_SESSION:-${RX_SESSION:-ripperdoc}}
+# Under ripd: the session of the rip client that last wrote to this thread. ripd keeps that
+# client's Rex block id in $RIPPERDOC_RX_SESSION_FILE (read on every command, like the window
+# file); `rex` takes a block id for -s and its JSON names the session's label, the one name used
+# from here on. No file, or the block is gone (rip closed): the session chosen above.
+if [ -n "${RIPPERDOC_RX_SESSION_FILE:-}" ] && [ -s "$RIPPERDOC_RX_SESSION_FILE" ]; then
+  client=$(rex window ls -s "$(head -n 1 "$RIPPERDOC_RX_SESSION_FILE")" --json 2>/dev/null | jq -r '.label // empty' 2>/dev/null)
+  [ -n "$client" ] && session=$client
+fi
 # An explicit RX_WINDOW wins (subagents name their own windows); otherwise the
 # thread title from ripd, which rewrites the file when the generated title arrives.
 window=${RIPPERDOC_RX_WINDOW:-agent}

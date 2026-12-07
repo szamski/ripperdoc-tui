@@ -444,10 +444,11 @@ fn main() -> Result<()> {
                 Prov::Acp => Provider::Acp { command },
             };
             let cwd = conn::host_path(&cwd.map_or_else(std::env::current_dir, Ok)?)?;
+            let params = json!({"provider": provider, "cwd": cwd, "prompt": prompt,
+                "worktree": worktree.map(|n| json!({"name": (!n.is_empty()).then_some(n)}))});
             let t = Conn::open()?.call(
                 "thread.create",
-                json!({"provider": provider, "cwd": cwd, "prompt": prompt,
-                    "worktree": worktree.map(|n| json!({"name": (!n.is_empty()).then_some(n)}))}),
+                conn::with_rex(params, conn::current().is_remote()),
             )?;
             println!("{}", t["id"].as_str().unwrap_or_default());
             Ok(())
@@ -464,9 +465,10 @@ fn main() -> Result<()> {
                 .map(|p| p.canonicalize().map(|p| json!({"path": p})))
                 .collect::<Result<_, _>>()
                 .context("--attach")?;
+            let params = json!({"thread": id, "text": text, "attachments": files});
             c.call(
                 "thread.send",
-                json!({"thread": id, "text": text, "attachments": files}),
+                conn::with_rex(params, conn::current().is_remote()),
             )?;
             Ok(())
         }

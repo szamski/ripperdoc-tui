@@ -225,6 +225,7 @@ impl Hub {
         self.reconfigured.lock().unwrap().remove(id);
         let _ = std::fs::remove_dir_all(self.home.join("attachments").join(id));
         let _ = std::fs::remove_file(self.home.join("rx").join(id));
+        let _ = std::fs::remove_file(self.rex_file(id));
         let _ = self.eph.send(Eph {
             thread: id.into(),
             method: "thread_removed",

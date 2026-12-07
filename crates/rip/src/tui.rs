@@ -2418,6 +2418,8 @@ impl App {
         let first = if files.is_empty() { &prompt } else { &None };
         let (host, cwd) = self.new_place();
         let params = self.create_params_in(first, &cwd);
+        let params =
+            crate::conn::with_rex(params, host.is_some() || crate::conn::current().is_remote());
         let Some(t) = self
             .call_on(host, "thread.create", params)
             .and_then(|t| self.thread_from(host, t))
@@ -2461,11 +2463,10 @@ impl App {
             .iter()
             .map(|p| json!({"path": p, "mime": attach::mime(p)}))
             .collect();
-        self.call(
-            "thread.send",
-            json!({"thread": id, "text": text, "attachments": files, "mode": mode}),
-        )
-        .is_some()
+        let remote = self.unscope(id).0.is_some() || crate::conn::current().is_remote();
+        let params = json!({"thread": id, "text": text, "attachments": files, "mode": mode});
+        self.call("thread.send", crate::conn::with_rex(params, remote))
+            .is_some()
     }
 
     fn thread_key(&mut self, k: KeyEvent) {

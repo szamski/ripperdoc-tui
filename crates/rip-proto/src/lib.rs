@@ -524,6 +524,15 @@ pub struct ThreadParams {
     pub thread: ThreadId,
 }
 
+/// `thread.create` and `thread.send` also take `rex`, read apart from their own params: the
+/// `REX_BLOCK` (`block:<id>`) of the Rex pane a client on the same machine runs in. The agent's
+/// `rx` opens its windows in that pane's session. Clients never send it to a remote ripd.
+#[derive(Debug, Default, Deserialize)]
+pub struct RexParam {
+    #[serde(default)]
+    pub rex: Option<String>,
+}
+
 /// `thread.delete`. `force` also deletes the git-ignored files of the thread's worktree (target/,
 /// node_modules/ ...), which ripd otherwise reports with `CODE_NEEDS_FORCE` and leaves alone.
 #[derive(Debug, Serialize, Deserialize)]

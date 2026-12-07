@@ -137,6 +137,19 @@ pub fn current() -> Target {
     SELECTED.get().cloned().unwrap_or(Target::Local)
 }
 
+/// `params` of a `thread.create`/`thread.send` with the Rex pane this client runs in (`REX_BLOCK`)
+/// as `rex`, so ripd points the agent's `rx` windows at this session. Only for a ripd on this
+/// machine (`remote`: false): a remote one cannot reach this Rex.
+pub fn with_rex(mut params: Value, remote: bool) -> Value {
+    if !remote
+        && let Ok(block) = std::env::var("REX_BLOCK")
+        && block.starts_with("block:")
+    {
+        params["rex"] = block.into();
+    }
+    params
+}
+
 /// `--remote URL --token T`: an ad-hoc remote that is not saved.
 pub fn set_remote(url: &str, token: &str) -> Result<()> {
     select(Target::remote("", url, token).with_context(|| format!("invalid --remote '{url}'"))?);

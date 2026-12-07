@@ -61,7 +61,9 @@ It needs `rex` and `jq`. When Rex is not available it runs the command locally a
 | `RX_APP` | the `app=` reported, i.e. which agent icon Rex shows | `claude-code` |
 | `RX_OWNER` | pid whose exit closes the window | the first non-shell parent |
 
-ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE` and `RIPPERDOC_RX_APP` for its agents. These take priority over `RX_SESSION` and `RX_APP`, while `RX_WINDOW` beats `RIPPERDOC_RX_WINDOW`.
+ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_SESSION_FILE` and `RIPPERDOC_RX_APP` for its agents. These take priority over `RX_SESSION` and `RX_APP`, while `RX_WINDOW` beats `RIPPERDOC_RX_WINDOW`.
+
+Agent windows open in the Rex session where your `rip` runs. When `rip` (TUI or CLI) runs in Rex and talks to the ripd on the same machine, `thread.create` and `thread.send` carry the pane's `REX_BLOCK` as `rex`. ripd keeps the last one per thread in `$RIPPERDOC_HOME/rx/<thread>.session`, and `rx` reads that file on every command, so a running agent follows you without a restart. A thread you resume or write to from another pane moves with you. It is never sent to a remote host. Without a client session, or when that pane is gone (you closed `rip`), `rx` uses `RIPPERDOC_RX_SESSION`: the name of the thread's folder.
 
 For long-running commands (servers, watchers), `rx --bg LABEL 'COMMAND'` starts the command in a labelled pane and prints its block id.
 

@@ -28,6 +28,7 @@ pub use usage::Spent;
 mod fork;
 mod life;
 pub use life::NeedsForce;
+mod rex;
 mod routines;
 pub use routines::Hook;
 mod search;
@@ -1154,7 +1155,11 @@ impl Hub {
         .env("RIPPERDOC_RX_SESSION", session)
         .env("RIPPERDOC_RX_WINDOW", rx_window(t))
         .env("RIPPERDOC_RX_APP", app)
-        .env("RIPPERDOC_RX_WINDOW_FILE", file);
+        .env("RIPPERDOC_RX_WINDOW_FILE", file)
+        .env("RIPPERDOC_RX_SESSION_FILE", self.rex_file(&t.id))
+        // The pane ripd was started from: an agent is not in it, and `rex` or `rip` run by the
+        // agent would take it for the agent's own.
+        .env_remove("REX_BLOCK");
         no_resume_token(&mut cmd);
         cmd
     }
@@ -1435,6 +1440,11 @@ impl Hub {
     }
 
     pub async fn create(self: &Arc<Self>, p: CreateParams) -> Result<Thread> {
+        self.create_at(p, None).await
+    }
+
+    /// `create` for a client that runs in the Rex pane `rex` (see `set_rex`).
+    pub async fn create_at(self: &Arc<Self>, p: CreateParams, rex: Option<&str>) -> Result<Thread> {
         if matches!(&p.provider, Provider::Acp { command } if command.is_empty()) {
             bail!("acp provider needs a command");
         }
@@ -1532,6 +1542,11 @@ impl Hub {
             created_by,
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
+        // A thread an agent makes keeps working in the creator's session.
+        let rex = rex
+            .map(str::to_owned)
+            .or_else(|| self.rex_of(t.created_by.as_deref()?));
+        self.set_rex(&t.id, rex.as_deref());
         if let Some(prompt) = p.prompt {
             self.send(&t.id, prompt, vec![], SendMode::Auto).await?;
         }

@@ -198,7 +198,7 @@ fn claude_model_subagent_title_and_rex_environment() {
     let id = c.call(
         "thread.create",
         json!({"provider": {"claude": {"permission_mode": "default"}}, "cwd": cwd,
-               "prompt": "please fix the login redirect"}),
+               "prompt": "please fix the login redirect", "rex": "block:01a2-feed"}),
     )["id"]
         .as_str()
         .unwrap()
@@ -299,12 +299,30 @@ fn claude_model_subagent_title_and_rex_environment() {
             "RIPPERDOC_RX_WINDOW_FILE={}",
             home.join("rx").join(&id).display()
         ),
+        format!(
+            "RIPPERDOC_RX_SESSION_FILE={}",
+            home.join("rx").join(format!("{id}.session")).display()
+        ),
     ] {
         assert!(env.lines().any(|l| l == line), "{line} in {env}");
     }
     assert!(
         env.lines().any(|l| l.starts_with("RIPPERDOC_RX_WINDOW=")),
         "{env}"
+    );
+    // The Rex pane the creating client sent, kept for `rx`; a later message replaces it.
+    let session = home.join("rx").join(format!("{id}.session"));
+    assert_eq!(
+        std::fs::read_to_string(&session).unwrap(),
+        "block:01a2-feed"
+    );
+    c.call(
+        "thread.send",
+        json!({"thread": id, "text": "again", "rex": "block:01a2-beef"}),
+    );
+    assert_eq!(
+        std::fs::read_to_string(&session).unwrap(),
+        "block:01a2-beef"
     );
 
     // With the title in the config off, the next thread keeps the title of its prompt.
