@@ -258,7 +258,7 @@ fn delegate_report_wake_and_restart() {
             .as_array()
             .unwrap()
             .len(),
-        13
+        16
     );
 
     // A brief with a missing field is refused: no unit, no worker thread.

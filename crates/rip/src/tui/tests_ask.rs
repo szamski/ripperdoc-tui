@@ -21,6 +21,8 @@ fn app() -> (App, UnixListener) {
     std::fs::remove_file(&path).unwrap();
     let mut a = App::new(conn);
     a.anim = false;
+    // A verification run may set RIPPERDOC_NO_NOTIFY; these tests are about the statuses.
+    a.quiet = false;
     // Never the developer's own config (the notification settings are read from it).
     a.home = std::env::temp_dir().join(format!("ra-home-{}-{n}", std::process::id()));
     std::fs::create_dir_all(&a.home).unwrap();
@@ -527,6 +529,8 @@ fn change(a: &mut App, id: &str, state: State) {
 #[test]
 fn notices_follow_focus_event_and_settings() {
     let (mut a, _l) = app();
+    // System notices are for a machine without Rex; with it, Rex tells.
+    (a.in_rex, a.quiet, a.rex_up) = (false, false, || false);
     let id = "b0b0b0b0-1";
     a.net(Msg::Snapshot(vec![thread(id, State::Idle)]));
     assert!(a.notices.is_empty(), "a snapshot is not news");

@@ -117,6 +117,11 @@ pub struct AStep {
     pub denied: Vec<AStep>,
     /// A command that really runs (through `rx` into a Rex pane when there is one).
     pub run: Option<String>,
+    /// A subagent of this thread (Grok's `subagent_spawned`): its description, and the `steps` it
+    /// plays (its tool calls) while the thread's card lists it as running.
+    pub subagent: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<AStep>,
     /// A child thread of this one: its agent and first message (`prompt`).
     pub child: Option<String>,
     pub prompt: Option<String>,
@@ -159,6 +164,10 @@ pub enum Step {
         denied: Vec<Step>,
     },
     Run(String),
+    Sub {
+        desc: String,
+        steps: Vec<Step>,
+    },
     Child {
         agent: String,
         prompt: String,
@@ -185,6 +194,7 @@ impl AStep {
             self.edit.is_some(),
             self.ask.is_some(),
             self.run.is_some(),
+            self.subagent.is_some(),
             self.child.is_some(),
             self.delegate.is_some(),
             self.orch.is_some(),
@@ -194,7 +204,7 @@ impl AStep {
         ];
         ensure!(
             set.iter().filter(|b| **b).count() == 1,
-            "a step needs exactly one of think, say, wait, used, tool, edit, ask, run, child, delegate, orch, code, mermaid, image"
+            "a step needs exactly one of think, say, wait, used, tool, edit, ask, run, subagent, child, delegate, orch, code, mermaid, image"
         );
         let text = |v: Option<String>, key: &str| v.with_context(|| format!("`{key}` is missing"));
         let steps = |v: Vec<AStep>| v.into_iter().map(AStep::into_step).collect::<Result<_>>();
@@ -227,6 +237,11 @@ impl AStep {
             }
         } else if let Some(c) = self.run {
             Step::Run(c)
+        } else if let Some(desc) = self.subagent {
+            Step::Sub {
+                desc,
+                steps: steps(self.steps)?,
+            }
         } else if let Some(agent) = self.child {
             Step::Child {
                 agent,

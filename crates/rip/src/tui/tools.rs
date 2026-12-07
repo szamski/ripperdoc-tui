@@ -17,12 +17,13 @@ pub(super) enum Status {
 }
 
 /// A line of an expanded block: a tool call of the subagent, or the error one of them ended in.
+#[derive(Clone)]
 pub(super) struct Child {
     pub text: String,
     pub failed: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Sub {
     pub desc: String,
     /// What the `task` events said last; they win over the parent's tool result, which for a
@@ -39,6 +40,9 @@ pub(super) struct Sub {
     /// for a subagent only its children told of.
     pub home: u64,
     pub children: Vec<Child>,
+    /// The transcript of a background agent: the `output_file:` its tool result names. Its own
+    /// work does not come through the stream, this file is where it is.
+    pub output: Option<String>,
 }
 
 impl Sub {
@@ -90,6 +94,12 @@ fn first_line(s: &str) -> String {
         .to_string()
 }
 
+/// The path after `output_file: ` in the text of a tool result.
+fn output_file(text: &str) -> Option<String> {
+    let rest = text.split_once("output_file: ")?.1;
+    rest.split_whitespace().next().map(String::from)
+}
+
 pub(super) fn subs(evs: &[Event]) -> Subs {
     let mut out = Subs::default();
     for e in evs {
@@ -139,6 +149,7 @@ pub(super) fn subs(evs: &[Event]) -> Subs {
                     out.events += 1;
                 } else if let Some(s) = out.by_id.get_mut(id) {
                     s.result = Some(p["is_error"] == true);
+                    s.output = output_file(&flat(&p["content"])).or(s.output.take());
                     out.events += 1;
                 }
             }
@@ -283,6 +294,37 @@ mod tests {
             "Exploring 2 files, 1 search, running 1 command, editing 1 file, writing 1 file"
         );
         assert_eq!(now(&["mcp__x__y"]), "Using 1 tool");
+    }
+
+    #[test]
+    fn a_background_agent_names_its_transcript() {
+        let text = "Async agent launched.\noutput_file: /tmp/c/tasks/a1.output\nDo NOT read it";
+        assert_eq!(output_file(text).as_deref(), Some("/tmp/c/tasks/a1.output"));
+        assert_eq!(output_file("Count: 3 files"), None);
+        let call = |seq, kind, payload| Event {
+            thread: "t".into(),
+            seq,
+            ts: 0,
+            kind,
+            payload,
+        };
+        let evs = [
+            call(
+                1,
+                EventKind::ToolCall,
+                serde_json::json!({"id": "a", "name": "Agent", "input": {"description": "scan"}}),
+            ),
+            call(
+                2,
+                EventKind::ToolResult,
+                serde_json::json!({"id": "a", "content": text}),
+            ),
+        ];
+        let subs = subs(&evs);
+        assert_eq!(
+            subs.by_id["a"].output.as_deref(),
+            Some("/tmp/c/tasks/a1.output")
+        );
     }
 
     #[test]

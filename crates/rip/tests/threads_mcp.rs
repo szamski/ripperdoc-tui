@@ -206,25 +206,35 @@ fn until<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
 }
 
 const THREAD_TOOLS: [&str; 4] = ["thread_create", "thread_send", "thread_read", "thread_list"];
+const TERMINAL_TOOLS: [&str; 3] = ["terminal_list", "terminal_read", "terminal_send"];
 
 #[test]
 fn every_thread_lists_the_thread_tools_and_reload_only_in_the_repository() {
     let w = world("list");
     let root = w.root_thread();
-    // A plain thread outside the repository: the four thread tools.
+    // A plain thread outside the repository: the four thread tools and the three terminal tools.
     let mut plain = w.mcp(&root, &["--plain"], &w.cwd);
-    assert_eq!(plain.names(), THREAD_TOOLS);
+    assert_eq!(
+        plain.names(),
+        [THREAD_TOOLS.as_slice(), &TERMINAL_TOOLS].concat()
+    );
     // In the repository `reload` joins them (the old flag still works).
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut in_repo = w.mcp(&root, &["--reload-only"], repo);
     let names = in_repo.names();
     assert_eq!(names[..4], THREAD_TOOLS);
-    assert_eq!(names[4..], ["reload"]);
+    assert_eq!(names[4..7], TERMINAL_TOOLS);
+    assert_eq!(names[7..], ["reload"]);
     // A coordinator keeps its orchestrator tools and has the thread tools besides.
     let mut coordinator = w.mcp(&root, &[], &w.cwd);
     let names = coordinator.names();
     assert!(names.contains(&"delegate".to_string()) && names.contains(&"inbox_drain".to_string()));
-    assert!(THREAD_TOOLS.iter().all(|t| names.contains(&t.to_string())));
+    assert!(
+        [THREAD_TOOLS.as_slice(), &TERMINAL_TOOLS]
+            .concat()
+            .iter()
+            .all(|t| names.contains(&t.to_string()))
+    );
     assert!(!names.contains(&"reload".to_string()));
 }
 

@@ -7,7 +7,7 @@
 
 use std::{
     os::unix::fs::PermissionsExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     time::{Duration, Instant},
 };
@@ -16,9 +16,11 @@ const FAKE_REX: &str = r#"#!/bin/sh
 D=$FAKE_REX_DIR
 # rx puts its own bound in front: `rex --timeout 5s CMD ...`.
 [ "$1" = --timeout ] && shift 2
+echo "$*" >> "$D/calls"
 case $1 in
   whoami) exit 0 ;;
-  ls) echo '{"sessions":[{"label":"fakes"}]}' ;;
+  ls) if [ -n "$FAKE_SLOW_NEW" ] && [ ! -f "$D/made" ]; then echo '{"sessions":[]}'; else echo '{"sessions":[{"label":"fakes"}]}'; fi ;;
+  new) [ -z "$FAKE_SLOW_NEW" ] || sleep 0.5; echo x >> "$D/new.log"; touch "$D/made" ;;
   window) [ "$2" != ls ] || echo '{"windows":[{"label":"rip-jobs","layers":[{"blocks":[{"block_id":"b0"}]}]}]}' ;;
   run)
     shift; w=
@@ -28,7 +30,7 @@ case $1 in
     rm -f "$D/rc" "$D/in"; mkfifo "$D/in"
     (sleep 20 > "$D/in" &) > /dev/null 2>&1
     ("$@" < "$D/in" > "$D/out" 2>&1; echo $? > "$D/rc.tmp"; mv "$D/rc.tmp" "$D/rc") > /dev/null 2>&1 &
-    echo '{"block_ids":["b1"]}'
+    echo '{"block_ids":["b1"],"window_id":"w1"}'
     [ -z "$w" ] || exec "$0" wait b1 ;;
   wait)
     shift; lim=
@@ -53,14 +55,14 @@ struct Run {
     took: Duration,
     /// What rx wrote to its job state file (`~/.cache/rx/jobs-*`).
     jobs: String,
+    /// The logs it left (`~/.cache/rx/out/*.log`), one after the other.
+    logs: String,
+    /// Every call it (and its window) made to the fake `rex`, one per line.
+    calls: String,
 }
 
-/// `rx COMMAND` against the fake Rex. `env` adds to a clean environment (no RIPPERDOC_RX_*).
-fn rx(name: &str, command: &str, env: &[(&str, &str)]) -> Option<Run> {
-    if Command::new("jq").arg("--version").output().is_err() {
-        eprintln!("jq missing: skipped");
-        return None;
-    }
+/// A directory with the fake `rex` in it and a home of its own.
+fn setup(name: &str) -> PathBuf {
     let base = std::env::temp_dir().join(format!("rr-rx-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
     let bin: PathBuf = base.join("bin");
@@ -69,25 +71,52 @@ fn rx(name: &str, command: &str, env: &[(&str, &str)]) -> Option<Run> {
     let fake = bin.join("rex");
     std::fs::write(&fake, FAKE_REX).unwrap();
     std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    base
+}
+
+/// `rx COMMAND` in `base` (from `setup`). `env` adds to a clean environment (no RIPPERDOC_RX_*).
+fn rx_command(base: &Path, command: &str, env: &[(&str, &str)]) -> Command {
     let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../contrib/rex/rx");
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    let t = Instant::now();
-    let out = Command::new("sh")
-        .arg(&script)
+    let path = format!(
+        "{}:{}",
+        base.join("bin").display(),
+        std::env::var("PATH").unwrap()
+    );
+    let mut c = Command::new("sh");
+    c.arg(&script)
         .arg(command)
         .env_clear()
         .env("PATH", path)
         .env("HOME", base.join("home"))
-        .env("FAKE_REX_DIR", &base)
+        .env("FAKE_REX_DIR", base)
         .env("RX_SESSION", "fakes")
         .env("RX_WINDOW", "w")
         .env("RX_OWNER", "1")
+        // The commands of most of these tests are for the window; the others say `RX_REX=`.
+        .env("RX_REX", "1")
         // A regression that waits for ever must fail this test, not hang it.
         .env("RX_MAX_WAIT", "15")
         .envs(env.iter().copied())
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
+        .stdin(std::process::Stdio::null());
+    c
+}
+
+fn have_jq() -> bool {
+    let ok = Command::new("jq").arg("--version").output().is_ok();
+    if !ok {
+        eprintln!("jq missing: skipped");
+    }
+    ok
+}
+
+/// `rx COMMAND` against the fake Rex.
+fn rx(name: &str, command: &str, env: &[(&str, &str)]) -> Option<Run> {
+    if !have_jq() {
+        return None;
+    }
+    let base = setup(name);
+    let t = Instant::now();
+    let out = rx_command(&base, command, env).output().unwrap();
     let jobs = std::fs::read_dir(base.join("home/.cache/rx"))
         .into_iter()
         .flatten()
@@ -95,8 +124,17 @@ fn rx(name: &str, command: &str, env: &[(&str, &str)]) -> Option<Run> {
         .filter(|e| e.file_name().to_string_lossy().starts_with("jobs-"))
         .filter_map(|e| std::fs::read_to_string(e.path()).ok())
         .collect();
+    let logs = std::fs::read_dir(base.join("home/.cache/rx/out"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect();
+    let calls = std::fs::read_to_string(base.join("calls")).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&base);
     Some(Run {
+        logs,
+        calls,
         jobs,
         code: out.status.code().unwrap_or(-1),
         out: String::from_utf8_lossy(&out.stdout).into(),
@@ -159,7 +197,7 @@ fn a_job_is_recorded_with_the_id_of_its_call_and_its_status() {
     assert_eq!(r.code, 3, "{} / {}", r.out, r.err);
     assert_eq!(r.out.trim(), "hi", "{}", r.out);
     let lines: Vec<Vec<&str>> = r.jobs.lines().map(|l| l.split('\t').collect()).collect();
-    assert_eq!(lines.len(), 2, "{}", r.jobs);
+    assert_eq!(lines.len(), 3, "{}", r.jobs);
     // S ID START PID SESSION BLOCK CALL THREAD CWD LABEL COMMAND
     let s = &lines[0];
     assert_eq!(
@@ -169,6 +207,9 @@ fn a_job_is_recorded_with_the_id_of_its_call_and_its_status() {
     );
     assert_eq!(s[10], "echo hi; exit 3");
     assert_eq!((lines[1][0], lines[1][1], lines[1][3]), ("E", s[1], "3"));
+    // The window is closed once the job is over, and says so.
+    assert_eq!((lines[2][0], lines[2][1]), ("P", s[1]), "{}", r.jobs);
+    assert!(r.calls.contains("block close -s fakes b1"), "{}", r.calls);
     // An id that is more than one safe word is not recorded.
     let Some(r) = rx("jobs2", "true", &[("RX_CALL", "a b;x")]) else {
         return;
@@ -192,4 +233,253 @@ fn a_timed_out_job_is_recorded_as_124_so_that_it_is_not_pruned() {
         "{}",
         r.jobs
     );
+}
+
+#[test]
+fn rx_calls_made_together_make_the_session_once() {
+    // Two rx that look for the session before either has made it: without the lock both made one
+    // (two `rip-jobs` sessions). The fake `rex new` takes half a second.
+    if !have_jq() {
+        return;
+    }
+    let base = setup("race");
+    let env = [("FAKE_SLOW_NEW", "1"), ("RX_MAX_WAIT", "5")];
+    let started: Vec<_> = (0..3)
+        .map(|_| {
+            let mut c = rx_command(&base, "true", &env);
+            c.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            c.spawn().unwrap()
+        })
+        .collect();
+    for mut c in started {
+        c.wait().unwrap();
+    }
+    let made = std::fs::read_to_string(base.join("new.log")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(made.lines().count(), 1, "sessions made: {made:?}");
+}
+
+/// Harmless stand-ins for the commands the heuristic knows by name: they only say they ran.
+fn shims(base: &Path) {
+    for n in [
+        "npm", "pnpm", "vite", "docker", "cargo", "git", "watch", "uvicorn", "kubectl", "tsc",
+    ] {
+        let f = base.join("bin").join(n);
+        std::fs::write(&f, "#!/bin/sh\necho \"shim $0 $*\"\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+/// Did `command` go to Rex (a window was made for it)?
+fn goes_to_rex(command: &str) -> bool {
+    let base = setup("heur");
+    shims(&base);
+    let out = rx_command(&base, command, &[("RX_REX", "")])
+        .output()
+        .unwrap();
+    let calls = std::fs::read_to_string(base.join("calls")).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(out.status.success(), "{command}: {out:?}");
+    calls.lines().any(|l| l.starts_with("run "))
+}
+
+#[test]
+fn what_does_not_end_by_itself_goes_to_rex_and_the_rest_runs_here() {
+    if !have_jq() {
+        return;
+    }
+    for long in [
+        "npm run dev",
+        "cd /tmp && pnpm dev --port 3000",
+        "PORT=3000 npm start",
+        "vite",
+        "uvicorn app:app --reload",
+        "cargo watch -x test",
+        "watch ls",
+        "tsc --noEmit --watch",
+        "kubectl port-forward svc/x 80",
+        "docker compose up",
+    ] {
+        assert!(goes_to_rex(long), "{long} should run in Rex");
+    }
+    for short in [
+        "git log --oneline -3",
+        "cargo test --workspace",
+        "npm run build",
+        "vite build",
+        "tail -n 5 /dev/null",
+        "docker compose up -d",
+        "ls -la",
+    ] {
+        assert!(!goes_to_rex(short), "{short} should run here");
+    }
+}
+
+#[test]
+fn a_command_run_here_leaves_the_same_traces_as_a_job() {
+    let Some(r) = rx(
+        "here",
+        "echo hi; echo oops >&2; exit 3",
+        &[("RX_REX", ""), ("RX_CALL", "toolu_9")],
+    ) else {
+        return;
+    };
+    assert_eq!(r.code, 3, "{} / {}", r.out, r.err);
+    assert_eq!(r.out, "hi\noops\n", "stdout and stderr are one stream");
+    // No Rex at all, not even a look.
+    assert_eq!(r.calls, "");
+    // S (no session, no block), E, and no P: there is no window.
+    let lines: Vec<Vec<&str>> = r.jobs.lines().map(|l| l.split('\t').collect()).collect();
+    assert_eq!(lines.len(), 2, "{}", r.jobs);
+    let s = &lines[0];
+    assert_eq!((s[0], s[4], s[5], s[6]), ("S", "", "", "toolu_9"), "{s:?}");
+    assert_eq!(s[10], "echo hi; echo oops >&2; exit 3");
+    assert_eq!((lines[1][0], lines[1][1], lines[1][3]), ("E", s[1], "3"));
+    // The output is kept for rip.
+    assert_eq!(r.logs, "hi\noops\n");
+}
+
+#[test]
+fn a_command_run_here_has_no_pager_and_no_stdin_either() {
+    let cmd = "echo \"pager=$GIT_PAGER\"; cat; echo stdin-eof";
+    let Some(r) = rx("herein", cmd, &[("RX_REX", "")]) else {
+        return;
+    };
+    assert_eq!(r.out, "pager=cat\nstdin-eof\n", "{}", r.err);
+}
+
+#[test]
+fn the_window_is_named_after_the_command_and_the_thread_and_never_in_the_users_session() {
+    if !have_jq() {
+        return;
+    }
+    let base = setup("name");
+    let title = base.join("thread-1");
+    std::fs::write(&title, "Fix the login form\n").unwrap();
+    let session = base.join("client");
+    std::fs::write(&session, "block:abc-1\n").unwrap();
+    let (session, title) = (session.to_string_lossy(), title.to_string_lossy());
+    let out = rx_command(
+        &base,
+        "echo hi",
+        &[
+            ("RX_SESSION", ""),
+            ("RIPPERDOC_RX_SESSION", "Ripperdoc"),
+            ("RIPPERDOC_RX_SESSION_FILE", &session),
+            ("RIPPERDOC_RX_WINDOW_FILE", &title),
+        ],
+    )
+    .output()
+    .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let calls = std::fs::read_to_string(base.join("calls")).unwrap();
+    let jobs = std::fs::read_to_string(base.join("home/.cache/rx/jobs-abc-1")).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+    // The window and the block are named alike.
+    assert!(
+        calls.contains("window rename -s rip-jobs w1 echo hi · Fix the login form"),
+        "{calls}"
+    );
+    assert!(
+        calls.contains("--label echo hi · Fix the login form"),
+        "{calls}"
+    );
+    // The session of the user is not used, nor made; the state file is the client's.
+    assert!(
+        !calls.contains("Ripperdoc") && !calls.contains("block:abc-1"),
+        "{calls}"
+    );
+    assert!(calls.contains("run -s rip-jobs"), "{calls}");
+    assert!(jobs.starts_with("S\t"), "{jobs}");
+}
+
+#[test]
+fn the_screen_is_kept_and_the_window_goes_when_the_command_ends() {
+    let Some(r) = rx("close", "echo one; echo two", &[]) else {
+        return;
+    };
+    assert_eq!(r.out, "one\ntwo\n", "{}", r.err);
+    assert_eq!(r.logs, "one\ntwo\n");
+    let close = r.calls.lines().position(|l| l.starts_with("block close"));
+    let capture = r.calls.lines().position(|l| l.starts_with("capture"));
+    assert!(close.is_some() && capture < close, "{}", r.calls);
+}
+
+/// Everything under `home/.cache/rx` whose name starts with `prefix`, one after the other.
+fn cached(base: &Path, dir: &str, prefix: &str) -> String {
+    std::fs::read_dir(base.join("home/.cache/rx").join(dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(prefix))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .collect()
+}
+
+#[test]
+fn a_window_rx_stopped_waiting_for_finishes_its_job_by_itself() {
+    if !have_jq() {
+        return;
+    }
+    let base = setup("late");
+    let out = rx_command(
+        &base,
+        "echo started; sleep 2; echo late",
+        &[("RX_MAX_WAIT", "1")],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    // Nobody waits any more: the window writes the real end, the log, and closes.
+    let t = Instant::now();
+    while !cached(&base, "", "jobs-").contains("\nP\t") && t.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let state = cached(&base, "", "jobs-");
+    let log = cached(&base, "out", "");
+    let calls = std::fs::read_to_string(base.join("calls")).unwrap();
+    let _ = std::fs::remove_dir_all(&base);
+    let ends: Vec<&str> = state.lines().filter(|l| l.starts_with("E\t")).collect();
+    assert_eq!(ends.len(), 2, "{state}");
+    assert!(
+        ends[0].ends_with("\t124") && ends[1].ends_with("\t0"),
+        "{state}"
+    );
+    assert!(state.lines().last().unwrap().starts_with("P\t"), "{state}");
+    assert_eq!(log, "started\nlate\n");
+    assert!(calls.contains("block close"), "{calls}");
+}
+
+#[test]
+fn old_and_surplus_logs_are_swept() {
+    let base = setup("sweep");
+    let dir = base.join("home/.cache/rx/out");
+    std::fs::create_dir_all(&dir).unwrap();
+    let day = Duration::from_secs(86_400);
+    let hour = Duration::from_secs(3600);
+    // (name, kilobytes, age): one is a month old, two are recent.
+    for (name, kb, age) in [
+        ("ancient.log", 1, 30 * day),
+        ("a.log", 40, 2 * hour),
+        ("b.log", 40, hour),
+    ] {
+        let f = dir.join(name);
+        std::fs::write(&f, "x".repeat(kb * 1024)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+    }
+    // The old one goes by age; 80 KB are over the 60 KB allowed: the older of the two goes too.
+    let out = rx_command(&base, "true", &[("RX_REX", ""), ("RX_LOG_MAX_KB", "60")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let has = |n: &str| dir.join(n).exists();
+    let left = (has("ancient.log"), has("a.log"), has("b.log"));
+    let _ = std::fs::remove_dir_all(&base);
+    assert_eq!(left, (false, false, true));
 }

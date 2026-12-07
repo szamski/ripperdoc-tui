@@ -177,7 +177,7 @@ impl App {
         }
     }
 
-    fn pop_with(&mut self, p: Pop, env: &Env) {
+    pub(super) fn pop_with(&mut self, p: Pop, env: &Env) {
         self.status.clear();
         let Some(key) = self
             .current

@@ -539,3 +539,90 @@ exit 2
     call(&home, "thread.send", json!({"thread": acp, "text": "hi"}));
     state_is(&home, acp, "failed");
 }
+
+/// What a tool of `rip mcp` sends: `approval.ask` blocks until the user answers, so it runs on a
+/// thread of its own.
+fn ask(
+    home: &Path,
+    thread: &str,
+    wait_secs: u64,
+) -> std::thread::JoinHandle<Result<Value, String>> {
+    let (home, thread) = (home.to_path_buf(), thread.to_string());
+    std::thread::spawn(move || {
+        try_call(
+            &home,
+            "approval.ask",
+            json!({"thread": thread, "tool": "mcp__ripd__terminal_send",
+                "input": {"block": "block:shared-1", "text": "ls"}, "wait_secs": wait_secs}),
+        )
+    })
+}
+
+fn pending_request(home: &Path, thread: &str) -> String {
+    until("an approval request", || {
+        (state(home, thread) == "awaiting_approval")
+            .then(|| {
+                events(home, thread)
+                    .iter()
+                    .rfind(|e| e["kind"] == "approval_request")
+                    .map(|e| e["payload"]["request_id"].as_str().unwrap().to_string())
+            })
+            .flatten()
+    })
+}
+
+#[test]
+fn a_tool_asking_gets_the_usual_card_in_full_access_and_the_users_answer() {
+    let root = dir("ask");
+    let home = root.join("home");
+    let _d = start(&home, &[]);
+    // Full access: the CLI would never ask for this tool by itself.
+    let id = create_with(
+        &home,
+        &root.join("proj"),
+        claude_with(Some("full-access"), None, None),
+        None,
+        "hang",
+    );
+    until("the agent to hold the turn", || {
+        std::fs::read_to_string(home.join("bin/claude.msgs"))
+            .ok()
+            .filter(|m| m.contains("hang"))
+    });
+    // Allow: one pending approval with the tool and its input, answered with the usual RPC.
+    let allowed = ask(&home, &id, 30);
+    let rid = pending_request(&home, &id);
+    let req = events(&home, &id)
+        .into_iter()
+        .rfind(|e| e["kind"] == "approval_request")
+        .unwrap();
+    assert_eq!(
+        req["payload"]["tool_call"]["title"],
+        "mcp__ripd__terminal_send"
+    );
+    assert_eq!(req["payload"]["tool_call"]["rawInput"]["text"], "ls");
+    call(
+        &home,
+        "approval.respond",
+        json!({"thread": id, "request_id": rid, "decision": "allow", "always": true}),
+    );
+    assert_eq!(allowed.join().unwrap().unwrap(), json!({"allow": true}));
+    state_is(&home, &id, "running");
+    // "Always" saves nothing for it.
+    assert_eq!(call(&home, "rules.list", json!({})), json!([]));
+    // Deny.
+    let denied = ask(&home, &id, 30);
+    let rid = pending_request(&home, &id);
+    call(
+        &home,
+        "approval.respond",
+        json!({"thread": id, "request_id": rid, "decision": "deny"}),
+    );
+    assert_eq!(denied.join().unwrap().unwrap(), json!({"allow": false}));
+    // No answer: an error, and the card is taken down (the thread is not left waiting).
+    let silent = ask(&home, &id, 1);
+    pending_request(&home, &id);
+    let err = silent.join().unwrap().unwrap_err();
+    assert!(err.contains("not answered"), "{err}");
+    state_is(&home, &id, "running");
+}

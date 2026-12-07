@@ -161,10 +161,13 @@ impl App {
 
     /// The button went up: a selection that was dragged is copied (and stays lit).
     pub(super) fn sel_release(&mut self) {
-        if self.press.take().is_none() {
+        let Some((_, (row, _))) = self.press.take() else {
             return;
-        }
-        let Some(s) = &self.sel else { return };
+        };
+        // A press that did not drag is a click on text: it selects the block.
+        let Some(s) = &self.sel else {
+            return self.select_row(row);
+        };
         let ((a, b), w) = (order(s.a, s.b), s.w);
         let h = self.chat_at.0.height as usize;
         let (_, rows) = self.chat_rows(w, h, Some((a.0, b.0)));

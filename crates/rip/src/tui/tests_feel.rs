@@ -994,7 +994,12 @@ fn brackets_jump_between_the_users_messages() {
     assert_eq!(a.turns.len(), 12);
     // `[` puts the previous block (a message of the user or of the agent) on the first row of the
     // view, again and again; `]` goes forward.
-    let first_row = |a: &mut App| render(a, 45, 16).lines().nth(1).unwrap().trim().to_string();
+    // (The selected block is framed: the frame is not part of the row.)
+    let first_row = |a: &mut App| {
+        let row = render(a, 45, 16).lines().nth(1).unwrap().to_string();
+        row.trim_matches(|c: char| c.is_whitespace() || "│┆".contains(c))
+            .to_string()
+    };
     let mut seen = vec![];
     for _ in 0..4 {
         typed(&mut a, "[");

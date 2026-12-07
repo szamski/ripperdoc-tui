@@ -91,7 +91,7 @@ Themes are built in; there is no loading of terminal theme files.
 | `CLAUDE_CONFIG_DIR` | `ripd` | where Claude session files are looked for when importing T3 threads (default `~/.claude`) |
 | `RIPPERDOC_REPO` | `rip reload` | the ripperdoc repository to build from |
 | `RIPPERDOC_RIP_BIN` | `ripd` | the `rip` binary ripd gives agents (default: the `rip` next to `ripd`) |
-| `RIPPERDOC_NO_NOTIFY` | TUI, `rip watch`, ripd | any value other than empty or `0` silences system notifications |
+| `RIPPERDOC_NO_NOTIFY` | TUI, `rip watch`, ripd | any value other than empty or `0` silences all notifications: system ones and the status for Rex (`rip demo` and tests set it) |
 | `RIPPERDOC_NO_ANIM` | TUI | still logo |
 | `RIPPERDOC_REDUCED_MOTION` | TUI | still logo (`0` does not count) |
 | `NO_COLOR` | TUI | still, bold, uncoloured logo |
@@ -99,7 +99,7 @@ Themes are built in; there is no loading of terminal theme files.
 | `COLORTERM` | TUI | `truecolor` / `24bit` enables true colour when `color=auto` |
 | `RIP_ICONS` | TUI | `unicode`, `nerd` or `ascii`; overrides the `icons` setting |
 | `VISUAL`, `EDITOR` | TUI | editor for `Alt+e` / `/edit` |
-| `RIP_BIN` | `ripperdoc.lua` | the `rip` the Rex key mode runs (default `~/.local/bin/rip`) |
+| `RIP_BIN` | `ripperdoc.lua`, `rip.lua` | the `rip` the Rex key mode and actions run (default `~/.local/bin/rip`) |
 | `RX_SESSION`, `RX_WINDOW`, `RX_APP`, `RX_OWNER` | `rx` | see [rex.md](rex.md#the-rx-wrapper) |
 
-ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_APP` and `RX_OWNER` for the agents it starts, so that `rx` places their commands in the right Rex window.
+ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_APP` and `RX_OWNER` for the agents it starts, so that `rx` names their jobs' windows and files them by client. The windows themselves are always in the session `rip-jobs` ([rex.md](rex.md#the-rx-wrapper)).

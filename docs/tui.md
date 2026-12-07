@@ -13,6 +13,7 @@ rip --host mini             # only the host "mini" (see hosts.md)
 - **Home**: the logo, a menu (arrows + Enter), the last three threads (finished ones too; a click opens one) and a prompt. From 120 columns the menu stands beside the logo in one box; below that it is under it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
 - **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to pick one from a list (`Shift+Tab` still steps to the next), or click the agent/model to change them.
 - **Thread sidebar** (`Ctrl+b`): a column of about 30 columns on the left of Home and the thread, like the thread list of a GUI app. See [The thread sidebar](#the-thread-sidebar).
+- **Thread card** (`Alt+a`): on a terminal with 110 columns or more, a card floats at the right of the transcript, like the one in T3 Code's thread view. See [The thread card](#the-thread-card).
 - **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, tool output, `/queue`, `/search` and the T3 import.
 - **Cards**: `/help`, `/usage`, the mode list and the agent layer are cards over the screen they were opened from. `/help` lists keys and commands by group; typing filters them, the picked row opens its whole text, `Esc` clears the filter and then closes. `/usage` shows this thread (context, tokens, cost) and each limit window as bars of its use and of the time gone by; `↑↓` scroll, `y` copies it. Clicking the context or limit chips of the header opens it too.
 
@@ -24,7 +25,7 @@ Tool calls between two agent messages collapse into one line (`◈ Ran 3 command
 
 Each shell command of the agent is a card inside that band: a status mark (a spinner while it runs, `✓`, `✕`), the command, how long it took, and for a failure the exit code. While it runs, the last rows of its screen sit under it and update twice a second (only while the card is in view). A success is one line; a failure stays open with its last output. Click a card, or jump to it with `[` / `]` and press `Enter`, to open or close its output; `Ctrl+t` opens all of them.
 
-In Rex, `[open]` on a card (or `Alt+t`, which takes the card you jumped to, else the newest command of the thread) puts the command's terminal in the **drawer**: one split under the TUI, about a third of the window, a real interactive terminal. There is only ever one: opening another replaces it, `[close]` or `Alt+t` puts it away. Pop-outs use the same drawer. Outside Rex the commands run plainly and a card shows the tool result when it arrives, with no button. How `rx` runs the jobs: [rex.md](rex.md#the-rx-wrapper).
+In Rex, `[open]` on a card (or `Alt+t`, which takes the card you jumped to, else the newest command of the thread) puts the command in the **drawer**: one split under the TUI, about a third of the window, with its output file, or a live view of its window while a long command runs. There is only ever one: opening another replaces it, `[close]` or `Alt+t` puts it away. Pop-outs use the same drawer. A command that listens on a port also has `[open :PORT]`, which opens that address in the browser of the Rex client. Outside Rex the commands run plainly and a card shows the tool result when it arrives, with no button. How `rx` runs the jobs: [rex.md](rex.md#the-rx-wrapper).
 
 ## Keys
 
@@ -73,6 +74,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Ctrl+p` | agent, model and effort |
 | `Ctrl+r` | pick a thread |
 | `Ctrl+b` | the thread sidebar: show it (`↑↓` `Enter` open a thread, `Esc` back to the prompt) or hide it |
+| `Alt+a` | the thread card at the right (wide terminals): `Alt+a` again gives it the arrows (`↑↓` choose an agent, `Enter` opens it, `Esc` back), once more hides it |
 | `Ctrl+n` | a new thread |
 | `Alt+n` | the next thread that needs you (`/next`) |
 | `Ctrl+g` | wheel and touch scrolling on or off |
@@ -145,6 +147,14 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 - **Data**: the thread list the TUI already follows and the activity ripd sends for running threads. Nothing is polled. Threads of other hosts are listed too.
 
 It replaces the Lineage pane that `rx` used to open in Rex. `Ctrl+b` is no longer "cursor back" in the prompt; `←` does that.
+
+## The thread card
+
+On a terminal of 110 columns or more (what the sidebar leaves of it) the thread has a card at the right of the transcript, on the raised surface. The transcript is narrowed to end before it; the header, the prompt and the footer keep the width. `Alt+a` shows it, gives it the keys (`↑↓` choose an agent, `Enter` opens it, `Esc` gives the keys back) and hides it; the footer hint and a click on it do the same.
+
+- **Machine**: the name of the machine the thread runs on (this one, the `--host` / `--remote` name, or the saved host) and, for a thread on this machine, `Open in editor`: the thread's directory in `$VISUAL` (unless it is a terminal editor such as `vim`), else `code`, else the system opener.
+- **Git**: the branch of the thread's directory and `Changes +N −M`, the lines added and removed since `HEAD` (staged, unstaged and new files). A click on it opens the diff view (`/diff`). ripd answers (`thread.git`), so it is right for threads on other hosts too. It is asked when a thread opens, when a turn ends and when an `Edit`, `Write` or `Bash` call returns; never on a timer.
+- **Agents**: the subagents of the thread, running ones first: the state (spinner, `✓`, `✕`), the task, the time and the last tool call. `Enter` or a click opens what the agent did, read-only, in a text layer (`Esc` closes it). A foreground agent's view lists its tool calls from the stream (claude does not forward its text). A background agent's tool result names its transcript (`output_file`): while its view is open ripd reads that file from the last offset once a second (`agent.tail`; the first read takes the end of a big file) until the agent ends, and the view shows its prompt, text, tool calls and results.
 
 ## Slash commands
 

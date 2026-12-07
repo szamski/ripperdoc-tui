@@ -431,6 +431,8 @@ fn the_open_button_of_a_card_ends_where_the_other_right_edges_do() {
         rc: None,
         tail: vec![],
         block: Some("block:1".into()),
+        gone: false,
+        url: None,
     };
     for w in [40usize, 70, 110] {
         let line = render(&card, false, Some(false), w, 0).remove(0);

@@ -1,11 +1,12 @@
 //! `rip mcp --thread <id>`: ripd's tools over MCP (stdio, one JSON message per line), injected
 //! into every thread but workers. All of them get the thread tools (`thread_create`, `thread_send`,
-//! `thread_read`, `thread_list`: plain RPCs of ripd, made on behalf of this thread) and, in the
+//! `thread_read`, `thread_list`: plain RPCs of ripd, made on behalf of this thread), the terminal
+//! tools (`terminal_list`, `terminal_read`, `terminal_send`, see `term`) and, in the
 //! ripperdoc repository, `reload`. A coordinator also gets the orchestrator tools: each is one `Op`
 //! of `rip orch`, run with the thread id so ripd resolves the program, and its text reuses the
 //! `rip orch` formatters.
 
-use crate::{conn::Conn, orch::*, reload};
+use crate::{conn::Conn, orch::*, reload, term};
 use anyhow::Result;
 use rip_proto::{Provider, Thread, home_dir, hosts, orch::*};
 use serde_json::{Value, json};
@@ -596,6 +597,7 @@ impl Server<'_> {
             coordinator_tools()
         };
         tools.extend(thread_tools());
+        tools.extend(term::tools());
         if self.reload {
             tools.push(reload_tool());
         }
@@ -603,7 +605,7 @@ impl Server<'_> {
     }
 
     fn instructions(&self) -> String {
-        let mut text = vec![THREAD_INSTRUCTIONS];
+        let mut text = vec![THREAD_INSTRUCTIONS, term::INSTRUCTIONS];
         if !self.plain {
             text.insert(0, COORDINATOR_INSTRUCTIONS);
         }
@@ -645,6 +647,8 @@ impl Server<'_> {
             self.reload(&args)
         } else if name.starts_with("thread_") {
             self.threads(name, &args)
+        } else if name.starts_with("terminal_") {
+            term::call(self.thread, name, &args, || self.conn())
         } else if self.plain {
             Err(format!("unknown tool: {name}"))
         } else {
@@ -822,14 +826,40 @@ mod tests {
         assert_eq!(r["result"]["protocolVersion"], "2025-06-18");
         let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
         let coordinator = s.handle(&list).unwrap();
-        // Eight orchestrator tools and the four thread tools; no reload outside the repository.
-        assert_eq!(names(&coordinator).len(), 12);
+        // Eight orchestrator tools, the four thread tools and the three terminal tools; no
+        // reload outside the repository.
+        assert_eq!(names(&coordinator).len(), 15);
         assert!(!names(&coordinator).contains(&"reload"));
         s.plain = true;
         let r = s.handle(&list).unwrap();
         assert_eq!(
             names(&r),
-            ["thread_create", "thread_send", "thread_read", "thread_list"]
+            [
+                "thread_create",
+                "thread_send",
+                "thread_read",
+                "thread_list",
+                "terminal_list",
+                "terminal_read",
+                "terminal_send"
+            ]
+        );
+        // The agent is told about the terminal tools, and they are served (not "unknown tool").
+        let init = s
+            .handle(&json!({"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}}))
+            .unwrap();
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("terminal_send")
+        );
+        let r = s.tool(&json!({"name": "terminal_read", "arguments": {"block": "block:nope"}}));
+        assert!(
+            r["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("not one of your jobs")
         );
         // `reload` only where the thread works in the ripperdoc repository.
         s.reload = true;

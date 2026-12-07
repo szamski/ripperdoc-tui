@@ -28,19 +28,44 @@ done
 const FAKE_OSASCRIPT: &str =
     "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/osascript.log\"\n";
 
-struct Daemon(Child);
+/// Logs its arguments; `ls --json` lists the session `rip-jobs` (and `window ls` the watch window)
+/// once `new` (or `window new`) was run.
+const FAKE_REX: &str = r#"#!/bin/sh
+d=$(dirname "$0")
+printf '%s\n' "$*" >> "$d/rex.log"
+case "$*" in
+  *" ls --json"*) if [ -f "$d/rex.session" ]; then echo '{"sessions":[{"label":"rip-jobs","session_id":"session:1"}]}'; else echo '{"sessions":[]}'; fi ;;
+  *" window ls "*) if [ -f "$d/rex.window" ]; then echo '{"windows":[{"label":"rip · attention"}]}'; else echo '{"windows":[{"label":"rip-jobs"}]}'; fi ;;
+  *" window new "*) touch "$d/rex.window" ;;
+  *" new "*) touch "$d/rex.session" "$d/rex.window" ;;
+esac
+"#;
+
+/// The daemon, and the socket of a "Rex server" it can find when the test wants one.
+struct Daemon(
+    Child,
+    Option<(std::os::unix::net::UnixListener, std::path::PathBuf)>,
+);
 impl Drop for Daemon {
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+        if let Some((_, h)) = &self.1 {
+            let _ = std::fs::remove_dir_all(h);
+        }
     }
 }
 
-/// `notify`: let ripd notify (a daemon started by cargo test is otherwise quiet).
-fn start_daemon(home: &Path, config: &str, notify: bool) -> Daemon {
+/// `notify`: let ripd notify (a daemon started by cargo test is otherwise quiet; it then sees a
+/// `HOME` of its own, so the Rex of the machine is not there). `rex`: and a Rex server runs.
+fn start_daemon(home: &Path, config: &str, notify: bool, rex: bool) -> Daemon {
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    for (name, body) in [("claude", FAKE_CLAUDE), ("osascript", FAKE_OSASCRIPT)] {
+    for (name, body) in [
+        ("claude", FAKE_CLAUDE),
+        ("osascript", FAKE_OSASCRIPT),
+        ("rex", FAKE_REX),
+    ] {
         let p = bin.join(name);
         std::fs::write(&p, body).unwrap();
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -51,11 +76,26 @@ fn start_daemon(home: &Path, config: &str, notify: bool) -> Daemon {
     let _ = std::fs::remove_file(&sock);
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ripd"));
     cmd.env("RIPPERDOC_HOME", home).env("PATH", path);
+    let mut socket = None;
     if notify {
+        // A socket path is short (SUN_LEN), so a `HOME` with Rex's socket in it is under /tmp.
+        let h = if rex {
+            std::path::PathBuf::from(format!("/tmp/rh{}-{}", std::process::id(), nanos()))
+        } else {
+            home.to_path_buf()
+        };
         cmd.env_remove("CARGO_MANIFEST_DIR")
-            .env_remove("RIPPERDOC_NO_NOTIFY");
+            .env_remove("RIPPERDOC_NO_NOTIFY")
+            .env("HOME", &h)
+            .env("RIPPERDOC_REX_BIN", bin.join("rex"));
+        if rex {
+            let dir = h.join("Library/Application Support/rex");
+            std::fs::create_dir_all(&dir).unwrap();
+            let l = std::os::unix::net::UnixListener::bind(dir.join("server.sock")).unwrap();
+            socket = Some((l, h));
+        }
     }
-    let d = Daemon(cmd.spawn().unwrap());
+    let d = Daemon(cmd.spawn().unwrap(), socket);
     let t = Instant::now();
     while UnixStream::connect(&sock).is_err() {
         assert!(t.elapsed() < Duration::from_secs(10), "ripd did not start");
@@ -97,7 +137,7 @@ fn log(home: &Path) -> String {
 fn a_question_is_forwarded_answered_and_declined() {
     let root = dir("ask");
     let home = root.join("home");
-    let _d = start_daemon(&home, "", false);
+    let _d = start_daemon(&home, "", false, false);
     let id = create(&home, &root.join("proj"));
     call(&home, "thread.send", json!({"thread": id, "text": "go"}));
 
@@ -207,7 +247,7 @@ fn a_question_is_forwarded_answered_and_declined() {
 fn a_thread_nobody_watches_notifies_once_per_event_and_obeys_the_settings() {
     let root = dir("notify");
     let home = root.join("home");
-    let _d = start_daemon(&home, "notify_done=off\n", true);
+    let _d = start_daemon(&home, "notify_done=off\n", true, false);
     let id = create(&home, &root.join("proj"));
     call(&home, "thread.send", json!({"thread": id, "text": "go"}));
     let req = question(&home, &id);
@@ -240,4 +280,85 @@ fn a_thread_nobody_watches_notifies_once_per_event_and_obeys_the_settings() {
     question(&home, &id);
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(log(&home).lines().count(), 1, "{}", log(&home));
+}
+
+fn nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos()
+}
+
+fn rex_log(home: &Path) -> String {
+    std::fs::read_to_string(home.join("bin/rex.log")).unwrap_or_default()
+}
+
+#[test]
+fn with_rex_running_ripd_says_nothing_itself_and_keeps_one_watch_in_rex() {
+    let root = dir("notify-rex");
+    let home = root.join("home");
+    let _d = start_daemon(&home, "", true, true);
+    // At start: the hidden `rip watch` gets its session, once.
+    until("the watch session", || {
+        rex_log(&home).contains(" new ").then_some(())
+    });
+    let new = rex_log(&home)
+        .lines()
+        .find(|l| l.contains(" new "))
+        .unwrap()
+        .to_string();
+    assert!(
+        new.contains("new rip-jobs --window rip · attention --shell none --env RIPPERDOC_HOME -- ")
+            && new.ends_with("rip watch --all-hosts"),
+        "{new}"
+    );
+    // A background thread waits and ends its turn: Rex is told by that watch, not by ripd.
+    let id = create(&home, &root.join("proj"));
+    call(&home, "thread.send", json!({"thread": id, "text": "go"}));
+    let req = question(&home, &id);
+    call(
+        &home,
+        "approval.answer",
+        json!({"thread": id, "request_id": req["request_id"], "answers": [["Summary"], ["Intro"]]}),
+    );
+    until("idle", || (state(&home, &id) == "idle").then_some(()));
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(log(&home), "", "no osascript while Rex runs");
+    // The session exists, so asking again starts no second watch.
+    let news = |h: &Path| rex_log(h).lines().filter(|l| l.contains(" new ")).count();
+    assert_eq!(news(&home), 1, "{}", rex_log(&home));
+}
+
+#[test]
+fn the_watch_joins_the_session_rx_made_as_a_window_of_its_own() {
+    let root = dir("notify-window");
+    let home = root.join("home");
+    // `rx` made `rip-jobs` first: the watch is a window in it, not a session.
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(home.join("bin/rex.session"), "").unwrap();
+    let _d = start_daemon(&home, "", true, true);
+    until("the watch window", || {
+        rex_log(&home).contains(" window new ").then_some(())
+    });
+    let log = rex_log(&home);
+    let line = log.lines().find(|l| l.contains(" window new ")).unwrap();
+    assert!(
+        line.contains("window new -s session:1 rip · attention --focus=false --shell none --env RIPPERDOC_HOME -- ")
+            && line.ends_with("rip watch --all-hosts"),
+        "{line}"
+    );
+    assert!(!log.lines().any(|l| l.contains(" new rip-jobs")), "{log}");
+}
+
+#[test]
+fn quiet_means_nobody_not_even_a_watch() {
+    let root = dir("notify-quiet");
+    let home = root.join("home");
+    // The harness default (RIPPERDOC_NO_NOTIFY / cargo test): no osascript and no Rex session.
+    let _d = start_daemon(&home, "", false, false);
+    let id = create(&home, &root.join("proj"));
+    call(&home, "thread.send", json!({"thread": id, "text": "go"}));
+    question(&home, &id);
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!((log(&home), rex_log(&home)), (String::new(), String::new()));
 }

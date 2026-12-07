@@ -203,7 +203,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "fold",
                 "Enter",
                 "fold",
-                "open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same)",
+                "open or close the selected block: a thought, a tool group, a command card (empty prompt). A click selects a block and frames it, a double click opens it, Esc lets go of it",
             ),
             Bind("tools", "Ctrl+t", "tools", "fold or unfold all tool groups"),
         ],
@@ -230,6 +230,12 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "Ctrl+b",
                 "sidebar",
                 "the thread sidebar: show it (↑↓ Enter open a thread, Esc back to the prompt) or hide it",
+            ),
+            Bind(
+                "panel",
+                "Alt+a",
+                "agents",
+                "the card at the right of a thread (wide terminals): host, branch, changes, agents; Alt+a again moves the keys to it (↑↓ Enter opens an agent live, Esc back), once more hides it",
             ),
         ],
     ),
@@ -270,7 +276,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "drawer",
                 "Alt+t",
                 "drawer",
-                "the terminal of a command card in the drawer, or put it away (the card's [open])",
+                "the terminal of a command card in the drawer, or put it away (the card's [open]); a card of a server also has [open :PORT]: its address in the browser",
             ),
         ],
     ),
@@ -492,14 +498,18 @@ pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
         // Enter first, then Ctrl+s: the other follow-up.
         // The sidebar's hint is last, so a narrow footer drops it before the others.
         Ctx::Busy if f.claude => &[
-            "stop", "send", "steer", "tools", "mode", "help", "quit", "sidebar",
+            "stop", "send", "steer", "tools", "mode", "help", "quit", "sidebar", "panel", "drawer",
         ],
-        Ctx::Busy => &["stop", "send", "steer", "tools", "help", "quit", "sidebar"],
+        Ctx::Busy => &[
+            "stop", "send", "steer", "tools", "help", "quit", "sidebar", "panel", "drawer",
+        ],
         Ctx::Idle if f.claude => &[
             "home", "help", "mouse", "tools", "mode", "threads", "history", "quit", "sidebar",
+            "panel", "drawer",
         ],
         Ctx::Idle => &[
-            "home", "help", "mouse", "tools", "threads", "history", "quit", "sidebar",
+            "home", "help", "mouse", "tools", "threads", "history", "quit", "sidebar", "panel",
+            "drawer",
         ],
         Ctx::Home if f.claude => &[
             "home_mode",

@@ -53,6 +53,11 @@ impl Viewer {
     fn max(&self) -> usize {
         self.total.saturating_sub(self.h)
     }
+
+    /// The view shows the last row (a live layer then keeps following the text as it grows).
+    pub fn at_end(&self) -> bool {
+        self.top >= self.max()
+    }
 }
 
 /// The OSC 52 sequence that puts `text` on the clipboard of the terminal (cut at what terminals

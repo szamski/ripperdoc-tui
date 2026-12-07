@@ -4,8 +4,10 @@ pub mod ask;
 pub mod hosts;
 pub mod notify;
 pub mod orch;
+pub mod panel;
 pub mod routine;
 pub mod rules;
+pub mod term;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -198,7 +200,9 @@ pub struct Activity {
     /// conversation) or `retrying` (an API call failed and is tried again).
     pub status: String,
     /// For `tool`: the tool and a short hint, e.g. `Bash: cargo test`. For `retrying`: `attempt 2/10
-    /// · rate_limit · in 4s`.
+    /// · rate_limit · in 4s`. For `approval`: what is asked, `Approve Bash: cargo test` or
+    /// `Question: <the first question>` (an AskUserQuestion), for a client that cannot read the
+    /// events (`rip watch`).
     #[serde(default)]
     pub detail: Option<String>,
     /// Unix milliseconds the turn started.

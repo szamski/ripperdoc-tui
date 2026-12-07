@@ -114,6 +114,7 @@ Agent steps (exactly one key each):
 | `edit` + `from` + `to` | really edits a file of the sample project (`from` empty: creates it) |
 | `ask` + `arg`, with `[[...allowed]]` and `[[...denied]]` step lists | waits for the person's decision, then plays that branch |
 | `run` | a command that really runs (through `rx` in Rex) |
+| `subagent` + `[[...steps]]` | a subagent of this thread (its description, its own tool steps): the card at the right of the thread lists it while it runs |
 | `child` + `prompt` | a child thread of this one, played by another agent |
 | `delegate` + `goal` | a worker of the program this thread coordinates |
 | `orch` + `args` | any other orchestrate op of ripd (`gate_park`, `inbox_drain` ...) |
@@ -135,7 +136,8 @@ this text), then `wait` (hold, ms). `within` is the seconds `when` and `until` m
 - `click`: a named target of the screen. `allow`, `deny`, `stop`, `copy`, `fold`, `menu`, `tool`,
   `queued`, `row`, `orch`, `key:ID` ... (see `target_name` in `crates/rip/src/tui/auto.rs`).
   `fold:1` is the second one from the top. The click is a real mouse event at a cell the hit
-  test confirms.
+  test confirms; on a `fold` or `tool` it is a double click (the first selects the block, the
+  second opens it).
 - `rex = true`: the step needs Rex panes; without Rex the caption says the commands run plainly.
 
 A mistake in a file names the step (`step 2: ...`) when it is loaded, before anything starts.

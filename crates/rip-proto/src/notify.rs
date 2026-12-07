@@ -1,13 +1,21 @@
 //! Telling the user a thread needs them. The decision (which transition, which setting, is the
-//! user already looking) and the wording are pure, so they are tested without a notification ever
-//! being shown; only [`system`] and the callers' own printing deliver anything.
+//! user already looking, WHO tells them) and the wording are pure, so they are tested without a
+//! notification ever being shown; only [`system`] and the callers' own printing deliver anything.
 //!
-//! Delivery: inside Rex (`TERM_PROGRAM=rex`) nothing is sent here, because Rex already turns the
-//! `blocked`, `idle` and `error` states of OSC 7501 (the TUI's status) into system notifications;
-//! an OSC 777 on top would show each twice. Everywhere else it is `osascript` (macOS).
+//! One sender, never two ([`sender`]): with `RIPPERDOC_NO_NOTIFY` (demos, tests, verification
+//! runs) nobody. With a Rex server running, Rex: a status record per thread (OSC 7501 with an
+//! `id`, written by `rip watch`; the open TUI writes its own thread's status) and Rex decides, by
+//! the user's settings, what a `blocked`, `done` or `error` becomes (tab, notification, badge,
+//! sound) on every client. ripd keeps one hidden `rip watch` in a Rex session for the threads no
+//! TUI shows, so it sends no `osascript` then. Only without Rex it is `osascript` (macOS): by ripd
+//! for a thread nobody follows, by the TUI for a thread of a window the user is not looking at.
 
 use crate::{State, config_value};
-use std::{path::Path, process::Stdio};
+use std::{
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -111,6 +119,50 @@ pub fn notice(kind: Kind, label: &str, cfg: &Cfg) -> Notice {
         .into(),
         sound: cfg.sound,
     }
+}
+
+/// Who tells the user about a thread.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sender {
+    /// Nobody here: switched off, or Rex's hidden `rip watch` does it for this process.
+    Silent,
+    /// This process, as status records of the Rex terminal it runs in.
+    Records,
+    /// This process, with `osascript`.
+    System,
+}
+
+/// `no_notify`: `RIPPERDOC_NO_NOTIFY` or a harness; `in_rex`: the process writes into a Rex
+/// terminal; `rex_up`: a Rex server runs (and with it ripd's hidden `rip watch`).
+pub fn sender(no_notify: bool, in_rex: bool, rex_up: bool) -> Sender {
+    if no_notify {
+        Sender::Silent
+    } else if in_rex {
+        Sender::Records
+    } else if rex_up {
+        Sender::Silent
+    } else {
+        Sender::System
+    }
+}
+
+/// `RIPPERDOC_NO_NOTIFY` is set (not empty, not `0`): demos, tests and verification runs.
+pub fn no_notify() -> bool {
+    std::env::var_os("RIPPERDOC_NO_NOTIFY").is_some_and(|v| !v.is_empty() && v != "0")
+}
+
+/// A Rex server is listening on this machine (its socket answers; nothing is started). The
+/// location is the macOS one, elsewhere there is no `osascript` to replace anyway.
+pub fn rex_up() -> bool {
+    std::env::var_os("HOME").is_some_and(|h| listening(&rex_socket(Path::new(&h))))
+}
+
+fn rex_socket(home: &Path) -> PathBuf {
+    home.join("Library/Application Support/rex/server.sock")
+}
+
+fn listening(socket: &Path) -> bool {
+    UnixStream::connect(socket).is_ok()
 }
 
 /// The terminal is Rex, which notifies from the thread status itself.
@@ -262,5 +314,38 @@ mod tests {
                 .title
                 .ends_with("my thread")
         );
+    }
+
+    #[test]
+    fn one_sender_whatever_the_terminal() {
+        use Sender::*;
+        // (no_notify, in_rex, rex_up) -> who
+        for (flags, who) in [
+            ((true, true, true), Silent),
+            ((true, false, false), Silent),
+            ((false, true, true), Records),
+            ((false, true, false), Records),
+            // Outside Rex with a Rex server: its hidden watch tells, not this process.
+            ((false, false, true), Silent),
+            // No Rex at all: the system notification.
+            ((false, false, false), System),
+        ] {
+            assert_eq!(sender(flags.0, flags.1, flags.2), who, "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn rex_is_up_when_its_socket_answers() {
+        let dir = std::env::temp_dir().join(format!("rp-rexsock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("server.sock");
+        assert!(!listening(&sock));
+        let l = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(listening(&sock));
+        drop(l);
+        // A socket file nobody listens on is a Rex that is gone.
+        assert!(!listening(&sock));
+        assert!(rex_socket(Path::new("/h")).ends_with("rex/server.sock"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

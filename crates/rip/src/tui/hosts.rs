@@ -107,7 +107,9 @@ pub(super) fn scope_msg(host: &str, m: Msg) -> Msg {
         | Msg::Limits(_)
         | Msg::Host(..)
         | Msg::Tail(..)
-        | Msg::Drawer(_)) => m,
+        | Msg::Drawer(_)
+        | Msg::Note(_)
+        | Msg::Panel(_)) => m,
     }
 }
 

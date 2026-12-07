@@ -15,11 +15,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 
 mod usage;
 pub use switch::agents_installed;
@@ -29,6 +29,7 @@ mod fork;
 mod images;
 mod life;
 pub use life::NeedsForce;
+mod panel;
 mod remote;
 mod rex;
 mod routines;
@@ -175,6 +176,50 @@ impl Act {
     }
 }
 
+/// What the oldest request a thread waits on asks, on one line for a notification: `Question: <the
+/// first question>` for an AskUserQuestion, else `Approve Bash: cargo test`. A client tells a
+/// question (Rex `kind=question`) from an approval by the first word.
+fn pending_what(db: &Connection, id: &str) -> Option<String> {
+    let p = last_request(db, id).ok()?;
+    if p.is_null() {
+        return None;
+    }
+    let flat = |v: &Value| {
+        v.as_str()
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    if let Some(qs) = p["questions"].as_array().filter(|q| !q.is_empty()) {
+        let more = if qs.len() > 1 {
+            format!(" (+{})", qs.len() - 1)
+        } else {
+            String::new()
+        };
+        return Some(format!("Question: {}{more}", flat(&qs[0]["question"])));
+    }
+    let tc = &p["tool_call"];
+    Some(format!(
+        "Approve {}",
+        tool_label(&tc["title"], &tc["rawInput"])
+    ))
+}
+
+/// The newest approval request of a thread (`null` when it has none).
+fn last_request(db: &Connection, id: &str) -> Result<Value> {
+    let req: Option<String> = db
+        .query_row(
+            "SELECT payload FROM events WHERE thread = ?1 AND kind = 'approval_request' ORDER BY seq DESC LIMIT 1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(req
+        .and_then(|p| serde_json::from_str(&p).ok())
+        .unwrap_or_default())
+}
+
 /// `Bash: cargo test`: the tool and the one field of its input a person would recognise it by.
 pub fn tool_label(name: &Value, input: &Value) -> String {
     let name = name.as_str().filter(|n| !n.is_empty()).unwrap_or("tool");
@@ -219,7 +264,18 @@ pub enum Cmd {
     },
     /// The mode changed under a turn: answer the open requests the new mode allows.
     Recheck,
+    /// A tool of the agent's own MCP server asks the user (`Hub::ask`): an ordinary pending
+    /// approval of the turn, whose answer goes back on `reply`. Dropping `reply` denies it.
+    Ask {
+        request_id: String,
+        tool: String,
+        input: Value,
+        reply: oneshot::Sender<Decision>,
+    },
 }
+
+/// How long `approval.ask` waits for the user before it counts as a denial.
+pub const ASK_WAIT: Duration = Duration::from_secs(600);
 
 /// Tools that ask the user something rather than for a permission; no mode answers them.
 pub(crate) fn is_question(tool: &str) -> bool {
@@ -433,6 +489,71 @@ fn no_resume_token(cmd: &mut tokio::process::Command) {
         }
     }
 }
+
+/// Start the watch as a window of the session `rip-jobs` (where `rx` keeps its jobs: one session
+/// for what rip runs in Rex, nothing of it in the user's own) unless there is one. A failure is not
+/// worth more than a line: the next background event tries again.
+// ponytail: `rx` makes that session too and the two check before they make it; a start within the
+// same moment can make two (rx then uses the first). A lock shared with `rx` if that is seen.
+fn attention_session(rip: &Path) {
+    // `RIPPERDOC_REX_BIN` is for tests; launchd gives ripd no Homebrew PATH.
+    let bin = std::env::var_os("RIPPERDOC_REX_BIN").map_or_else(
+        || {
+            if Path::new("/opt/homebrew/bin/rex").exists() {
+                "/opt/homebrew/bin/rex".into()
+            } else {
+                "rex".into()
+            }
+        },
+        PathBuf::from,
+    );
+    let rex = || {
+        let mut c = std::process::Command::new(&bin);
+        c.arg("--autostart=false")
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        c
+    };
+    let json = |args: &[&str]| -> Option<Value> {
+        serde_json::from_slice(&rex().args(args).output().ok()?.stdout).ok()
+    };
+    // The id of the session, which a label does not name for sure (two can share one).
+    let session = json(&["ls", "--json"]).and_then(|v| {
+        v["sessions"]
+            .as_array()?
+            .iter()
+            .find(|s| s["label"] == JOBS)
+            .map(|s| s["session_id"].as_str().unwrap_or(JOBS).to_string())
+    });
+    let mut new = rex();
+    match &session {
+        None => new.args(["new", JOBS, "--window", ATTENTION]),
+        Some(id) => {
+            let there = json(&["window", "ls", "-s", id, "--json"]).is_some_and(|v| {
+                v["windows"]
+                    .as_array()
+                    .is_some_and(|w| w.iter().any(|w| w["label"] == ATTENTION))
+            });
+            if there {
+                return;
+            }
+            new.args(["window", "new", "-s", id, ATTENTION, "--focus=false"])
+        }
+    };
+    new.args(["--shell", "none"]);
+    if std::env::var_os("RIPPERDOC_HOME").is_some() {
+        new.args(["--env", "RIPPERDOC_HOME"]);
+    }
+    new.arg("--").arg(rip).args(["watch", "--all-hosts"]);
+    match new.stdout(std::process::Stdio::null()).status() {
+        Ok(s) if s.success() => {}
+        r => eprintln!("ripd: could not start the notification watch in Rex: {r:?}"),
+    }
+}
+
+/// The Rex session of `rx`'s jobs, and in it the window of the hidden `rip watch`.
+const JOBS: &str = "rip-jobs";
+const ATTENTION: &str = "rip · attention";
 
 fn rx_window(t: &Thread) -> String {
     match (&t.title, &t.role) {
@@ -864,7 +985,10 @@ impl Hub {
             let _ = self.ask.send(id.into());
         }
         t.updated_at = ev.ts;
-        self.track_activity(id, was, state);
+        let ask = (state == State::AwaitingApproval)
+            .then(|| pending_what(db, id))
+            .flatten();
+        self.track_activity(id, was, state, ask);
         // Each client is told by `changes`; with none attached nobody sees it, so ripd says so.
         if self.changes.send(t.clone()).is_err() {
             self.notify(&t, was);
@@ -899,16 +1023,7 @@ impl Hub {
             if t.state != State::AwaitingApproval || load(&db, &to).is_err() {
                 return Ok(());
             }
-            let req: Option<String> = db
-                .query_row(
-                    "SELECT payload FROM events WHERE thread = ?1 AND kind = 'approval_request' ORDER BY seq DESC LIMIT 1",
-                    [id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let req: Value = req
-                .and_then(|p| serde_json::from_str(&p).ok())
-                .unwrap_or_default();
+            let req = last_request(&db, id)?;
             let what = match req["questions"][0]["question"].as_str() {
                 Some(q) => format!(
                     "has a question: {}",
@@ -963,34 +1078,59 @@ impl Hub {
         Ok(())
     }
 
-    /// A background thread (no `threads.subscribe` client, so no TUI to notify on its own) needs
-    /// the user or ended a turn: say it with a system notification, per the config's `notify*`
-    /// keys. One per state change, so one per approval or question; workers report to their
-    /// coordinator, not to the user.
+    /// A background thread (no `threads.subscribe` client, so no TUI and no `rip watch` to notify
+    /// on its own) needs the user or ended a turn. With Rex running ripd does not say it itself:
+    /// it makes sure the one hidden `rip watch` of the Rex session exists (this event is the one
+    /// it missed), and Rex notifies from that. Without Rex it is a system notification, per the
+    /// config's `notify*` keys: one per state change, so one per approval or question. Workers
+    /// report to their coordinator, not to the user.
     fn notify(&self, t: &Thread, was: State) {
-        use rip_proto::notify;
+        use rip_proto::notify::{self, Sender};
         // `RIPPERDOC_NO_NOTIFY` is the switch; a daemon started by `cargo test` (cargo sets
         // `CARGO_MANIFEST_DIR` for what it runs, and children inherit it) or a unit test is a
         // harness whose threads end with nobody attached, and must not pop up notifications.
-        let off = |k| std::env::var_os(k).is_some_and(|v| !v.is_empty() && v != "0");
-        if cfg!(test)
-            || off("RIPPERDOC_NO_NOTIFY")
+        let off = notify::no_notify()
+            || cfg!(test)
             || std::env::var_os("CARGO_MANIFEST_DIR").is_some()
-            || matches!(t.role, Role::Worker { .. })
+            || matches!(t.role, Role::Worker { .. });
+        let rex = !off && notify::rex_up();
+        match notify::sender(off, false, rex) {
+            Sender::System => {
+                let cfg = notify::Cfg::read(&self.home);
+                if let Some(kind) = notify::kind_of(was, t.state)
+                    && notify::decide(&cfg, kind, false)
+                {
+                    notify::system(&notify::notice(kind, &rx_window(t), &cfg));
+                }
+            }
+            _ if rex => self.ensure_attention(),
+            _ => {}
+        }
+    }
+
+    /// The one hidden `rip watch --all-hosts` of the Rex server, a window of the session `rip-jobs`:
+    /// it follows every thread and writes their status records, so Rex can notify on every client
+    /// for threads that no TUI shows. Idempotent: one attempt at a time, and a window that already
+    /// exists (the watch closes it when it ends) is left alone.
+    /// Called when ripd starts and when a background thread needed it and found none.
+    pub fn ensure_attention(&self) {
+        use rip_proto::notify;
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        let harness = cfg!(test) || std::env::var_os("CARGO_MANIFEST_DIR").is_some();
+        if harness || notify::no_notify() || !notify::rex_up() || BUSY.swap(true, Ordering::SeqCst)
         {
             return;
         }
-        let cfg = notify::Cfg::read(&self.home);
-        if let Some(kind) = notify::kind_of(was, t.state)
-            && notify::decide(&cfg, kind, false)
-        {
-            notify::system(&notify::notice(kind, &rx_window(t), &cfg));
-        }
+        let rip = self.rip_bin.clone();
+        std::thread::spawn(move || {
+            attention_session(&rip);
+            BUSY.store(false, Ordering::SeqCst);
+        });
     }
 
     /// The activity follows the state: a new turn starts at `thinking`, an approval pauses it and
     /// its answer resumes it, the end of the turn clears it.
-    fn track_activity(&self, id: &str, was: State, now: State) {
+    fn track_activity(&self, id: &str, was: State, now: State, ask: Option<String>) {
         let mut all = self.activity.lock().unwrap();
         match now {
             State::Running => match all.get_mut(id) {
@@ -1006,6 +1146,7 @@ impl Hub {
                 if a.status != "approval" {
                     a.resume = Some((a.status, a.detail.take()));
                     a.status = "approval";
+                    a.detail = ask;
                 }
             }
             State::Idle | State::Failed => {
@@ -1112,6 +1253,9 @@ impl Hub {
 
     /// Remember an "always allow" rule for a project.
     pub fn add_rule(&self, project: &str, rule: &str) -> Result<()> {
+        if rule.starts_with(rip_proto::term::SEND) {
+            bail!("typing into a terminal is asked every time");
+        }
         self.db.lock().unwrap().execute(
             "INSERT OR IGNORE INTO rules (project, rule) VALUES (?1, ?2)",
             params![project, rule],
@@ -1123,6 +1267,12 @@ impl Hub {
     pub fn mode_allows(&self, id: &str, tool: &str) -> bool {
         self.thread(id)
             .is_ok_and(|t| mode_allows(&t.provider, tool))
+    }
+
+    /// Whether a `terminal_*` request of the thread needs no question: its own jobs freely, a
+    /// terminal the user shared only to read (`rip_proto::term`).
+    pub fn terminal_allows(&self, id: &str, tool: &str, input: &Value) -> bool {
+        rip_proto::term::auto_allows(&rip_proto::term::rx_dir(), &self.home, id, tool, input)
     }
 
     /// Whether a saved rule of the project covers this tool request.
@@ -2317,6 +2467,56 @@ impl Hub {
         .map_err(|_| anyhow!("agent exited"))
     }
 
+    /// `approval.ask`: a tool of the agent's MCP server (`rip mcp`, thread `id`) asks the user
+    /// before it acts. It becomes a pending approval of the running claude turn, shown and
+    /// answered like any other (the `ApprovalRequest` event, `approval.respond`), whatever the
+    /// permission mode: the CLI's own prompts do not come into it. Waits for the answer; no answer
+    /// in `wait`, or a turn that ends first, is an error (a denial).
+    pub async fn ask(
+        &self,
+        id: &str,
+        tool: &str,
+        input: Value,
+        wait: Duration,
+    ) -> Result<Decision> {
+        if !matches!(self.thread(id)?.provider, Provider::Claude { .. }) {
+            bail!("tools can ask for approval only in claude threads");
+        }
+        let tx = self
+            .agents
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| anyhow!("agent is not running"))?;
+        let request_id = format!("ask-{}", uuid::Uuid::new_v4());
+        let (reply, answer) = oneshot::channel();
+        tx.send(Cmd::Ask {
+            request_id: request_id.clone(),
+            tool: tool.into(),
+            input,
+            reply,
+        })
+        .await
+        .map_err(|_| anyhow!("agent exited"))?;
+        match tokio::time::timeout(wait, answer).await {
+            Ok(Ok(d)) => Ok(d),
+            Ok(Err(_)) => bail!("the request was withdrawn: the turn ended"),
+            Err(_) => {
+                // Take the card down: a deny nobody receives.
+                let _ = tx
+                    .send(Cmd::Approval {
+                        request_id,
+                        decision: Decision::Deny,
+                        always: false,
+                        reason: None,
+                    })
+                    .await;
+                bail!("not answered in {}s: counted as denied", wait.as_secs())
+            }
+        }
+    }
+
     /// `approval.answer`: answer the `AskUserQuestion` request `request_id`. The answers are
     /// checked against the request as stored, so a bad one comes back to the client as an error
     /// and the question stays open.
@@ -2904,6 +3104,42 @@ mod tests {
     }
 
     #[test]
+    fn a_waiting_thread_says_what_it_asks() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE events (thread TEXT, seq INTEGER, ts INTEGER, kind TEXT, payload TEXT)",
+        )
+        .unwrap();
+        let put = |seq: i64, p: Value| {
+            db.execute(
+                "INSERT INTO events VALUES ('t', ?1, 0, 'approval_request', ?2)",
+                params![seq, p.to_string()],
+            )
+            .unwrap();
+        };
+        assert_eq!(pending_what(&db, "t"), None);
+        put(
+            1,
+            json!({"tool_call": {"title": "Bash", "rawInput": {"command": "cargo  test"}}}),
+        );
+        assert_eq!(
+            pending_what(&db, "t").as_deref(),
+            Some("Approve Bash: cargo test")
+        );
+        // The newest request counts; a question is told by its first word and its first question.
+        put(
+            2,
+            json!({"questions": [{"question": "Which\nformat?"}, {"question": "And?"}],
+                   "tool_call": {"title": "AskUserQuestion", "rawInput": {}}}),
+        );
+        assert_eq!(
+            pending_what(&db, "t").as_deref(),
+            Some("Question: Which format? (+1)")
+        );
+        assert_eq!(pending_what(&db, "other"), None);
+    }
+
+    #[test]
     fn base64_matches_rfc_4648() {
         for (raw, enc) in [
             ("", ""),
@@ -3006,6 +3242,21 @@ mod tests {
         assert!(hub.rules_delete("zzzz").is_err());
         assert!(hub.rules_delete("").is_err());
         assert_eq!(hub.rules_list().unwrap().len(), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn typing_into_a_terminal_is_never_saved_as_always_allow() {
+        let dir = std::env::temp_dir().join(format!("ripd-termrule-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+        assert!(hub.add_rule("/p", rip_proto::term::SEND).is_err());
+        hub.add_rule("/p", rip_proto::term::READ).unwrap();
+        assert_eq!(hub.rules_list().unwrap().len(), 1);
+        // The gate lets the tool through (it asks the user itself), and reads only what is reachable.
+        let input = json!({"block": "block:foreign-1"});
+        assert!(hub.terminal_allows("t-no-share", rip_proto::term::SEND, &input));
+        assert!(!hub.terminal_allows("t-no-share", rip_proto::term::READ, &input));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

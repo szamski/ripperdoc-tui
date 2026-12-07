@@ -399,10 +399,9 @@ fn the_important_chips_survive_at_45_columns() {
 }
 
 #[test]
-fn threads_that_are_not_open_notify_even_inside_rex() {
+fn one_sender_tells_the_user_and_the_tui_is_not_it_inside_rex() {
     let (mut a, _l) = app();
-    a.in_rex = true;
-    a.focus = false;
+    (a.in_rex, a.quiet, a.focus) = (true, false, false);
     let (open_id, other) = ("dddd4444-1", "dddd4444-2");
     a.net(Msg::Snapshot(vec![
         thread(open_id, State::Running),
@@ -410,18 +409,53 @@ fn threads_that_are_not_open_notify_even_inside_rex() {
     ]));
     a.screen = Screen::Thread;
     a.current = Some(open_id.into());
-    // The open one is in the Rex status (OSC 7501): no second notice.
-    a.net(Msg::Thread(Box::new(thread(
-        open_id,
-        State::AwaitingApproval,
-    ))));
+    // Inside Rex the open thread is the terminal's status (OSC 7501) and every other thread is
+    // `rip watch`'s record: the TUI adds neither a notice nor a record of its own.
+    for id in [open_id, other] {
+        a.net(Msg::Thread(Box::new(thread(id, State::AwaitingApproval))));
+        a.net(Msg::Thread(Box::new(thread(id, State::Idle))));
+    }
     assert!(a.notices.is_empty(), "{:?}", a.notices);
-    // The other is in no Rex status at all.
-    a.net(Msg::Thread(Box::new(thread(
-        other,
-        State::AwaitingApproval,
-    ))));
-    assert_eq!(a.notices.len(), 1);
+    assert!(a.emit.is_empty(), "{:?}", a.emit);
+    // It tells `rip watch` which thread it shows, so that one is not announced twice, and takes
+    // the mark back when it leaves.
+    a.mark_open();
+    assert!(watch::shown(&a.home, open_id));
+    assert!(!watch::shown(&a.home, other));
+    a.go_home();
+    a.mark_open();
+    assert!(!watch::shown(&a.home, open_id));
+}
+
+#[test]
+fn outside_rex_the_tui_only_speaks_when_there_is_no_rex_and_it_is_not_quiet() {
+    let (mut a, _l) = app();
+    a.focus = false;
+    let id = "eeee5555-1";
+    a.net(Msg::Snapshot(vec![thread(id, State::Running)]));
+    let ends = |a: &mut App| {
+        a.net(Msg::Thread(Box::new(thread(id, State::Idle))));
+        a.net(Msg::Thread(Box::new(thread(id, State::Running))));
+        std::mem::take(&mut a.notices).len()
+    };
+    // (in_rex, quiet, rex running) -> notices
+    for (flags, said) in [
+        ((false, false, false), 1),
+        // A Rex server tells through its hidden watch; the TUI does not say it as well.
+        ((false, false, true), 0),
+        ((false, true, false), 0),
+        ((true, false, false), 0),
+    ] {
+        a.in_rex = flags.0;
+        a.quiet = flags.1;
+        a.rex_up = if flags.2 { || true } else { || false };
+        assert_eq!(ends(&mut a), said, "{flags:?}");
+    }
+    // Quiet also keeps the status for Rex idle, whatever the thread does.
+    a.quiet = true;
+    a.open_thread(id.into());
+    a.net(Msg::Thread(Box::new(thread(id, State::AwaitingApproval))));
+    assert!(a.osc().contains("state=idle"), "{}", a.osc());
 }
 
 // ---- smaller things --------------------------------------------------------------------------

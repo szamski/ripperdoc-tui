@@ -117,6 +117,8 @@ async fn session(
     let mut sent = None;
     // request_id -> (tool name, tool input); an allow must echo the input back as `updatedInput`
     let mut pending: HashMap<String, (String, Value)> = HashMap::new();
+    // The ones of `pending` a tool of ours asked (`Cmd::Ask`), with where the answer goes.
+    let mut asks: HashMap<String, tokio::sync::oneshot::Sender<Decision>> = HashMap::new();
     // tool_use_ids the user already answered; the final `permission_denials` would repeat a deny.
     let mut decided: HashSet<String> = HashSet::new();
     // task_ids of the subagents started and not yet reported finished. A background one outlives
@@ -181,6 +183,7 @@ async fn session(
                     // The approvals in flight die with the turn.
                     if !pending.is_empty() {
                         pending.clear();
+                        asks.clear();
                         hub.set_state(&t.id, State::Running)?;
                     }
                 }
@@ -211,9 +214,38 @@ async fn session(
                     }
                     None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
                 },
-                // The mode was switched while these waited: those it allows now go through.
+                // A tool of ours asks: the same card as the CLI's own request, in any mode.
+                Some(Cmd::Ask { request_id, tool, input, reply }) => {
+                    let req = json!({
+                        "request_id": request_id,
+                        "tool_call": {"toolCallId": request_id, "title": tool, "rawInput": input},
+                        "options": [
+                            {"optionId": "allow", "name": "Allow", "kind": "allow_once"},
+                            {"optionId": "deny", "name": "Deny", "kind": "reject_once"},
+                        ],
+                    });
+                    pending.insert(request_id.clone(), (tool, input));
+                    asks.insert(request_id, reply);
+                    hub.emit(&t.id, EventKind::ApprovalRequest, req)?;
+                    hub.set_state(&t.id, State::AwaitingApproval)?;
+                }
+                Some(Cmd::Approval { request_id, decision, always, .. }) if asks.contains_key(&request_id) => {
+                    pending.remove(&request_id);
+                    if let Some(reply) = asks.remove(&request_id) {
+                        let _ = reply.send(decision);
+                    }
+                    // What the tool asks is asked every time.
+                    if always && decision == Decision::Allow {
+                        hub.emit(&t.id, EventKind::Info, json!({"message": "not saved: this is asked every time"}))?;
+                    }
+                    if pending.is_empty() {
+                        hub.set_state(&t.id, State::Running)?;
+                    }
+                }
+                // The mode was switched while these waited: those it allows now go through (not a
+                // question of one of our tools: only the user answers that).
                 Some(Cmd::Recheck) => {
-                    let ok: Vec<String> = pending.iter().filter(|(_, (tool, _))| hub.mode_allows(&t.id, tool)).map(|(id, _)| id.clone()).collect();
+                    let ok: Vec<String> = pending.iter().filter(|(id, (tool, _))| !asks.contains_key(*id) && hub.mode_allows(&t.id, tool)).map(|(id, _)| id.clone()).collect();
                     for id in &ok {
                         if let Some((_, input)) = pending.remove(id) {
                             write(&mut stdin, &control_response(id, Ok(json!({"behavior": "allow", "updatedInput": input})))).await?;
@@ -280,7 +312,7 @@ async fn session(
                         let r = &v["request"];
                         let tool = r["tool_name"].as_str().unwrap_or_default();
                         // A question has no rule that could answer it.
-                        if r["subtype"] == "can_use_tool" && tool != ask::TOOL && (hub.mode_allows(&t.id, tool) || hub.rule_allows(&t.project, tool, &r["input"])) {
+                        if r["subtype"] == "can_use_tool" && tool != ask::TOOL && (hub.mode_allows(&t.id, tool) || hub.rule_allows(&t.project, tool, &r["input"]) || hub.terminal_allows(&t.id, tool, &r["input"])) {
                             // The thread's mode now (not the process's) or a rule the user saved with "always allow" covers it: no question.
                             let body = json!({"behavior": "allow", "updatedInput": r["input"]});
                             write(&mut stdin, &control_response(&id, Ok(body))).await?;

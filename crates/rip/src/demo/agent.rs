@@ -128,6 +128,10 @@ struct Player<'a, W: Write> {
     ctx: Ctx,
     /// Tool calls so far; their ids.
     calls: u64,
+    /// The ACP session updates are sent for: the thread's, or that of the subagent being played.
+    session: String,
+    /// Subagents so far (their ids).
+    subs: u64,
     /// Words said or thought in this turn, and the context the script last reported.
     words: u64,
     used: u64,
@@ -161,6 +165,8 @@ fn serve<R: BufRead + Send + 'static, W: Write>(
         pace,
         ctx,
         calls: 0,
+        session: "demo".into(),
+        subs: 0,
         words: 0,
         used: 0,
     };
@@ -207,7 +213,30 @@ impl<W: Write> Player<'_, W> {
     fn update(&mut self, u: Value) -> Result<(), Stop> {
         self.send(&Rpc::notification(
             "session/update",
-            json!({"sessionId": "demo", "update": u}),
+            json!({"sessionId": self.session, "update": u}),
+        ))
+    }
+
+    /// A subagent, as Grok announces it: spawned, its steps played in its own session (what it
+    /// does goes to its block), finished with the tools it called.
+    fn subagent(&mut self, desc: &str, steps: &[Step]) -> Result<(), Stop> {
+        self.subs += 1;
+        let id = format!("sub-{}", self.subs);
+        let before = self.calls;
+        self.send(&Rpc::notification(
+            "_x.ai/session_notification",
+            json!({"sessionId": "demo", "update": {"sessionUpdate": "subagent_spawned",
+                "subagent_id": id, "child_session_id": id, "description": desc}}),
+        ))?;
+        let main = std::mem::replace(&mut self.session, id.clone());
+        let played = self.play(steps);
+        self.session = main;
+        played?;
+        self.send(&Rpc::notification(
+            "_x.ai/session_notification",
+            json!({"sessionId": "demo", "update": {"sessionUpdate": "subagent_finished",
+                "subagent_id": id, "child_session_id": id, "status": "completed",
+                "tool_calls": self.calls - before}}),
         ))
     }
 
@@ -384,6 +413,7 @@ impl<W: Write> Player<'_, W> {
                     self.play(if allow { allowed } else { denied })?;
                 }
                 Step::Run(cmd) => self.run_command(cmd)?,
+                Step::Sub { desc, steps } => self.subagent(desc, steps)?,
                 Step::Image(name) => self.image(name)?,
                 Step::Child { agent, prompt } => {
                     let exe = std::env::current_exe().unwrap_or_default();
@@ -715,6 +745,56 @@ mod tests {
             c.tools.contains(&format!("rx[1] echo lint: clean @ {dir}")),
             "{}",
             c.tools
+        );
+    }
+
+    #[test]
+    fn a_subagent_is_announced_plays_its_tools_in_its_own_session_and_is_finished() {
+        let text = r#"
+            title = "t"
+            about = "a"
+            [agents.main]
+            [[agents.main.scene]]
+            [[agents.main.scene.step]]
+            subagent = "Count"
+            [[agents.main.scene.step.steps]]
+            tool = "Grep"
+            arg = "x"
+            out = "found"
+            [[person]]
+            caption = "c"
+        "#;
+        let mut c = Client::with(text, "sub", None);
+        c.id += 1;
+        let id = c.id;
+        c.write(&Rpc::request(
+            id,
+            "session/prompt",
+            json!({"sessionId": "demo", "prompt": []}),
+        ));
+        let mut seen = vec![];
+        loop {
+            let m = c.read();
+            if m.id == Some(json!(id)) && m.method.is_none() {
+                break;
+            }
+            if let Some(p) = m.params {
+                let s = |v: &Value| v.as_str().unwrap_or_default().to_string();
+                seen.push(format!(
+                    "{} {}",
+                    s(&p["sessionId"]),
+                    s(&p["update"]["sessionUpdate"])
+                ));
+            }
+        }
+        assert_eq!(
+            seen[..4],
+            [
+                "demo subagent_spawned",
+                "sub-1 tool_call",
+                "sub-1 tool_call_update",
+                "demo subagent_finished"
+            ]
         );
     }
 }

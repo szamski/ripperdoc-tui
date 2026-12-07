@@ -151,6 +151,14 @@ pub(super) fn bar_scroll(row: usize, h: usize, total: usize) -> usize {
     max * (h - 1).saturating_sub(row.min(h - 1)) / (h - 1)
 }
 
+/// First row and length of the thumb of a scrollbar `h` rows tall (`total` > `h` rows of thread, the
+/// view `scroll` rows above its end).
+pub(super) fn bar_thumb(total: usize, h: usize, scroll: usize) -> (usize, usize) {
+    let thumb = (h * h / total).clamp(1, h);
+    let top = (total - h - scroll.min(total - h)) * (h - thumb) / (total - h);
+    (top, thumb)
+}
+
 /// Where the hints of a footer sit (column, width), as `ui::hints` lays them out in `w` columns.
 pub(super) fn hint_cells(items: &[(&str, &str)], w: usize) -> Vec<(u16, u16)> {
     let mut out = vec![];
@@ -464,6 +472,7 @@ impl App {
             "mode" | "home_mode" => self.open_mode(),
             "threads" => self.open_picker(),
             "sidebar" => self.side_toggle(),
+            "panel" if self.screen == Screen::Thread => self.panel_toggle(),
             "quit" => self.quit = true,
             "home_agent" => self.open_model(),
             "home_import" => self.open_import(),

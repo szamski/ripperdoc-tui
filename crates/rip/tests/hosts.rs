@@ -389,35 +389,41 @@ fn watch_tells_rex_when_a_thread_of_another_host_finishes() {
     .trim()
     .to_string();
 
-    // In "Rex": the status goes to stdout. NO_NOTIFY and Rex both keep osascript out of it.
-    let mut child = w
-        .rip()
-        .args(["watch", "--all-hosts"])
-        .env("TERM_PROGRAM", "rex")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let out = Arc::new(Mutex::new(Vec::new()));
-    let errs = Arc::new(Mutex::new(Vec::new()));
-    for (mut pipe, sink) in [
-        (
-            Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
-            out.clone(),
-        ),
-        (Box::new(child.stderr.take().unwrap()), errs.clone()),
-    ] {
-        std::thread::spawn(move || {
-            let mut b = [0u8; 256];
-            while let Ok(n) = pipe.read(&mut b) {
-                if n == 0 {
-                    break;
+    // In "Rex": the status goes to stdout, from a watch that is not quiet and from one that is
+    // (RIPPERDOC_NO_NOTIFY stays set on it: it must write no record at all).
+    let spawn_watch = |quiet: bool| {
+        let mut cmd = w.rip();
+        cmd.args(["watch", "--all-hosts"])
+            .env("TERM_PROGRAM", "rex")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !quiet {
+            cmd.env_remove("RIPPERDOC_NO_NOTIFY");
+        }
+        let mut child = cmd.spawn().unwrap();
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let errs = Arc::new(Mutex::new(Vec::new()));
+        for (mut pipe, sink) in [
+            (
+                Box::new(child.stdout.take().unwrap()) as Box<dyn Read + Send>,
+                out.clone(),
+            ),
+            (Box::new(child.stderr.take().unwrap()), errs.clone()),
+        ] {
+            std::thread::spawn(move || {
+                let mut b = [0u8; 256];
+                while let Ok(n) = pipe.read(&mut b) {
+                    if n == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().extend_from_slice(&b[..n]);
                 }
-                sink.lock().unwrap().extend_from_slice(&b[..n]);
-            }
-        });
-    }
-    let _watch = Proc(child);
+            });
+        }
+        (Proc(child), out, errs)
+    };
+    let (_watch, out, errs) = spawn_watch(false);
+    let (_quiet, quiet_out, quiet_errs) = spawn_watch(true);
     let wait = |sink: &Arc<Mutex<Vec<u8>>>, want: &str| {
         let t = Instant::now();
         while !String::from_utf8_lossy(&sink.lock().unwrap()).contains(want) {
@@ -432,19 +438,39 @@ fn watch_tells_rex_when_a_thread_of_another_host_finishes() {
     };
     wait(&errs, "local online");
     wait(&errs, "mini online");
+    wait(&quiet_errs, "mini online");
 
     ok(w.rip()
         .args(["--host", "mini", "send", &id[..8], "go"])
         .output()
         .unwrap());
-    // `done`, titled "mini: <thread>" (base64 of "mini: " opens the title), with the agent's app.
-    wait(&out, "\x1b]7501;state=done:app=");
+    // `done` as the thread's own record (`id=`), titled "mini: <thread>" (base64 of "mini: "
+    // opens the title), with the agent's app.
+    wait(&out, "\x1b]7501;state=done:id=rip");
     let text = String::from_utf8_lossy(&out.lock().unwrap()).to_string();
     assert!(text.contains(":title=bWluaTog"), "{text:?}");
     assert!(
         !text.contains("state=blocked") && !text.contains("state=error"),
         "{text:?}"
     );
+    // The quiet one saw the same event and wrote nothing.
+    std::thread::sleep(Duration::from_millis(500));
+    let quiet = String::from_utf8_lossy(&quiet_out.lock().unwrap()).to_string();
+    assert_eq!(quiet, "", "RIPPERDOC_NO_NOTIFY writes no status");
+    // A TUI (this process, alive) now shows the thread: the next turn is not announced again.
+    std::fs::create_dir_all(w.local.join("open")).unwrap();
+    std::fs::write(
+        w.local.join("open").join(&id),
+        std::process::id().to_string(),
+    )
+    .unwrap();
+    ok(w.rip()
+        .args(["--host", "mini", "send", &id[..8], "go again"])
+        .output()
+        .unwrap());
+    std::thread::sleep(Duration::from_secs(2));
+    let text = String::from_utf8_lossy(&out.lock().unwrap()).to_string();
+    assert_eq!(text.matches("state=done").count(), 1, "{text:?}");
 }
 
 #[test]

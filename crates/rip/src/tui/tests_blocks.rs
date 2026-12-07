@@ -59,6 +59,12 @@ fn click_on(a: &mut App, screen: &str, needle: &str) {
     click(a, col as u16, row as u16);
 }
 
+/// Two clicks: what opens a band (the first one selects it).
+fn double_click_on(a: &mut App, screen: &str, needle: &str) {
+    click_on(a, screen, needle);
+    click_on(a, screen, needle);
+}
+
 fn shown(a: &mut App, w: u16, h: u16) -> String {
     text(&draw(a, w, h))
 }
@@ -246,13 +252,13 @@ fn a_thought_is_one_band_that_a_click_opens_and_closes() {
         !screen.contains("the index is missing"),
         "collapsed: {screen}"
     );
-    click_on(&mut a, &screen, "› Thought for ");
+    double_click_on(&mut a, &screen, "› Thought for ");
     let screen = shown(&mut a, 100, 20);
     assert!(
         screen.contains("⌄ Thought for ") && screen.contains("the index is missing"),
         "expanded: {screen}"
     );
-    click_on(&mut a, &screen, "⌄ Thought for ");
+    double_click_on(&mut a, &screen, "⌄ Thought for ");
     let screen = shown(&mut a, 100, 20);
     assert!(
         screen.contains("› Thought for ") && !screen.contains("the index is missing"),
@@ -313,7 +319,7 @@ fn a_tool_band_counts_what_ran_and_what_runs() {
         "{screen}"
     );
     // The band opens on a click: chevron down, the calls under it.
-    click_on(&mut a, &screen, "› Explored");
+    double_click_on(&mut a, &screen, "› Explored");
     let screen = shown(&mut a, 100, 20);
     assert!(
         screen.contains("⌄ Explored 1 file, ran 2 commands") && screen.contains("✓ git diff"),
@@ -722,7 +728,7 @@ fn what_ripd_writes_into_a_thread_is_a_muted_system_line_never_the_persons_bar()
     assert!(screen.contains("┃  fix the build"), "{screen}");
     assert_eq!(screen.matches('┃').count(), 3, "{screen}");
     // The band opens on a click, its text behind a dim bar of its own.
-    click_on(&mut a, &screen, "› Brief · coordinator");
+    double_click_on(&mut a, &screen, "› Brief · coordinator");
     let screen = shown(&mut a, 100, 24);
     assert!(
         screen.contains("STANDING") && screen.contains("ship it"),

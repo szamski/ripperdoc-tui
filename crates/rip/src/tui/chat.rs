@@ -163,6 +163,8 @@ pub(super) struct Marks {
     pub copies: Vec<(usize, String)>,
     /// The command cards.
     pub cards: Vec<CardRow>,
+    /// What a click selects: (first row, rows) of each message, band, tool line, card and thought.
+    pub exts: Vec<(usize, usize)>,
 }
 
 /// A command card in the rows: where it is, and its job's Rex block (what `[open]` shows) while it
@@ -173,6 +175,8 @@ pub(super) struct CardRow {
     pub n: usize,
     pub block: Option<String>,
     pub running: bool,
+    /// The address its button opens.
+    pub url: Option<String>,
 }
 
 impl Marks {
@@ -188,6 +192,8 @@ impl Marks {
             row: c.row + by,
             ..c
         }));
+        self.exts
+            .extend(later.exts.into_iter().map(|(l, n)| (l + by, n)));
     }
 }
 
@@ -531,11 +537,15 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
     let id = evs[0].seq;
     let open = c.open != c.unfolded.contains(&id);
     if !names.is_empty() {
-        c.marks.borrow_mut().folds.push((out.len(), id));
+        let mut m = c.marks.borrow_mut();
+        m.folds.push((out.len(), id));
+        m.exts.push((out.len(), 1));
+        drop(m);
         out.push(group_band(&names, evs, (failed, open, growing), c));
     }
     if open {
         for e in evs {
+            let from = out.len();
             if let Some(s) = home(e) {
                 out.push(sub_line(s, c.w, c.now));
                 for ch in &s.children {
@@ -556,6 +566,7 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                         Span::styled(text, th::MUTED.fg()),
                     ]));
                 }
+                c.marks.borrow_mut().exts.push((from, out.len() - from));
             } else if let Some(card) = card_of(e) {
                 card_rows(out, e.seq, card, c);
             } else if result_of_card(e) {
@@ -568,10 +579,16 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                         .is_none_or(|id| !c.subs.by_id.contains_key(id)))
             {
                 event(out, last, e, c.w);
+                if out.len() > from {
+                    c.marks.borrow_mut().exts.push((from, out.len() - from));
+                }
             }
         }
     } else {
-        out.extend(subs.into_iter().map(|s| sub_line(s, c.w, c.now)));
+        for s in subs {
+            c.marks.borrow_mut().exts.push((out.len(), 1));
+            out.push(sub_line(s, c.w, c.now));
+        }
         // What runs, and what failed, stays in view under the band; a success is in its count.
         for e in evs {
             if let Some(card) = card_of(e).filter(|cd| cd.run != Run::Ok) {
@@ -590,11 +607,13 @@ fn card_rows(out: &mut Vec<Line<'static>>, seq: u64, card: &Card, c: &Ctx) {
     let rows = cards::render(card, open, shown, c.w, c.tick);
     let mut m = c.marks.borrow_mut();
     m.folds.push((out.len(), key));
+    m.exts.push((out.len(), rows.len()));
     m.cards.push(CardRow {
         row: out.len(),
         n: rows.len(),
         block: card.block.clone(),
         running: card.run == Run::Running,
+        url: card.url.clone(),
     });
     drop(m);
     out.extend(rows);
@@ -674,12 +693,15 @@ fn indent(out: &mut [Line<'static>], from: usize) {
 /// A thought as a band (its click target is noted in `marks`), with its body when opened.
 fn thought_rows(out: &mut Vec<Line<'static>>, t: &Thought, c: &Ctx) {
     let key = THOUGHT_KEY | t.at;
-    c.marks.borrow_mut().folds.push((out.len(), key));
+    let from = out.len();
     out.extend(blocks::thought(
         t,
         c.unfolded.contains(&key),
         c.w.saturating_sub(IND),
     ));
+    let mut m = c.marks.borrow_mut();
+    m.folds.push((from, key));
+    m.exts.push((from, out.len() - from));
 }
 
 /// The thoughts that came before events `first..=end`.
@@ -766,6 +788,7 @@ fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
         out.extend(super::image::block(&path, &name, c.w.saturating_sub(IND)));
         indent(out, from);
     }
+    c.marks.borrow_mut().exts.push((from, out.len() - from));
 }
 
 /// A message ripd wrote (a notice, a brief): a muted line, or a band that opens on a click. It is
@@ -774,15 +797,17 @@ fn system(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     let text = ev.payload["text"].as_str().unwrap_or_default();
     sep(out, last, Blk::User);
     let from = out.len();
-    if blocks::system_fold(text) {
-        c.marks.borrow_mut().folds.push((from, ev.seq));
-    }
     out.extend(blocks::system_block(
         text,
         c.w.saturating_sub(IND),
         c.unfolded.contains(&ev.seq),
     ));
     indent(out, from);
+    if blocks::system_fold(text) {
+        let mut m = c.marks.borrow_mut();
+        m.folds.push((from, ev.seq));
+        m.exts.push((from, out.len() - from));
+    }
 }
 
 /// A message of the agent: markdown, code blocks with a copy button.
@@ -794,6 +819,7 @@ fn agent(out: &mut Vec<Line<'static>>, last: &mut Blk, text: &str, c: &Ctx) {
     indent(out, from);
     let mut m = c.marks.borrow_mut();
     m.msgs.push(from);
+    m.exts.push((from, out.len() - from));
     m.copies
         .extend(copies.into_iter().map(|(row, code)| (from + row, code)));
 }
@@ -1073,6 +1099,7 @@ impl App {
             evs,
             if local { &self.jobs.list } else { &[] },
             &self.jobs.tails,
+            &self.jobs.ports,
             &thread,
             now,
             super::jobs::alive,
@@ -1176,6 +1203,7 @@ impl App {
             let mut m = gmarks.borrow_mut();
             m.users.push(at);
             m.msgs.push(at);
+            m.exts.push((at - 1, tail.len() - (at - 1)));
         }
         if let Some(l) = self.live.get(&id) {
             let at = evs.len() as u64 + 1;
@@ -1238,6 +1266,7 @@ impl App {
         self.group_rows = all.folds.clone();
         self.code_rows = all.copies.clone();
         self.card_rows = all.cards.clone();
+        self.exts = all.exts.clone();
         self.queued_rows = queued
             .into_iter()
             .map(|(l, n, i)| (l + base, n, i))

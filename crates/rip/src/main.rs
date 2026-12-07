@@ -15,6 +15,7 @@ mod rules;
 mod rxhook;
 mod service;
 mod setup;
+mod term;
 mod tui;
 mod view;
 mod watch;
@@ -244,6 +245,15 @@ enum Cli {
         #[arg(long, alias = "reload-only")]
         plain: bool,
     },
+    /// Share this Rex terminal with an agent thread (the latest one, or --thread): it may read
+    /// the screen, and typing into it asks you first.
+    Share {
+        #[arg(long)]
+        thread: Option<String>,
+        /// Stop sharing this terminal with every thread.
+        #[arg(long)]
+        stop: bool,
+    },
     /// Answer a pending approval request.
     Approve {
         thread: String,
@@ -440,6 +450,7 @@ fn main() -> Result<()> {
             socket,
             plain,
         } => mcp::run(&thread, socket.as_deref(), plain),
+        Cli::Share { thread, stop } => term::share_cmd(thread, stop),
         Cli::Reload {
             build,
             no_build,

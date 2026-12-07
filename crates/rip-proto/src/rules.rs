@@ -440,6 +440,10 @@ pub fn rules_allow<'a>(
     tool: &str,
     input: &Value,
 ) -> bool {
+    // Typing into a terminal is asked every time (`term`): no saved rule covers it.
+    if tool == crate::term::SEND {
+        return false;
+    }
     // The specifiers of the rules for this tool; a rule without one covers the whole tool.
     let mut specs = vec![];
     for r in rules {
@@ -869,5 +873,13 @@ mod tests {
             let rule = rule_for("Bash", &bash(cmd));
             assert!(rule_matches(&rule, "Bash", &bash(cmd)), "{rule}");
         }
+    }
+
+    #[test]
+    fn no_saved_rule_covers_typing_into_a_terminal() {
+        let input = json!({"block": "block:x", "text": "ls"});
+        assert!(!rules_allow([crate::term::SEND], crate::term::SEND, &input));
+        // The read tools are an ordinary tool: a rule for the whole tool covers it.
+        assert!(rules_allow([crate::term::READ], crate::term::READ, &input));
     }
 }

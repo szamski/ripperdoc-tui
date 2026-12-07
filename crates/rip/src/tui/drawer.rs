@@ -1,38 +1,42 @@
 //! The drawer: at most one split under the TUI, in the Rex window the TUI runs in, about a third of
-//! its height. It shows the background job `[open]` / Alt+t chose (the job's Rex block is moved
-//! next to the TUI: a real terminal, `htop` works) or a pop-out (the diff, a file, a thread, a log:
-//! a pane of its own). Opening something else replaces what is there: a job goes back to the
-//! quiet window `rip-jobs` of its session (a Rex block can only move inside its session), a
-//! pop-out is closed.
+//! its height: a pane of its own. It shows what `[open]` / Alt+t chose for a command (its output
+//! file, or a live view of its Rex window while it runs: a job's window is in the session
+//! `rip-jobs`, and a Rex block can only move inside its session) or a pop-out (the diff, a file, a
+//! thread, a log). Opening something else replaces what is there.
 //!
 //! The drawer has no state of its own: what is in it is read from the layout of the TUI's window
-//! each time (a block there that is a known job, or a pane this module opened, which carries the
-//! label prefix `PANE`); a block the user put there is left alone. That also holds after a hot
-//! reload of the TUI. `Rex` is the one door to the `rex` CLI, so the logic is tested against a
-//! recording stand-in.
+//! each time (a pane this module opened, which carries the label prefix `PANE`); a block the user
+//! put there is left alone. That also holds after a hot reload of the TUI. `Rex` is the one door to
+//! the `rex` CLI, so the logic is tested against a recording stand-in.
 
+use super::rexev::{self, Stream};
 use serde_json::Value;
 use std::{path::PathBuf, process::Command};
 
 /// Share of the window the drawer gets, percent.
 const RATIO: &str = "35";
-/// Share of the keeper's window a job moved back gets (the keeper is a quiet placeholder).
-const BACK: &str = "70";
-/// The window of the session where jobs wait (rx makes it; the drawer makes it when it is gone).
-const KEEPER: &str = "rip-jobs";
-const KEEPER_CMD: &str = "printf 'rx: the background commands of this session run in windows of their own\\n'; exec tail -f /dev/null";
 /// What the label of a pane opened here starts with.
 const PANE: &str = "drawer · ";
 
 /// The one door to `rex`: its arguments, its stdout or what it said on failure.
 pub trait Rex: Send + Sync {
     fn rex(&self, args: &[&str]) -> Result<String, String>;
+
+    /// The events of the session of `target` as they come (`rex events`); `None`: there is no
+    /// stream, and whoever asks reads what it needs by itself.
+    fn events(&self, _target: &str) -> Option<Stream> {
+        None
+    }
 }
 
 /// The real `rex`.
 pub struct Cli;
 
 impl Rex for Cli {
+    fn events(&self, target: &str) -> Option<Stream> {
+        rexev::spawn(target)
+    }
+
     fn rex(&self, args: &[&str]) -> Result<String, String> {
         let o = Command::new("rex")
             .args(args)
@@ -52,8 +56,6 @@ impl Rex for Cli {
 /// What to put in the drawer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Put {
-    /// The Rex block of a job: moved here, or back when it is already shown.
-    Job(String),
     /// A command in a pane of its own.
     Pane {
         label: String,
@@ -68,109 +70,52 @@ pub enum Put {
 struct Layout {
     /// `session_id`, the name `rex` takes for `-s` without ambiguity.
     session: String,
-    /// What shares the TUI's window with it and is the drawer's: (block, is a job).
-    drawn: Vec<(String, bool)>,
-    /// The first block of the window `rip-jobs`.
-    keeper: Option<String>,
+    /// The panes of the drawer that share the TUI's window with it.
+    drawn: Vec<String>,
 }
 
-fn layout(rex: &dyn Rex, client: &str, jobs: &[String]) -> Result<Layout, String> {
+fn layout(rex: &dyn Rex, client: &str) -> Result<Layout, String> {
     let v: Value = serde_json::from_str(&rex.rex(&["window", "ls", "-s", client, "--json"])?)
         .map_err(|e| format!("rex window ls: {e}"))?;
     let session = v["session_id"]
         .as_str()
         .ok_or("rex window ls: no session")?
         .to_string();
-    let blocks = |w: &Value| -> Vec<(String, String)> {
-        w["layers"][0]["blocks"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|b| {
-                Some((
-                    b["block_id"].as_str()?.to_string(),
-                    b["label"].as_str().unwrap_or_default().to_string(),
-                ))
-            })
-            .collect()
-    };
     let windows = v["windows"].as_array().map_or(&[][..], Vec::as_slice);
     let mine = windows
         .iter()
-        .map(blocks)
+        .map(|w| {
+            w["layers"][0]["blocks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|b| {
+                    Some((
+                        b["block_id"].as_str()?.to_string(),
+                        b["label"].as_str().unwrap_or_default().to_string(),
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
         .find(|b| b.iter().any(|(id, _)| id == client))
         .ok_or("the TUI's block is not in a window of its session")?;
     let drawn = mine
         .into_iter()
-        .filter(|(id, _)| id != client)
-        .filter_map(|(id, label)| {
-            let job = jobs.contains(&id);
-            (job || label.starts_with(PANE)).then_some((id, job))
-        })
+        .filter(|(id, label)| id != client && label.starts_with(PANE))
+        .map(|(id, _)| id)
         .collect();
-    let keeper = windows
-        .iter()
-        .find(|w| w["label"] == KEEPER)
-        .and_then(|w| blocks(w).into_iter().next())
-        .map(|(id, _)| id);
-    Ok(Layout {
-        session,
-        drawn,
-        keeper,
-    })
+    Ok(Layout { session, drawn })
 }
 
-/// Does what `p` says. `client` is the Rex block of the TUI, `jobs` the blocks of the jobs `rx`
-/// knows (a block of the TUI's window among them is a job in the drawer). The block that is in the
-/// drawer afterwards, if any.
-pub fn put(
-    rex: &dyn Rex,
-    client: &str,
-    jobs: &[String],
-    p: &Put,
-) -> Result<Option<String>, String> {
-    let l = layout(rex, client, jobs)?;
+/// Does what `p` says. `client` is the Rex block of the TUI. The block that is in the drawer
+/// afterwards, if any.
+pub fn put(rex: &dyn Rex, client: &str, p: &Put) -> Result<Option<String>, String> {
+    let l = layout(rex, client)?;
     let s = l.session.as_str();
-    // The job that is shown, asked for again, goes away: Alt+t is a toggle.
-    let close_only = match p {
-        Put::Job(b) => l.drawn.iter().any(|(d, _)| d == b),
-        Put::Close => true,
-        Put::Pane { .. } => false,
-    };
-    let mut keeper = l.keeper.clone();
-    for (block, job) in &l.drawn {
-        if !job {
-            rex.rex(&["block", "close", "-s", s, block])?;
-            continue;
-        }
-        if keeper.is_none() {
-            rex.rex(&[
-                "window",
-                "new",
-                "-s",
-                s,
-                KEEPER,
-                "--focus=false",
-                "--",
-                "sh",
-                "-c",
-                KEEPER_CMD,
-            ])?;
-            keeper = self::layout(rex, client, jobs)?.keeper;
-        }
-        let k = keeper
-            .as_deref()
-            .ok_or("no window rip-jobs to move the job back to")?;
-        rex.rex(&["move", block, "below", k, "--ratio", BACK, "-s", s])?;
-    }
-    if close_only {
-        return Ok(None);
+    for block in &l.drawn {
+        rex.rex(&["block", "close", "-s", s, block])?;
     }
     match p {
-        Put::Job(b) => {
-            rex.rex(&["move", b, "below", client, "--ratio", RATIO, "-s", s])?;
-            Ok(Some(b.clone()))
-        }
         Put::Pane { label, cmd, cwd } => {
             let label = format!("{PANE}{label}");
             let cwd = cwd.to_string_lossy();
@@ -231,6 +176,12 @@ pub(super) mod fake {
         pub calls: Mutex<Vec<String>>,
         /// (window label, [(block id, label)])
         pub windows: Mutex<Vec<Window>>,
+        /// What `rex wait` answers for a block (an `Err` is its last stderr line).
+        pub waits: Mutex<std::collections::HashMap<String, Result<String, String>>>,
+        /// The stream `events` hands out, once.
+        pub stream: Mutex<Option<Box<dyn std::io::BufRead + Send>>>,
+        /// The sessions `events` was asked for.
+        pub listened: Mutex<Vec<String>>,
         n: Mutex<u32>,
     }
 
@@ -238,6 +189,7 @@ pub(super) mod fake {
         pub fn new(windows: &[(&str, &[(&str, &str)])]) -> Self {
             Self {
                 calls: Mutex::default(),
+                listened: Mutex::default(),
                 windows: Mutex::new(
                     windows
                         .iter()
@@ -251,6 +203,8 @@ pub(super) mod fake {
                         })
                         .collect(),
                 ),
+                waits: Mutex::default(),
+                stream: Mutex::default(),
                 n: Mutex::new(0),
             }
         }
@@ -285,6 +239,11 @@ pub(super) mod fake {
     }
 
     impl Rex for Fake {
+        fn events(&self, target: &str) -> Option<Stream> {
+            self.listened.lock().unwrap().push(target.to_string());
+            self.stream.lock().unwrap().take().map(Stream::of)
+        }
+
         fn rex(&self, args: &[&str]) -> Result<String, String> {
             self.calls.lock().unwrap().push(args.join(" "));
             let flag = |name: &str| {
@@ -348,6 +307,13 @@ pub(super) mod fake {
                     Ok(json!({"block_ids": [id]}).to_string())
                 }
                 ["capture", ..] => Ok("$ cmd\nline 1\n\nline 2\nline 3\n".into()),
+                ["wait", .., block] => self
+                    .waits
+                    .lock()
+                    .unwrap()
+                    .get(*block)
+                    .cloned()
+                    .unwrap_or_else(|| Err("fake rex: no verdict".into())),
                 _ => Err(format!("fake rex: {args:?}")),
             }
         }

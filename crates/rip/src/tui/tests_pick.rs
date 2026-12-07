@@ -1,0 +1,217 @@
+//! Selecting a block of the transcript (`nav.rs`): a click selects it and frames it, a second click
+//! opens it, Esc and a click on nothing let go; and the scrollbar (`feel::bar_thumb`, `ui::scrollbar`).
+
+use super::feel::bar_thumb;
+use super::tests_feel::{app, ev, open, press, render};
+use super::*;
+use ratatui::{
+    Terminal,
+    backend::TestBackend,
+    buffer::Cell,
+    crossterm::event::{MouseButton, MouseEvent, MouseEventKind},
+};
+
+fn click(a: &mut App, col: usize, row: usize) {
+    for kind in [
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    ] {
+        a.mouse_event(MouseEvent {
+            kind,
+            column: col as u16,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+}
+
+/// Where `needle` first is on a rendered screen: (cell, row).
+fn find(text: &str, needle: &str) -> (usize, usize) {
+    let (row, line) = text
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains(needle))
+        .unwrap_or_else(|| panic!("no {needle:?} on\n{text}"));
+    (line[..line.find(needle).unwrap()].chars().count(), row)
+}
+
+/// `go`, two calls of tool `name`, `done`.
+fn run(a: &mut App, id: &str, name: &str) {
+    open(a, id, State::Idle);
+    let tool = |seq: u64| {
+        [
+            ev(
+                id,
+                seq,
+                EventKind::ToolCall,
+                json!({"id": format!("t{seq}"), "name": name, "input": {"command": "ls"}}),
+            ),
+            ev(
+                id,
+                seq + 1,
+                EventKind::ToolResult,
+                json!({"id": format!("t{seq}"), "content": "ok", "is_error": false}),
+            ),
+        ]
+    };
+    let mut evs = vec![ev(id, 1, EventKind::UserMsg, json!({"text": "go"}))];
+    evs.extend(tool(2));
+    evs.extend(tool(4));
+    evs.push(ev(id, 6, EventKind::AgentText, json!({"text": "done"})));
+    a.events.insert(id.into(), evs);
+}
+
+fn cell(text: &str, col: usize, row: usize) -> char {
+    text.lines()
+        .nth(row)
+        .and_then(|l| l.chars().nth(col))
+        .unwrap_or(' ')
+}
+
+#[test]
+fn a_click_selects_a_block_and_a_second_one_opens_it() {
+    let (mut a, _l) = app();
+    run(&mut a, "9c1c0001-1", "Bash");
+    let (w, h) = (60, 20);
+    let text = render(&mut a, w, h);
+    let (x, y) = find(&text, "Ran 2 commands");
+    assert!(a.block_at.is_none() && cell(&text, 1, y) == ' ', "{text}");
+
+    // The first click: the band is selected and framed (corners on the empty rows around it, the
+    // sides on its own row, in the margins), and nothing opens.
+    click(&mut a, x, y);
+    let text = render(&mut a, w, h);
+    assert!(a.block_at.is_some() && !text.contains("✓ ls"), "{text}");
+    let right = w as usize - 2;
+    assert_eq!(
+        (cell(&text, 1, y), cell(&text, right, y)),
+        ('│', '│'),
+        "{text}"
+    );
+    assert_eq!(
+        (cell(&text, 1, y - 1), cell(&text, right, y - 1)),
+        ('┌', '┐'),
+        "{text}"
+    );
+    assert_eq!(
+        (cell(&text, 1, y + 1), cell(&text, right, y + 1)),
+        ('└', '┘'),
+        "{text}"
+    );
+
+    // The second click within the double-click time opens it; the block stays selected.
+    click(&mut a, x, y);
+    let text = render(&mut a, w, h);
+    assert!(text.contains("✓ ls") && a.block_at.is_some(), "{text}");
+
+    // A slow second click only selects again.
+    let (x, y) = find(&text, "⌄ Ran 2 commands");
+    a.last_click = Some((
+        Instant::now() - Duration::from_millis(400),
+        a.block_at.unwrap(),
+    ));
+    click(&mut a, x, y);
+    assert!(render(&mut a, w, h).contains("✓ ls"));
+
+    // Esc lets go (and does nothing else); so does a click on nothing.
+    press(&mut a, KeyCode::Esc);
+    assert!(a.block_at.is_none() && a.armed.is_none() && a.screen == Screen::Thread);
+    click(&mut a, x, y);
+    assert!(a.block_at.is_some());
+    let text = render(&mut a, w, h);
+    let (_, blank) = (0..h as usize)
+        .map(|r| (0, r))
+        .find(|(_, r)| *r > 1 && text.lines().nth(*r).is_some_and(str::is_empty))
+        .unwrap();
+    click(&mut a, 20, blank);
+    assert!(a.block_at.is_none());
+}
+
+#[test]
+fn a_click_on_text_selects_its_message_and_enter_opens_a_selected_tool_line() {
+    let (mut a, _l) = app();
+    run(&mut a, "9c1c0002-1", "Edit");
+    let (w, h) = (60, 20);
+    let text = render(&mut a, w, h);
+    let (x, y) = find(&text, "done");
+    click(&mut a, x, y);
+    let text = render(&mut a, w, h);
+    assert!(a.block_at.is_some() && a.sel.is_none(), "{text}");
+    assert_eq!(cell(&text, 1, y), '│', "{text}");
+    assert_eq!(cell(&text, 1, y - 1), '┌', "{text}");
+
+    // Enter on a selected tool line opens the output of its turn.
+    let (x, y) = find(&text, "Edited");
+    click(&mut a, x, y);
+    click(&mut a, x, y);
+    let text = render(&mut a, w, h);
+    let (x, y) = find(&text, "⏺ Edit");
+    click(&mut a, x, y);
+    assert!(a.overlay.is_none() && a.tool_at_cursor());
+    press(&mut a, KeyCode::Enter);
+    assert!(matches!(a.overlay, Some(Overlay::Viewer(_))));
+}
+
+#[test]
+fn the_scrollbar_thumb_is_a_block_on_a_track() {
+    // 100 rows seen through 10: a thumb of one row, at the bottom while the view follows the end.
+    assert_eq!(bar_thumb(100, 10, 0), (9, 1));
+    assert_eq!(bar_thumb(100, 10, 90), (0, 1));
+    assert_eq!(bar_thumb(20, 10, 0), (5, 5));
+
+    let (mut a, _l) = app();
+    let id = "9c1c0003-1";
+    open(&mut a, id, State::Idle);
+    let evs = (1..=40)
+        .map(|n| {
+            ev(
+                id,
+                n,
+                EventKind::UserMsg,
+                json!({"text": format!("message {n}")}),
+            )
+        })
+        .collect();
+    a.events.insert(id.into(), evs);
+    let (w, h) = (60u16, 20u16);
+    let col = |a: &mut App| {
+        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| a.draw(f)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h).map(|y| buf[(w - 1, y)].clone()).collect::<Vec<_>>()
+    };
+    theme::scoped(theme::Theme::Cyberpunk, || {
+        // Following the end: a dim track, the thumb in the last row of it.
+        let cells = col(&mut a);
+        let (thumb, track): (Vec<_>, Vec<_>) = cells.iter().partition(|c| c.symbol() == "█");
+        assert!(!thumb.is_empty() && !track.is_empty());
+        let last = cells.iter().rposition(|c| c.symbol() == "█").unwrap();
+        assert!(
+            cells
+                .get(last + 1)
+                .is_none_or(|c| c.bg != theme::BAND.bg_color())
+        );
+        assert!(
+            track
+                .iter()
+                .filter(|c| c.bg == theme::BAND.bg_color())
+                .count()
+                > 3
+        );
+        assert!(
+            thumb
+                .iter()
+                .all(|c| c.fg == theme::HILITE.color() && c.bg == theme::HILITE.bg_color())
+        );
+        // Scrolled back it is brighter, and higher.
+        a.scroll = 20;
+        let up = col(&mut a);
+        assert!(
+            up.iter()
+                .all(|c| c.symbol() != "█" || c.bg == theme::MUTED.bg_color())
+        );
+        assert!(up.iter().any(|c| c.bg == theme::HILITE.bg_color()));
+        let at = |cs: &[Cell]| cs.iter().position(|c| c.symbol() == "█").unwrap();
+        assert!(at(&up) < at(&cells));
+    });
+}

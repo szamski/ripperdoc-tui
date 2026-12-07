@@ -146,7 +146,8 @@ fn a_press_without_movement_is_a_click_and_copies_nothing() {
     up(&mut a, x, y);
     assert!(a.sel.is_none() && a.emit.is_empty());
 
-    // A press on a tool line is the click it was: the output opens; a drag from it selects nothing.
+    // A press on a tool line is the click it was (it selects the block); a drag from it selects
+    // no text.
     let id = "5e1ec7aa-4";
     open(&mut a, id, State::Idle);
     let tool = |seq: u64, name: &str| {
@@ -175,9 +176,14 @@ fn a_press_without_movement_is_a_click_and_copies_nothing() {
     down(&mut a, x, y);
     drag(&mut a, x + 4, y);
     up(&mut a, x + 4, y);
-    // The band is a button: it opens (no selection, nothing copied).
+    // The band is a button: a click selects it, a second one opens it (no text selection, nothing
+    // copied).
     assert!(a.overlay.is_none() && a.sel.is_none());
     assert!(a.emit.is_empty());
+    assert!(a.block_at.is_some());
+    assert!(!render(&mut a, 60, 20).contains("✓ ls"));
+    down(&mut a, x, y);
+    up(&mut a, x, y);
     assert!(render(&mut a, 60, 20).contains("✓ ls"));
 }
 

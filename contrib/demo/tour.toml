@@ -54,6 +54,23 @@ test db::counts_events ... ok
 test result: ok. 6 passed; 0 failed"""
 
 [[agents.main.scene.step]]
+subagent = "Check who else reads events by thread"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "events_of("
+out = "src/api.rs:57:    events_of(&thread)"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/api.rs"
+out = "Read 88 lines"
+[[agents.main.scene.step.steps]]
+wait = 1800
+[[agents.main.scene.step.steps]]
+tool = "Bash"
+arg = "cargo test --lib api::"
+out = "test result: ok. 3 passed; 0 failed"
+
+[[agents.main.scene.step]]
 used = 26100
 
 [[agents.main.scene.step]]
@@ -91,6 +108,30 @@ caption = "A code block has a [Copy] button; the person clicks it"
 when = "seq);"
 click = "copy"
 wait = 1200
+live = true
+
+[[person]]
+caption = "On a wide terminal a card floats at the right: the machine, the branch, the changes and the subagents at work"
+when = "Agents · 1 running"
+wait = 1500
+live = true
+
+[[person]]
+caption = "Alt+a gives the keys to the card; Enter opens what the agent is doing, live and read-only"
+key = "alt+a"
+wait = 700
+live = true
+
+[[person]]
+caption = "The agent's tool calls, as they come. Esc closes the view"
+key = "enter"
+wait = 1800
+live = true
+
+[[person]]
+caption = "Esc closes the view; the card goes on listing the agent"
+key = "esc"
+wait = 400
 live = true
 
 [[person]]

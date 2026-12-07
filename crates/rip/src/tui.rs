@@ -34,7 +34,10 @@ mod modal;
 mod model;
 mod nav;
 mod orch;
+mod panel;
 mod popout;
+mod ports;
+mod rexev;
 mod select;
 mod settings;
 mod side;
@@ -77,6 +80,8 @@ mod tests_md;
 #[cfg(test)]
 mod tests_orch;
 #[cfg(test)]
+mod tests_pick;
+#[cfg(test)]
 mod tests_r1;
 #[cfg(test)]
 mod tests_r2;
@@ -95,6 +100,7 @@ mod viewer;
 use crate::activity;
 use crate::conn::{Closer, Conn, grok, grok_full_access};
 use crate::resume;
+use crate::watch;
 use anyhow::Result;
 use hosts::{Dial, Peer};
 use ratatui::{
@@ -169,6 +175,7 @@ fn run_with(thread: Option<String>, auto: Option<auto::Auto>) -> Result<()> {
     let mut term = init(app.mouse);
     let res = app.run(&mut term);
     restore();
+    app.jobs.stop();
     // Only a user's quit: a lost terminal (an error here) or SIGHUP/SIGTERM must keep the record.
     let sig = SIGNAL.load(Ordering::Relaxed);
     if res.is_ok() && sig == 0 && app.auto.is_none() {
@@ -369,6 +376,9 @@ enum Hit {
     Copy(usize),
     /// The `[open]` / `[close]` of a command card (its row): its terminal in the drawer, or away.
     Open(usize),
+    /// The `[open :PORT]` of a running command card (its row): the address it listens on, in the
+    /// browser of the Rex client.
+    Url(usize),
     /// A message waiting in the queue (its index): the queue layer, on that message.
     Queued(usize),
     /// The agent / model / permission mode caption.
@@ -422,6 +432,8 @@ enum Hit {
     /// A thread of the sidebar, and the header of a program in it (the row of what was drawn).
     Side(usize),
     SideProg(usize),
+    /// A row of the card at the right of a thread (`panel`).
+    Panel(panel::Act),
 }
 
 /// What an approval can be answered with, in the order of the digits `1`..`4`.
@@ -476,6 +488,10 @@ enum Msg {
     Tail(String, Option<Vec<String>>),
     /// What the drawer holds after a helper thread put something in it, or why it could not.
     Drawer(Result<Option<String>, String>),
+    /// A line for the toast, from a helper thread (opening a port).
+    Note(String),
+    /// What a helper thread of the card (`panel`) asked ripd.
+    Panel(Box<panel::Reply>),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -742,6 +758,12 @@ struct App {
     notices: Vec<rip_proto::notify::Notice>,
     /// Running in Rex (`TERM_PROGRAM=rex`): it reports the open thread's status itself.
     in_rex: bool,
+    /// `RIPPERDOC_NO_NOTIFY`: no status for Rex to notify from, no system notification.
+    quiet: bool,
+    /// Whether a Rex server runs (a function, so that tests do not depend on the machine).
+    rex_up: fn() -> bool,
+    /// The thread this TUI told `rip watch` it shows (`watch::mark_open`).
+    marked: Option<String>,
     connected: bool,
     screen: Screen,
     /// The thread of the thread view; may be missing from `threads` for a moment after creation.
@@ -813,6 +835,7 @@ struct App {
     chat_at: (Rect, usize),
     /// The thread sidebar (`side`).
     side: side::Side,
+    panel: panel::Panel,
     /// A press on text of the transcript (screen cell, transcript position) that may become a
     /// selection; and the selection (`select`).
     press: Option<(Position, select::Pt)>,
@@ -822,9 +845,14 @@ struct App {
     /// Per thread, the bands the user turned one by one (`ctrl+t` resets them).
     groups_open: HashMap<String, HashSet<u64>>,
     /// The first rows of the blocks of the last frame (messages and bands), in order: `[` and `]`
-    /// walk them; `block_at` is the one the last jump went to (Enter turns it, when it is a band).
+    /// walk them; `block_at` is the selected one (the last jump, or a click; Enter turns it, when it is a
+    /// band, and opens it, when it is a tool call; Esc lets go; `nav`).
     blocks: Vec<usize>,
     block_at: Option<usize>,
+    /// What a click selects in the last frame: (first row, rows) of each block (`nav`), and the last
+    /// click on one (when, its first row), for the double click.
+    exts: Vec<(usize, usize)>,
+    last_click: Option<(Instant, usize)>,
     /// The header rows of the code blocks of the last frame, and their code.
     code_rows: Vec<(usize, String)>,
     /// The command cards of the last frame, and the background jobs behind them (`jobs`).
@@ -920,6 +948,9 @@ impl App {
             ask: None,
             notices: vec![],
             in_rex: rip_proto::notify::in_rex(std::env::var("TERM_PROGRAM").ok().as_deref()),
+            quiet: rip_proto::notify::no_notify(),
+            rex_up: rip_proto::notify::rex_up,
+            marked: None,
             connected: true,
             screen: Screen::Home,
             current: None,
@@ -956,6 +987,9 @@ impl App {
             turns: vec![],
             chat_at: Default::default(),
             side: Default::default(),
+            // Tests of the screens at 120 columns and more are about the screens, not the card
+            // (`panel` has its own, which show it).
+            panel: panel::Panel::new(),
             press: None,
             sel: None,
             group_rows: vec![],
@@ -964,6 +998,8 @@ impl App {
             block_at: None,
             code_rows: vec![],
             card_rows: vec![],
+            exts: vec![],
+            last_click: None,
             jobs: jobs::Jobs::new(),
             jobs_dirty: false,
             queued_rows: vec![],
@@ -1035,7 +1071,12 @@ impl App {
             for s in std::mem::take(&mut self.emit) {
                 print_now(&s);
             }
-            if self.expire() | image::poll() | self.orch_poll() | self.jobs_poll() {
+            if self.expire()
+                | image::poll()
+                | self.orch_poll()
+                | self.jobs_poll()
+                | self.panel_poll()
+            {
                 self.dirty = true;
             }
             self.auto_tick()?;
@@ -1070,7 +1111,7 @@ impl App {
                     (self.glitch, self.dirty) = (g, true);
                 }
             }
-            if self.spinning() || self.side_spins() {
+            if self.spinning() || self.side_spins() || self.panel_spins() {
                 let t = (start.elapsed().as_millis() / 100) as u64;
                 if t != self.tick {
                     (self.tick, self.dirty) = (t, true);
@@ -1096,6 +1137,7 @@ impl App {
                     self.auto_drawn(&frame);
                 }
                 self.dirty = false;
+                self.mark_open();
                 let osc = self.osc();
                 if osc != self.osc {
                     print_now(&osc);
@@ -1157,6 +1199,9 @@ impl App {
                     _ => {}
                 }
             }
+        }
+        if let Some(id) = self.marked.take() {
+            watch::unmark_open(&self.home, &id);
         }
         Ok(())
     }
@@ -1238,6 +1283,7 @@ impl App {
             return;
         }
         restore();
+        self.jobs.stop();
         let err = state::exec_self();
         *term = init(self.mouse);
         self.exe = before;
@@ -1279,9 +1325,9 @@ impl App {
                     let what = pending.first().map(|e| ui::approval_what(&e.payload));
                     let asks = pending.first().is_some_and(|e| Self::is_question(e));
                     let (phase, lead) = if asks {
-                        (Phase::Asking, "Waiting for your answer")
+                        (Phase::Asking, "Question")
                     } else {
-                        (Phase::Blocked, "Waiting for approval")
+                        (Phase::Blocked, "Approve")
                     };
                     (phase, what.map_or(lead.into(), |w| format!("{lead}: {w}")))
                 } else if self.busy(&t.id) {
@@ -1303,25 +1349,30 @@ impl App {
                 };
                 (self.titled(t), app, raw, msg)
             }
-            _ => (
-                "ripperdoc".into(),
-                String::new(),
-                Phase::Idle,
-                String::new(),
-            ),
+            _ => {
+                let c = self.counts();
+                let raw = if c.working > 0 {
+                    Phase::Working
+                } else {
+                    Phase::Idle
+                };
+                ("ripperdoc".into(), String::new(), raw, c.line())
+            }
         };
         let (phase, msg) = match (raw, self.phase) {
             (Phase::Idle, Phase::Working | Phase::Blocked | Phase::Asking) if !self.interrupted => {
-                (Phase::Done, "finished".into())
+                (Phase::Done, "Turn finished".into())
             }
-            (Phase::Idle, Phase::Done) => (Phase::Done, "finished".into()),
+            (Phase::Idle, Phase::Done) => (Phase::Done, "Turn finished".into()),
             _ => (raw, msg),
         };
         if !matches!(phase, Phase::Working | Phase::Blocked | Phase::Asking) {
             self.interrupted = false;
         }
         self.phase = phase;
-        activity::osc(phase, &app, &title, &msg)
+        // Quiet: nothing for Rex to show or notify from, whatever the thread does.
+        let told = if self.quiet { Phase::Idle } else { phase };
+        activity::osc(told, &app, &title, if self.quiet { "" } else { &msg })
     }
 
     /// The user acted: a finished turn counts as seen.
@@ -1432,6 +1483,7 @@ impl App {
         self.restore_draft();
         self.overlay = None;
         self.scroll = 0;
+        self.block_at = None;
         self.req = 0;
         self.opt = 0;
         self.choice = None;
@@ -1439,6 +1491,9 @@ impl App {
         self.status.clear();
         self.subscribe();
         self.side_track(false);
+        if let Some(id) = self.current.clone() {
+            self.panel_opened(&id);
+        }
     }
 
     fn go_home(&mut self) {
@@ -1447,6 +1502,7 @@ impl App {
         self.current = None;
         self.restore_draft();
         self.scroll = 0;
+        self.block_at = None;
         self.phase = activity::Phase::Idle;
         self.subscribe();
         self.side_track(false);
@@ -1472,6 +1528,8 @@ impl App {
             Msg::Host(i, m) => self.net_peer(i, *m),
             Msg::Tail(block, rows) => self.job_tail(block, rows),
             Msg::Drawer(out) => self.drawer_done(out),
+            Msg::Note(text) => self.toast(text),
+            Msg::Panel(r) => self.panel_reply(*r),
             Msg::Thread(t) => {
                 if !matches!(t.state, State::Running | State::AwaitingApproval) {
                     self.act.remove(&t.id);
@@ -1540,6 +1598,7 @@ impl App {
             }
             Msg::Down => self.connected = false,
             Msg::Event(g, ev) if self.sub.as_ref().is_some_and(|s| s.epoch == g) => {
+                self.panel_event(&ev);
                 let cache = self.events.entry(ev.thread.clone()).or_default();
                 // The stream resumes from the cache's end, so anything else is a stray.
                 if ev.seq == cache.len() as u64 + 1 {
@@ -1570,35 +1629,71 @@ impl App {
     }
 
     /// A thread changed state: if that needs the user (an approval, a question) or ends a turn,
-    /// and the window is not the one they are looking at, queue a notification. Settings are read
-    /// from the config file each time, so a change in Settings counts at once.
+    /// and nobody else is going to say so, tell them ([`rip_proto::notify::sender`]). Inside Rex
+    /// the open thread is the terminal's own status (`osc`) and the others are `rip watch`'s
+    /// records; with a Rex server and this TUI elsewhere, the same hidden watch tells; only
+    /// without Rex it is a system notification when the window is not the one the user is looking
+    /// at. Settings are read from the config file each time, so a change counts at once.
     fn notify_change(&mut self, t: &Thread) {
-        use rip_proto::notify;
+        use rip_proto::notify::{self, Sender};
         let Some(was) = self.raw.iter().find(|x| x.id == t.id).map(|x| x.state) else {
             return;
         };
-        if matches!(t.role, Role::Worker { .. }) {
+        if !watch::announces(t) {
             return;
         }
+        let rex = !self.quiet && !self.in_rex && (self.rex_up)();
         let cfg = notify::Cfg::read(&self.home);
-        // Inside Rex the open thread is already announced by the status OSC 7501 (blocked / idle /
-        // error), and a second one would be a duplicate; the others are not in that status at
-        // all, so they get the system notification.
+        // Where the terminal does the notifying (OSC 777 on a host without `osascript`), the open
+        // thread is already announced by its status. Inside Rex, `notify::sender` is not System.
         let open = self.screen == Screen::Thread && self.current.as_deref() == Some(&t.id);
-        // Where the terminal does the notifying (Rex, or OSC 777 on a host without `osascript`),
-        // the open thread is already announced by its status.
         if let Some(kind) = notify::kind_of(was, t.state)
+            && notify::sender(self.quiet, self.in_rex, rex) == Sender::System
             && notify::decide(&cfg, kind, self.focus)
-            && !(open && (self.in_rex || feel::osc_notify_on()))
+            && !(open && feel::osc_notify_on())
         {
             self.notices
                 .push(notify::notice(kind, &self.titled(t), &cfg));
         }
     }
 
+    /// Threads by phase, for the status of the terminal on Home: what runs and waits now.
+    fn counts(&self) -> watch::Counts {
+        let mine = || self.raw.iter().filter(|t| watch::announces(t));
+        watch::Counts {
+            working: mine().filter(|t| t.state == State::Running).count(),
+            waiting: mine()
+                .filter(|t| t.state == State::AwaitingApproval)
+                .count(),
+            ..watch::Counts::default()
+        }
+    }
+
+    /// Tell `rip watch` which thread the user is looking at (the open one, in Rex or in a focused
+    /// window), so it does not announce what this TUI already shows.
+    fn mark_open(&mut self) {
+        let shown = (self.screen == Screen::Thread && (self.in_rex || self.focus))
+            .then(|| {
+                self.current
+                    .as_deref()
+                    .map(|k| self.unscope(k).1.to_string())
+            })
+            .flatten()
+            .filter(|_| !self.quiet);
+        if shown != self.marked {
+            if let Some(old) = self.marked.take() {
+                watch::unmark_open(&self.home, &old);
+            }
+            if let Some(id) = &shown {
+                watch::mark_open(&self.home, id);
+            }
+            self.marked = shown;
+        }
+    }
+
     /// Show a notification with `osascript` (`RIPPERDOC_NO_NOTIFY` silences it, for tests).
     fn deliver(n: &rip_proto::notify::Notice) {
-        if std::env::var_os("RIPPERDOC_NO_NOTIFY").is_some_and(|v| !v.is_empty() && v != "0") {
+        if rip_proto::notify::no_notify() {
             return;
         }
         match feel::osc_notify(n) {
@@ -1803,6 +1898,14 @@ impl App {
         if self.sel.take().is_some() && k.code == KeyCode::Esc {
             return;
         }
+        // Then the block that is selected.
+        if k.code == KeyCode::Esc
+            && self.screen == Screen::Thread
+            && self.overlay.is_none()
+            && self.block_at.take().is_some()
+        {
+            return;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // A first Esc or ctrl+c only waits for its second, and loses it to any other key.
         let armed = self.armed.take().is_some_and(|t| t.elapsed() < ARM);
@@ -1825,7 +1928,7 @@ impl App {
             return self.overlay_key(k);
         }
         // Ctrl+b, and the arrows and Enter while the sidebar has the keys.
-        if self.side_key(k) {
+        if self.side_key(k) || self.panel_key(k) {
             return;
         }
         if k.code == KeyCode::F(2) {
@@ -2528,10 +2631,13 @@ impl App {
                 }
             }
             Some(Hit::Image(key)) => self.imgview = image::path_of(key),
-            Some(Hit::Tool(line)) => self.open_output(Some(line)),
-            Some(Hit::Fold(line)) => self.toggle_fold(line),
+            // The first click on a row of the transcript selects its block, the second opens it.
+            Some(Hit::Tool(line)) if self.pick(line) => self.open_output(Some(line)),
+            Some(Hit::Fold(line)) if self.pick(line) => self.toggle_fold(line),
+            Some(Hit::Tool(_) | Hit::Fold(_)) => {}
             Some(Hit::Copy(row)) => self.copy_code(row),
             Some(Hit::Open(row)) => self.open_card(row),
+            Some(Hit::Url(row)) => self.open_url(row),
             Some(Hit::Queued(i)) => self.open_queued(i),
             Some(Hit::Row(i)) => {
                 if let Some(Overlay::Rows(r)) = self.overlay.take() {
@@ -2543,6 +2649,7 @@ impl App {
             }
             Some(Hit::Orch(i)) => self.orch_click(i),
             Some(Hit::Side(i) | Hit::SideProg(i)) => self.side_click(i),
+            Some(Hit::Panel(a)) => self.panel_act(a),
             Some(Hit::Bar(row)) => {
                 self.scroll = feel::bar_scroll(row, self.view_h.max(2), self.anchor.1);
             }
@@ -2772,6 +2879,10 @@ impl App {
             // The band the last jump went to opens or closes.
             KeyCode::Enter if bare && self.input.is_empty() && self.fold_at_cursor() => {
                 self.toggle_fold(self.block_at.unwrap_or_default())
+            }
+            // A selected tool call or subagent line opens the output of its turn.
+            KeyCode::Enter if bare && self.input.is_empty() && self.tool_at_cursor() => {
+                self.open_output(self.block_at)
             }
             KeyCode::Enter if paused && bare => self.resume_queue(),
             KeyCode::Char(c @ '1'..='9')

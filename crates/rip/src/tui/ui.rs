@@ -353,7 +353,14 @@ impl App {
         };
         match self.screen {
             Screen::Home => self.draw_home(f, main),
-            Screen::Thread => self.draw_thread(f, main),
+            Screen::Thread => {
+                // On a wide terminal the card floats at the right of the conversation.
+                let card = self.panel_split(main);
+                self.draw_thread(f, main);
+                if card {
+                    self.draw_panel(f, main);
+                }
+            }
         }
     }
 
@@ -1287,6 +1294,7 @@ impl App {
             Constraint::Length(1),
         ])
         .areas(area);
+        let chat = self.panel_chat(chat);
 
         f.render_widget(self.header(head), head);
 
@@ -1318,6 +1326,15 @@ impl App {
                 self.hit(Rect::new(chat.x + x, at, w, 1), Hit::Copy(row));
             }
             if let Some(c) = self.card_rows.iter().find(|c| c.row == row)
+                && let Some(label) = c.url.as_deref().map(super::cards::url_button)
+                && let Some(x) = super::nav::button_x(l, &label)
+            {
+                self.hit(
+                    Rect::new(chat.x + x, at, label.len() as u16, 1),
+                    Hit::Url(row),
+                );
+            }
+            if let Some(c) = self.card_rows.iter().find(|c| c.row == row)
                 && c.block.is_some()
                 && let Some((x, label)) = [super::cards::OPEN, super::cards::CLOSE]
                     .into_iter()
@@ -1345,19 +1362,19 @@ impl App {
             );
         }
         let used = (lines.len() as u16).min(chat.height);
+        let blank: Vec<bool> = if self.block_at.is_some() {
+            lines
+                .iter()
+                .map(|l| l.spans.iter().all(|s| s.content.trim().is_empty()))
+                .collect()
+        } else {
+            vec![]
+        };
         f.render_widget(Paragraph::new(lines), chat);
         super::image::paint(f.buffer_mut(), chat, &pics);
         self.sel_paint(f.buffer_mut(), &extents);
-        // The block the last jump went to.
-        if let Some(r) = self
-            .block_at
-            .filter(|r| (first..first + chat.height as usize).contains(r))
-        {
-            th::hover_cells(
-                f.buffer_mut(),
-                Rect::new(chat.x, chat.y + (r - first) as u16, chat.width, 1),
-            );
-        }
+        // The block that is selected (a click, or the last jump).
+        self.block_paint(f.buffer_mut(), &blank);
         if off_bottom && self.scroll > 0 {
             let new = self.anchor.1.saturating_sub(self.bottom);
             let text = if new > 0 {
@@ -1671,9 +1688,16 @@ impl App {
         })
     }
 
-    /// One column at the right edge of the transcript, from the first row of it to the last: the
-    /// thumb is as long as the view is of the whole, and nearly invisible while the view follows the
-    /// end.
+    /// One column at the right edge of the transcript, from the first row of it to the last: a
+    /// track, and a thumb as long as the view is of the whole. Dim while the view follows the end
+    /// (the terminal theme draws nothing then), brighter once it left it.
+    ///
+    /// Ported from Grok Build (Apache-2.0) `xai-grok-pager-render/src/render/scrollbar.rs`: the track
+    /// and thumb colours follow the mode (`scrollbar_styles`), and the thumb is a full block that
+    /// carries its colour as background too (`thumb_fill_style`: some terminals draw `█` striped
+    /// otherwise). A click or drag on it is `bar_scroll` (`feel`); Grok's `scrollbar_click_to_offset`
+    /// puts the middle of the thumb where the pointer is, here the ends of the track are the ends of
+    /// the thread and the rows between are in proportion.
     fn scrollbar(&self, f: &mut Frame, a: Rect) {
         let (total, h) = (self.anchor.1, a.height as usize);
         if total <= h || h == 0 || a.x == 0 {
@@ -1682,20 +1706,26 @@ impl App {
         for y in 0..h {
             self.hit(Rect::new(a.x, a.y + y as u16, 1, 1), Hit::Bar(y));
         }
-        let thumb = (h * h / total).clamp(1, h);
-        let top = (total - h - self.scroll.min(total - h)) * (h - thumb) / (total - h);
-        // Nearly invisible while the view follows the end (the terminal theme draws nothing then).
-        let color = if self.scroll == 0 {
+        let (top, thumb) = super::feel::bar_thumb(total, h, self.scroll);
+        let (track, color) = if self.scroll == 0 {
+            // Nearly invisible while the view follows the end.
             if th::theme() == th::Theme::Terminal {
                 return;
             }
-            th::BAND
+            (th::BAND, th::HILITE)
         } else {
-            th::BORDER
+            (th::HILITE, th::MUTED)
+        };
+        // The track is only a tint: what sits in the column (a long line) stays.
+        f.buffer_mut().set_style(a, track.bg_style());
+        let fill = if th::theme().has_surfaces() {
+            color.fg().bg(color.bg_color())
+        } else {
+            color.fg()
         };
         for y in 0..thumb {
             f.render_widget(
-                Line::styled("▐", color.fg()),
+                Line::styled("█", fill),
                 Rect::new(a.x, a.y + (top + y) as u16, 1, 1),
             );
         }

@@ -7,10 +7,12 @@
 | Escape | What it carries |
 | --- | --- |
 | OSC 2 | the window title: the open thread's title |
-| OSC 7501 (program status) | `app=` the agent, `title=` the thread, `msg=` what it is doing; state `working`, `blocked` (`kind=permission` or `kind=question`), `done`, `error`, or `idle` |
+| OSC 7501 (program status) | `app=` the agent, `title=` the thread, `msg=` what it is doing; state `working`, `blocked` (`kind=permission` or `kind=question`), `done`, `error`, or `idle`; `progress` only where it is known |
 | OSC 7577 (program resume) | how to bring the pane back after Rex restarts: `rip [--remote URL] tui --thread ID` in the thread's directory |
 
 Rex turns `blocked`, `done` and `error` into system notifications according to its own settings. That is why the TUI sends no notifications of its own inside Rex.
+
+Who tells you is decided once, so nothing is announced twice. With `RIPPERDOC_NO_NOTIFY=1` (demos, tests, verification runs) nobody does: no status for Rex and no system notification. With a Rex server running, Rex does, on every client, by your notification settings in Rex: the open thread is the status of its TUI, and for all other threads ripd keeps one hidden `rip watch --all-hosts` as the window `rip · attention` of the Rex session `rip-jobs` (the one `rx` keeps its jobs in, so the sidebar of Rex gets no session of its own for it), which writes a status record per thread (OSC 7501 with an `id`, once per thread and state). The records say what Rex's "needs attention" view needs: an approval is `blocked` with `kind=permission` and `msg` `Approve Bash: cargo test`, an AskUserQuestion is `kind=question` with `Question: <the question>`, a finished turn is `done` with `Turn finished · 1m19s`, a failed one `error`. There is no `kind=auth`: ripperdoc has no login or token wait. `progress` is set only for the coordinator of an Orchestrate program, from its units (`3/5 units done`, `progress=60`); everywhere else the agent does not know how far it is, so there is none. A thread started by another (a spawned thread, an Orchestrate worker) is a record below its parent's, `<parent>/<child>`, so Rex shows it under the parent; a worker records only when it blocks or fails, and the coordinator carries the progress. When a parent's record goes while something below it still needs you, the parent is set `idle` instead of cleared, because Rex clears the records below a cleared one. A thread that a live TUI shows is skipped by the watch (the TUI leaves a mark in `$RIPPERDOC_HOME/open`), so it never has two records. ripd and the TUI send no `osascript` then; only without Rex do they (ripd for a thread nobody follows, the TUI for a window you are not looking at). A Rex that starts after ripd gets its hidden watch when a background thread first needs it, which is one missed notice. On Home the terminal's own status counts the threads (`2 waiting for you · 1 working`) and is only `working` or `idle`.
 OSC 7577 is only used when Rex passes `OSC7577_TOKEN` to the pane. `rip` removes the token from its environment at startup, and ripd strips it from the agents it starts.
 
 ## Key mode
@@ -44,9 +46,20 @@ ln -s "$(command -v rip)" ~/.local/bin/rip
 
 The picker reads `rip ls --json`.
 
+## Actions (`rip.lua`)
+
+`contrib/rex/rip.lua` adds three actions that work on the thread of the pane you are in (the one `rip tui --thread ID` reported to Rex, on its host): `rip_open` (pick a thread, open it in a split), `rip_send` (send the text you last copied in `rip`, else the end of the pane's screen, to the thread) and `rip_approve` (allow or deny the requests waiting in it, one by one). Add one more line to `init.lua`, then `rex config reload`, and bind keys with `rex.bind`:
+
+```lua
+dofile(os.getenv("HOME") .. "/code/ripperdoc-tui/contrib/rex/rip.lua")
+rex.bind("cmd+shift+s", "rip_send")
+```
+
+It uses the same `RIP_BIN` as the key mode. `rex do rip_send thread=ID text=hello` works from a script.
+
 ## The `rx` wrapper
 
-`contrib/rex/rx` is a shell wrapper that agents run their commands through: `rx 'cargo test'`. The command runs as a background job: a Rex window of its own (created without taking focus), in the Rex session of your `rip` or, standalone, in the session `rip-jobs`. Nothing opens next to the TUI you look at. `rx` prints the output and exits with the command's status. Nothing installs it, so put it on your `PATH` yourself:
+`contrib/rex/rx` is a shell wrapper that agents run their commands through: `rx 'cargo test'`. A short command (`git`, `rg`, `cargo test`, `ls`) runs in `rx` itself, with no Rex. A long one (a dev server, a watcher, `docker compose up`, `tail -f`, anything with `--watch`) or `rx --bg` runs in a Rex window of its own, created without taking focus, in the one session `rip-jobs`, never in the session you work in. `rx` prints the output and exits with the command's status. Nothing installs it, so put it on your `PATH` yourself:
 
 ```sh
 install -m 755 contrib/rex/rx ~/.local/bin/rx   # from a checkout
@@ -54,22 +67,23 @@ install -m 755 contrib/rex/rx ~/.local/bin/rx   # from a checkout
 curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/contrib/rex/rx -o ~/.local/bin/rx && chmod 755 ~/.local/bin/rx
 ```
 
-It needs `rex` and `jq`. When Rex is not available, or no session, window or block can be made, it runs the command locally and says so on stderr. Every call to Rex is bounded; only the wait for the command itself can be long, and that is bounded too (`RX_MAX_WAIT`).
+The choice is made from the command text, before it starts: a process that has begun cannot move to Rex. A long command the patterns do not know runs locally, up to the agent's own time limit; `RX_REX=1` sends any command to Rex. It needs `rex` and `jq` for the Rex path. When Rex is not available, or no session, window or block can be made, it runs the command locally and says so on stderr. Every call to Rex is bounded; only the wait for the command itself can be long, and that is bounded too (`RX_MAX_WAIT`).
 
 The command gets no pager (`GIT_PAGER`, `PAGER`, `MANPAGER`, `GH_PAGER`, `BAT_PAGER`, `AWS_PAGER`) and stdin `/dev/null`, because a Rex window is a terminal and nobody would answer `less` there.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `RX_SESSION` | Rex session of the jobs (label or id) | `rip-jobs` |
+| `RX_SESSION` | Rex session of the jobs (label or id); never your own | `rip-jobs` |
+| `RX_REX` / `RX_LOCAL` | `1` forces the command into a Rex window / into `rx` itself | by command |
+| `RX_LOG_CAP` | bytes of output kept per job (the last ones) | 1048576 |
+| `RX_LOG_DAYS` / `RX_LOG_MAX_KB` | logs older than this many days go; the oldest go while all are over this many KB | 7 / 204800 |
 | `RX_APP` | the `app=` reported, i.e. which agent icon Rex shows | `claude-code` |
 | `RX_CALL` | id of the agent's tool call, recorded with the job (`rip rx-hook` sets it) | none |
 | `RX_MAX_WAIT` | seconds to wait for the command; then `rx` prints what the window shows, says it still runs there and exits 124 (0 = no limit) | 600 |
 
-ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_SESSION_FILE` and `RIPPERDOC_RX_APP` for its agents. These take priority over `RX_SESSION` and `RX_APP`.
+ripd sets `RIPPERDOC_RX_WINDOW_FILE` (its first line is the thread's title), `RIPPERDOC_RX_SESSION_FILE` and `RIPPERDOC_RX_APP` for its agents. `RIPPERDOC_RX_APP` takes priority over `RX_APP`. The session ripd and `rip` know (`RIPPERDOC_RX_SESSION`, the pane's `REX_BLOCK`) does not place jobs any more: `rx` uses it only to name the state file of that client.
 
-Jobs run in the Rex session where your `rip` runs. When `rip` (TUI or CLI) runs in Rex and talks to the ripd on the same machine, `thread.create` and `thread.send` carry the pane's `REX_BLOCK` as `rex`. ripd keeps the last one per thread in `$RIPPERDOC_HOME/rx/<thread>.session`, and `rx` reads that file on every command, so a running agent follows you without a restart. It is never sent to a remote host. Without a client session, or when that pane is gone (you closed `rip`), `rx` uses `RIPPERDOC_RX_SESSION`, else `rip-jobs`.
-
-The session also has a quiet window `rip-jobs`, where a job goes back to when the drawer is done with it (a Rex block can only move inside its session). Finished jobs stay as windows for ten minutes; the next job closes older ones, except the one the drawer shows and a job `rx` stopped waiting for (status 124).
+The window is named `COMMAND · THREAD TITLE` (the id when the thread has no title), so a list of windows says what runs for whom. It closes itself when the command ends, after the whole scrollback went to `~/.cache/rx/out/<job>.log` (the last `RX_LOG_CAP` bytes). A command run in `rx` itself writes the same file, so a card and `[open]` read one place whatever way the command ran. A command `rx` stopped waiting for (status 124, `RX_MAX_WAIT`) or started with `--bg` keeps running in its window; the window closes itself at its end and keeps the log.
 
 ### Jobs
 
@@ -81,13 +95,13 @@ E ID END RC                                                  it ended with statu
 P ID                                                         its Rex block was closed
 ```
 
-`rip` reads that file and shows each job as a command card in the conversation (see [tui.md](tui.md#command-cards-and-the-drawer)). A card is tied to its job by `CALL`, the id of the tool call that `rip rx-hook` puts in front of the command (`RX_CALL=<id> ~/.agents/bin/rx '...'`). An agent that is not hooked (ACP) runs `rx` itself, and then the command text, the thread and the time decide. The threads of the client, children under their parent, are listed by the thread sidebar inside `rip` (`Ctrl+b`, see [tui.md](tui.md#the-thread-sidebar)), not by a Rex pane.
+`rip` reads that file and shows each job as a command card in the conversation (see [tui.md](tui.md#command-cards-and-the-drawer)). After a restart `rip` finds its jobs again in that file, asks Rex (events from `rex events --json -s rip-jobs`, one process per TUI, started when a job has a window, with a plain fallback) what became of a job that was still running, and shows the file for one that ended; a window that is gone and has no file says so in one line, not as an error. A card is tied to its job by `CALL`, the id of the tool call that `rip rx-hook` puts in front of the command (`RX_CALL=<id> ~/.agents/bin/rx '...'`). An agent that is not hooked (ACP) runs `rx` itself, and then the command text, the thread and the time decide. The threads of the client, children under their parent, are listed by the thread sidebar inside `rip` (`Ctrl+b`, see [tui.md](tui.md#the-thread-sidebar)), not by a Rex pane.
 
-`rx --bg LABEL 'COMMAND'` starts a long-running command (server, watcher) in its own window labelled LABEL and prints its block id; stop it with `rex block close -s SESSION BLOCK`. It is not a job: it is not recorded and `rx` never closes it.
+`rx --bg LABEL 'COMMAND'` starts a long-running command (server, watcher) in its own window and prints its block id; stop it with `rex block close -s rip-jobs BLOCK`. It is not a job: it is not recorded in the state file. Its window closes itself when the command ends and leaves `out/bg.*.log`.
 
 ### The drawer
 
-`[open]` on a card, or `Alt+t`, puts the job's terminal in the drawer: its Rex block is moved (`rex move`) under the TUI, about 35 % of the window, a real interactive terminal. There is at most one drawer: opening another job replaces it (the first goes back to `rip-jobs`), and `[close]` / `Alt+t` puts it away. Pop-outs (`Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log, or `/pop`) open in the same drawer, as a pane of their own, and are closed when replaced.
+A card of a running command that listens on a port also has `[open :PORT]`: it opens the address in the browser of the Rex client. The port is what Rex says the window listens on (`com.superlogical.terminal.ports` once, then the block's `ports_changed` event, no polling); only where Rex says nothing (no Rex, before its first scan) the address in the command's output is used. `[open]` on a card, or `Alt+t`, puts the job in the drawer: a pane under the TUI, about 35 % of the window. A job that ended shows its output file (`rip view file`); a running one in Rex shows a live view of its window (`rex capture` once a second, only while the drawer is open). A Rex block cannot move between sessions, so the window of the job stays in `rip-jobs`. There is at most one drawer: opening another job replaces it, and `[close]` / `Alt+t` puts it away. Pop-outs (`Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log, or `/pop`) open in the same drawer, as a pane of their own, and are closed when replaced.
 
 | Pop-out | Command |
 | --- | --- |
@@ -110,7 +124,7 @@ Agents do not have to be told to use `rx`: ripd makes them, when `~/.agents/bin/
 The TUI is designed for a phone at about 45 columns. See [tui.md](tui.md#on-a-phone-about-45-columns) for tips. Rex-specific points:
 
 - Rex mobile has no file picker for terminals. Use `rex cp FILE :dir/` from a computer with the Rex CLI, then attach the host path with `/attach`. `rex open FILE` goes the other way.
-- Notifications come from Rex (OSC 7501), so set them up in Rex's settings.
+- Notifications come from Rex (OSC 7501 records on the server, so every client gets them), so set them up in Rex's settings.
 - Approvals and questions are tappable rows.
 
 ## `rip watch`: notifications without the TUI
@@ -120,9 +134,9 @@ rip watch                 # threads of this machine (or of --host NAME)
 rip watch --all-hosts     # this machine and every saved host
 ```
 
-`rip watch` follows the thread lists and notifies you when a thread needs you, ends a turn or fails. In Rex it sets its own pane's status (OSC 7501), and Rex shows the notification. Anywhere else it uses a macOS notification (`osascript`). It follows the `notify*` settings, and `RIPPERDOC_NO_NOTIFY=1` silences system notifications.
+`rip watch` follows the thread lists and notifies you when a thread needs you, ends a turn or fails. In Rex it writes a status record per thread (OSC 7501), and Rex shows the notification; outside Rex, with a Rex server running, it stays quiet because the hidden watch does that. Anywhere else it uses a macOS notification (`osascript`). It follows the `notify*` settings, and `RIPPERDOC_NO_NOTIFY=1` silences system notifications.
 
-Keep it in its own Rex tab. The key mode's `w` opens one. A pane has only one status, so if several threads need you at once, only the last one shows. A turn that ended while a host was unreachable is not announced.
+Keep it in its own Rex tab. The key mode's `w` opens one. Each thread has its own status record there, so several threads can need you at once, and the pane's own status counts them. A turn that ended while a host was unreachable is not announced.
 
 ## The icon
 

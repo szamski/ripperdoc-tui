@@ -256,6 +256,9 @@ async fn drive(
                 },
                 // ACP has no AskUserQuestion: `Hub::answer` finds no question among its requests.
                 Some(Cmd::Answer { .. }) => {}
+                // Tools ask for approval in claude threads only (`Hub::ask` checks): dropping the
+                // reply denies it.
+                Some(Cmd::Ask { .. }) => {}
                 // Switched to full access while these waited.
                 Some(Cmd::Recheck) => {
                     let ok: Vec<String> = pending.iter().filter(|(_, (.., tool, _))| hub.mode_allows(&t.id, tool)).map(|(rid, _)| rid.clone()).collect();
@@ -299,7 +302,7 @@ async fn drive(
                         // Full access now (a switch mid-turn counts): the agent is not to wait for
                         // anybody (it may ask even with `--always-approve`). Or covered by a rule
                         // the user saved with "always allow": no question.
-                        if hub.mode_allows(&t.id, &tool) || !tool.is_empty() && hub.rule_allows(&t.project, &tool, &input) {
+                        if hub.mode_allows(&t.id, &tool) || !tool.is_empty() && (hub.rule_allows(&t.project, &tool, &input) || hub.terminal_allows(&t.id, &tool, &input)) {
                             write(&mut stdin, &Rpc::ok(id, outcome(&options, Decision::Allow))).await?;
                             continue;
                         }

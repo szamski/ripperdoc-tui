@@ -268,11 +268,16 @@ impl App {
         self.dirty = true;
     }
 
+    /// A click; on a row of the transcript (a band, a tool call) a double click: the first selects
+    /// it, the second opens it, as the person would.
     fn click_at(&mut self, at: Position) {
+        let rows = matches!(self.hit_at(at), Some(Hit::Tool(_) | Hit::Fold(_)));
         for kind in [
             MouseEventKind::Down(MouseButton::Left),
             MouseEventKind::Up(MouseButton::Left),
-        ] {
+        ]
+        .repeat(1 + usize::from(rows))
+        {
             self.mouse_event(MouseEvent {
                 kind,
                 column: at.x,
@@ -564,6 +569,7 @@ fn target_name(h: &Hit) -> Option<String> {
             Hit::Orch(_) => "orch",
             Hit::Side(_) => "side",
             Hit::SideProg(_) => "side-program",
+            Hit::Panel(_) => "panel",
             Hit::Key(k) => return Some(format!("key:{k}")),
             _ => return None,
         }

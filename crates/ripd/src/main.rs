@@ -111,6 +111,8 @@ async fn main() -> Result<()> {
     eprintln!("ripd listening on {}", sock.display());
     // Routines and the resume of threads that a usage limit stopped.
     hub.start_scheduler();
+    // With Rex running, one hidden `rip watch` tells it about the threads no TUI shows.
+    hub.ensure_attention();
     if let Some((l, token, hook_token)) = ws_listener {
         eprintln!(
             "ripd websocket on ws://{} (token: {}, webhook token: {})",
@@ -350,6 +352,14 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             let p: SnapshotTurnParams = parse(params)?;
             serde_json::to_value(hub.snapshots_diff(&p.thread, p.turn).await?)?
         }
+        "thread.git" => serde_json::to_value(
+            hub.thread_git(&parse::<ThreadParams>(params)?.thread)
+                .await?,
+        )?,
+        "agent.tail" => {
+            let p: rip_proto::panel::AgentParams = parse(params)?;
+            serde_json::to_value(hub.agent_tail(&p.thread, &p.path, p.offset)?)?
+        }
         "snapshots.restore" => serde_json::to_value(
             hub.snapshots_restore(parse::<SnapshotRestoreParams>(params)?)
                 .await?,
@@ -386,6 +396,19 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             hub.approve(&p.thread, p.request_id, p.decision, p.always, p.reason)
                 .await?;
             json!({})
+        }
+        // A tool of `rip mcp` asks before it acts (`Hub::ask`); the reply is the user's answer.
+        "approval.ask" => {
+            let (Some(thread), Some(tool)) = (params["thread"].as_str(), params["tool"].as_str())
+            else {
+                bail!("thread and tool are required");
+            };
+            // `wait_secs` shortens the wait (a test's), never lengthens it.
+            let wait = params["wait_secs"]
+                .as_u64()
+                .map_or(hub::ASK_WAIT, |s| Duration::from_secs(s).min(hub::ASK_WAIT));
+            let d = hub.ask(thread, tool, params["input"].clone(), wait).await?;
+            json!({"allow": d == rip_proto::Decision::Allow})
         }
         "approval.answer" => {
             let p: AnswerParams = parse(params)?;

@@ -18,6 +18,8 @@ fn app() -> (App, UnixListener) {
     std::fs::remove_file(&path).unwrap();
     let mut a = App::new(conn);
     a.anim = false;
+    // A verification run may set RIPPERDOC_NO_NOTIFY; these tests are about the statuses.
+    a.quiet = false;
     a.branch = Some("main".into());
     a.cwd = "/usr/local/src/ripperdoc-tui".into();
     // Never the developer's own config or clipboard images.
@@ -2141,6 +2143,7 @@ fn the_band_of_a_group_opens_that_group_alone_and_ctrl_t_folds_all_again() {
         .position(|l| l.contains("› Ran 1 command"))
         .unwrap();
     click_at(&mut a, 70, first as u16);
+    click_at(&mut a, 70, first as u16);
     let text = render(&mut a, 80, 24);
     assert!(
         text.contains("✓ first") && !text.contains("✓ second"),
@@ -2154,6 +2157,7 @@ fn the_band_of_a_group_opens_that_group_alone_and_ctrl_t_folds_all_again() {
         .lines()
         .position(|l| l.contains("⌄ Ran 1 command"))
         .unwrap();
+    click_at(&mut a, 70, at as u16);
     click_at(&mut a, 70, at as u16);
     let text = render(&mut a, 80, 24);
     assert!(!text.contains("⏺ Bash  first"), "{text}");
@@ -2407,15 +2411,12 @@ fn rex_status_follows_the_turn_approval_error_and_idle() {
     );
     let o = a.osc();
     assert!(o.contains("state=blocked:kind=permission:"), "{o}");
-    assert!(
-        o.contains("msg=V2FpdGluZyBmb3IgYXBwcm92YWw6IEJhc2ggZmlyc3QtY21k"),
-        "{o}"
-    );
+    assert!(o.contains("msg=QXBwcm92ZTogQmFzaCBmaXJzdC1jbWQ="), "{o}");
     // The turn ends: done, and it stays done until the user does something.
     a.events.clear();
     a.upsert(thread(id, State::Idle));
     assert_eq!(state_of(&mut a), "done");
-    assert!(a.osc().contains("msg=ZmluaXNoZWQ="));
+    assert!(a.osc().contains("msg=VHVybiBmaW5pc2hlZA=="));
     assert_eq!(state_of(&mut a), "done");
     a.key(key(KeyCode::Char('x')));
     assert_eq!(state_of(&mut a), "idle");
@@ -2438,11 +2439,12 @@ fn rex_status_follows_the_turn_approval_error_and_idle() {
     a.interrupted = true;
     a.upsert(thread(id, State::Idle));
     assert_eq!(state_of(&mut a), "idle");
-    // Leaving the thread mid-turn is idle on Home, not done.
+    // Leaving the thread mid-turn: Home counts it as working, it is not done.
     a.upsert(thread(id, State::Running));
     assert_eq!(state_of(&mut a), "working");
     a.go_home();
-    assert_eq!(state_of(&mut a), "idle");
+    assert_eq!(state_of(&mut a), "working");
+    assert!(a.osc().contains("msg=MSB3b3JraW5n"), "1 working");
 }
 
 // ---- mouse clicks ------------------------------------------------------------------------
@@ -2467,6 +2469,12 @@ fn click_on(a: &mut App, text: &str, needle: &str) {
         .unwrap_or_else(|| panic!("no {needle:?} on\n{text}"));
     let col = line[..line.find(needle).unwrap()].chars().count();
     click_at(a, col as u16, row as u16);
+}
+
+/// Two clicks: what opens a band or a tool call (the first one selects the block).
+fn double_click_on(a: &mut App, text: &str, needle: &str) {
+    click_on(a, text, needle);
+    click_on(a, text, needle);
 }
 
 fn claude_in(mode: &str) -> Provider {
@@ -2746,7 +2754,7 @@ fn the_scrollbar_is_dark_at_the_end_and_shows_where_a_scrolled_transcript_is() {
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
         (0..h)
-            .filter(|y| buf[(w - 1, *y)].symbol() == "▐")
+            .filter(|y| buf[(w - 1, *y)].symbol() == "█")
             .map(|y| (y, buf[(w - 1, y)].fg))
             .collect::<Vec<_>>()
     };
@@ -2755,7 +2763,7 @@ fn the_scrollbar_is_dark_at_the_end_and_shows_where_a_scrolled_transcript_is() {
     a.scroll = 10;
     let up = thumb(&mut a);
     assert!(!up.is_empty(), "a thumb for a long transcript");
-    assert!(up.iter().all(|(_, c)| *c == theme::BORDER.color()));
+    assert!(up.iter().all(|(_, c)| *c == theme::MUTED.color()));
     a.scroll = 20;
     let more = thumb(&mut a);
     assert!(more[0].0 < up[0].0, "the thumb moves up with the view");
@@ -2849,10 +2857,10 @@ fn clicking_a_tool_group_opens_the_full_output_of_its_turn() {
     a.events.insert(id.into(), tool_run(id));
     let text = render(&mut a, 80, 24);
     // The band opens the group; a click on a call in it opens the output.
-    click_on(&mut a, &text, "› Ran 3 commands");
+    double_click_on(&mut a, &text, "› Ran 3 commands");
     assert!(a.overlay.is_none());
     let text = render(&mut a, 80, 30);
-    click_on(&mut a, &text, "⏺ Edit  cmd");
+    double_click_on(&mut a, &text, "⏺ Edit  cmd");
     let Some(Overlay::Viewer(v)) = &a.overlay else {
         panic!("no layer\n{text}")
     };
@@ -2881,7 +2889,7 @@ fn clicking_a_subagent_line_opens_the_output_too() {
     open(&mut a, id, State::Idle);
     a.events.insert(id.into(), subagent_run(id, true));
     let text = render(&mut a, 80, 24);
-    click_on(&mut a, &text, "⧉ ");
+    double_click_on(&mut a, &text, "⧉ ");
     assert!(matches!(a.overlay, Some(Overlay::Viewer(_))));
 }
 
