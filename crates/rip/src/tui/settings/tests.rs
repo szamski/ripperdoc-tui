@@ -153,10 +153,10 @@ fn choices_wrap_and_numbers_stop_at_their_ends() {
         .collect();
     assert_eq!(
         seq,
-        ["acceptEdits", "auto", "plan", "full-access", "default"]
+        ["plan", "full-access", "default", "acceptEdits", "auto"]
     );
-    assert!(matches!(s.step(mode, -1), Outcome::Set("permission_mode", v) if v == "full-access"));
-    assert!(matches!(s.step(mode, -1), Outcome::Set(_, v) if v == "plan"));
+    assert!(matches!(s.step(mode, -1), Outcome::Set("permission_mode", v) if v == "acceptEdits"));
+    assert!(matches!(s.step(mode, -1), Outcome::Set(_, v) if v == "default"));
 
     let n = index("scroll_lines");
     for _ in 0..20 {
@@ -310,8 +310,8 @@ fn each_setting_acts_and_is_kept_in_the_config() {
 
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Left);
-    assert_eq!(a.mode, "full-access");
-    assert_eq!(saved(&a, "permission_mode").as_deref(), Some("full-access"));
+    assert_eq!(a.mode, "acceptEdits");
+    assert_eq!(saved(&a, "permission_mode").as_deref(), Some("acceptEdits"));
 
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Enter);
@@ -446,7 +446,7 @@ fn layer_over_a_thread_at_100x32() {
         "│                                                                          │",
         "│  Editor & Input ───────────────────────────────────────────────────────  │",
         "│    Follow-up while working                                      queue ›  │",
-        "│    Permission mode (new)                                      default ›  │",
+        "│    Permission mode (new)                                         auto ›  │",
         "│    Agent (new threads)                                         claude ›  │",
         "│                                                                          │",
         "│  Threads ──────────────────────────────────────────────────────────────  │",
@@ -504,7 +504,7 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
         "│                                           │",
         "│  Editor & Input ────────────────────────  │",
         "│    Follow-up while working       queue ›  │",
-        "│    Permission mode (new)       default ›  │",
+        "│    Permission mode (new)          auto ›  │",
         "│  ❯ Agent (new threads)          claude ›  │",
         "│                                           │",
         "│  Threads ───────────────────────────────  │",
@@ -535,7 +535,7 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
         "│                                           │",
         "│  / to search                       10/23  │",
         "│  ───────────────────────────────────────  │",
-        "│    Permission mode (new)       default ▲  │",
+        "│    Permission mode (new)          auto ▲  │",
         "│  ❯ Agent (new threads)          claude ▼  │",
         "│                                           │",
         "│  Who answers in a new thread. ctrl+p on   │",

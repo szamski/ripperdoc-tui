@@ -282,12 +282,12 @@ fn a_thread_made_by_an_agent_works_like_its_creator_unless_told_otherwise() {
             && b.contains("--effort high"),
         "{b}"
     );
-    // Not made by an agent: the defaults stay the defaults.
+    // Not made by an agent: the model and effort stay the CLI's, the mode is the one new threads get.
     let _c = create_with(&home, &proj, claude_with(None, None, None), None, "c");
     until("thread c", || (argv_lines(&home).len() == 4).then_some(()));
     let c = seen(3);
     assert!(
-        !c.contains("--permission-mode") && !c.contains("--model") && !c.contains("--effort"),
+        c.contains("--permission-mode auto") && !c.contains("--model") && !c.contains("--effort"),
         "{c}"
     );
 }

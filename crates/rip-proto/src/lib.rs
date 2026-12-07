@@ -39,6 +39,8 @@ pub enum Provider {
 
 /// The permission mode that lets the agent do anything without asking.
 pub const FULL_ACCESS: &str = "full-access";
+/// The mode of a new thread made without one, until the config key `permission_mode` says otherwise.
+pub const DEFAULT_MODE: &str = "auto";
 /// What `--model` offers besides the CLI's own default (any full model name is accepted too).
 pub const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
 /// `claude --effort` levels.

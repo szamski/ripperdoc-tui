@@ -30,7 +30,13 @@ pub fn run(cmd: Option<RulesCmd>) -> Result<()> {
                 println!("no saved rules");
             } else {
                 for r in rules {
-                    println!("{}  {}  {}", r.id, r.rule, r.project);
+                    // `ssh host …` for a prefix rule: what it covers, not its syntax.
+                    println!(
+                        "{}  {}  {}",
+                        r.id,
+                        rip_proto::rules::describe(&r.rule),
+                        r.project
+                    );
                 }
             }
         }

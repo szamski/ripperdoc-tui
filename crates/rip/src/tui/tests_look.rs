@@ -270,7 +270,7 @@ fn the_approval_card_at_45_and_120_columns_has_whole_row_options_and_one_picked_
             "approval",
             "Bash rm -rf target",
             "1 Allow once",
-            "2 Always allow Bash(rm -rf target)",
+            "2 Always allow rm -rf target",
             "3 Deny",
             "4 Deny with reason",
         ] {

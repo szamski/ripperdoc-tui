@@ -15,7 +15,7 @@ Keys marked *ripd* are read by the daemon (`config.get` / `config.set`); the oth
 | `mouse` | on, off | `on` | TUI | Capture mouse: Wheel scrolls the transcript. Off lets you select text freely. Also ctrl+g. |
 | `scroll_lines` | 1-10 | `3` | TUI | Scroll lines: Lines per wheel notch and per arrow press in a thread. |
 | `follow_up` | queue, steer | `queue` | TUI | Follow-up while working: Enter while working: queue, or steer (cut the turn short). ctrl+s always steers. |
-| `permission_mode` | default, acceptEdits, auto, plan, full-access | `default` | TUI | Permission mode (new): Mode of new threads; full-access never asks. shift+tab on Home too. |
+| `permission_mode` | default, acceptEdits, auto, plan, full-access | `auto` | TUI | Permission mode (new): Mode of new threads (grok: default or full-access); full-access never asks. shift+tab on Home too. |
 | `agent` | claude, grok | `claude` | TUI | Agent (new threads): Who answers in a new thread. ctrl+p on Home picks one for this session only. |
 | `auto_title` | on, off | `on` | ripd | Auto title: ripd titles a new thread from its first message (a short claude call). |
 | `auto_resume` | on, off | `on` | ripd | Resume after limit: A turn that a usage limit stopped is continued by ripd when the limit resets. |
@@ -33,7 +33,7 @@ Keys marked *ripd* are read by the daemon (`config.get` / `config.set`); the oth
 | `routine_tz` | an IANA name, e.g. `Europe/Warsaw` | the host's local time | ripd | Time zone of `rip routine add --at` when `--tz` is not given. |
 
 Notes:
-- `permission_mode` here is the mode of *new* threads (`full-access` never asks: the agent runs anything).
+- `permission_mode` here is the mode of *new* threads (`full-access` never asks: the agent runs anything). It is `auto` until you save one; a saved `default` keeps asking. Existing threads keep their mode.
 - `notify*` keys: Rex already shows its own notifications for `blocked`/`idle`/`error`, so `notify_sound` has no effect there.
 - `RIPPERDOC_NO_ANIM=1` and `RIP_ICONS` (environment) override `anim` and `icons`.
 - The first line with a key wins when the file is read, so never append a second one. Set a key by hand by replacing its line:

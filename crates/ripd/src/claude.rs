@@ -198,6 +198,18 @@ async fn session(
                     }
                     None => { hub.emit(&t.id, EventKind::Error, json!({"message": format!("unknown approval request {request_id}")}))?; }
                 },
+                // The mode was switched while these waited: those it allows now go through.
+                Some(Cmd::Recheck) => {
+                    let ok: Vec<String> = pending.iter().filter(|(_, (tool, _))| hub.mode_allows(&t.id, tool)).map(|(id, _)| id.clone()).collect();
+                    for id in &ok {
+                        if let Some((_, input)) = pending.remove(id) {
+                            write(&mut stdin, &control_response(id, Ok(json!({"behavior": "allow", "updatedInput": input})))).await?;
+                        }
+                    }
+                    if !ok.is_empty() && pending.is_empty() {
+                        hub.set_state(&t.id, State::Running)?;
+                    }
+                }
                 // An allow has nothing to say to a question (no answers): it stays open for `Answer`.
                 Some(Cmd::Approval { request_id, decision: Decision::Allow, .. }) if pending.get(&request_id).is_some_and(|(tool, _)| tool == ask::TOOL) => {
                     hub.emit(&t.id, EventKind::Error, json!({"message": "this is a question: answer it, or deny to skip it"}))?;
@@ -255,8 +267,8 @@ async fn session(
                         let r = &v["request"];
                         let tool = r["tool_name"].as_str().unwrap_or_default();
                         // A question has no rule that could answer it.
-                        if r["subtype"] == "can_use_tool" && tool != ask::TOOL && hub.rule_allows(&t.project, tool, &r["input"]) {
-                            // Covered by a rule the user saved with "always allow": no question.
+                        if r["subtype"] == "can_use_tool" && tool != ask::TOOL && (hub.mode_allows(&t.id, tool) || hub.rule_allows(&t.project, tool, &r["input"])) {
+                            // The thread's mode now (not the process's) or a rule the user saved with "always allow" covers it: no question.
                             let body = json!({"behavior": "allow", "updatedInput": r["input"]});
                             write(&mut stdin, &control_response(&id, Ok(body))).await?;
                         } else if r["subtype"] == "can_use_tool" {

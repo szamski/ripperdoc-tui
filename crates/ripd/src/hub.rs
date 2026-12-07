@@ -199,6 +199,28 @@ pub enum Cmd {
         request_id: String,
         answers: Vec<Vec<String>>,
     },
+    /// The mode changed under a turn: answer the open requests the new mode allows.
+    Recheck,
+}
+
+/// Tools that ask the user something rather than for a permission; no mode answers them.
+pub(crate) fn is_question(tool: &str) -> bool {
+    tool == ask::TOOL || tool == "ExitPlanMode"
+}
+
+/// The file-edit tools `acceptEdits` allows.
+const EDIT_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// Does the mode the thread has now let `tool` through without asking? A process keeps the mode it
+/// started with, but it asks ripd (`--permission-prompt-tool stdio`), so ripd applies the current
+/// one: a switch to full-access or acceptEdits counts from the next request, not the next turn.
+fn mode_allows(p: &Provider, tool: &str) -> bool {
+    if is_question(tool) {
+        return false;
+    }
+    p.full_access()
+        || matches!(p, Provider::Claude { permission_mode: Some(m), .. } if m == "acceptEdits")
+            && EDIT_TOOLS.contains(&tool)
 }
 
 /// Largest file a message may carry.
@@ -1066,6 +1088,12 @@ impl Hub {
         Ok(())
     }
 
+    /// Whether the thread's mode as stored now lets `tool` through (see [`mode_allows`]).
+    pub fn mode_allows(&self, id: &str, tool: &str) -> bool {
+        self.thread(id)
+            .is_ok_and(|t| mode_allows(&t.provider, tool))
+    }
+
     /// Whether a saved rule of the project covers this tool request.
     pub fn rule_allows(&self, project: &str, tool: &str, input: &Value) -> bool {
         let db = self.db.lock().unwrap();
@@ -1075,8 +1103,9 @@ impl Hub {
         let Ok(rows) = q.query_map([project], |r| r.get::<_, String>(0)) else {
             return false;
         };
-        rows.flatten()
-            .any(|rule| rip_proto::rules::rule_matches(&rule, tool, input))
+        // All of them together: a command that chains needs every part covered, by any rule.
+        let rules: Vec<String> = rows.flatten().collect();
+        rip_proto::rules::rules_allow(rules.iter().map(String::as_str), tool, input)
     }
 
     /// `rules.list`: every saved "always allow" rule, by project.
@@ -1504,8 +1533,13 @@ impl Hub {
             *model = model.take().or(pmodel);
             *effort = effort.take().or(peffort);
         }
-        if let Some(parent) = &created_by {
-            no_escalation(&self.thread(parent)?.provider, &provider)?;
+        let parent = match &created_by {
+            Some(parent) => Some(self.thread(parent)?.provider),
+            None => None,
+        };
+        provider = self.with_default_mode(provider, parent.as_ref());
+        if let Some(parent) = &parent {
+            no_escalation(parent, &provider)?;
         }
         let id = uuid::Uuid::new_v4().to_string();
         let (cwd, worktree) = match p.worktree {
@@ -2008,7 +2042,7 @@ impl Hub {
         Ok(rip_proto::write_config(&self.home, key, value)?)
     }
 
-    /// `thread.configure`: the claude permission mode for the next turn on.
+    /// `thread.configure`: the permission mode: for what ripd answers at once, for the agent from the next turn.
     pub fn configure(&self, id: &str, mode: Option<String>) -> Result<Thread> {
         if mode.as_ref().is_some_and(|m| !valid_mode(m)) {
             bail!("invalid permission mode");
@@ -2046,9 +2080,17 @@ impl Hub {
             &db,
             id,
             EventKind::Info,
-            json!({"message": format!("permission mode: {} (from the next turn)", mode.as_deref().unwrap_or("default"))}),
+            json!({"message": format!("permission mode: {} (approvals follow it now, the agent itself from the next turn)", mode.as_deref().unwrap_or("default"))}),
         )?;
         t.updated_at = ev.ts;
+        drop(db);
+        // (`send` locks agents before the db, so not both here.) What the thread waits on is
+        // answered by the new mode where it covers it.
+        if t.state == State::AwaitingApproval
+            && let Some(tx) = self.agents.lock().unwrap().get(id)
+        {
+            let _ = tx.try_send(Cmd::Recheck);
+        }
         let _ = self.changes.send(t.clone());
         Ok(t)
     }
@@ -2482,6 +2524,31 @@ impl Hub {
         Some((self.rip_bin.display().to_string(), args, coordinator))
     }
 
+    /// A claude thread made without a mode starts in the one new threads get (`permission_mode`
+    /// of the config, else `auto`), as one made in the TUI does; never above its creator's, which
+    /// could not hand it on (`no_escalation`). An ACP agent has no such mode and keeps its own.
+    fn with_default_mode(&self, mut p: Provider, parent: Option<&Provider>) -> Provider {
+        if let Provider::Claude {
+            permission_mode: mode @ None,
+            ..
+        } = &mut p
+        {
+            let m = rip_proto::config_value(&self.home, "permission_mode")
+                .filter(|m| valid_mode(m))
+                .unwrap_or_else(|| rip_proto::DEFAULT_MODE.into());
+            let rank = Provider::Claude {
+                permission_mode: Some(m.clone()),
+                model: None,
+                effort: None,
+            }
+            .mode_rank();
+            if parent.is_none_or(|par| rank <= par.mode_rank()) {
+                *mode = Some(m);
+            }
+        }
+        p
+    }
+
     /// The provider of a coordinator or worker thread. `permission_mode` is argv for `claude`,
     /// and `delegate` is reachable from agents (MCP), so it is a word, never a flag.
     fn provider(choice: ProviderChoice, permission_mode: Option<String>) -> Result<Provider> {
@@ -2509,7 +2576,7 @@ impl Hub {
         let t = Thread {
             id: uuid::Uuid::new_v4().to_string(),
             project: p.cwd.clone(),
-            provider: Self::provider(p.provider, p.permission_mode)?,
+            provider: self.with_default_mode(Self::provider(p.provider, p.permission_mode)?, None),
             cwd: p.cwd,
             state: State::Idle,
             provider_session: None,
@@ -2645,7 +2712,10 @@ impl Hub {
             let t = Thread {
                 id: uuid::Uuid::new_v4().to_string(),
                 project,
-                provider: Self::provider(d.provider, d.permission_mode)?,
+                provider: self.with_default_mode(
+                    Self::provider(d.provider, d.permission_mode)?,
+                    Some(&coordinator.provider),
+                ),
                 cwd,
                 state: State::Idle,
                 provider_session: None,
@@ -2691,6 +2761,88 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_thread_made_without_a_mode_gets_the_one_new_threads_get() {
+        let dir = std::env::temp_dir().join(format!("ripd-newmode-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+        let claude = |m: Option<&str>| Provider::Claude {
+            permission_mode: m.map(Into::into),
+            model: None,
+            effort: None,
+        };
+        let mode = |p: Provider| match p {
+            Provider::Claude {
+                permission_mode, ..
+            } => permission_mode,
+            Provider::Acp { .. } => unreachable!(),
+        };
+        // No config: auto. An explicit mode is never touched.
+        assert_eq!(
+            mode(hub.with_default_mode(claude(None), None)),
+            Some("auto".into())
+        );
+        let made = |m, parent: Option<&Provider>| mode(hub.with_default_mode(claude(m), parent));
+        assert_eq!(made(Some("plan"), None), Some("plan".into()));
+        // The creator's own mode caps it (it could not hand on more): auto under acceptEdits or
+        // default is left unset, as before; under auto or full-access it is auto.
+        assert_eq!(made(None, Some(&claude(Some("auto")))), Some("auto".into()));
+        assert_eq!(
+            made(None, Some(&claude(Some("full-access")))),
+            Some("auto".into())
+        );
+        assert_eq!(made(None, Some(&claude(Some("default")))), None);
+        assert_eq!(made(None, Some(&claude(Some("acceptEdits")))), None);
+        // The configured mode replaces auto, and nonsense in the file does not reach argv.
+        std::fs::write(dir.join("config"), "permission_mode=acceptEdits\n").unwrap();
+        assert_eq!(made(None, None), Some("acceptEdits".into()));
+        std::fs::write(dir.join("config"), "permission_mode=--bad\n").unwrap();
+        assert_eq!(made(None, None), Some("auto".into()));
+        // An ACP agent keeps its fallback.
+        let grok = Provider::Acp {
+            command: vec!["grok".into(), "agent".into(), "stdio".into()],
+        };
+        assert_eq!(hub.with_default_mode(grok.clone(), None), grok);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_mode_answers_permissions_but_never_questions() {
+        let claude = |m: Option<&str>| Provider::Claude {
+            permission_mode: m.map(Into::into),
+            model: None,
+            effort: None,
+        };
+        let acp = |full: bool| Provider::Acp {
+            command: ["grok", "agent"]
+                .into_iter()
+                .chain(full.then_some("--always-approve"))
+                .map(Into::into)
+                .collect(),
+        };
+        for tool in ["Bash", "Edit", "WebFetch", ""] {
+            assert!(mode_allows(&claude(Some("full-access")), tool), "{tool}");
+            assert!(mode_allows(&claude(Some("bypassPermissions")), tool));
+            assert!(mode_allows(&acp(true), tool));
+            for m in [None, Some("default"), Some("plan"), Some("auto")] {
+                assert!(!mode_allows(&claude(m), tool), "{m:?} {tool}");
+            }
+            assert!(!mode_allows(&acp(false), tool));
+        }
+        for tool in ["Edit", "Write", "MultiEdit", "NotebookEdit"] {
+            assert!(mode_allows(&claude(Some("acceptEdits")), tool));
+        }
+        assert!(!mode_allows(&claude(Some("acceptEdits")), "Bash"));
+        for p in [
+            claude(Some("full-access")),
+            claude(Some("acceptEdits")),
+            acp(true),
+        ] {
+            assert!(!mode_allows(&p, ask::TOOL));
+            assert!(!mode_allows(&p, "ExitPlanMode"));
+        }
+    }
 
     #[test]
     fn base64_matches_rfc_4648() {

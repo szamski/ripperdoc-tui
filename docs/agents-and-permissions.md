@@ -21,7 +21,9 @@ rip thread new --provider grok "summarise the open issues"
 
 ## Permission modes
 
-`Shift+Tab` cycles through the modes. On Home it sets the mode of the next thread, and the choice is saved as `permission_mode`. In a thread, the change applies from the next turn.
+`Shift+Tab` cycles through the modes. On Home it sets the mode of the next thread, and the choice is saved as `permission_mode`. Until you save one, new threads use `auto`: those started from the TUI, `rip thread new` without `--permission-mode`, and the ones agents make (`thread_create`, orchestrate coordinators and workers). A thread an agent makes without a mode takes its creator's mode if that has one, else `auto`, never above the creator's. A Grok thread, which has no `auto`, asks about everything (`default`). Threads that already exist keep their mode, and a routine keeps its own `permission_mode` (none stored means the CLI's default).
+
+In a thread, a switch counts for approvals at once: ripd answers every later request of the running turn with the new mode, and a request already waiting is answered if the new mode covers it. `full-access` allows everything except questions (`AskUserQuestion`, `ExitPlanMode`), and `acceptEdits` allows `Edit`, `Write`, `MultiEdit` and `NotebookEdit`. The agent process itself switches from the next turn.
 
 | Mode | Claude | What it means |
 | --- | --- | --- |
@@ -47,21 +49,27 @@ Routines can run in full access too (`--permission-mode full-access`). An unatte
 
 ## Always-allow rules
 
-Answer `2` on an approval card to save a rule for the thread's project. The card shows the rule first, and `y` confirms. Rules use Claude Code's own syntax:
+Answer `2` on an approval card to save a rule for the thread's project. The option names what it grants (`Always allow ssh macbook-air-ani … in this project`), the card shows the rule first, and `y` confirms. Rules use Claude Code's own syntax:
 
 | Request | Saved rule |
 | --- | --- |
-| a read-only command (`cargo test`, `ls`, `git status`, …) | a prefix rule: `Bash(cargo test:*)` |
+| `ssh -o BatchMode=yes host "…"` | the host, whatever the options and the remote command: `Bash(ssh host:*)` |
+| a tool with subcommands: `git`, `cargo`, `gh`, `npm`, `pnpm`, `yarn`, `brew`, `rex`, `docker`, `kubectl`, `swift`, `xcodebuild` | the tool and the subcommand: `Bash(git status:*)`, `Bash(cargo build:*)` |
+| a read-only command (`ls`, `cat`, `grep`, …) | a prefix rule: `Bash(ls:*)` |
 | any other shell command | the exact command: `Bash(npm run deploy)` |
 | `WebFetch` of a URL | the domain: `WebFetch(domain:example.com)` |
 | any other tool | the tool name: `Edit` |
 
-Prefix rules are only accepted for a fixed list of read-only programs. A compound command (`a && b`, pipes and so on) always gets an exact-match rule. A later request that matches a saved rule is allowed without asking. Always-allow exists for Claude threads only; ACP agents get Allow and Deny.
+Agents here run commands as `RX_WINDOW='…' ~/.agents/bin/rx [--bg LABEL] 'command'`. The rule is made from, and checked against, the command inside the wrapper, so `rx 'ssh host ls'` and a plain `ssh host ls` share a rule. Only `RX_WINDOW=…` assignments and the `~/.agents/bin/rx` path are looked through; a `cd dir &&` in front is too.
+
+A prefix rule covers the words it names and anything after them. These subcommands never get one and are covered by the exact command only, because they destroy, publish, install or run whatever follows: `push`, `reset`, `clean`, `checkout`, `restore`, `rebase`, `rm`, `stash`, `switch`, `branch`, `tag`, `config`, `remote`, `run`, `exec`, `send`, `send-key`, `delete`, `apply`, `edit`, `patch`, `replace`, `drain`, `install`, `uninstall`, `remove`, `rmi`, `kill`, `compose`, `publish`, `login`, `yank`, `owner`, `api`, `auth`, `repo`, `secret`, `release`, `workflow`, `dlx`. For `ssh`, only options that change nothing about where it goes or what runs on your machine are looked past (`-o BatchMode`, `ConnectTimeout`, `ServerAlive*`, `StrictHostKeyChecking`, `LogLevel`, `ConnectionAttempts`, `-p`, `-i` and plain flags such as `-T`); `-o ProxyCommand=…`, `-F`, `-J` and anything else make the command ask.
+
+A command with `;`, `&`, `&&`, `|`, `||` or a newline is allowed only if every part is covered by some saved rule (`cd` aside). It asks when it has an expansion or substitution (`$`, a backtick, even inside double quotes), a redirection (`>`, `<`, `2>&1`), a subshell or a quote that never closes. A `;` inside quotes is just text. The exact command rule an older ripperdoc saved keeps working. A later request that matches a saved rule is allowed without asking. Always-allow exists for Claude threads only; ACP agents get Allow and Deny.
 
 Manage rules from the shell:
 
 ```sh
-rip rules                # same as `rip rules ls`
+rip rules                # same as `rip rules ls`; a prefix rule reads `ssh host …`
 rip rules ls --json
 rip rules rm 1a2b3c4d    # the id from `rip rules ls`, or a unique start of it
 ```

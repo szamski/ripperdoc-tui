@@ -322,7 +322,8 @@ fn thread_create_takes_a_model_and_an_effort_and_refuses_what_is_not_argv_safe()
     let id = mcp.create(json!({"prompt": "x", "model": "opus", "effort": "high"}));
     assert_eq!(
         w.thread(&id)["provider"],
-        json!({"claude": {"permission_mode": null, "model": "opus", "effort": "high"}})
+        // The root was made without a mode, so it got the new-thread default and passed it on.
+        json!({"claude": {"permission_mode": "auto", "model": "opus", "effort": "high"}})
     );
     for (args, want) in [
         (json!({"prompt": "x", "model": "--evil"}), "invalid model"),

@@ -119,7 +119,7 @@ pub const ROWS: [Row; 23] = [
         key: "permission_mode",
         name: "Permission mode (new)",
         kind: Kind::Choice(&["default", "acceptEdits", "auto", "plan", "full-access"]),
-        default: "default",
+        default: super::state::DEFAULT_MODE,
         tip: "Mode of new threads; full-access never asks. shift+tab on Home too.",
     },
     Row {

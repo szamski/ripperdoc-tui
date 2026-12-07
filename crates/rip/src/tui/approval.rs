@@ -31,7 +31,13 @@ fn options(r: &Req) -> Vec<(String, Hit)> {
     match r.choice {
         None if r.rich => vec![
             ("Allow once".into(), Hit::Allow),
-            (format!("Always allow {rule}"), Hit::Always),
+            (
+                format!(
+                    "Always allow {} in this project",
+                    rip_proto::rules::describe(&rule)
+                ),
+                Hit::Always,
+            ),
             ("Deny".into(), Hit::Deny),
             ("Deny with reason".into(), Hit::Why),
         ],

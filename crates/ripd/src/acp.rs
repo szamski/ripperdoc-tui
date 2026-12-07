@@ -256,6 +256,18 @@ async fn drive(
                 },
                 // ACP has no AskUserQuestion: `Hub::answer` finds no question among its requests.
                 Some(Cmd::Answer { .. }) => {}
+                // Switched to full access while these waited.
+                Some(Cmd::Recheck) => {
+                    let ok: Vec<String> = pending.iter().filter(|(_, (.., tool, _))| hub.mode_allows(&t.id, tool)).map(|(rid, _)| rid.clone()).collect();
+                    for rid in &ok {
+                        if let Some((id, options, ..)) = pending.remove(rid) {
+                            write(&mut stdin, &Rpc::ok(id, outcome(&options, Decision::Allow))).await?;
+                        }
+                    }
+                    if !ok.is_empty() && pending.is_empty() {
+                        hub.set_state(&t.id, State::Running)?;
+                    }
+                }
                 None => {
                     child.kill().await;
                     return Ok(());
@@ -283,14 +295,11 @@ async fn drive(
                         let p = m.params.unwrap_or_default();
                         let request_id = id.as_str().map_or_else(|| id.to_string(), String::from);
                         let options = p["options"].as_array().cloned().unwrap_or_default();
-                        if t.provider.full_access() {
-                            // Full access: the agent is not to wait for anybody (it may ask even with `--always-approve`).
-                            write(&mut stdin, &Rpc::ok(id, outcome(&options, Decision::Allow))).await?;
-                            continue;
-                        }
                         let (tool, input) = rule_tool(&p["toolCall"]);
-                        // Covered by a rule the user saved with "always allow": no question.
-                        if !tool.is_empty() && hub.rule_allows(&t.project, &tool, &input) {
+                        // Full access now (a switch mid-turn counts): the agent is not to wait for
+                        // anybody (it may ask even with `--always-approve`). Or covered by a rule
+                        // the user saved with "always allow": no question.
+                        if hub.mode_allows(&t.id, &tool) || !tool.is_empty() && hub.rule_allows(&t.project, &tool, &input) {
                             write(&mut stdin, &Rpc::ok(id, outcome(&options, Decision::Allow))).await?;
                             continue;
                         }

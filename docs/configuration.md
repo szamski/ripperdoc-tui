@@ -36,7 +36,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `mouse` | `on`, `off` | `on` | TUI | mouse capture (`Ctrl+g`) |
 | `scroll_lines` | `1`-`10` | `3` | TUI | lines per wheel notch and per arrow press |
 | `follow_up` | `queue`, `steer` | `queue` | TUI | what `Enter` does while the agent works |
-| `permission_mode` | `default`, `acceptEdits`, `auto`, `plan`, `full-access` | `default` | TUI | mode of new threads |
+| `permission_mode` | `default`, `acceptEdits`, `auto`, `plan`, `full-access` | `auto` | TUI | mode of new threads, including those agents make and `rip thread new` without a mode (Grok has no `auto` and asks about everything); existing threads and routines keep theirs |
 | `agent` | `claude`, `grok` | `claude` | TUI | agent of new threads |
 | `auto_title` | `on`, `off` | `on` | ripd | title a new thread from its first message (a short `claude` call using haiku) |
 | `auto_resume` | `on`, `off` | `on` | ripd | continue a turn stopped by a usage limit at the reset |

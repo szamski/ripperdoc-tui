@@ -41,8 +41,17 @@ pub fn set_welcomed(home: &Path) -> io::Result<()> {
     std::fs::write(home.join(WELCOMED), "")
 }
 
+/// The mode of new threads until the config says otherwise (`permission_mode`). Grok has no `auto`:
+/// a grok thread asks about everything unless the mode is full-access (`App::mode`).
+pub const DEFAULT_MODE: &str = rip_proto::DEFAULT_MODE;
+
 pub fn read_mode(home: &Path) -> Option<String> {
     read_key(home, "permission_mode").filter(|m| MODES.contains(&m.as_str()))
+}
+
+/// The mode a new thread starts in: the saved one, else [`DEFAULT_MODE`].
+pub fn new_thread_mode(home: &Path) -> String {
+    read_mode(home).unwrap_or_else(|| DEFAULT_MODE.into())
 }
 
 pub fn write_mode(home: &Path, mode: &str) -> io::Result<()> {
@@ -184,6 +193,23 @@ mod tests {
         assert_eq!(next_mode("plan"), "full-access");
         assert_eq!(next_mode("full-access"), "default");
         assert_eq!(next_mode("bypassPermissions"), "default");
+    }
+
+    #[test]
+    fn a_new_thread_starts_in_auto_unless_the_config_says_otherwise() {
+        let home = std::env::temp_dir().join(format!("rip-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        assert!(MODES.contains(&DEFAULT_MODE));
+        assert_eq!(new_thread_mode(&home), "auto");
+        for (cfg, want) in [
+            ("permission_mode=default\n", "default"),
+            ("permission_mode=plan\n", "plan"),
+            ("permission_mode=nonsense\n", "auto"),
+        ] {
+            std::fs::write(home.join("config"), cfg).unwrap();
+            assert_eq!(new_thread_mode(&home), want, "{cfg}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

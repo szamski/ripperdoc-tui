@@ -95,7 +95,7 @@ use std::{
 pub fn run(thread: Option<String>) -> Result<()> {
     let mut app = App::new(Conn::open()?);
     app.follow_hosts();
-    app.mode = state::read_mode(&app.home).unwrap_or_else(|| "default".into());
+    app.mode = state::new_thread_mode(&app.home);
     app.exe = state::Stamp::now();
     // The view saved before a hot-reload exec wins: it is the more recent state.
     match (state::take_view(), thread) {
