@@ -20,6 +20,7 @@ mod lists;
 pub(crate) mod logo;
 mod md;
 mod model;
+mod select;
 mod settings;
 mod state;
 #[cfg(test)]
@@ -44,6 +45,8 @@ mod tests_md;
 mod tests_r1;
 #[cfg(test)]
 mod tests_r2;
+#[cfg(test)]
+mod tests_select;
 #[cfg(test)]
 mod tests_welcome;
 pub(crate) mod theme;
@@ -714,6 +717,12 @@ struct App {
     emit: Vec<String>,
     /// Where the user's messages start in the transcript lines of the last frame.
     turns: Vec<usize>,
+    /// The transcript area of the last thread frame and the transcript row at its top.
+    chat_at: (Rect, usize),
+    /// A press on text of the transcript (screen cell, transcript position) that may become a
+    /// selection; and the selection (`select`).
+    press: Option<(Position, select::Pt)>,
+    sel: Option<select::Sel>,
     /// Where the collapsed tool groups of the last frame start: (line, seq of their first event).
     group_rows: Vec<(usize, u64)>,
     /// Per thread, the groups the user unfolded one by one (`ctrl+t` resets them).
@@ -828,6 +837,9 @@ impl App {
             ed: Default::default(),
             emit: vec![],
             turns: vec![],
+            chat_at: Default::default(),
+            press: None,
+            sel: None,
             group_rows: vec![],
             groups_open: Default::default(),
             edit_req: false,
@@ -968,7 +980,6 @@ impl App {
                             (self.hover, self.dirty) = (h, true);
                         }
                     }
-                    Term::Mouse(m) if matches!(m.kind, MouseEventKind::Drag(_)) => {}
                     Term::FocusGained => (self.focus, self.dirty) = (true, true),
                     Term::FocusLost => (self.focus, self.dirty) = (false, true),
                     Term::Mouse(m) => {
@@ -1606,6 +1617,11 @@ impl App {
 
     fn key(&mut self, k: KeyEvent) {
         self.seen();
+        // Any key lets go of a selection; Esc does nothing else.
+        self.press = None;
+        if self.sel.take().is_some() && k.code == KeyCode::Esc {
+            return;
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // A first Esc or ctrl+c only waits for its second, and loses it to any other key.
         let armed = self.armed.take().is_some_and(|t| t.elapsed() < ARM);
@@ -2161,8 +2177,12 @@ impl App {
             MouseEventKind::ScrollUp => true,
             MouseEventKind::ScrollDown => false,
             MouseEventKind::Down(MouseButton::Left) => {
-                return self.click(Position::new(m.column, m.row));
+                let at = Position::new(m.column, m.row);
+                self.sel_press(at);
+                return self.click(at);
             }
+            MouseEventKind::Drag(MouseButton::Left) => return self.sel_drag(m),
+            MouseEventKind::Up(MouseButton::Left) => return self.sel_release(),
             _ => return,
         };
         match self.overlay.take() {

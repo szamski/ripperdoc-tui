@@ -195,7 +195,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 - **Undo** (`/undo`): the diff view on the newest turn.
 - **Fork** (`/fork [TURN]`): a new thread with the conversation up to that turn.
 - **Search** (`/search TEXT`): every word must match, and the last word matches as a prefix.
-- **Copy** (`/copy`, or `y` in a text layer): copies through OSC 52, so it works over ssh and in Rex if the terminal allows it (up to about 70 kB).
+- **Copy** (`/copy`, or `y` in a text layer): copies through OSC 52, which works over ssh if the terminal allows it (up to about 70 kB), and, when not in an ssh session, also through `pbcopy`, `wl-copy` or `xclip` (set `RIPPERDOC_NO_CLIPBOARD=1` to skip the tool). **Drag** over the transcript selects text and copies it on release (`copied N lines`); the gutter and rails are left out, and `Esc`, a click or any key lets go.
 
 Details: [worktrees-and-undo.md](worktrees-and-undo.md).
 
@@ -206,7 +206,7 @@ From the shell: `rip send <thread> "look at this" --attach shot.png`.
 
 ## Mouse
 
-Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options and the caption. To select text, hold Shift (Option on macOS), or turn capture off with `Ctrl+g` (saved as `mouse=off`).
+Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options and the caption. Drag over the transcript to select and copy text. To use the terminal's own selection instead, hold Shift (Option on macOS), or turn capture off with `Ctrl+g` (saved as `mouse=off`).
 
 ## On a phone (about 45 columns)
 

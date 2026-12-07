@@ -1,5 +1,6 @@
 //! A scrollable text layer: `/help`, the full output of a turn's tools, `/usage`. Esc closes it,
-//! `y` copies all of it to the clipboard (OSC 52, which also works over ssh and in Rex). The
+//! `y` copies all of it to the clipboard (OSC 52, which also works over ssh; Rex ignores it, so
+//! `copy_out` hands the text to the clipboard tool of the machine too). The
 //! layer that lists things to act on (`/queue`, `/undo`, `/search`) is `lists`.
 
 use super::{
@@ -18,6 +19,11 @@ use ratatui::{
     widgets::{Clear, Paragraph},
 };
 use rip_proto::{EventKind, is_whole};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
 
 /// What a layer keeps of a tool's output, and what a copy sends (terminals cap an OSC 52).
 const MAX_OUT: usize = 20_000;
@@ -84,10 +90,69 @@ pub(super) fn turn_rows<'a>(lines: impl Iterator<Item = &'a Line<'static>>) -> V
         .collect()
 }
 
+/// The clipboard tools, the first one that starts wins.
+const TOOLS: [(&str, &[&str]); 3] = [
+    ("pbcopy", &[]),
+    ("wl-copy", &[]),
+    ("xclip", &["-selection", "clipboard"]),
+];
+
+/// How long a clipboard tool may take before it is killed.
+const TOOL_WAIT: Duration = Duration::from_secs(2);
+
+/// A tool of this machine only makes sense where the terminal is on it: not over ssh, not when
+/// `RIPPERDOC_NO_CLIPBOARD=1`, and never in a test (it would overwrite the clipboard of whoever
+/// runs `cargo test`).
+pub(super) fn tool_ok(test: bool, var: impl Fn(&str) -> Option<String>) -> bool {
+    !test
+        && var("RIPPERDOC_NO_CLIPBOARD").as_deref() != Some("1")
+        && var("SSH_CONNECTION").is_none()
+        && var("SSH_TTY").is_none()
+}
+
+/// Pipe `text` to the clipboard tool, off the UI thread (a tool that hangs is killed after
+/// `TOOL_WAIT`). A missing tool is silent. Whether a tool is tried at all is the return value.
+pub(super) fn pipe_out(text: &str) -> bool {
+    if !tool_ok(cfg!(test), |k| std::env::var(k).ok()) {
+        return false;
+    }
+    let text = text.to_owned();
+    std::thread::spawn(move || {
+        for (tool, args) in TOOLS {
+            let Ok(mut child) = Command::new(tool)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            else {
+                continue;
+            };
+            // Written apart: a tool that does not read blocks the write, not the wait.
+            let stdin = child.stdin.take();
+            let bytes = text.clone();
+            std::thread::spawn(move || stdin.map(|mut i| i.write_all(bytes.as_bytes())));
+            let start = Instant::now();
+            while child.try_wait().is_ok_and(|s| s.is_none()) {
+                if start.elapsed() > TOOL_WAIT {
+                    let _ = child.kill();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = child.wait();
+            return;
+        }
+    });
+    true
+}
+
 impl App {
-    /// Put `text` on the clipboard of the terminal, at the next frame.
+    /// Put `text` on the clipboard: the terminal's (OSC 52, at the next frame) and, on this
+    /// machine, the system's. Returns the number of lines.
     pub(super) fn copy_out(&mut self, text: &str) -> usize {
         self.emit.push(osc52(text));
+        pipe_out(text);
         text.lines().count()
     }
 

@@ -1080,6 +1080,13 @@ impl App {
         // A tool group or subagent line (not one of its children, which are indented) opens the
         // full output of its turn.
         let first = self.anchor.1.saturating_sub(self.scroll + lines.len());
+        self.chat_at = (chat, first);
+        self.sel_keep(chat.width as usize);
+        let extents: Vec<_> = if self.sel.is_some() {
+            lines.iter().map(super::select::extent).collect()
+        } else {
+            vec![]
+        };
         for (i, l) in lines.iter().enumerate() {
             if super::chat::is_fold_line(l) {
                 self.hit(
@@ -1097,6 +1104,7 @@ impl App {
             }
         }
         f.render_widget(Paragraph::new(lines), chat);
+        self.sel_paint(f.buffer_mut(), &extents);
         if off_bottom && self.scroll > 0 {
             let new = self.anchor.1.saturating_sub(self.bottom);
             let text = if new > 0 {

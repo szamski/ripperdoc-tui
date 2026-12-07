@@ -192,6 +192,12 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "output",
                 "a tool line opens the full output of its turn (/output)",
             ),
+            Bind(
+                "select",
+                "drag",
+                "copy",
+                "select text and copy it (Esc or a click lets go; Ctrl+g off: the terminal selects)",
+            ),
             Bind("mode", "Shift+Tab", "mode", "the next permission mode"),
             Bind(
                 "settings",

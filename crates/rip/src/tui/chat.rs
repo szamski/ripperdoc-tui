@@ -35,7 +35,7 @@ fn sub_mark() -> String {
 }
 /// What agent work is set in under the user's message: the column the user's text, the agent's
 /// and the cards' content all start at.
-const IND: usize = 3;
+pub(super) const IND: usize = 3;
 
 /// The bullet of work in progress: a wave of brightness running over time (`tick`, 10 a second).
 fn wave(tick: u64) -> th::Role {
@@ -902,8 +902,19 @@ impl App {
 
     /// The `h` lines of the transcript that are in view, `scroll` lines up from the bottom.
     pub(super) fn chat_lines(&mut self, w: usize, h: usize) -> Vec<Line<'static>> {
+        self.chat_rows(w, h, None).0
+    }
+
+    /// `chat_lines`, and the plain text of the rows `want.0..=want.1` of the whole transcript
+    /// (a selection, which may reach beyond the view).
+    pub(super) fn chat_rows(
+        &mut self,
+        w: usize,
+        h: usize,
+        want: Option<(usize, usize)>,
+    ) -> (Vec<Line<'static>>, Vec<String>) {
         let Some(id) = self.current.clone() else {
-            return vec![];
+            return (vec![], vec![]);
         };
         let chosen = self.chosen().map(|e| e.seq);
         let evs = self.events.get(&id).map_or(&[][..], Vec::as_slice);
@@ -1089,14 +1100,18 @@ impl App {
             self.bottom = total;
         }
         let end = total - self.scroll;
-        (end.saturating_sub(h)..end)
-            .map(|i| {
-                if i < base {
-                    cache.lines[i].clone()
-                } else {
-                    tail[i - base].clone()
-                }
-            })
-            .collect()
+        let pick = |i: usize| {
+            if i < base {
+                cache.lines[i].clone()
+            } else {
+                tail[i - base].clone()
+            }
+        };
+        let rows = want.map_or(vec![], |(a, b)| {
+            (a..=b.min(total.saturating_sub(1)))
+                .map(|i| super::select::row_text(&pick(i)))
+                .collect()
+        });
+        ((end.saturating_sub(h)..end).map(pick).collect(), rows)
     }
 }
