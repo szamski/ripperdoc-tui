@@ -35,7 +35,7 @@
 
 ripd injects `rip mcp --thread <id>` into every thread's agent, next to the user's own MCP servers. It provides:
 
-- thread tools: `thread_create`, `thread_send`, `thread_read`, `thread_list`;
+- thread tools: `thread_create`, `thread_send`, `thread_read`, `thread_list`; with `host` they work on a linked machine's ripd, and this ripd follows the remote thread to report back ([hosts.md](hosts.md#agents-delegating-to-another-machine));
 - `reload`, when the thread works inside the ripperdoc repository (or `RIPPERDOC_REPO` is set);
 - the Orchestrate coordinator tools, for coordinator threads only (`--plain` leaves them out).
 

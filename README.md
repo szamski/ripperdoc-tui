@@ -27,7 +27,7 @@ One `ripd` runs per machine, and one `rip` can follow several machines at once.
 - **Search** across every thread (`/search`, `rip search`).
 - **Worktree per thread**: `--worktree` gives a thread its own branch, and merged or stale worktrees are cleaned up automatically.
 - **Routines**: agent tasks on a schedule or from a webhook. A turn stopped by a usage limit resumes when the limit resets.
-- **Several machines**: `rip host add`, `--host`, `--all-hosts`, and one merged thread list in the TUI.
+- **Several machines**: `rip host invite` / `rip host link` (or `add`), `--host`, `--all-hosts`, one merged thread list in the TUI, and agents that delegate a thread to another machine.
 - **Rex integration**: a key mode, program status and resume, the `rx` command wrapper, Rex mobile at ~45 columns, and `rip watch` for notifications.
 - **Themes**: `terminal` (your terminal's colours, the default) and `cyberpunk`.
 - **T3 Code import**: threads with their history, and scheduled tasks.

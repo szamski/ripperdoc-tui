@@ -427,7 +427,8 @@ pub struct CreateParams {
     #[serde(default)]
     pub worktree: Option<WorktreeSpec>,
     /// The thread whose agent asks for this one (the MCP `thread_create` tool); refused beyond
-    /// `MAX_SPAWN_DEPTH`.
+    /// `MAX_SPAWN_DEPTH`. `remote:N` instead: an agent on another machine asks, and the new thread
+    /// is N deep in its chain (see `rip host`, `docs/hosts.md`).
     #[serde(default)]
     pub parent: Option<ThreadId>,
 }

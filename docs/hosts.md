@@ -51,6 +51,26 @@ rip host rm mini
 - Saved hosts live in `$RIPPERDOC_HOME/hosts`, one `NAME URL TOKEN` per line, chmod 600.
 - `rip host rm` only forgets the host on this client. Nothing changes on the remote machine.
 
+### Link in one step
+
+`rip host invite` on the machine to link prints the line to paste on the other one; `rip host link` is `add` that also has to reach the host, so a typo or an asleep machine is an error at once and nothing is saved:
+
+```sh
+# on "mini", the machine to reach (its ripd runs with --ws, see above)
+rip host invite --name mini
+# Paste this on the other machine. It holds this machine's token ...
+rip host link mini wss://mini.tail1234.ts.net:8443 3f9a...
+
+# on the machine that will use mini: paste it
+rip host link mini wss://mini.tail1234.ts.net:8443 3f9a...
+# ok       mini  saved  ripd 0.1.0
+```
+
+- The address is `--url`, else this machine's tailscale name with the port of `tailscale serve --https=8443` above (a note says so; change the port in the line if you used another), else the placeholder `wss://HOST:8443` to edit. The name is `--name`, else the tailscale or machine name.
+- The line holds the token (full control of the machine, see above). Paste it over a channel you trust. The token can also come from `--token-file FILE` or `RIPPERDOC_TOKEN` instead of the last argument, which keeps it out of the shell history and the process list.
+- A rejected token or an unreachable address is an error and nothing is saved; the message says which. `add` stays for a host that is only offline for now.
+- It is one-way: the machine that runs `link` can use the other one. For both directions, invite from each side.
+
 ## 3. Use it
 
 ```sh
@@ -74,6 +94,28 @@ Plain `rip` follows this machine **and every saved host** at once:
 - Messages, approvals, `/diff`, `/fork` and the rest go to the thread's own host. `◆ N need you` and `/next` count every host.
 - On Home, `Ctrl+p` has a Host row for starting a new thread on another machine. The Dir row then lists folders on that machine.
 - `--host` or `--remote` narrows the TUI to one machine.
+
+## Agents delegating to another machine
+
+An agent thread here can start work on a linked machine and get the answer back, with the same tools it uses for local threads (`thread_create`, `thread_send`, `thread_read`, `thread_list`). Each takes an optional `host`: a name from `rip host ls`; absent or `local` means this machine.
+
+```text
+thread_create  host=mini  cwd=/home/me/app  prompt="run the tests and report"
+→ created thread mini/3c1e…; you get a message here when it finishes a turn
+...
+[ripd] thread mini/3c1e… (run the tests and report) finished:
+All 212 tests pass.
+```
+
+- `cwd` is required and is a path on that machine. The thread runs there with that machine's defaults (agent, model and permission mode as its ripd and `claude` have them), not with this thread's. Its own approvals wait for you on that machine.
+- Threads of another machine are written `host/id`, as in the TUI. Pass that back as it is to `thread_send` and `thread_read` (the `host` argument is then not needed), or give the host and an id or unique prefix.
+- You are told as for a local thread: one message when its turn ends (`finished` or `failed`, with its last answer), and one when it stops for an approval or a question, since nobody on this side can answer that. The other machine needs no way back here; it never learns who asked.
+- The limits are the same, counted here: at most 20 messages an hour from one thread to one remote thread, ten threads at work on other machines per agent, and threads made by agents nest at most 3 deep. That depth counts the chain across machines: the remote thread knows how deep it is, and its own agent cannot get past 3 either.
+- The agent never sees a token: `rip mcp` reads `$RIPPERDOC_HOME/hosts` and connects itself.
+
+How it works: `rip mcp` calls the other ripd directly, and asks this machine's ripd (`remote.begin`, `remote.track`) for the limits and to follow the thread. Following has to outlast the agent's process, so ripd keeps a row per thread still to report (`remote_threads`) and runs `rip host wait HOST THREAD` for each, which polls the other ripd every 2 seconds. When ripd restarts or reloads, it starts them again from the rows, so a thread that finishes meanwhile is still reported. A row ends with the report; messages to a thread that is reported already add it again. If the host or its token is removed, or the thread deleted over there, the creator gets a message saying it can no longer be followed.
+
+Limits of this: a message sent in the very instant the previous turn ended may go unreported (`thread_read` shows the answer); an offline host is waited for without end.
 
 ## Run ripd as a service
 

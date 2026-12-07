@@ -339,6 +339,8 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
             serde_json::to_value(hub.delete(&p.thread, p.force).await?)?
         }
         "thread.result" => hub.result(&parse::<ThreadParams>(params)?.thread)?,
+        "remote.begin" => hub.remote_begin(params)?,
+        "remote.track" => hub.remote_track(params)?,
         "thread.fork" => serde_json::to_value(hub.fork(parse::<ForkParams>(params)?).await?)?,
         "search" => serde_json::to_value(hub.search(parse::<SearchParams>(params)?)?)?,
         "snapshots.list" => {

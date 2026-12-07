@@ -28,6 +28,7 @@ pub use usage::Spent;
 mod fork;
 mod life;
 pub use life::NeedsForce;
+mod remote;
 mod rex;
 mod routines;
 pub use routines::Hook;
@@ -279,6 +280,8 @@ pub struct Hub {
     /// When (ms) agent `from` wrote to thread `to` in the last hour: the ping-pong guard of
     /// `relay_text`. Memory only: a restart gives a fresh hour.
     relays: Mutex<HashMap<(String, String), VecDeque<i64>>>,
+    /// `(host, thread)` of the delegated threads of other machines that are being followed (`remote`).
+    remote_live: Mutex<HashSet<(String, String)>>,
 }
 
 fn now_ms() -> i64 {
@@ -551,6 +554,7 @@ impl Hub {
         )?;
         db.execute_batch(orch::SCHEMA)?;
         routines::init(&db)?;
+        remote::init(&db)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
         let (snap, mut snaps) = mpsc::unbounded_channel::<(String, u64)>();
         let search = search::Index::open(&path.with_file_name("search.db"), &db);
@@ -584,6 +588,7 @@ impl Hub {
             eph: broadcast::channel(1024).0,
             activity: Default::default(),
             relays: Default::default(),
+            remote_live: Default::default(),
             search: Mutex::new(search),
             snap,
             snap_pending: AtomicUsize::new(0),
@@ -640,6 +645,7 @@ impl Hub {
         // Messages queued by the daemon that exec'd into this one.
         let queued = hub.clone();
         tokio::spawn(async move { queued.flush_queue().await });
+        hub.resume_remote();
         Ok(hub)
     }
 
@@ -1506,7 +1512,11 @@ impl Hub {
         if !Path::new(&p.cwd).is_dir() {
             bail!("cwd is not a directory: {}", p.cwd);
         }
-        let created_by = self.spawn_guard(p.parent.as_deref())?;
+        // A creator on another machine (`remote:N`) is not a thread here: the thread just carries it.
+        let created_by = match p.parent.as_deref() {
+            Some(c) if life::remote_depth(c).is_some() => None,
+            parent => self.spawn_guard(parent)?,
+        };
         let _slot = match created_by {
             Some(_) => Some(self.spawn_lock.lock().await),
             None => None,
@@ -1573,7 +1583,7 @@ impl Hub {
             model: None,
             updated_at: 0,
             archived_at: None,
-            created_by,
+            created_by: created_by.or(p.parent.filter(|c| life::remote_depth(c).is_some())),
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
         // A thread an agent makes keeps working in the creator's session.

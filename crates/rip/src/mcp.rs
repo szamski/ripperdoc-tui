@@ -7,7 +7,7 @@
 
 use crate::{conn::Conn, orch::*, reload};
 use anyhow::Result;
-use rip_proto::{Provider, Thread, orch::*};
+use rip_proto::{Provider, Thread, home_dir, hosts, orch::*};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
@@ -17,7 +17,14 @@ use std::{
 /// Versions this server speaks (the stateful handshake); a client asking for another gets the first.
 const VERSIONS: [&str; 2] = ["2025-11-25", "2025-06-18"];
 
-const THREAD_INSTRUCTIONS: &str = "thread_create starts another agent thread from a prompt (optionally in its own git worktree); when that thread finishes a turn you receive a '[ripd] thread <id> ... finished' message with its last answer. thread_send writes to a thread (its text arrives headed with your id, so it can answer); thread_read shows a thread's state and last answer; thread_list lists threads. A thread cannot message itself, may send another at most 20 messages an hour, and threads made by agents nest at most 3 deep.";
+const THREAD_INSTRUCTIONS: &str = "thread_create starts another agent thread from a prompt (optionally in its own git worktree); when that thread finishes a turn you receive a '[ripd] thread <id> ... finished' message with its last answer. thread_send writes to a thread (its text arrives headed with your id, so it can answer); thread_read shows a thread's state and last answer; thread_list lists threads. A thread cannot message itself, may send another at most 20 messages an hour, and threads made by agents nest at most 3 deep. With host=NAME (a machine linked with `rip host link`; see `rip host ls`) the four tools work on that machine's ripd instead: thread_create needs an absolute cwd on it and the thread runs there with that machine's defaults; its id reads NAME/<id> (pass it back as it is), you get the same '[ripd] thread NAME/<id> ... finished' message when it ends a turn (it never needs a way back to this machine), and the limits above apply to it too.";
+
+/// The `host` property every thread tool takes.
+fn host_field() -> Value {
+    text_field(
+        "Run this on another machine: a name from `rip host ls` (linked with `rip host link`). Absent or \"local\": this machine. A thread given as NAME/<id> implies it.",
+    )
+}
 
 const COORDINATOR_INSTRUCTIONS: &str = "Tools of the ripd orchestrator. delegate starts a worker thread from a complete brief (all eight fields are required; an incomplete brief is refused). Workers report on their own: when they finish, an inbox entry appears and you receive one '[ripd] inbox: N new' message. Read entries with inbox_drain; use unit_set, ledger_record, ledger_check, gate_open and standing for bookkeeping.";
 
@@ -32,10 +39,11 @@ fn thread_tools() -> Vec<Value> {
     vec![
         json!({
             "name": "thread_create",
-            "description": "Start another agent thread with a prompt and return its id. Its working directory defaults to yours. You get a message here when it finishes a turn.",
+            "description": "Start another agent thread with a prompt and return its id. Its working directory defaults to yours. You get a message here when it finishes a turn. With host, the thread runs on that machine (cwd required there), with that machine's defaults, and you get the same message when it ends a turn.",
             "inputSchema": {"type": "object", "properties": {
                 "prompt": text_field("The first message of the new thread; it must be self-contained."),
-                "cwd": text_field("Working directory (default: yours)."),
+                "host": host_field(),
+                "cwd": text_field("Working directory (default: yours). With host: required, an absolute path on that machine."),
                 "provider": {"type": "string", "enum": ["claude", "grok"], "description": "Default claude."},
                 "model": text_field("Claude model (opus, sonnet, haiku or a full name); default: the CLI's own. Claude only."),
                 "effort": {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max"], "description": "Claude effort level; default: the CLI's own. Claude only."},
@@ -46,7 +54,8 @@ fn thread_tools() -> Vec<Value> {
             "name": "thread_send",
             "description": "Send a message to another thread (not to yourself). A busy thread takes it after its current turn.",
             "inputSchema": {"type": "object", "properties": {
-                "thread": text_field("Thread id or a unique prefix."),
+                "thread": text_field("Thread id or a unique prefix (NAME/<id> for a thread of another machine)."),
+                "host": host_field(),
                 "text": text_field("The message."),
             }, "required": ["thread", "text"]}
         }),
@@ -54,13 +63,15 @@ fn thread_tools() -> Vec<Value> {
             "name": "thread_read",
             "description": "A thread's state and its last answer (for one in a turn, what it has said so far).",
             "inputSchema": {"type": "object", "properties": {
-                "thread": text_field("Thread id or a unique prefix."),
+                "thread": text_field("Thread id or a unique prefix (NAME/<id> for a thread of another machine)."),
+                "host": host_field(),
             }, "required": ["thread"]}
         }),
         json!({
             "name": "thread_list",
             "description": "Threads, newest first: id, state, title, directory. Archived ones only with archived=true.",
             "inputSchema": {"type": "object", "properties": {
+                "host": host_field(),
                 "cwd": text_field("Only threads working in this directory or below it."),
                 "state": {"type": "string", "enum": ["idle", "running", "awaiting_approval", "failed"]},
                 "archived": {"type": "boolean", "description": "Include archived threads."},
@@ -247,6 +258,110 @@ fn arg_str<'a>(a: &'a serde_json::Map<String, Value>, k: &str) -> Result<&'a str
         .ok_or_else(|| format!("{k} is required"))
 }
 
+type Map = serde_json::Map<String, Value>;
+
+/// Which machine a thread tool call is for (`None`: this one) and the thread it names, without the
+/// `NAME/` a remote thread's id is written with in messages. `host` wins; a `NAME/<id>` thread
+/// names its own machine, and the two must agree.
+fn route(tool: &str, a: &Map) -> Result<(Option<String>, String), String> {
+    let t = a
+        .get("thread")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim();
+    if t.is_empty() && matches!(tool, "thread_send" | "thread_read") {
+        return Err("thread is required".into());
+    }
+    let (named, id) = match t.split_once('/') {
+        Some((h, id)) if !h.is_empty() => (Some(h), id),
+        _ => (None, t),
+    };
+    let given = a
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|h| !h.is_empty());
+    if let (Some(g), Some(n)) = (given, named)
+        && g != n
+    {
+        return Err(format!("thread {t} is on {n}, not on {g}"));
+    }
+    let host = given.or(named).filter(|h| *h != hosts::LOCAL);
+    Ok((host.map(String::from), id.into()))
+}
+
+/// What `thread_create` takes besides where: the prompt, the agent and whether to use a worktree.
+fn create_args(a: &Map) -> Result<(&str, Provider, Option<Value>), String> {
+    let prompt = arg_str(a, "prompt")?;
+    let opt = |k: &str| {
+        a.get(k)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    let (model, effort) = (opt("model"), opt("effort"));
+    let provider = match a.get("provider").and_then(Value::as_str) {
+        None | Some("claude") => Provider::Claude {
+            permission_mode: None,
+            model,
+            effort,
+        },
+        Some("grok") if model.is_some() || effort.is_some() => {
+            return Err("model and effort are for claude only".into());
+        }
+        Some("grok") => crate::conn::grok(),
+        Some(o) => return Err(format!("unknown provider: {o} (claude or grok)")),
+    };
+    let worktree = a
+        .get("worktree")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        .then(|| json!({"name": null}));
+    Ok((prompt, provider, worktree))
+}
+
+/// `thread_list`: the rows that pass the filters of `a`, newest first, ids written with `prefix`
+/// (`NAME/` for another machine's threads).
+fn list_text(mut rows: Vec<Thread>, prefix: &str, a: &Map) -> String {
+    let all = a.get("archived").and_then(Value::as_bool) == Some(true);
+    let want = a.get("state").and_then(Value::as_str);
+    let under = a
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty());
+    let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
+    rows.retain(|t| {
+        (all || t.archived_at.is_none())
+            && want.is_none_or(|w| serde_json::to_value(t.state).is_ok_and(|s| s == w))
+            && under.is_none_or(|u| Path::new(&t.cwd).starts_with(u))
+    });
+    rows.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
+    if rows.is_empty() {
+        return "(no threads)".into();
+    }
+    rows.iter()
+        .take(limit)
+        .map(|t| {
+            let row = crate::ls_json_row(t);
+            format!(
+                "{prefix}{}  {:<17} {}  ({}){}{}",
+                t.id,
+                row["state"].as_str().unwrap_or("?"),
+                row["title"].as_str().unwrap_or_default(),
+                t.cwd,
+                if t.archived_at.is_some() {
+                    "  archived"
+                } else {
+                    ""
+                },
+                t.created_by
+                    .as_ref()
+                    .map_or(String::new(), |p| format!("  from {p}")),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// A long answer is cut here (characters); `thread_read` is for reading, not for archiving.
 const READ_MAX: usize = 20_000;
 
@@ -307,12 +422,16 @@ impl Server<'_> {
 
     /// The thread tools: ripd's RPCs on behalf of this thread (`parent`/`from` carry its id, and
     /// ripd refuses a self-message and too deep a chain of agent-made threads).
-    fn threads(&self, name: &str, a: &serde_json::Map<String, Value>) -> Result<String, String> {
+    fn threads(&self, name: &str, a: &Map) -> Result<String, String> {
         let err = |e: anyhow::Error| format!("{e:#}");
+        let (host, thread) = route(name, a)?;
+        if let Some(h) = host {
+            return self.remote(name, &h, &thread, a);
+        }
         let mut c = self.conn().map_err(err)?;
         match name {
             "thread_create" => {
-                let prompt = arg_str(a, "prompt")?;
+                let (prompt, provider, worktree) = create_args(a)?;
                 let dir = std::env::current_dir().map_err(|e| e.to_string())?;
                 let cwd: PathBuf = match a
                     .get("cwd")
@@ -322,30 +441,6 @@ impl Server<'_> {
                     Some(p) => dir.join(p),
                     None => dir,
                 };
-                let opt = |k: &str| {
-                    a.get(k)
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                };
-                let (model, effort) = (opt("model"), opt("effort"));
-                let provider = match a.get("provider").and_then(Value::as_str) {
-                    None | Some("claude") => Provider::Claude {
-                        permission_mode: None,
-                        model,
-                        effort,
-                    },
-                    Some("grok") if model.is_some() || effort.is_some() => {
-                        return Err("model and effort are for claude only".into());
-                    }
-                    Some("grok") => crate::conn::grok(),
-                    Some(o) => return Err(format!("unknown provider: {o} (claude or grok)")),
-                };
-                let worktree = a
-                    .get("worktree")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-                    .then(|| json!({"name": null}));
                 let t = c
                     .call(
                         "thread.create",
@@ -362,7 +457,7 @@ impl Server<'_> {
                 ))
             }
             "thread_send" => {
-                let (to, text) = (arg_str(a, "thread")?, arg_str(a, "text")?);
+                let (to, text) = (thread.as_str(), arg_str(a, "text")?);
                 let id = c.resolve(to).map_err(err)?;
                 let r = c
                     .call(
@@ -379,54 +474,104 @@ impl Server<'_> {
                 })
             }
             "thread_read" => {
-                let id = c.resolve(arg_str(a, "thread")?).map_err(err)?;
+                let id = c.resolve(&thread).map_err(err)?;
                 Ok(read_text(
                     &c.call("thread.result", json!({"thread": id}))
                         .map_err(err)?,
                 ))
             }
-            "thread_list" => {
-                let mut rows: Vec<Thread> = c.threads().map_err(err)?;
-                let all = a.get("archived").and_then(Value::as_bool) == Some(true);
-                let want = a.get("state").and_then(Value::as_str);
-                let under = a
+            "thread_list" => Ok(list_text(c.threads().map_err(err)?, "", a)),
+            _ => Err(format!("unknown tool: {name}")),
+        }
+    }
+
+    /// The thread tools with `host`: the other machine's ripd gets the thread RPCs (this process
+    /// opens the connection from the hosts file, so the agent never sees a token), and this
+    /// machine's ripd keeps the rest: the limits (`remote.begin`) and the follower that tells this
+    /// thread when the other one ends a turn (`remote.track`), which outlive this process.
+    fn remote(&self, name: &str, host: &str, thread: &str, a: &Map) -> Result<String, String> {
+        let err = |e: anyhow::Error| format!("{e:#}");
+        let saved = hosts::load(&home_dir())?;
+        let target = crate::conn::resolve(&saved, host).map_err(err)?;
+        let mut far = Conn::attach_to(&target).map_err(err)?;
+        let named = |id: &str| format!("{host}/{id}");
+        let ripd = |m: &str, thread: Option<&str>| -> Result<Value, String> {
+            let mut p = json!({"parent": self.thread, "host": host});
+            p["thread"] = json!(thread);
+            self.conn()
+                .and_then(|mut c| c.call(m, p))
+                .map_err(|e| format!("{e:#}"))
+        };
+        match name {
+            "thread_create" => {
+                let (prompt, provider, worktree) = create_args(a)?;
+                let cwd = a
                     .get("cwd")
                     .and_then(Value::as_str)
-                    .filter(|c| !c.is_empty());
-                let limit = a.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
-                rows.retain(|t| {
-                    (all || t.archived_at.is_none())
-                        && want.is_none_or(|w| serde_json::to_value(t.state).is_ok_and(|s| s == w))
-                        && under.is_none_or(|u| Path::new(&t.cwd).starts_with(u))
-                });
-                rows.sort_by_key(|t| std::cmp::Reverse(t.updated_at));
-                if rows.is_empty() {
-                    return Ok("(no threads)".into());
-                }
-                Ok(rows
-                    .iter()
-                    .take(limit)
-                    .map(|t| {
-                        let row = crate::ls_json_row(t);
-                        format!(
-                            "{}  {:<17} {}  ({}){}{}",
-                            t.id,
-                            row["state"].as_str().unwrap_or("?"),
-                            row["title"].as_str().unwrap_or_default(),
-                            t.cwd,
-                            if t.archived_at.is_some() {
-                                "  archived"
-                            } else {
-                                ""
-                            },
-                            t.created_by
-                                .as_ref()
-                                .map_or(String::new(), |p| format!("  from {p}")),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n"))
+                    .filter(|c| Path::new(c).is_absolute())
+                    .ok_or_else(|| {
+                        format!("cwd is required with host: an absolute path on {host}")
+                    })?;
+                let depth = ripd("remote.begin", None)?["depth"]
+                    .as_u64()
+                    .ok_or("ripd gave no depth")?;
+                let t = far
+                    .call(
+                        "thread.create",
+                        json!({"provider": provider, "cwd": cwd, "prompt": prompt,
+                            "worktree": worktree, "parent": format!("remote:{depth}")}),
+                    )
+                    .map_err(err)?;
+                let id = t["id"].as_str().unwrap_or_default();
+                ripd("remote.track", Some(id)).map_err(|e| {
+                    format!(
+                        "created thread {} but this machine's ripd cannot follow it ({e}); thread_read shows where it stands",
+                        named(id)
+                    )
+                })?;
+                Ok(format!(
+                    "created thread {}{}; you get a message here when it finishes a turn (thread_read shows where it stands)",
+                    named(id),
+                    t["worktree"]["path"]
+                        .as_str()
+                        .map_or(String::new(), |p| format!(" in worktree {p} on {host}")),
+                ))
             }
+            "thread_send" => {
+                let text = arg_str(a, "text")?;
+                let id = far.resolve(thread).map_err(err)?;
+                ripd("remote.begin", Some(&id))?;
+                let r = far
+                    .call("thread.send", json!({"thread": id, "text": text}))
+                    .map_err(err)?;
+                ripd("remote.track", Some(&id))?;
+                Ok(if r["queued"] == true {
+                    format!(
+                        "queued for thread {}: it is busy and takes the message after its turn; you get a message here when it ends one",
+                        named(&id)
+                    )
+                } else {
+                    format!(
+                        "sent to thread {}; you get a message here when it ends its turn",
+                        named(&id)
+                    )
+                })
+            }
+            "thread_read" => {
+                let id = far.resolve(thread).map_err(err)?;
+                let mut v = far
+                    .call("thread.result", json!({"thread": id}))
+                    .map_err(err)?;
+                v["id"] = json!(named(&id));
+                // `remote:N` names no thread you could look at.
+                v["created_by"] = Value::Null;
+                Ok(read_text(&v))
+            }
+            "thread_list" => Ok(list_text(
+                far.threads().map_err(err)?,
+                &format!("{host}/"),
+                a,
+            )),
             _ => Err(format!("unknown tool: {name}")),
         }
     }
@@ -592,6 +737,51 @@ mod tests {
                 .contains("sha")
         );
         assert!(op("nope", args(json!({}))).is_err());
+    }
+
+    #[test]
+    fn host_comes_from_the_argument_or_from_the_thread_id() {
+        let r = |tool: &str, v: Value| route(tool, &args(v));
+        let ok = |h: Option<&str>, t: &str| Ok((h.map(String::from), t.to_string()));
+        assert_eq!(r("thread_read", json!({"thread": "abc"})), ok(None, "abc"));
+        assert_eq!(
+            r("thread_read", json!({"thread": "mini/abc"})),
+            ok(Some("mini"), "abc")
+        );
+        assert_eq!(
+            r("thread_send", json!({"thread": "abc", "host": "mini"})),
+            ok(Some("mini"), "abc")
+        );
+        // `local` is this machine, spelled either way; no thread is fine for create and list.
+        assert_eq!(
+            r("thread_read", json!({"thread": "local/abc"})),
+            ok(None, "abc")
+        );
+        assert_eq!(r("thread_list", json!({"host": "local"})), ok(None, ""));
+        assert_eq!(
+            r("thread_create", json!({"host": "vps"})),
+            ok(Some("vps"), "")
+        );
+        // Disagreement and a missing thread are errors, not a guess.
+        let e = r("thread_read", json!({"thread": "mini/abc", "host": "vps"})).unwrap_err();
+        assert!(e.contains("mini") && e.contains("vps"), "{e}");
+        assert!(
+            r("thread_send", json!({"host": "mini"}))
+                .unwrap_err()
+                .contains("thread is required")
+        );
+    }
+
+    #[test]
+    fn every_thread_tool_takes_a_host() {
+        for t in thread_tools() {
+            assert!(
+                t["inputSchema"]["properties"]["host"]["description"].is_string(),
+                "{}",
+                t["name"]
+            );
+        }
+        assert!(THREAD_INSTRUCTIONS.contains("host=NAME"));
     }
 
     fn names(r: &Value) -> Vec<&str> {

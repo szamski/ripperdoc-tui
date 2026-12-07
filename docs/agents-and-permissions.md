@@ -106,5 +106,5 @@ All answers are sent together at the end. Questions work in every permission mod
 
 ## Threads that start threads
 
-Every thread except a worker gets an MCP server from ripd (`rip mcp`) with four tools: `thread_create`, `thread_send`, `thread_read` and `thread_list`. An agent can delegate to another thread and gets a message when that thread finishes a turn. Limits: a thread can't message itself, can send at most 20 messages an hour to another thread, and agent-made threads nest at most 3 deep.
+Every thread except a worker gets an MCP server from ripd (`rip mcp`) with four tools: `thread_create`, `thread_send`, `thread_read` and `thread_list`. An agent can delegate to another thread and gets a message when that thread finishes a turn. Limits: a thread can't message itself, can send at most 20 messages an hour to another thread, and agent-made threads nest at most 3 deep. With `host` the four tools work on another machine you linked with `rip host link`, and the same limits apply ([hosts.md](hosts.md#agents-delegating-to-another-machine)).
 Inside the ripperdoc repository the server also offers `reload` (see [architecture.md](architecture.md#reload)).

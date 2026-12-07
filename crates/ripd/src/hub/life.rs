@@ -19,6 +19,31 @@ const MAX_RELAYS_PER_HOUR: usize = 20;
 /// What a finished thread's report to its creator carries at most (characters).
 const REPORT_MAX: usize = 8000;
 
+/// The `parent` of a thread an agent on another machine creates here (`thread_create` with a
+/// `host`): `remote:N`, N being how deep that thread is in its chain (1..=`MAX_SPAWN_DEPTH`). It
+/// becomes the thread's `created_by`, so the depth limit holds across machines; no thread of this
+/// name exists, so nothing is reported back from here (the creator's ripd follows the thread).
+pub(super) fn remote_depth(creator: &str) -> Option<usize> {
+    creator
+        .strip_prefix("remote:")?
+        .parse()
+        .ok()
+        .filter(|n| (1..=MAX_SPAWN_DEPTH).contains(n))
+}
+
+/// What a creator is told when the thread `name` it created ends a turn (`what`: finished/failed).
+pub(super) fn report_text(name: &str, who: &str, what: &str, report: &str) -> String {
+    let report = if report.chars().count() > REPORT_MAX {
+        format!(
+            "{}\n[cut; thread_read has the rest]",
+            report.chars().take(REPORT_MAX).collect::<String>()
+        )
+    } else {
+        report.to_string()
+    };
+    format!("[ripd] thread {name} ({who}) {what}:\n{report}")
+}
+
 /// Whether `cwd` is `dir` or below it (symlinks resolved when the paths exist).
 fn inside(cwd: &str, dir: &Path) -> bool {
     let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
@@ -333,26 +358,44 @@ impl Hub {
         .into()
     }
 
-    /// Agent-created threads below `parent`: how deep a new one would be, or an error when that is
-    /// beyond `MAX_SPAWN_DEPTH`. `None` when a person (or a client) creates the thread.
-    pub(super) fn spawn_guard(&self, parent: Option<&str>) -> Result<Option<String>> {
-        let Some(p) = parent else { return Ok(None) };
+    /// How deep a thread created by `parent` would be (a thread made by a person is depth 0), or an
+    /// error when that is beyond `MAX_SPAWN_DEPTH`. The chain may continue on another machine
+    /// (`remote_depth`).
+    pub(super) fn spawn_depth(&self, parent: &str) -> Result<usize> {
+        let too_deep = || {
+            anyhow!(
+                "threads created by agents may nest at most {MAX_SPAWN_DEPTH} deep; ask the user or do the work in this thread"
+            )
+        };
         let mut cur = self
-            .thread(p)
-            .map_err(|_| anyhow!("no such parent thread: {p}"))?;
+            .thread(parent)
+            .map_err(|_| anyhow!("no such parent thread: {parent}"))?;
         let mut depth = 1;
         while let Some(up) = cur.created_by.clone() {
+            if let Some(n) = remote_depth(&up) {
+                depth += n;
+                break;
+            }
             depth += 1;
             if depth > MAX_SPAWN_DEPTH {
-                bail!(
-                    "threads created by agents may nest at most {MAX_SPAWN_DEPTH} deep; ask the user or do the work in this thread"
-                );
+                return Err(too_deep());
             }
             match self.thread(&up) {
                 Ok(t) => cur = t,
                 Err(_) => break,
             }
         }
+        if depth > MAX_SPAWN_DEPTH {
+            return Err(too_deep());
+        }
+        Ok(depth)
+    }
+
+    /// Agent-created threads below `parent`: the parent when the new thread may exist, or an error
+    /// when it would be beyond `MAX_SPAWN_DEPTH`. `None` when a person (or a client) creates it.
+    pub(super) fn spawn_guard(&self, parent: Option<&str>) -> Result<Option<String>> {
+        let Some(p) = parent else { return Ok(None) };
+        self.spawn_depth(p)?;
         Ok(Some(p.into()))
     }
 
@@ -382,7 +425,7 @@ impl Hub {
     }
 
     /// Take one of the `MAX_RELAYS_PER_HOUR` messages `from` may send to `to` in the hour before `now`.
-    fn relay_slot(&self, from: &str, to: &str, now: i64) -> Result<()> {
+    pub(super) fn relay_slot(&self, from: &str, to: &str, now: i64) -> Result<()> {
         let mut all = self.relays.lock().unwrap();
         let sent = all.entry((from.into(), to.into())).or_default();
         while sent.front().is_some_and(|t| now - t >= 3_600_000) {
@@ -422,16 +465,12 @@ impl Hub {
             if load(&db, &to).is_err() {
                 return Ok(());
             }
-            let mut report = turn_report(&db, id, failed)?;
-            if report.chars().count() > REPORT_MAX {
-                report = format!(
-                    "{}\n[cut; thread_read has the rest]",
-                    report.chars().take(REPORT_MAX).collect::<String>()
-                );
-            }
-            let who = t.title.unwrap_or_default();
             let what = if failed { "failed" } else { "finished" };
-            (to, format!("[ripd] thread {id} ({who}) {what}:\n{report}"))
+            let report = turn_report(&db, id, failed)?;
+            (
+                to,
+                report_text(id, &t.title.unwrap_or_default(), what, &report),
+            )
         };
         self.send(&to, text, vec![], SendMode::Auto)
             .await
