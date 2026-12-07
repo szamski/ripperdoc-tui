@@ -175,7 +175,7 @@ lineage_open() {
   lin=$(printf '%s' "$win" | jq -r 'first(.layers[0].blocks[] | select(.label == "lineage") | .block_id) // empty')
   if [ -z "$lin" ]; then
     top=$(printf '%s\n' "$col" | head -n 1)
-    if [ -n "$top" ]; then at=$top dir=above pct=25; else at=$cblock dir=right pct=38; fi
+    if [ -n "$top" ]; then at=$top dir=above pct=25; else at=$cblock dir=right pct=33; fi
     lin=$(rex run -s "$session" -b "$at" --split="$dir" --ratio "$pct" --focus=false --label lineage --json -- \
       "$self" --lineage "$cblock" "$app" "$log" | jq -r '.block_ids[0] // empty')
     [ -n "$lin" ] || return 1
