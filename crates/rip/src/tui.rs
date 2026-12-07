@@ -8,23 +8,24 @@ mod approval;
 mod ask;
 mod attach;
 mod card;
+mod chart;
 pub(crate) mod chat;
 mod complete;
-mod diff;
+pub(crate) mod diff;
 mod edit;
 mod feel;
 mod history;
 mod hosts;
-mod chart;
 mod icons;
 mod image;
 mod keys;
 mod links;
 mod lists;
 pub(crate) mod logo;
-mod md;
+pub(crate) mod md;
 mod mermaid;
 mod model;
+mod popout;
 mod select;
 mod settings;
 mod state;
@@ -410,6 +411,8 @@ enum Msg {
     Resume(u64, String, Option<i64>, bool),
     /// From the stream of the saved host with this index (its thread ids are keys already).
     Host(usize, Box<Msg>),
+    /// One line for the status row, from a helper thread (a pop-out that failed).
+    Note(String),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -1342,6 +1345,7 @@ impl App {
                 self.replace_host(None, list);
             }
             Msg::Host(i, m) => self.net_peer(i, *m),
+            Msg::Note(s) => self.status = s,
             Msg::Thread(t) => {
                 if !matches!(t.state, State::Running | State::AwaitingApproval) {
                     self.act.remove(&t.id);
@@ -1700,6 +1704,10 @@ impl App {
         if k.modifiers.contains(KeyModifiers::ALT) {
             match k.code {
                 KeyCode::Char('n') => return self.open_next(),
+                KeyCode::Char('o') => return self.pop_out(popout::Pop::Diff),
+                KeyCode::Char('v') => return self.pop_out(popout::Pop::File(None)),
+                KeyCode::Char('p') => return self.pop_out(popout::Pop::Thread),
+                KeyCode::Char('l') => return self.pop_out(popout::Pop::Tail),
                 KeyCode::Char('e') => {
                     self.edit_req = true;
                     return;
@@ -2074,6 +2082,7 @@ impl App {
             "diff" => self.open_diff(),
             "image" => self.open_image(),
             "undo" => self.open_undo(),
+            "pop" => self.pop_command(arg),
             "fork" => self.fork_thread(arg.parse().ok()),
             "search" => self.open_search(arg),
             "copy" => self.copy_last(),

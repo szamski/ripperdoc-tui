@@ -1184,7 +1184,12 @@ impl App {
                 let top = Rect::new(chips_a.x, chips_a.y, chips_a.width, thumbs);
                 super::image::thumbs(f.buffer_mut(), top, &pending);
             }
-            let row = Rect::new(chips_a.x, chips_a.bottom().saturating_sub(1), chips_a.width, 1);
+            let row = Rect::new(
+                chips_a.x,
+                chips_a.bottom().saturating_sub(1),
+                chips_a.width,
+                1,
+            );
             f.render_widget(c, row.intersection(chips_a));
         }
         let caption = self.thread_mode((input.width as usize).saturating_sub(5));

@@ -23,7 +23,7 @@ fn gutter() -> bool {
 /// Styled inline text of the block being collected; a `\n` is a hard line break.
 type Seg = (String, Style);
 
-pub(super) fn render(src: &str, w: usize) -> Vec<Line<'static>> {
+pub(crate) fn render(src: &str, w: usize) -> Vec<Line<'static>> {
     let mut r = Renderer {
         w: w.max(1),
         ..Default::default()

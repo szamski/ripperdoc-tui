@@ -25,6 +25,11 @@
 # full height; right column: the `lineage` status pane, then at most 3 command panes labelled `rx`,
 # the oldest finished one closing to make room; a running one never closes). `rx --bg` panes stack
 # there too and are never closed by rx. State per client block in ~/.cache/rx (log, panes/, lock).
+# rx --pop LABEL 'COMMAND' (capability marker: rx-pop-v1) is for the rip TUI: it opens COMMAND (a
+# view, a thread, a log) as a pane of that same right column, below the others, and prints its block
+# id. The client's block comes from $RX_CLIENT (the TUI passes its own $REX_BLOCK), not from a
+# thread. A pop-out is not one of the 3 command panes and rx never closes it; it has no
+# --keep-open, so it goes away when COMMAND exits (`q` in `rip view`). Exit 2: no client / no Rex.
 # Rex down → runs locally and says so on stderr.
 osc_def='printf "\033]7501;state=%s:app=%s\033\\\\" "$1" "$2"'
 osc() { printf '\033]7501;state=%s:app=%s\033\\' "$1" "$2"; }
@@ -71,9 +76,14 @@ if [ "${1:-}" = --home ] || [ "${1:-}" = --lineage ]; then
   exit 0
 fi
 
-bg=
+bg= pop=
 if [ "${1:-}" = --bg ]; then bg=$2; shift 2; fi
+if [ "${1:-}" = --pop ]; then
+  [ $# -ge 3 ] || { echo "usage: rx --pop LABEL 'COMMAND'" >&2; exit 2; }
+  pop=$2; shift 2
+fi
 if ! rex whoami >/dev/null 2>&1; then
+  [ -z "$pop" ] || { echo "rx: Rex unavailable" >&2; exit 2; }
   echo "rx: Rex unavailable, running locally" >&2
   exec sh -c "$*"
 fi
@@ -83,13 +93,19 @@ session=${RIPPERDOC_RX_SESSION:-${RX_SESSION:-ripperdoc}}
 # file); `rex` takes a block id for -s and its JSON names the session's label, the one name used
 # from here on. No file, or the block is gone (rip closed): the session chosen above.
 cblock=
-if [ -n "${RIPPERDOC_RX_SESSION_FILE:-}" ] && [ -s "$RIPPERDOC_RX_SESSION_FILE" ]; then
+if [ -n "$pop" ]; then
+  cblock=${RX_CLIENT:-}
+  client=
+  [ -z "$cblock" ] || client=$(rex window ls -s "$cblock" --json 2>/dev/null | jq -r '.label // empty' 2>/dev/null)
+  [ -n "$client" ] || { echo "rx: --pop needs RX_CLIENT, the Rex block of the rip client" >&2; exit 2; }
+  session=$client
+elif [ -n "${RIPPERDOC_RX_SESSION_FILE:-}" ] && [ -s "$RIPPERDOC_RX_SESSION_FILE" ]; then
   cblock=$(head -n 1 "$RIPPERDOC_RX_SESSION_FILE")
   client=$(rex window ls -s "$cblock" --json 2>/dev/null | jq -r '.label // empty' 2>/dev/null)
   if [ -n "$client" ]; then session=$client; else cblock=; fi
 fi
 # Shared window of the client (see the top), unless the caller names its own window.
-[ -z "${RX_WINDOW:-}" ] || cblock=
+[ -n "$pop" ] || [ -z "${RX_WINDOW:-}" ] || cblock=
 # An explicit RX_WINDOW wins (subagents name their own windows); otherwise the
 # thread title from ripd, which rewrites the file when the generated title arrives.
 window=${RIPPERDOC_RX_WINDOW:-agent}
@@ -140,7 +156,9 @@ lock_take() {
 # lineage_open KIND LABEL COMMAND...: opens a pane for COMMAND below the last pane of the right
 # column of the client's window (creating the `lineage` status pane first, right of the client, or
 # above the column when the pane was closed) and prints its block id. KIND run (a command: at most
-# 3 of them, the oldest finished closes first) or bg (never closed here). A pane is a file in
+# 3 of them, the oldest finished closes first), bg (never closed here) or pop (a pop-out of the TUI:
+# never closed here, not counted, no --keep-open, RIPPERDOC_HOME passed on, placed by halving the
+# tallest pane of the column). A pane is a file in
 # $state.panes: `run PID`, `done EPOCH` (written by the command's rx at its end) or `bg`; a `run`
 # whose rx is gone counts as finished. When all 3 still run, the 4th opens anyway: a command never
 # waits for a slot.
@@ -170,7 +188,7 @@ lineage_open() {
     printf '%s\n' "$col" | grep -qxF "$b" || { rm -f "$f"; continue; }
     read -r st v < "$f"
     case $st in
-      bg) continue ;;
+      bg|pop) continue ;;
       done) ;;
       run) if kill -0 "$v" 2>/dev/null; then running=$((running + 1)); continue; fi; v=0 ;;
       *) running=$((running + 1)); continue ;;
@@ -191,9 +209,19 @@ lineage_open() {
   fi
   bottom=$(printf '%s\n' "$col" | awk NF | tail -n 1)
   pct=60; [ "$bottom" = "$lin" ] && pct=70
-  new=$(rex run -s "$session" -b "$bottom" --split=below --ratio "$pct" -c "$PWD" --keep-open --focus=false --label "$label" --json -- "$@" | jq -r '.block_ids[0] // empty')
+  keep=--keep-open envs=
+  if [ "$kind" = pop ]; then
+    # Split the tallest other pane in half (not always the bottom one, which would end up a sliver),
+    # the first one the column's bottom; the Lineage pane keeps its rows.
+    big=$(printf '%s' "$win" | jq -r --arg c "$cblock" --arg l "$lin" '[.layers[0].layout | .. | objects | select(.block_id? and .rect?) | select(.block_id != $c and .block_id != $l) | [.rect[3], .block_id]] | sort_by(-.[0]) | first // empty | .[1]')
+    [ -z "$big" ] || bottom=$big
+    keep= pct=50 envs=${RIPPERDOC_HOME:+--env RIPPERDOC_HOME}
+    [ "$bottom" != "$lin" ] || pct=70
+  fi
+  # shellcheck disable=SC2086 # $keep and $envs are flags or nothing
+  new=$(rex run -s "$session" -b "$bottom" --split=below --ratio "$pct" -c "$PWD" $keep $envs --focus=false --label "$label" --json -- "$@" | jq -r '.block_ids[0] // empty')
   if [ -n "$new" ]; then
-    if [ "$kind" = run ]; then printf 'run %s' "$$" > "$panes/$new"; else printf bg > "$panes/$new"; fi
+    if [ "$kind" = run ]; then printf 'run %s' "$$" > "$panes/$new"; else printf '%s' "$kind" > "$panes/$new"; fi
   fi
   rm -rf "$state.lock"
   trap - EXIT
@@ -215,6 +243,10 @@ fi
 # ponytail: trim is not atomic with concurrent appends; a lost line only drops one history entry.
 [ -f "$log" ] && [ "$(wc -l < "$log")" -gt 400 ] && tail -n 100 "$log" > "$log.tmp" && mv "$log.tmp" "$log"
 runner="$osc_def; shift 2; exec sh -c \"\$*\""
+if [ -n "$pop" ]; then
+  lineage_open pop "$pop" sh -c "$cmdline" || { echo "rx: no pane in the client's window" >&2; exit 1; }
+  exit
+fi
 if [ -n "$bg" ]; then
   if [ -n "$cblock" ]; then
     lineage_open bg "$bg" sh -c "$runner" rx working "$app" "$cmdline" || { echo "rx: no pane in the client's window" >&2; exit 1; }

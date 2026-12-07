@@ -37,7 +37,10 @@ pub(super) fn key(code: &str) -> String {
     // The version names the `mmdc` options below: change them, change it.
     h.update("v1 dark\0");
     h.update(code.as_bytes());
-    h.finalize()[..12].iter().map(|b| format!("{b:02x}")).collect()
+    h.finalize()[..12]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// `mmdc` on the `PATH` (`RIPPERDOC_MMDC` names another program), found once.
@@ -125,7 +128,17 @@ pub(super) fn render(d: &Path, tool: &Path, code: &str, k: &str) -> bool {
             .arg(&input)
             .arg("-o")
             .arg(&tmp)
-            .args(["-t", "dark", "-b", "transparent", "-s", "2", "-w", "900", "-q"])
+            .args([
+                "-t",
+                "dark",
+                "-b",
+                "transparent",
+                "-s",
+                "2",
+                "-w",
+                "900",
+                "-q",
+            ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

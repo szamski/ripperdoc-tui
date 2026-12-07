@@ -16,6 +16,7 @@ mod rxhome;
 mod service;
 mod setup;
 mod tui;
+mod view;
 mod watch;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -202,6 +203,9 @@ enum Cli {
         #[arg(long)]
         json: bool,
     },
+    /// A pane-sized live view: a thread's diff or a file (what the TUI pops out into Rex).
+    #[command(subcommand)]
+    View(view::ViewCmd),
     /// The orchestrator bookkeeping of the Orchestrate playbook (drop-in for the `orch` CLI).
     Orch(orch::OrchArgs),
     /// MCP server (stdio) bound to a thread: the thread tools, `reload` in the ripperdoc repository
@@ -527,6 +531,7 @@ fn main() -> Result<()> {
             worktree,
         } => find::fork(&thread, turn, worktree),
         Cli::Snapshots(cmd) => find::snapshots(cmd),
+        Cli::View(cmd) => view::run(cmd),
         Cli::Tail { thread, from, json } => {
             let mut c = Conn::open()?;
             let id = c.resolve(&thread)?;

@@ -102,7 +102,7 @@ pub(super) fn scope_msg(host: &str, m: Msg) -> Msg {
         Msg::Queue(e, t, q) => Msg::Queue(e, k(t), q),
         Msg::Commands(e, t, c) => Msg::Commands(e, k(t), c),
         Msg::Resume(e, t, r, a) => Msg::Resume(e, k(t), r, a),
-        m @ (Msg::Daemon(_) | Msg::Down | Msg::Limits(_) | Msg::Host(..)) => m,
+        m @ (Msg::Daemon(_) | Msg::Down | Msg::Limits(_) | Msg::Host(..) | Msg::Note(_)) => m,
     }
 }
 

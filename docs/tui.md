@@ -55,6 +55,7 @@ This table matches `crates/rip/src/tui/keys.rs`. The footer, `/help` and this pa
 | `[` `]` | your previous, next message (empty prompt; also `Ctrl+↑` `↓`) |
 | `Ctrl+t` | fold or unfold all tool groups |
 | `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
+| `Alt+o` `Alt+v` `Alt+p` `Alt+l` | pop out into a Rex pane: the diff, the file of the last tool call, this thread, its log (`/pop`) |
 | click | a tool line opens the full output of its turn (`/output`) |
 | `Shift+Tab` | the next permission mode |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
@@ -131,6 +132,7 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/queue [clear]` | yes | the queued messages; `clear` drops them |
 | `/diff` | yes | what the thread changed, per turn (`F3`) |
 | `/undo` | yes | the diff view on the last turn; `u` puts it back |
+| `/pop [diff \| file PATH \| thread \| log]` | yes | show it in a Rex pane of its own (`Alt+o` `v` `p` `l`) |
 | `/fork [TURN]` | yes | a new thread from this conversation |
 | `/search TEXT` | | find a message in all threads |
 | `/copy` | yes | copy the last reply to the clipboard |
@@ -193,6 +195,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 
 - **Diff** (`F3`, `/diff`): shows what the thread changed, all turns first. `←` `→` (or `[` `]`) walk the turns. `Tab`/`n` and `Shift+Tab`/`p` move between files, and `Enter`/`Space` folds a file. `u` restores the files to before the turn shown, which also undoes every later turn. It asks `y/N` first and warns about files edited outside the agent. `Esc`/`q` closes the view.
 - **Undo** (`/undo`): the diff view on the newest turn.
+- **Pop out** (`/pop`, `Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log): the same thing in a Rex pane of its own, below the Lineage pane (see [rex.md](rex.md#pop-outs)). The diff and the file (`/pop file PATH[:LINE]`, default: the file of the last tool call) update live; `q` closes a pane. Outside Rex, with an old `rx`, on a phone-sized terminal, with an ad-hoc `--remote` or for a file of another host, nothing opens: the TUI shows the diff, the file (a text layer) or the output of the last turn itself, and says why in one line.
 - **Fork** (`/fork [TURN]`): a new thread with the conversation up to that turn.
 - **Search** (`/search TEXT`): every word must match, and the last word matches as a prefix.
 - **Copy** (`/copy`, or `y` in a text layer): copies through OSC 52, which works over ssh if the terminal allows it (up to about 70 kB), and, when not in an ssh session, also through `pbcopy`, `wl-copy` or `xclip` (set `RIPPERDOC_NO_CLIPBOARD=1` to skip the tool). **Drag** over the transcript selects text and copies it on release (`copied N lines`); the gutter and rails are left out, and `Esc`, a click or any key lets go.

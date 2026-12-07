@@ -71,6 +71,19 @@ When the client's pane is known (and `RX_WINDOW` is not set), `rx` opens no wind
 
 For long-running commands (servers, watchers), `rx --bg LABEL 'COMMAND'` starts the command in a labelled pane and prints its block id.
 
+### Pop-outs
+
+From the TUI (`Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log, or `/pop`) a view opens as a pane of the same right column, below the others. Several transcripts, a diff and a log can be on screen at once. The TUI runs `rx --pop LABEL 'COMMAND'` with its own `$REX_BLOCK` in `RX_CLIENT`, so `rx` keeps the layout, the lock and the state in one place. A pop-out is not one of the 3 command panes, `rx` never closes it, and it goes away when its command exits. `rx --pop` exits 2 without a usable `RX_CLIENT` or without Rex.
+
+| Pane | Command |
+| --- | --- |
+| diff | `rip view diff --thread ID [--turn N]`: all turns, `←→` walk them, read again when the next turn lands (every 5 s while the newest turn is open); `q` closes |
+| file | `rip view file PATH[:LINE]`: markdown rendered, other files numbered; read again when the file changes |
+| thread | `rip tui --thread ID`, with the pane's agent commands staying in this client's column |
+| log | `rip tail ID` |
+
+The TUI finds the `rx` that knows `--pop` among `$RIPPERDOC_RX`, `~/.agents/bin/rx`, `~/.local/bin/rx` and the `PATH` (the script carries the marker `rx-pop-v1`). Without Rex, with an older `rx`, below 60 columns, with an ad-hoc `--remote` (the pane would have no token) or for a file of another host, it shows the diff, the file or the output of the last turn inside the TUI and says why. A thread of a saved host pops out with `--host NAME`. `RIPPERDOC_HOME` is passed on to the pane. The Lineage pane does not list pop-outs; they are not commands and not counted.
+
 ## The status pane (`rip rx-home`)
 
 Each `rx` window has a home pane, `rip rx-home`, which `rx` starts for you. It shows:

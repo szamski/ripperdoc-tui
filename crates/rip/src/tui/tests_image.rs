@@ -76,7 +76,12 @@ fn text(lines: &[ratatui::text::Line]) -> Vec<String> {
 #[test]
 fn only_kitty_terminals_get_pictures() {
     let env = |pairs: &'static [(&str, &str)]| {
-        move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        move |k: &str| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
     };
     assert!(image::detect(env(&[("TERM_PROGRAM", "rex")])));
     assert!(image::detect(env(&[("TERM_PROGRAM", "ghostty")])));
@@ -85,8 +90,14 @@ fn only_kitty_terminals_get_pictures() {
     assert!(!image::detect(env(&[("TERM_PROGRAM", "Apple_Terminal")])));
     // WezTerm has no placeholders, tmux needs a passthrough; the switch overrides.
     assert!(!image::detect(env(&[("TERM_PROGRAM", "WezTerm")])));
-    assert!(!image::detect(env(&[("TERM_PROGRAM", "rex"), ("TMUX", "/tmp/x")])));
-    assert!(!image::detect(env(&[("TERM_PROGRAM", "rex"), ("RIPPERDOC_IMAGES", "0")])));
+    assert!(!image::detect(env(&[
+        ("TERM_PROGRAM", "rex"),
+        ("TMUX", "/tmp/x")
+    ])));
+    assert!(!image::detect(env(&[
+        ("TERM_PROGRAM", "rex"),
+        ("RIPPERDOC_IMAGES", "0")
+    ])));
     assert!(image::detect(env(&[("RIPPERDOC_IMAGES", "1")])));
 }
 
@@ -107,10 +118,16 @@ fn without_graphics_an_image_is_one_line_of_text() {
     png(&f, 64, 32);
     // Graphics are off in a test: the size is read from the file, nothing more.
     testing::off(&d);
-    assert_eq!(text(&image::block(&f, "shot.png", 60)), ["[image 64×32 shot.png]"]);
+    assert_eq!(
+        text(&image::block(&f, "shot.png", 60)),
+        ["[image 64×32 shot.png]"]
+    );
     // A file that is not there (a remote machine's path) has no size.
     let gone = d.join("gone.png");
-    assert_eq!(text(&image::block(&gone, "gone.png", 60)), ["[image gone.png]"]);
+    assert_eq!(
+        text(&image::block(&gone, "gone.png", 60)),
+        ["[image gone.png]"]
+    );
     // Narrow: clipped, not wrapped.
     assert!(image::block(&f, "shot.png", 12)[0].width() <= 12);
 }
@@ -124,13 +141,22 @@ fn only_the_transcript_files_are_read() {
     png(&outside, 8, 8);
     testing::on(&d);
     assert!(image::block(&inside, "a.png", 60).len() > 1);
-    assert_eq!(text(&image::block(&outside, "b.png", 60)), ["[image b.png]"]);
+    assert_eq!(
+        text(&image::block(&outside, "b.png", 60)),
+        ["[image b.png]"]
+    );
     // `..` out of the root is no way in, and a link is not followed.
-    let sneaky = d.join("..").join(outside.parent().unwrap().file_name().unwrap()).join("b.png");
+    let sneaky = d
+        .join("..")
+        .join(outside.parent().unwrap().file_name().unwrap())
+        .join("b.png");
     assert_eq!(text(&image::block(&sneaky, "b.png", 60)), ["[image b.png]"]);
     let link = d.join("link.png");
     std::os::unix::fs::symlink(&outside, &link).unwrap();
-    assert_eq!(text(&image::block(&link, "link.png", 60)), ["[image link.png]"]);
+    assert_eq!(
+        text(&image::block(&link, "link.png", 60)),
+        ["[image link.png]"]
+    );
 }
 
 #[test]
@@ -144,7 +170,11 @@ fn a_block_is_a_caption_and_rows_that_scan_finds_again() {
     assert_eq!(lines.len(), 1 + rows as usize);
     assert!(lines[0].to_string().starts_with("shot.png  800×400"));
     // The rows are blank to a selection, and the whole picture is found when all rows show.
-    assert!(lines[1..].iter().all(|l| crate::tui::select::row_text(l).is_empty()));
+    assert!(
+        lines[1..]
+            .iter()
+            .all(|l| crate::tui::select::row_text(l).is_empty())
+    );
     let found = image::scan(&lines);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].line, 1);
@@ -178,7 +208,11 @@ fn the_picture_is_sent_once_and_the_frame_holds_only_placeholders() {
     assert_eq!(sent.len(), 1, "{sent:?}");
     assert!(sent[0].starts_with("\x1b_G") && sent[0].contains("a=T,U=1"));
     // Cells of the picture carry the placeholder character; none carries the data.
-    let holders = buf.content().iter().filter(|c| c.symbol().contains('\u{10EEEE}')).count();
+    let holders = buf
+        .content()
+        .iter()
+        .filter(|c| c.symbol().contains('\u{10EEEE}'))
+        .count();
     assert!(holders > 0);
     assert!(buf.content().iter().all(|c| !c.symbol().contains('\x1b')));
     // Later frames (a scroll, a popup closing) send nothing more.
@@ -208,11 +242,18 @@ fn images_of_a_thread_are_found_in_messages_and_tool_results() {
             EventKind::ToolResult,
             json!({"id": "y", "parent": "p", "content": [{"type": "image", "path": "/h/x.png"}]}),
         ),
-        ev(4, EventKind::ToolResult, json!({"id": "z", "content": [{"type": "image", "mime": "image/png"}]})),
+        ev(
+            4,
+            EventKind::ToolResult,
+            json!({"id": "z", "content": [{"type": "image", "mime": "image/png"}]}),
+        ),
     ];
     let names: Vec<_> = evs.iter().flat_map(image::files).map(|(_, n)| n).collect();
     assert_eq!(names, ["a.png", "tool-1.png"]);
-    assert_eq!(image::latest(&evs), Some(PathBuf::from("/h/attachments/t1/tool-1.png")));
+    assert_eq!(
+        image::latest(&evs),
+        Some(PathBuf::from("/h/attachments/t1/tool-1.png"))
+    );
     // The line of a result that holds a picture does not print its JSON.
     assert_eq!(ui::flat(&evs[1].payload["content"]), "ok [image]");
 }
@@ -234,7 +275,11 @@ fn a_tool_screenshot_shows_in_the_transcript_and_f4_opens_it() {
         "t1".into(),
         vec![
             ev(1, EventKind::UserMsg, json!({"text": "screenshot it"})),
-            ev(2, EventKind::ToolCall, json!({"id": "x", "name": "mcp__pw__screenshot", "input": {}})),
+            ev(
+                2,
+                EventKind::ToolCall,
+                json!({"id": "x", "name": "mcp__pw__screenshot", "input": {}}),
+            ),
             ev(
                 3,
                 EventKind::ToolResult,
@@ -246,11 +291,24 @@ fn a_tool_screenshot_shows_in_the_transcript_and_f4_opens_it() {
     term.draw(|f| a.draw(f)).unwrap();
     let screen = |t: &Terminal<TestBackend>| {
         let b = t.backend().buffer();
-        (0..30).map(|y| (0..60).map(|x| b[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        (0..30)
+            .map(|y| (0..60).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
     };
-    assert!(screen(&term).contains("tool-1.png  300×200"), "{}", screen(&term));
+    assert!(
+        screen(&term).contains("tool-1.png  300×200"),
+        "{}",
+        screen(&term)
+    );
     // A click on the picture opens it full screen, any key puts it away.
-    let hit = a.hits.borrow().iter().find(|(_, h)| matches!(h, Hit::Image(_))).map(|(r, _)| *r).unwrap();
+    let hit = a
+        .hits
+        .borrow()
+        .iter()
+        .find(|(_, h)| matches!(h, Hit::Image(_)))
+        .map(|(r, _)| *r)
+        .unwrap();
     a.click(ratatui::layout::Position::new(hit.x, hit.y));
     assert_eq!(a.imgview.as_deref(), Some(f.as_path()));
     testing::settle();
@@ -279,14 +337,28 @@ fn a_pending_image_has_a_thumbnail_above_its_chip() {
     testing::settle();
     term.draw(|f| a.draw(f)).unwrap();
     let b = term.backend().buffer();
-    let rows: Vec<String> = (0..30).map(|y| (0..60).map(|x| b[(x, y)].symbol()).collect::<String>()).collect();
-    let chip = rows.iter().position(|r| r.contains("[img: pending.png]")).unwrap();
-    assert!(rows[chip - 3..chip].iter().any(|r| r.contains('\u{10EEEE}')), "{rows:#?}");
+    let rows: Vec<String> = (0..30)
+        .map(|y| (0..60).map(|x| b[(x, y)].symbol()).collect::<String>())
+        .collect();
+    let chip = rows
+        .iter()
+        .position(|r| r.contains("[img: pending.png]"))
+        .unwrap();
+    assert!(
+        rows[chip - 3..chip]
+            .iter()
+            .any(|r| r.contains('\u{10EEEE}')),
+        "{rows:#?}"
+    );
     // On a short screen there is no room for it.
     let mut small = Terminal::new(TestBackend::new(60, 20)).unwrap();
     small.draw(|f| a.draw(f)).unwrap();
     let b = small.backend().buffer();
-    assert!(b.content().iter().all(|c| !c.symbol().contains('\u{10EEEE}')));
+    assert!(
+        b.content()
+            .iter()
+            .all(|c| !c.symbol().contains('\u{10EEEE}'))
+    );
 }
 
 #[test]
@@ -296,7 +368,10 @@ fn a_mermaid_block_stays_code_where_it_cannot_be_drawn() {
     let rows = text(&lines);
     assert!(rows.iter().any(|r| r.contains("mermaid")));
     assert!(rows.iter().any(|r| r.contains("A-->B")));
-    assert!(!rows.iter().any(|r| r.contains("mermaid ·")), "no hint without graphics: {rows:?}");
+    assert!(
+        !rows.iter().any(|r| r.contains("mermaid ·")),
+        "no hint without graphics: {rows:?}"
+    );
 }
 
 #[test]
@@ -317,7 +392,9 @@ fn mmdc_renders_into_the_cache_and_a_failure_is_remembered() {
     assert!(mermaid::render(&cache, &ok, "graph TD; A-->B", &k));
     assert!(cache.join(format!("{k}.png")).is_file());
     // Neither the input nor a half-written file stays.
-    assert!(!cache.join(format!("{k}.mmd")).exists() && !cache.join(format!("{k}.tmp.png")).exists());
+    assert!(
+        !cache.join(format!("{k}.mmd")).exists() && !cache.join(format!("{k}.tmp.png")).exists()
+    );
     let k2 = mermaid::key("graph TD; A-->C");
     assert!(!mermaid::render(&cache, &bad, "graph TD; A-->C", &k2));
     assert!(!cache.join(format!("{k2}.png")).exists());
@@ -343,12 +420,21 @@ fn usage_shows_the_charts_when_there_is_room_and_not_when_there_is_none() {
         let mut term = Terminal::new(TestBackend::new(44, h)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let b = term.backend().buffer();
-        (0..h).map(|y| (0..44).map(|x| b[(x, y)].symbol()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        (0..h)
+            .map(|y| (0..44).map(|x| b[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let tall = draw(&mut a, 40);
-    assert!(tall.contains("5h used") && tall.contains("42%") && tall.contains("5h time"), "{tall}");
+    assert!(
+        tall.contains("5h used") && tall.contains("42%") && tall.contains("5h time"),
+        "{tall}"
+    );
     // The text of the limits is still there.
     assert!(tall.contains("resets in"), "{tall}");
     let short = draw(&mut a, 12);
-    assert!(!short.contains("5h used") && short.contains("resets in"), "{short}");
+    assert!(
+        !short.contains("5h used") && short.contains("resets in"),
+        "{short}"
+    );
 }

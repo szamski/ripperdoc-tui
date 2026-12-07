@@ -145,7 +145,7 @@ impl Diff {
 
 /// Text that is safe to put in a terminal cell: tabs become spaces, other control characters (an
 /// escape sequence in a file the agent wrote) a dot.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars()
         .flat_map(|c| match c {
             '\t' => vec![' '; 4],
@@ -238,7 +238,7 @@ fn parse(d: &SnapshotDiff) -> Page {
 // ---- rows ------------------------------------------------------------------------------------
 
 /// `text` in rows of at most `w` columns.
-fn fold(text: &str, w: usize) -> Vec<String> {
+pub(crate) fn fold(text: &str, w: usize) -> Vec<String> {
     let (mut rows, mut cur, mut used) = (vec![], String::new(), 0);
     for c in text.chars() {
         let cw = c.width().unwrap_or(0);
@@ -254,7 +254,7 @@ fn fold(text: &str, w: usize) -> Vec<String> {
 }
 
 /// The end of `s` in `w` columns, `…` in front when it had to give way.
-fn clip_left(s: &str, w: usize) -> String {
+pub(crate) fn clip_left(s: &str, w: usize) -> String {
     if s.width() <= w {
         return s.to_string();
     }
@@ -359,6 +359,33 @@ fn build(d: &Diff, w: usize) -> (Vec<Line<'static>>, Vec<usize>) {
         }
     }
     (rows, heads)
+}
+
+/// What `rip view diff` shows: the rows of a diff at width `w`, every file open, no cursor, and
+/// the totals for its bar.
+pub(crate) struct Shown {
+    pub rows: Vec<Line<'static>>,
+    pub files: usize,
+    pub add: usize,
+    pub del: usize,
+}
+
+pub(crate) fn render(d: &SnapshotDiff, w: usize) -> Shown {
+    let mut view = Diff::new(String::new(), &[]);
+    view.page = parse(d);
+    view.cursor = usize::MAX;
+    let (rows, _) = build(&view, w);
+    let (add, del) = view
+        .page
+        .files
+        .iter()
+        .fold((0, 0), |(a, r), f| (a + f.add, r + f.del));
+    Shown {
+        rows,
+        files: view.page.files.len(),
+        add,
+        del,
+    }
 }
 
 // ---- drawing ---------------------------------------------------------------------------------

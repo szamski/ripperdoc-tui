@@ -251,7 +251,11 @@ impl Store {
         if self.protos.len() <= KEEP {
             return;
         }
-        let mut by_age: Vec<_> = self.protos.iter().map(|(k, p)| (p.used, k.clone())).collect();
+        let mut by_age: Vec<_> = self
+            .protos
+            .iter()
+            .map(|(k, p)| (p.used, k.clone()))
+            .collect();
         by_age.sort();
         let drop = self.protos.len() - KEEP;
         for (_, k) in by_age.into_iter().take(drop) {
@@ -296,7 +300,12 @@ fn decode(p: &Path) -> Option<DynamicImage> {
 
 /// The protocol for a `cols` x `rows` box and the escape sequence that sends its data (`None`
 /// when the crate gave none, which would draw nothing).
-fn build(img: &DynamicImage, cols: u16, rows: u16, font: (u16, u16)) -> Option<(SlicedProtocol, String)> {
+fn build(
+    img: &DynamicImage,
+    cols: u16,
+    rows: u16,
+    font: (u16, u16),
+) -> Option<(SlicedProtocol, String)> {
     #[allow(deprecated)] // the other constructor asks the terminal, and waits for the answer
     let mut picker = Picker::from_fontsize(FontSize::from(font));
     picker.set_protocol_type(ProtocolType::Kitty);
@@ -458,8 +467,7 @@ pub(super) fn scan(lines: &[Line]) -> Vec<Place> {
 
 /// Where a place is on the screen, for a click.
 pub(super) fn rect(p: &Place, area: Rect) -> Rect {
-    Rect::new(area.x + p.x, area.y + p.line as u16, p.cols, p.shown)
-        .intersection(area)
+    Rect::new(area.x + p.x, area.y + p.line as u16, p.cols, p.shown).intersection(area)
 }
 
 pub(super) fn path_of(key: u64) -> Option<PathBuf> {
@@ -477,7 +485,8 @@ pub(super) fn paint(buf: &mut Buffer, area: Rect, places: &[Place]) {
             let Some(path) = s.keys.get(&p.key).cloned() else {
                 continue;
             };
-            let at = Rect::new(area.x + p.x, area.y + p.line as u16, p.cols, p.shown).intersection(area);
+            let at =
+                Rect::new(area.x + p.x, area.y + p.line as u16, p.cols, p.shown).intersection(area);
             // The sentinel text is under the picture: wipe the rows (keeping their colours).
             for y in at.y..at.bottom() {
                 for x in at.x..area.right() {
@@ -488,11 +497,10 @@ pub(super) fn paint(buf: &mut Buffer, area: Rect, places: &[Place]) {
             }
             let (cols, rows, first) = (p.cols, p.rows, p.first);
             match s.proto(&path, cols, rows) {
-                Some(pr) => SlicedImage::new(
-                    &pr.sliced,
-                    SignedPosition::from((0, -(first as i16))),
-                )
-                .render(at, buf),
+                Some(pr) => {
+                    SlicedImage::new(&pr.sliced, SignedPosition::from((0, -(first as i16))))
+                        .render(at, buf)
+                }
                 None => {
                     let note = if matches!(s.src.get(&path), Some(Src::Failed)) {
                         "[image: cannot be shown]"
@@ -500,7 +508,13 @@ pub(super) fn paint(buf: &mut Buffer, area: Rect, places: &[Place]) {
                         "loading image…"
                     };
                     if first == 0 {
-                        buf.set_stringn(at.x, at.y, note, at.width.max(24) as usize, th::MUTED.fg());
+                        buf.set_stringn(
+                            at.x,
+                            at.y,
+                            note,
+                            at.width.max(24) as usize,
+                            th::MUTED.fg(),
+                        );
                     }
                 }
             }
@@ -545,12 +559,23 @@ pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
     with(|s| {
         let foot = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
         let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
-        let name = path.file_name().map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let name = path
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let dims = s.dims(path, false);
-        let help = format!(" {name} {}  ·  esc close", dims.map_or(String::new(), |(w, h)| format!("{w}×{h}")));
+        let help = format!(
+            " {name} {}  ·  esc close",
+            dims.map_or(String::new(), |(w, h)| format!("{w}×{h}"))
+        );
         buf.set_stringn(foot.x, foot.y, &help, foot.width as usize, th::MUTED.fg());
         let Some(d) = dims else {
-            buf.set_stringn(body.x, body.y, "[image: cannot be shown]", body.width as usize, Style::new());
+            buf.set_stringn(
+                body.x,
+                body.y,
+                "[image: cannot be shown]",
+                body.width as usize,
+                Style::new(),
+            );
             return;
         };
         let (cols, rows) = fit(d, font(), body.width, body.height);
@@ -564,7 +589,13 @@ pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
             );
             SlicedImage::new(&pr.sliced, SignedPosition::from((0, 0))).render(at, buf);
         } else {
-            buf.set_stringn(body.x, body.y, "loading image…", body.width as usize, th::MUTED.fg());
+            buf.set_stringn(
+                body.x,
+                body.y,
+                "loading image…",
+                body.width as usize,
+                th::MUTED.fg(),
+            );
         }
         s.evict();
     });
@@ -572,9 +603,10 @@ pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
 
 /// The last picture of a thread: a tool's image or one the user attached.
 pub(super) fn latest(events: &[rip_proto::Event]) -> Option<PathBuf> {
-    events.iter().rev().find_map(|e| {
-        files(e).into_iter().last().map(|(p, _)| p)
-    })
+    events
+        .iter()
+        .rev()
+        .find_map(|e| files(e).into_iter().last().map(|(p, _)| p))
 }
 
 /// The picture files an event carries, with their names: attachments of a message (images only)
@@ -604,7 +636,9 @@ pub(super) fn files(e: &rip_proto::Event) -> Vec<(PathBuf, String)> {
                 }
             }
         }
-        EventKind::ToolResult if p["parent"].is_null() => images_in(&p["content"], 4, &mut |v| take(v, None)),
+        EventKind::ToolResult if p["parent"].is_null() => {
+            images_in(&p["content"], 4, &mut |v| take(v, None))
+        }
         _ => {}
     }
     out
@@ -613,8 +647,12 @@ pub(super) fn files(e: &rip_proto::Event) -> Vec<(PathBuf, String)> {
 fn images_in(v: &serde_json::Value, depth: usize, f: &mut dyn FnMut(&serde_json::Value)) {
     match v {
         serde_json::Value::Array(a) => a.iter().for_each(|x| images_in(x, depth, f)),
-        serde_json::Value::Object(o) if o.get("type").and_then(|t| t.as_str()) == Some("image") => f(v),
-        serde_json::Value::Object(o) if depth > 0 => o.values().for_each(|x| images_in(x, depth - 1, f)),
+        serde_json::Value::Object(o) if o.get("type").and_then(|t| t.as_str()) == Some("image") => {
+            f(v)
+        }
+        serde_json::Value::Object(o) if depth > 0 => {
+            o.values().for_each(|x| images_in(x, depth - 1, f))
+        }
         _ => {}
     }
 }
@@ -623,7 +661,8 @@ impl super::App {
     /// F4 and `/image`: the last picture of the thread, full screen.
     pub(super) fn open_image(&mut self) {
         if !enabled() {
-            self.status = "no inline images here: needs kitty graphics (Rex, Ghostty, kitty)".into();
+            self.status =
+                "no inline images here: needs kitty graphics (Rex, Ghostty, kitty)".into();
             return;
         }
         let found = self

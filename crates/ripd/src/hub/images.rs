@@ -116,7 +116,9 @@ mod tests {
         let hub = crate::hub::Hub::open(&home.join("ripd.db")).unwrap();
         let t = hub
             .create(rip_proto::CreateParams {
-                provider: rip_proto::Provider::Acp { command: vec!["true".into()] },
+                provider: rip_proto::Provider::Acp {
+                    command: vec!["true".into()],
+                },
                 cwd: home.to_string_lossy().into(),
                 prompt: None,
                 worktree: None,
