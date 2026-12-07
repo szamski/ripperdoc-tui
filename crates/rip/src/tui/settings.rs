@@ -49,7 +49,7 @@ impl Row {
 
 const ON_OFF: &[&str] = &["on", "off"];
 
-pub const ROWS: [Row; 23] = [
+pub const ROWS: [Row; 24] = [
     Row {
         section: "Appearance",
         key: "tools",
@@ -177,6 +177,14 @@ pub const ROWS: [Row; 23] = [
         kind: Kind::Choice(&["0", "5", "10", "15", "30", "60"]),
         default: "10",
         tip: "Idle minutes before an agent's Rex window closes (0 = never).",
+    },
+    Row {
+        section: "Threads",
+        key: "rx_wrap",
+        name: "Run commands in Rex",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "Agents run shell commands in Rex panes, via rx. Applies to agents started later.",
     },
     Row {
         section: "Notifications",

@@ -410,6 +410,15 @@ async fn drive(
     }
 }
 
+/// `text` with `note` in front. Not in front of a slash command: the agent takes it for one only at
+/// the start of the text.
+fn with_note(note: Option<&str>, text: String) -> String {
+    match note {
+        Some(n) if !text.starts_with('/') => format!("{n}\n\n{text}"),
+        _ => text,
+    }
+}
+
 /// `session/prompt` with the message: its text (and the paths of files the agent cannot take as
 /// content) and, for an agent that takes images, the images.
 #[allow(clippy::too_many_arguments)]
@@ -424,7 +433,10 @@ async fn prompt(
     next_id: &mut i64,
     prompt_id: &mut Option<i64>,
 ) -> Result<()> {
-    let text = m.with_paths(&hub.seeded(thread, m.text.clone())?, images);
+    let text = with_note(
+        hub.acp_rx_note(),
+        m.with_paths(&hub.seeded(thread, m.text.clone())?, images),
+    );
     let mut blocks = vec![json!({"type": "text", "text": text})];
     blocks.extend(mentions(&m.text, cwd));
     if images {
@@ -670,5 +682,13 @@ mod tests {
         total.as_object_mut().unwrap().remove("modelUsage");
         assert_eq!(spent_of(&total, Some("grok-x"))[0].model, "grok-x");
         assert!(spent_of(&Value::Null, None).is_empty());
+    }
+
+    #[test]
+    fn the_rx_note_goes_in_front_of_a_message_but_not_of_a_slash_command() {
+        let note = Some("[note]");
+        assert_eq!(with_note(note, "fix it".into()), "[note]\n\nfix it");
+        assert_eq!(with_note(note, "/compact now".into()), "/compact now");
+        assert_eq!(with_note(None, "fix it".into()), "fix it");
     }
 }

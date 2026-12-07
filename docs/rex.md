@@ -84,6 +84,13 @@ From the TUI (`Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log, or `/pop`
 
 The TUI finds the `rx` that knows `--pop` among `$RIPPERDOC_RX`, `~/.agents/bin/rx`, `~/.local/bin/rx` and the `PATH` (the script carries the marker `rx-pop-v1`). Without Rex, with an older `rx`, below 60 columns, with an ad-hoc `--remote` (the pane would have no token) or for a file of another host, it shows the diff, the file or the output of the last turn inside the TUI and says why. A thread of a saved host pops out with `--host NAME`. `RIPPERDOC_HOME` is passed on to the pane. The Lineage pane does not list pop-outs; they are not commands and not counted.
 
+## ripd makes agents use `rx`
+
+Agents do not have to be told to use `rx`: ripd makes them, when `~/.agents/bin/rx` exists and `rx_wrap` is not `off` (Settings → "Run commands in Rex"). The setting is read when an agent process starts; a running agent keeps what it started with.
+
+- **Claude threads:** ripd starts `claude` with `--settings`, an inline JSON that adds a `PreToolUse` hook on `Bash`: the hidden `rip rx-hook`. It reads the call on stdin and returns it with the command replaced by `~/.agents/bin/rx '<command>'`, without a `permissionDecision`, so the normal permission check runs on the wrapped command and always-allow rules still match (see [agents-and-permissions.md](agents-and-permissions.md)). Claude merges `--settings` hooks with your own. Left as they are: a command already going through `rx`, a lone `cd` (it would change a pane's directory, not the agent's), a `run_in_background` command (`rx --bg` returns at once with a block id, so Claude would see no output and no end), and everything when `rx` is missing or the hook cannot read its input. Only one `PreToolUse` hook's rewrite of a call wins: a hook of your own that also rewrites Bash commands competes with this one. A side effect of the pane: a plain `cd` or `export` in a wrapped command does not stay for the next command.
+- **ACP agents (grok):** every message that is not a slash command starts with a short instruction to run commands through `rx`. Grok has hooks that can rewrite a command, but they are read from your own `~/.grok`, `~/.claude/settings.json` or the project, not from a per-process setting, so ripd does not use them.
+
 ## The status pane (`rip rx-home`)
 
 Each `rx` window has a home pane, `rip rx-home`, which `rx` starts for you. It shows:

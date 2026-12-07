@@ -43,6 +43,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `snapshots` | `on`, `off` | `on` | ripd | snapshot the working tree around each turn (undo) |
 | `auto_archive_days` | `0`, `1`, `3`, `7`, `14`, `30`, `90` | `7` | ripd | archive finished threads idle this long (0 = never); imported T3 threads are left alone |
 | `worktree_ttl_days` | `0`, `3`, `8`, `14`, `30` | `8` | ripd | remove clean worktrees idle this long (0 = never) |
+| `rx_wrap` | `on`, `off` | `on` | ripd | agents run shell commands through `rx` ([rex.md](rex.md#ripd-makes-agents-use-rx)); read when an agent process starts |
 | `rx_close_idle_mins` | `0`, `5`, `10`, `15`, `30`, `60` | `10` | `rx-home` | close an agent's Rex window after this many idle minutes (0 = never) |
 | `notify` | `on`, `off` | `on` | TUI, `rip watch`, ripd | notifications at all |
 | `notify_sound` | `on`, `off` | `on` | TUI, `rip watch`, ripd | the Glass sound of macOS notifications (in Rex, Rex's own setting decides) |

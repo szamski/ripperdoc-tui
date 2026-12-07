@@ -57,6 +57,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rx_wrap_gives_claude_a_hook_and_acp_a_note_unless_off_or_rx_is_missing() {
+        let dir = std::env::temp_dir().join(format!("rxwrap-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+        // On by default; but only where `rx` is installed (this machine may not have it).
+        let installed = rip_proto::rx_installed();
+        assert_eq!(hub.claude_rx_settings().is_some(), installed);
+        assert_eq!(hub.acp_rx_note().is_some(), installed);
+        std::fs::write(dir.join("config"), "mouse=off\nrx_wrap=off\n").unwrap();
+        assert_eq!(hub.claude_rx_settings(), None);
+        assert_eq!(hub.acp_rx_note(), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_settings_are_a_bash_pre_tool_use_command_hook() {
+        // The shape `claude --settings '<json>'` takes (see the Claude Code hooks reference); the
+        // command is a shell word list, so a path with a space or a quote must be quoted.
+        let v: Value =
+            serde_json::from_str(&rx_hook_settings(Path::new("/opt/my rip/it's/rip"))).unwrap();
+        let hook = &v["hooks"]["PreToolUse"][0];
+        assert_eq!(hook["matcher"], "Bash");
+        assert_eq!(hook["hooks"][0]["type"], "command");
+        assert_eq!(
+            hook["hooks"][0]["command"],
+            r"'/opt/my rip/it'\''s/rip' rx-hook"
+        );
+        assert!(v.as_object().unwrap().len() == 1, "only hooks: {v}");
+        assert!(RX_NOTE.contains("~/.agents/bin/rx 'COMMAND'") && RX_NOTE.contains("--bg"));
+    }
+
+    #[tokio::test]
     async fn the_agents_rx_follows_the_client_that_last_wrote() {
         let dir = std::env::temp_dir().join(format!("rex-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

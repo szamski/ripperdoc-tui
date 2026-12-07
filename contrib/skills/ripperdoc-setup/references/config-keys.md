@@ -22,6 +22,7 @@ Keys marked *ripd* are read by the daemon (`config.get` / `config.set`); the oth
 | `snapshots` | on, off | `on` | ripd | Snapshots: ripd snapshots the working tree around each turn, so a turn can be undone. |
 | `auto_archive_days` | 0, 1, 3, 7, 14, 30, 90 | `7` | ripd | Auto-archive (days): Finished threads idle this many days leave the resume list (0 = never). |
 | `worktree_ttl_days` | 0, 3, 8, 14, 30 | `8` | ripd | Worktree cleanup (days): Worktrees go once merged or idle this long; dirty ones stay (0 = never). |
+| `rx_wrap` | on, off | `on` | ripd | Run commands in Rex: Agents run shell commands in Rex panes, via rx. Applies to agents started later. |
 | `rx_close_idle_mins` | 0, 5, 10, 15, 30, 60 | `10` | TUI | Close agent windows after: Idle minutes before an agent's Rex window closes (0 = never). |
 | `notify` | on, off | `on` | TUI | Notifications: Notify when a thread needs you or ends a turn and the window is unfocused. |
 | `notify_sound` | on, off | `on` | TUI | Sound: The Glass sound. Not in Rex: it notifies itself. |
@@ -38,4 +39,4 @@ Notes:
 - `RIPPERDOC_NO_ANIM=1` and `RIP_ICONS` (environment) override `anim` and `icons`.
 - The first line with a key wins when the file is read, so never append a second one. Set a key by hand by replacing its line:
   `f="${RIPPERDOC_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ripperdoc}/config"; { grep -v '^ *theme *=' "$f" 2>/dev/null; echo theme=cyberpunk; } > "$f.tmp" && mv "$f.tmp" "$f"`
-- When it takes effect: ripd's keys and `rx_close_idle_mins` are read live; the TUI reads the rest on start (the Settings layer applies them at once).
+- When it takes effect: ripd's keys (but `rx_wrap`, read when an agent process starts) and `rx_close_idle_mins` are read live; the TUI reads the rest on start (the Settings layer applies them at once).

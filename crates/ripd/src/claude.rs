@@ -100,6 +100,10 @@ async fn session(
             cmd.args(["--strict-mcp-config", "--allowedTools", "mcp__ripd"]);
         }
     }
+    // Shell commands go through `rx` (Rex panes): a hook rewrites them, whatever the agent was told.
+    if let Some(settings) = hub.claude_rx_settings() {
+        cmd.args(["--settings", &settings]);
+    }
     if let Some(sid) = &resume {
         cmd.args(["--resume", sid]);
     }

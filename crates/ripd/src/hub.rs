@@ -64,6 +64,21 @@ impl Msg {
     }
 }
 
+/// The instruction that makes an ACP agent run its commands through `rx`.
+const RX_NOTE: &str = "[ripperdoc: run every shell command through ~/.agents/bin/rx, as \
+`~/.agents/bin/rx 'COMMAND'` (single-quote the whole command; `~/.agents/bin/rx --bg LABEL 'COMMAND'` \
+for one that keeps running, a server or a watcher). It shows the command in a Rex pane and prints \
+its output and exit status.]";
+
+fn rx_hook_settings(rip: &Path) -> String {
+    let cmd = format!(
+        "{} rx-hook",
+        rip_proto::shell_quote(&rip.display().to_string())
+    );
+    json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}]}})
+        .to_string()
+}
+
 /// Standard base64 with padding (RFC 4648); a few lines instead of a dependency.
 pub fn base64(bytes: &[u8]) -> String {
     const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1206,6 +1221,25 @@ impl Hub {
         .env_remove("REX_BLOCK");
         no_resume_token(&mut cmd);
         cmd
+    }
+
+    /// ripd makes its agents run shell commands through `rx`: `rx_wrap` is not `off` in the
+    /// config and `~/.agents/bin/rx` is there. Read when an agent process starts.
+    fn rx_wrap(&self) -> bool {
+        rip_proto::config_value(&self.home, "rx_wrap").is_none_or(|v| v != "off")
+            && rip_proto::rx_installed()
+    }
+
+    /// The `--settings` of a claude process: a `PreToolUse` hook on `Bash` that is `rip rx-hook`.
+    /// Claude merges it with the user's own settings and hooks.
+    pub fn claude_rx_settings(&self) -> Option<String> {
+        self.rx_wrap().then(|| rx_hook_settings(&self.rip_bin))
+    }
+
+    /// What an ACP agent (grok has hooks, but none that can be given to one process) is told in
+    /// front of every message: the `rx` rule, as the user's own instructions used to say it.
+    pub fn acp_rx_note(&self) -> Option<&'static str> {
+        self.rx_wrap().then_some(RX_NOTE)
     }
 
     fn write_rx_window(&self, file: &Path, t: &Thread) {

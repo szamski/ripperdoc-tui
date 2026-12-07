@@ -470,6 +470,8 @@ fn claude_steer_interrupts_and_sends_the_message_at_once() {
 #[test]
 fn acp_interrupt_cancels_and_steer_cancels_then_prompts() {
     let home = dir("acp");
+    // The fake agent reads the start of the message; `rx_wrap` would put its note there.
+    std::fs::write(home.join("config"), "rx_wrap=off\n").unwrap();
     let _d = start(&home);
     let p = acp(&home);
     let t = create(&home, p.clone());

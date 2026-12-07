@@ -840,7 +840,7 @@ pub fn config_value(home: &Path, key: &str) -> Option<String> {
 
 /// The keys ripd reads from the config and lets a client change (`config.get` / `config.set`):
 /// (key, default, allowed values). Everything else in the file belongs to the TUI.
-pub const CONFIG_KEYS: [(&str, &str, &[&str]); 6] = [
+pub const CONFIG_KEYS: [(&str, &str, &[&str]); 7] = [
     ("auto_title", "on", &["on", "off"]),
     // Snapshots of the working tree around each turn (`snapshots.*`, undo).
     ("snapshots", "on", &["on", "off"]),
@@ -857,7 +857,25 @@ pub const CONFIG_KEYS: [(&str, &str, &[&str]); 6] = [
     // ripd removes the clean worktree of a thread once its branch is merged, or the thread has
     // been idle this many days; 0 = never remove one by itself.
     ("worktree_ttl_days", "8", &["0", "3", "8", "14", "30"]),
+    // ripd makes its agents run shell commands through `~/.agents/bin/rx` (a Claude PreToolUse
+    // hook, an instruction to ACP agents); takes effect for agent processes started afterwards.
+    ("rx_wrap", "on", &["on", "off"]),
 ];
+
+/// Whether the user's `rx` wrapper (`~/.agents/bin/rx`, the path `rules` looks through) is there
+/// and executable.
+pub fn rx_installed() -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".agents/bin/rx"))
+        .and_then(|p| p.metadata().ok())
+        .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// `s` as one POSIX shell word: single-quoted, a quote inside written as `'\''`.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
 
 /// Whether `config.set` may store `value` under `key`.
 pub fn config_check(key: &str, value: &str) -> Result<(), String> {

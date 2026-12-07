@@ -13,6 +13,7 @@ mod resume;
 mod routine;
 mod rules;
 mod rxhome;
+mod rxhook;
 mod service;
 mod setup;
 mod tui;
@@ -60,6 +61,10 @@ enum Cli {
     /// The scripted agent of `rip demo` (ACP on stdio); started by ripd, not by hand.
     #[command(hide = true)]
     DemoAgent { scenario: String },
+    /// PreToolUse hook that ripd gives claude threads: reads the hook JSON on stdin and wraps a
+    /// Bash command in `rx` (see `rxhook`).
+    #[command(hide = true)]
+    RxHook,
     /// Run the daemon in the foreground (same as the `ripd` binary); arguments go to ripd,
     /// e.g. `rip daemon --ws 127.0.0.1:7878`.
     Daemon {
@@ -350,6 +355,10 @@ fn main() -> Result<()> {
         // local pane: ignores --remote
         return rxhome::run(app, window, owner, log, *idle_exit, client.as_deref());
     }
+    if let Some(Cli::RxHook) = &args.cmd {
+        rxhook::run(); // a hook of claude: no ripd connection, never fails
+        return Ok(());
+    }
     if let Some(Cli::DemoAgent { scenario }) = &args.cmd {
         return demo::agent(scenario); // an ACP agent: no ripd connection of its own
     }
@@ -392,7 +401,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cli::Demo => demo::run(),
-        Cli::DemoAgent { .. } => unreachable!("handled above"),
+        Cli::DemoAgent { .. } | Cli::RxHook => unreachable!("handled above"),
         Cli::Host(cmd) => hostcmd::run(cmd, args.token.as_deref()),
         Cli::Service(cmd) => service::run(cmd),
         Cli::Doctor { json } => std::process::exit(doctor::run(json)?),
