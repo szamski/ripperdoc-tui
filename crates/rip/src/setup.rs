@@ -1,5 +1,5 @@
 //! `rip setup`: the guided-setup skill for Claude Code (`contrib/skills/ripperdoc-setup`), compiled
-//! into the binary so a `cargo install`ed `rip` can install it without the repository.
+//! into the binary so an installed `rip` (Homebrew, the install script, cargo) can install it without the repository.
 
 use anyhow::{Context, Result, bail};
 use clap::Subcommand;

@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+description = "Daemon of ripperdoc: owns the agent processes and keeps every thread in SQLite"
 
 [dependencies]
 anyhow = "1.0.105"

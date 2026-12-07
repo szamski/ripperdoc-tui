@@ -4,12 +4,27 @@
 
 Prerequisites:
 
-- Rust 1.85 or newer with `cargo` (the workspace uses edition 2024).
 - `git`.
 - The Claude Code CLI, `claude`, on your `PATH` and logged in. Run `claude` once in a terminal to check.
 - Optional: `grok` for Grok threads, [Rex](https://www.superlogical.com/rex) for terminal integration, and a Nerd Font if you want `icons=nerd`.
 
-Install from a clone (ripperdoc is not on crates.io):
+Prebuilt binaries for macOS and Linux (Apple Silicon and Intel, x86_64 and arm64) come with every [GitHub release](https://github.com/szamski/ripperdoc-tui/releases/latest). They are not code-signed. You need both `ripd` and `rip`; `rip` starts the `ripd` that sits next to it, so keep the two binaries in the same directory.
+
+Homebrew (macOS and Linux) installs both:
+
+```sh
+brew install szamski/tap/ripperdoc
+```
+
+The install script, without Homebrew or Rust, puts both in `~/.cargo/bin` (or `$CARGO_HOME/bin`) and adds that directory to your `PATH` if it is missing:
+
+```sh
+for app in ripd rip; do
+  curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/szamski/ripperdoc-tui/releases/latest/download/$app-installer.sh" | sh
+done
+```
+
+From source (ripperdoc is not on crates.io; this needs Rust 1.85 or newer with `cargo`, because the workspace uses edition 2024):
 
 ```sh
 git clone https://github.com/szamski/ripperdoc-tui.git
@@ -18,7 +33,7 @@ cargo install --locked --path crates/ripd
 cargo install --locked --path crates/rip
 ```
 
-Both binaries land in `~/.cargo/bin`. `rip` starts the `ripd` that sits next to it, so keep the two binaries in the same directory.
+Both binaries land in `~/.cargo/bin` this way too.
 
 ## 2. Check the install
 

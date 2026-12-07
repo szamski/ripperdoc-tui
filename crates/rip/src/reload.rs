@@ -50,8 +50,19 @@ pub fn plan(build: Option<bool>, dir: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// The directory above `bin/` of the running `rip`: installing there replaces the binaries in use.
+/// `reload` is the development loop of a `cargo install`ed (or install-script) ripperdoc; it never
+/// writes into a Homebrew Cellar, which brew owns.
 fn install_root() -> Result<PathBuf> {
     let exe = std::env::current_exe()?;
+    if exe
+        .canonicalize()
+        .is_ok_and(|r| r.components().any(|c| c.as_os_str() == "Cellar"))
+    {
+        bail!(
+            "{} is installed by Homebrew; reload rebuilds a `cargo install`ed ripperdoc. Use `brew upgrade ripperdoc` there, or `cargo install --locked --path crates/rip --path crates/ripd` from a checkout and run that rip",
+            exe.display()
+        );
+    }
     let bin = exe
         .parent()
         .filter(|b| b.file_name().is_some_and(|n| n == "bin"));

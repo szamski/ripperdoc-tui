@@ -226,7 +226,7 @@ pub fn check_versions(mine: &str, local: &Probe, on_disk: Option<&str>) -> Check
             Some(v) => warn(
                 "versions",
                 format!("rip is {mine} but the ripd binary is {v}"),
-                "reinstall both together: `cargo install --path crates/rip --path crates/ripd`",
+                "reinstall both together: `brew upgrade ripperdoc`, the install script again, or from a checkout `cargo install --locked --path crates/rip --path crates/ripd`",
             ),
             None => ok(
                 "versions",
@@ -256,7 +256,7 @@ pub fn check_ripd(local: &Probe, binary: Option<&Path>) -> Check {
                     _ => String::new(),
                 }
             ),
-            "install both binaries from the repository: `cargo install --path crates/rip --path crates/ripd`",
+            "install both binaries: `brew install szamski/tap/ripperdoc`, the install script of the latest release, or from a checkout `cargo install --locked --path crates/rip --path crates/ripd`",
         ),
     }
 }
@@ -757,7 +757,11 @@ mod tests {
         assert!(c.level == Level::Ok && c.msg.contains("starts it"), "{c:?}");
         let c = check_ripd(&down, None);
         assert!(c.level == Level::Fail && c.msg.contains("refused"), "{c:?}");
-        assert!(c.fix.unwrap().contains("cargo install"));
+        let fix = c.fix.unwrap();
+        assert!(
+            fix.contains("brew install") && fix.contains("cargo install"),
+            "{fix}"
+        );
     }
 
     #[test]

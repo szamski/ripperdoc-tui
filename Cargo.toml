@@ -7,9 +7,14 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/szamski/ripperdoc-tui"
+homepage = "https://github.com/szamski/ripperdoc-tui#readme"
 
 [profile.release]
 lto = true
 strip = true
 panic = "abort"
 codegen-units = 1
+
+# The profile that 'dist' builds release binaries with: the same as release
+[profile.dist]
+inherits = "release"

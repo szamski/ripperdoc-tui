@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/header-still.png">
-    <img src="docs/assets/header.apng" width="860" alt="RIPPERDOC">
+    <img src="docs/assets/header.apng" width="100%" alt="RIPPERDOC">
   </picture>
 </p>
 
@@ -15,7 +15,7 @@ It has two parts. `ripd` is a daemon that owns the agent processes, keeps every 
 `rip` is the client: a terminal UI that works from 40 columns, so from a phone, plus a CLI for scripts.
 One `ripd` runs per machine, and one `rip` can follow several machines at once.
 
-<img src="docs/assets/banner.png" width="640" alt="RIPPERDOC: TUI and daemon for Claude Code and Grok agents">
+<img src="docs/assets/banner.png" width="100%" alt="RIPPERDOC: TUI and daemon for Claude Code and Grok agents">
 
 ## Features
 
@@ -38,14 +38,30 @@ You need:
 
 | | |
 | --- | --- |
-| Rust toolchain with `cargo` | edition 2024, so Rust 1.85 or newer ([rustup.rs](https://rustup.rs)) |
+| optional: Rust toolchain with `cargo` | only to build from source: edition 2024, so Rust 1.85 or newer ([rustup.rs](https://rustup.rs)) |
 | `git` | snapshots, worktrees and file completion use it |
 | Claude Code CLI `claude` | installed and logged in (`claude` works in a terminal) |
 | optional: `grok` | for Grok threads (`grok agent stdio`) |
 | optional: [Rex](https://www.superlogical.com/rex) | terminal integration, see [docs/rex.md](docs/rex.md) |
 | optional: a Nerd Font | only for `icons=nerd`; the default icons are plain Unicode |
 
-Ripperdoc is not published on crates.io. Install both binaries from a clone:
+Prebuilt binaries for macOS and Linux (Apple Silicon and Intel, x86_64 and arm64) come with every [GitHub release](https://github.com/szamski/ripperdoc-tui/releases/latest). They are not code-signed. You need both `ripd` and `rip`, in the same directory: `rip` starts the `ripd` next to it.
+
+**Homebrew** (macOS and Linux) installs both:
+
+```sh
+brew install szamski/tap/ripperdoc
+```
+
+**Install script**, without Homebrew or Rust, puts `ripd` and `rip` in `~/.cargo/bin` (or `$CARGO_HOME/bin`) and adds that directory to your `PATH` if it is missing:
+
+```sh
+for app in ripd rip; do
+  curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/szamski/ripperdoc-tui/releases/latest/download/$app-installer.sh" | sh
+done
+```
+
+**From source** (ripperdoc is not published on crates.io):
 
 ```sh
 git clone https://github.com/szamski/ripperdoc-tui.git
@@ -54,7 +70,7 @@ cargo install --locked --path crates/ripd
 cargo install --locked --path crates/rip
 ```
 
-This puts `ripd` and `rip` in `~/.cargo/bin`. Keep them in the same directory: `rip` starts the `ripd` next to it.
+This also puts `ripd` and `rip` in `~/.cargo/bin`.
 
 ## Quick start
 

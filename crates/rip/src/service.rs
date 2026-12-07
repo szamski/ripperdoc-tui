@@ -180,11 +180,24 @@ fn ripd_binary() -> Result<PathBuf> {
     let p = std::env::current_exe()?.with_file_name("ripd");
     if !p.exists() {
         bail!(
-            "no ripd next to {} (install both: `cargo install --path crates/ripd --path crates/rip`)",
+            "no ripd next to {} (install both: `brew install szamski/tap/ripperdoc`, the install script, or `cargo install --path crates/ripd --path crates/rip`)",
             p.display()
         );
     }
-    Ok(p)
+    Ok(stable(p, &std::env::var_os("PATH").unwrap_or_default()))
+}
+
+/// `ripd` under the first absolute `path` directory that holds this very file, else `ripd` itself.
+/// Linux reports the versioned file behind Homebrew's `bin/ripd` symlink as the running binary, and
+/// that file is gone after an upgrade; the symlink is not.
+fn stable(ripd: PathBuf, path: &std::ffi::OsStr) -> PathBuf {
+    let Ok(real) = ripd.canonicalize() else {
+        return ripd;
+    };
+    std::env::split_paths(path)
+        .map(|d| d.join("ripd"))
+        .find(|c| c.is_absolute() && c.canonicalize().is_ok_and(|r| r == real))
+        .unwrap_or(ripd)
 }
 
 fn user_home() -> Result<PathBuf> {
@@ -443,6 +456,23 @@ mod tests {
             sd[1],
             ["systemctl", "--user", "enable", "--now", "ripd.service"]
         );
+    }
+
+    #[test]
+    fn the_unit_names_the_package_manager_symlink_not_the_versioned_file() {
+        let d = std::env::temp_dir().join(format!("rip-stable-{}", std::process::id()));
+        let (cellar, bin) = (d.join("Cellar/ripperdoc/1.0/bin"), d.join("bin"));
+        std::fs::create_dir_all(&cellar).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let real = cellar.join("ripd");
+        std::fs::write(&real, "").unwrap();
+        std::os::unix::fs::symlink(&real, bin.join("ripd")).unwrap();
+        let path = std::env::join_paths(["/nonexistent".into(), bin.clone()]).unwrap();
+        assert_eq!(stable(real.clone(), &path), bin.join("ripd"));
+        // Not on PATH (or only as a relative entry): the file itself.
+        assert_eq!(stable(real.clone(), "/nonexistent".as_ref()), real);
+        assert_eq!(stable(real.clone(), "bin".as_ref()), real);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

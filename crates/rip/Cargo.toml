@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+description = "Terminal client and CLI for ripperdoc: many coding-agent threads, one nervous system"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -22,3 +24,10 @@ unicode-width = "0.2.3"
 
 [dev-dependencies]
 rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+# Homebrew: the formula `ripperdoc` installs rip and, as a dependency, ripd (dist makes one formula per app).
+[package.metadata.dist]
+formula = "ripperdoc"
+
+[package.metadata.dist.dependencies.homebrew]
+ripd = { stage = ["run"] }
