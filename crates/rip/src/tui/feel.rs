@@ -249,10 +249,19 @@ impl App {
                 .count();
             top.map(|(r, _)| (r.x, r.y, n as u16))
         };
-        let found = match self.link_area(full) {
+        let mut found = match self.link_area(full) {
             Some(area) => self.find_links(f.buffer_mut(), area),
             None => vec![],
         };
+        // Pictures are cells the terminal draws itself: no link or highlight touches them.
+        let pics: Vec<Rect> = self
+            .hits
+            .borrow()
+            .iter()
+            .filter(|(_, h)| matches!(h, Hit::Image(_)))
+            .map(|(r, _)| *r)
+            .collect();
+        found.retain(|(r, _)| !pics.iter().any(|p| p.intersects(*r)));
         self.fx.links = found;
         // The row, button or link under the pointer.
         let at = self.fx.at.filter(|_| self.mouse);
@@ -266,7 +275,7 @@ impl App {
                 .iter()
                 .rev()
                 .find(|(r, _)| r.contains(at))
-                && !matches!(h, Hit::Input | Hit::Bar(_) | Hit::Menu(_))
+                && !matches!(h, Hit::Input | Hit::Bar(_) | Hit::Menu(_) | Hit::Image(_))
             {
                 f.buffer_mut().set_style(*r, th::HILITE.bg_style());
             }
@@ -284,7 +293,7 @@ impl App {
 
     /// Where links are looked for: the transcript, or the text layers.
     fn link_area(&self, full: Rect) -> Option<Rect> {
-        if self.pane_open() {
+        if self.pane_open() || self.imgview.is_some() {
             return None;
         }
         match (&self.overlay, self.screen) {

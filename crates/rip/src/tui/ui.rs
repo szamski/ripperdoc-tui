@@ -248,7 +248,7 @@ impl App {
         self.fx_pass(f);
     }
 
-    fn draw_screen(&mut self, f: &mut Frame) {
+    pub(super) fn draw_screen(&mut self, f: &mut Frame) {
         self.hits.borrow_mut().clear();
         let all = f.area();
         th::wash(f.buffer_mut(), all);

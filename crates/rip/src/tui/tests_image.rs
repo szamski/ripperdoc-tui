@@ -438,3 +438,79 @@ fn usage_shows_the_charts_when_there_is_room_and_not_when_there_is_none() {
         "{short}"
     );
 }
+
+/// Stage 1 x stage 2: the link and hover pass leaves the cells of a picture alone (a link there
+/// would wrap the placeholder cells in OSC 8 and the hover would repaint their colours), and
+/// Enter still steers with a thumbnail pending.
+#[test]
+fn links_and_hover_skip_pictures_and_enter_steers_with_a_thumbnail() {
+    let d = dir("fx");
+    let f = d.join("tool-1.png");
+    let pending = d.join("pending.png");
+    png(&f, 300, 200);
+    png(&pending, 300, 200);
+    testing::on(&d);
+    let (mut a, _l) = app();
+    a.upsert(Thread {
+        state: State::Running,
+        ..thread("t1")
+    });
+    a.screen = Screen::Thread;
+    a.current = Some("t1".into());
+    a.mouse = true;
+    a.fx.caps.links = true;
+    a.events.insert(
+        "t1".into(),
+        vec![
+            ev(1, EventKind::UserMsg, json!({"text": "screenshot it"})),
+            ev(
+                2,
+                EventKind::ToolCall,
+                json!({"id": "x", "name": "mcp__pw__screenshot", "input": {}}),
+            ),
+            ev(
+                3,
+                EventKind::ToolResult,
+                json!({"id": "x", "content": [{"type": "image", "path": f, "mime": "image/png"}]}),
+            ),
+        ],
+    );
+    let mut term = Terminal::new(TestBackend::new(60, 30)).unwrap();
+    term.draw(|f| a.draw(f)).unwrap();
+    testing::settle();
+    term.draw(|f| a.draw(f)).unwrap();
+    let pic = a
+        .hits
+        .borrow()
+        .iter()
+        .find(|(_, h)| matches!(h, Hit::Image(_)))
+        .map(|(r, _)| *r)
+        .unwrap();
+    // A URL written over the picture's rows, then the pass: no link, no highlight on it.
+    let url = "https://example.com/x";
+    a.fx.at = Some(ratatui::layout::Position::new(pic.x + 1, pic.y + 1));
+    term.draw(|f| {
+        a.draw_screen(f);
+        for (i, ch) in url.chars().enumerate() {
+            f.buffer_mut()[(pic.x + i as u16, pic.y + 1)].set_char(ch);
+        }
+        let before = f.buffer_mut()[(pic.x + 1, pic.y + 1)].clone();
+        a.fx_pass(f);
+        let after = f.buffer_mut()[(pic.x + 1, pic.y + 1)].clone();
+        assert_eq!(before, after, "the pass touched a picture cell");
+    })
+    .unwrap();
+    assert!(
+        a.fx.links.iter().all(|(r, _)| !r.intersects(pic)),
+        "{:?}",
+        a.fx.links
+    );
+    // Enter with a thumbnail pending steers the running turn.
+    a.attached = vec![pending.clone()];
+    a.input = "this instead".into();
+    term.draw(|f| a.draw(f)).unwrap();
+    a.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let j = a.job.take().expect("a job");
+    assert_eq!((j.mode, j.text.as_str()), ("steer", "this instead"));
+    assert!(a.attached.is_empty());
+}
