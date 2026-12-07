@@ -19,8 +19,8 @@ tail -n 100 ~/.local/share/ripperdoc/ripd.log
 
 | `id` | Level when it is not fine | What it means | Fix |
 | --- | --- | --- | --- |
-| `versions` | warn | `rip` and `ripd` differ: the running ripd, or, when ripd isn't running, the `ripd` binary (`ripd --version`) | reinstall both together (`cargo install --path crates/rip --path crates/ripd`); `rip reload --no-build` restarts a running ripd on the new binary |
-| `ripd` | fail | ripd isn't running and its binary is neither next to `rip` nor on `PATH` (if the binary is there, the next `rip` starts it and this is ok) | install both binaries from the repository |
+| `versions` | warn | `rip` and `ripd` differ: the running ripd, or, when ripd isn't running, the `ripd` binary (`ripd --version`) | reinstall both together (`brew upgrade ripperdoc`, the curl one-liner from [getting-started.md](getting-started.md), or from a checkout `cargo install --locked --path crates/rip --path crates/ripd`); `rip reload --no-build` restarts a running ripd on the new binary |
+| `ripd` | fail | ripd isn't running and its binary is neither next to `rip` nor on `PATH` (if the binary is there, the next `rip` starts it and this is ok) | install both binaries: `brew install szamski/tap/ripperdoc`, the curl one-liner from [getting-started.md](getting-started.md), or `cargo install` from a checkout |
 | `home` | fail | the ripperdoc home can't be created or written, or is a file | make it writable, or point `RIPPERDOC_HOME` at a directory you own |
 | `claude` | fail or warn | `claude` isn't on `PATH` (fail), or `claude --version` failed (warn) | install Claude Code and run `claude` once to log in; make sure its directory is on `PATH` |
 | `grok` | ok, with a tip | `grok` isn't on `PATH`; only `agent=grok` threads need it | install the grok CLI if you want them |
@@ -40,7 +40,7 @@ tail -n 100 ~/.local/share/ripperdoc/ripd.log
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `rip: command not found` | `~/.cargo/bin` is not on `PATH` | add it to your shell profile |
+| `rip: command not found` | the install directory (`~/.cargo/bin`, or Homebrew's bin) is not on `PATH` | add it to your shell profile |
 | TUI says "disconnected" | ripd stopped or is restarting | the TUI reconnects on its own; if not, check `ripd.log`; running any `rip` command starts a local ripd |
 | `ripd is already running for … (pid N)` | a second ripd on the same home | expected: one ripd per home. Use the running one, or stop it first (`rip service uninstall` if it is a service) |
 | A Claude thread fails at once | `claude` not on ripd's `PATH`, or not logged in | run `claude` in a terminal; if ripd is a service, reinstall it from a shell where `claude` works (`rip service install`) |

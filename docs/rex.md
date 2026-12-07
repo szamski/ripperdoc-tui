@@ -36,10 +36,10 @@ Press `cmd+shift+r` (change `ENTER_KEY` at the top of the file), then one key. T
 | `w` | `rip watch --all-hosts` in a new tab |
 | `esc` | leave the mode |
 
-The script runs `~/.local/bin/rip`, because `rex.exec` has no login `PATH`. Either link `rip` there or set `RIP_BIN` in Rex's environment:
+The script runs `~/.local/bin/rip`, because `rex.exec` has no login `PATH`. Either link `rip` there (wherever your install put it: Homebrew, `~/.cargo/bin`) or set `RIP_BIN` in Rex's environment:
 
 ```sh
-ln -s ~/.cargo/bin/rip ~/.local/bin/rip
+ln -s "$(command -v rip)" ~/.local/bin/rip
 ```
 
 The picker reads `rip ls --json`.
@@ -49,7 +49,9 @@ The picker reads `rip ls --json`.
 `contrib/rex/rx` is a shell wrapper that agents run their commands through: `rx 'cargo test'`. The command runs in a pane under the window's status pane. `rx` prints the output and exits with the command's status. Nothing installs it, so put it on your `PATH` yourself:
 
 ```sh
-install -m 755 contrib/rex/rx ~/.local/bin/rx
+install -m 755 contrib/rex/rx ~/.local/bin/rx   # from a checkout
+# or without one:
+curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/contrib/rex/rx -o ~/.local/bin/rx && chmod 755 ~/.local/bin/rx
 ```
 
 It needs `rex` and `jq`. When Rex is not available it runs the command locally and says so on stderr.

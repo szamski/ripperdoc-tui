@@ -329,22 +329,26 @@ fn short_hash(s: &str) -> String {
 
 /// An agent cannot hand a thread it makes (a child, a worker) more freedom than it has itself.
 fn no_escalation(parent: &Provider, child: &Provider) -> Result<()> {
-    let mode = |p: &Provider| match p {
+    if child.mode_rank() > parent.mode_rank() {
+        bail!(
+            "refused: the new thread would run in mode {}, more permissive than {} of the thread that makes it; pass a mode no broader than its own",
+            mode_name(child),
+            mode_name(parent)
+        );
+    }
+    Ok(())
+}
+
+/// The permission mode an agent runs in, as a word: no mode is `default`.
+fn mode_name(p: &Provider) -> String {
+    match p {
         Provider::Claude {
             permission_mode: Some(m),
             ..
         } => m.clone(),
         _ if p.full_access() => rip_proto::FULL_ACCESS.into(),
         _ => "default".into(),
-    };
-    if child.mode_rank() > parent.mode_rank() {
-        bail!(
-            "refused: the new thread would run in mode {}, more permissive than {} of the thread that makes it; pass a mode no broader than its own",
-            mode(child),
-            mode(parent)
-        );
     }
-    Ok(())
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String> {

@@ -53,12 +53,10 @@ Prebuilt binaries for macOS and Linux (Apple Silicon and Intel, x86_64 and arm64
 brew install szamski/tap/ripperdoc
 ```
 
-**Install script**, without Homebrew or Rust, puts `ripd` and `rip` in `~/.cargo/bin` (or `$CARGO_HOME/bin`) and adds that directory to your `PATH` if it is missing:
+**curl**, without Homebrew or Rust, runs the `ripd` and `rip` installers of the latest release (`install.sh`). They put both in `~/.cargo/bin` (or `$CARGO_HOME/bin`) and add that directory to your `PATH` if it is missing:
 
 ```sh
-for app in ripd rip; do
-  curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/szamski/ripperdoc-tui/releases/latest/download/$app-installer.sh" | sh
-done
+curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/install.sh | sh
 ```
 
 **From source** (ripperdoc is not published on crates.io):

@@ -30,8 +30,10 @@ The config is the file `config` in it. All keys and values: [references/config-k
 
 Run `rip doctor` (`rip doctor --json` if you want to parse it). Each line is `✓` ok, `!` warning
 or `✗` failure, with a one-line fix under it. Read the result to the user in short: what is fine,
-what needs a decision. If `rip` is not found at all: ask where the repository is checked out, then
-`cargo install --path crates/rip --path crates/ripd` there and make sure `~/.cargo/bin` is on PATH.
+what needs a decision. If `rip` is not found at all: offer `brew install szamski/tap/ripperdoc` or
+`curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/install.sh | sh` (ask which;
+the script puts both binaries in `~/.cargo/bin`, make sure it is on PATH). Only for a development
+setup ask where the repository is checked out and run `cargo install --path crates/rip --path crates/ripd` there.
 
 ## 2. Fix the findings
 
@@ -145,7 +147,7 @@ user's terminal: tell them the command, do not run the TUI).
 
 | Finding | Meaning and fix |
 |---|---|
-| `ripd ... binary is not next to rip or on PATH` (✗) | Reinstall both: `cargo install --path crates/rip --path crates/ripd` in the repository. |
+| `ripd ... binary is not next to rip or on PATH` (✗) | Reinstall both: `brew upgrade ripperdoc` or the curl one-liner above; from a checkout `cargo install --path crates/rip --path crates/ripd`. |
 | `rip X but the running ripd is Y` (!) | A stale daemon after an upgrade. After a yes: `rip reload --no-build` (waits for running turns, then restarts ripd on the binaries on disk). Reinstall both binaries first when they differ. |
 | `... is not writable` / `cannot be created` (✗) | `$RIPPERDOC_HOME` is not yours: `ls -ld` it, `chmod u+w`, or set `RIPPERDOC_HOME` to a directory you own. |
 | claude is not on PATH (✗) | Install Claude Code, run `claude` once to log in, put its directory on PATH (GUI-launched terminals have a shorter PATH than your shell). |

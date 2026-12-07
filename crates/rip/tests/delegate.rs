@@ -368,6 +368,31 @@ fn an_agent_delegates_to_another_machine_and_is_told_when_it_finishes() {
 }
 
 #[test]
+fn a_thread_made_on_another_machine_works_in_its_creators_mode() {
+    let w = world("mode");
+    link(&w);
+    // B's default for new threads is `auto`; a creator that has to ask must not get around that.
+    for mode in ["default", "acceptEdits", "plan"] {
+        let root = rpc(
+            &w.a,
+            "thread.create",
+            json!({"provider": {"claude": {"permission_mode": mode}}, "cwd": w.a_proj}),
+        )["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let id = mcp(&w.a, &root, &w.a_proj)
+            .create(json!({"prompt": "work", "host": "b", "cwd": w.b_proj}))
+            .trim_start_matches("b/")
+            .to_string();
+        assert_eq!(
+            thread_on(&w.b, &id)["provider"]["claude"]["permission_mode"],
+            json!(mode)
+        );
+    }
+}
+
+#[test]
 fn the_report_still_comes_when_the_creators_ripd_restarts_meanwhile() {
     let mut w = world("restart");
     link(&w);

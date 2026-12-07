@@ -28,7 +28,7 @@ fn host_field() -> Value {
 
 const COORDINATOR_INSTRUCTIONS: &str = "Tools of the ripd orchestrator. delegate starts a worker thread from a complete brief (all eight fields are required; an incomplete brief is refused). Workers report on their own: when they finish, an inbox entry appears and you receive one '[ripd] inbox: N new' message. Read entries with inbox_drain; use unit_set, ledger_record, ledger_check, gate_open and standing for bookkeeping.";
 
-const RELOAD_INSTRUCTIONS: &str = "reload builds ripperdoc from the repository you work in (cargo install of ripd and rip over the running binaries) and restarts the ripd daemon in place once every running turn, including this one, has ended. Call it as the last step of your turn. If the build fails you get the compiler output and nothing restarts; call it again after fixing. Pass build=false to restart ripd without building.";
+const RELOAD_INSTRUCTIONS: &str = "reload is the development loop: it builds ripperdoc from the repository you work in (cargo install of ripd and rip over the running binaries; refused for a Homebrew install, where `brew upgrade ripperdoc` is the way) and restarts the ripd daemon in place once every running turn, including this one, has ended. Call it as the last step of your turn. If the build fails you get the compiler output and nothing restarts; call it again after fixing. Pass build=false to restart ripd without building.";
 
 fn text_field(desc: &str) -> Value {
     json!({"type": "string", "description": desc})
@@ -512,9 +512,22 @@ impl Server<'_> {
                     .ok_or_else(|| {
                         format!("cwd is required with host: an absolute path on {host}")
                     })?;
-                let depth = ripd("remote.begin", None)?["depth"]
-                    .as_u64()
-                    .ok_or("ripd gave no depth")?;
+                let begin = ripd("remote.begin", None)?;
+                let depth = begin["depth"].as_u64().ok_or("ripd gave no depth")?;
+                // The thread on the other machine works in the creator's mode, not in that
+                // machine's default, which may be broader.
+                let mut provider = provider;
+                if let Provider::Claude {
+                    permission_mode, ..
+                } = &mut provider
+                {
+                    *permission_mode = Some(
+                        begin["permission_mode"]
+                            .as_str()
+                            .ok_or("ripd gave no permission mode")?
+                            .into(),
+                    );
+                }
                 let t = far
                     .call(
                         "thread.create",

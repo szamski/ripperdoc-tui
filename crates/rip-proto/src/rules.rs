@@ -172,6 +172,15 @@ fn plain(w: &str) -> bool {
 /// a redirection, a subshell, or a quote that never closes. Single quotes keep everything, so a
 /// `;` in a quoted argument is just text.
 fn shell_words(cmd: &str) -> Option<Vec<Vec<String>>> {
+    words_of(cmd, false)
+}
+
+/// Marks an unquoted `~` that starts a word (the shell expands it to the home directory; a
+/// quoted one stays a `~` directory name).
+const TILDE: char = '\u{1}';
+
+/// `shell_words`; with `mark_tilde` an unquoted leading `~` is written as `TILDE`.
+fn words_of(cmd: &str, mark_tilde: bool) -> Option<Vec<Vec<String>>> {
     let (mut segs, mut words, mut cur, mut in_word) = (vec![], vec![], String::new(), false);
     let mut it = cmd.chars();
     while let Some(c) = it.next() {
@@ -218,8 +227,12 @@ fn shell_words(cmd: &str) -> Option<Vec<Vec<String>>> {
                 }
             }
             c => {
+                cur.push(if c == '~' && mark_tilde && !in_word {
+                    TILDE
+                } else {
+                    c
+                });
                 in_word = true;
-                cur.push(c);
             }
         }
     }
@@ -235,7 +248,7 @@ fn shell_words(cmd: &str) -> Option<Vec<Vec<String>>> {
 /// `[RX_WINDOW=..] ~/.agents/bin/rx [--bg LABEL] 'command'`: how agents here run every command.
 /// The command inside, when `cmd` is exactly that (one `rx`, nothing else on the line).
 fn unwrap_rx(cmd: &str) -> Option<String> {
-    let segs = shell_words(cmd)?;
+    let segs = words_of(cmd, true)?;
     let [words] = segs.as_slice() else {
         return None;
     };
@@ -246,7 +259,12 @@ fn unwrap_rx(cmd: &str) -> Option<String> {
         words = rest;
     }
     let (rx, rest) = words.split_first()?;
-    if !rx.ends_with("/.agents/bin/rx") {
+    // Only the agents' own wrapper: `~` as the shell expands it, or the absolute path of `$HOME`.
+    // Any other `.../.agents/bin/rx` is some script, and the line would run it.
+    let home = std::env::var("HOME").ok().filter(|h| h.starts_with('/'));
+    let own = rx == &format!("{TILDE}/.agents/bin/rx")
+        || home.is_some_and(|h| *rx == format!("{}/.agents/bin/rx", h.trim_end_matches('/')));
+    if !own {
         return None;
     }
     match rest {
@@ -801,6 +819,12 @@ mod tests {
         // Only the exact `rx` of the agents is looked through, and nothing else on the line.
         for no in [
             "RX_WINDOW=x /tmp/evil/rx 'git status'",
+            "RX_WINDOW=x /tmp/x/.agents/bin/rx 'git status'",
+            "/tmp/x/.agents/bin/rx 'git status'",
+            "./.agents/bin/rx 'git status'",
+            "'~/.agents/bin/rx' 'git status'",
+            "\\~/.agents/bin/rx 'git status'",
+            "~root/.agents/bin/rx 'git status'",
             "RX_WINDOW=x ~/.agents/bin/rx 'git status' ; rm x",
             "FOO=1 ~/.agents/bin/rx 'git status'",
             "$HOME/.agents/bin/rx 'git status'",
@@ -808,6 +832,10 @@ mod tests {
             "~/.agents/bin/rx 'git status' extra",
         ] {
             assert!(!yes(no), "{no}");
+        }
+        // The wrapper by its absolute path under the user's own home is the same wrapper.
+        if let Some(home) = std::env::var("HOME").ok().filter(|h| h.starts_with('/')) {
+            assert!(yes(&format!("'{home}/.agents/bin/rx' 'git status'")));
         }
         // A subcommand that must not get a prefix is not covered by one typed by hand.
         assert!(!rules_allow(

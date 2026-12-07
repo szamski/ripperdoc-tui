@@ -68,7 +68,8 @@ fn valid(host: &str, thread: &str) -> Result<()> {
 
 impl Hub {
     /// `remote.begin {parent, host, thread?}`: may the agent `parent` create a thread on `host`
-    /// (no `thread`; answers its `depth` for the new thread's `remote:N`), or message `thread`
+    /// (no `thread`; answers its `depth` for the new thread's `remote:N` and the creator's
+    /// `permission_mode`, which the new thread may not exceed), or message `thread`
     /// there? The same limits as for local threads: depth, children at work, 20 messages an hour.
     pub fn remote_begin(&self, params: Value) -> Result<Value> {
         let (parent, host) = (params["parent"].as_str(), params["host"].as_str());
@@ -78,6 +79,7 @@ impl Hub {
         match params["thread"].as_str() {
             None => {
                 let depth = self.spawn_depth(parent)?;
+                let mode = mode_name(&self.thread(parent)?.provider);
                 self.fan_out_guard(Some(parent))?;
                 let open: i64 = self.db.lock().unwrap().query_row(
                     "SELECT COUNT(*) FROM remote_threads WHERE parent = ?1",
@@ -89,7 +91,9 @@ impl Hub {
                         "this thread already has {open} threads at work on other machines (the limit is {MAX_LIVE_CHILDREN}); wait for their reports, or ask the user"
                     );
                 }
-                Ok(json!({"depth": depth}))
+                // The other ripd cannot see this thread: the new one gets its mode, so a creator
+                // that has to ask cannot make a thread that does not (`no_escalation`).
+                Ok(json!({"depth": depth, "permission_mode": mode}))
             }
             Some(thread) => {
                 self.thread(parent)

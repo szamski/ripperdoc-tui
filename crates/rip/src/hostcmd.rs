@@ -212,11 +212,23 @@ fn invite(url: Option<String>, name: Option<String>) -> Result<()> {
 
 /// How often `wait` asks the host how the thread is doing.
 const WAIT_POLL: Duration = Duration::from_secs(2);
+/// The longest `wait` pauses while the host is unreachable.
+const WAIT_POLL_MAX: Duration = Duration::from_secs(60);
+
+/// The pause after a poll: back to `WAIT_POLL` when the host answered, doubled (up to
+/// `WAIT_POLL_MAX`) when it did not, so a host that is off is not asked every two seconds.
+fn next_pause(answered: bool, pause: Duration) -> Duration {
+    if answered {
+        WAIT_POLL
+    } else {
+        (pause * 2).min(WAIT_POLL_MAX)
+    }
+}
 
 /// `rip host wait NAME THREAD`: tell ripd (on stdout, one JSON line per event) when the thread of
 /// a saved host asks for an answer (`asking`) and when its turn ended (`finished`, `failed`), or
 /// that it cannot be followed (`gone`: the thread, the host's entry or the token is gone). An
-/// unreachable host is waited for. Ends when stdin closes, which is ripd going away.
+/// unreachable host is waited for, with growing pauses. Ends when stdin closes, which is ripd going away.
 fn wait(name: &str, thread: &str) {
     std::thread::spawn(|| {
         let mut b = [0u8; 64];
@@ -228,7 +240,7 @@ fn wait(name: &str, thread: &str) {
         let _ = std::io::stdout().flush();
     };
     let gone = |why: &anyhow::Error| say(json!({"event": "gone", "why": format!("{why:#}")}));
-    let (mut conn, mut asked) = (None::<Conn>, false);
+    let (mut conn, mut asked, mut pause) = (None::<Conn>, false, WAIT_POLL);
     loop {
         // Read each time: `rip host add` may have replaced the address or the token meanwhile.
         let target = hosts::load(&home_dir())
@@ -246,6 +258,7 @@ fn wait(name: &str, thread: &str) {
             }
             Err(e) => Err(e),
         };
+        pause = next_pause(state.is_ok(), pause);
         match state {
             Ok(v) => match v["state"].as_str() {
                 Some(s @ ("idle" | "failed")) => {
@@ -266,7 +279,7 @@ fn wait(name: &str, thread: &str) {
             // Offline, or the connection broke: connect again next time.
             Err(_) => conn = None,
         }
-        std::thread::sleep(WAIT_POLL);
+        std::thread::sleep(pause);
     }
 }
 
@@ -374,6 +387,18 @@ pub fn ls_all(json: bool, archived: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wait_backs_off_while_the_host_is_offline_and_resets_when_it_answers() {
+        let mut p = WAIT_POLL;
+        let mut seen = vec![];
+        for _ in 0..7 {
+            p = next_pause(false, p);
+            seen.push(p.as_secs());
+        }
+        assert_eq!(seen, [4, 8, 16, 32, 60, 60, 60]);
+        assert_eq!(next_pause(true, p), WAIT_POLL);
+    }
 
     #[test]
     fn tailscale_status_gives_the_dns_name_without_its_trailing_dot() {

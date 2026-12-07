@@ -16,12 +16,10 @@ Homebrew (macOS and Linux) installs both:
 brew install szamski/tap/ripperdoc
 ```
 
-The install script, without Homebrew or Rust, puts both in `~/.cargo/bin` (or `$CARGO_HOME/bin`) and adds that directory to your `PATH` if it is missing:
+The curl one-liner, without Homebrew or Rust, runs the `ripd` and `rip` installers of the latest release (`install.sh`). They put both in `~/.cargo/bin` (or `$CARGO_HOME/bin`) and add that directory to your `PATH` if it is missing:
 
 ```sh
-for app in ripd rip; do
-  curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/szamski/ripperdoc-tui/releases/latest/download/$app-installer.sh" | sh
-done
+curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/install.sh | sh
 ```
 
 From source (ripperdoc is not on crates.io; this needs Rust 1.85 or newer with `cargo`, because the workspace uses edition 2024):
