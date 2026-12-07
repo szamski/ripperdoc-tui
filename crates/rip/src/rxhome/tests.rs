@@ -1,5 +1,5 @@
 use super::*;
-use ratatui::{Terminal, backend::TestBackend};
+use ratatui::{Terminal, backend::TestBackend, style::Color};
 
 fn cmd(id: &str, start: i64, text: &str, end: Option<(i64, i32)>) -> Cmd {
     Cmd {
@@ -303,7 +303,7 @@ fn running_shows_the_spinner_label_directory_and_live_time() {
     // ANSI palette: cyan running, green done, red failed, magenta mark.
     assert_eq!(fg_at(&s, "RUNNING"), Color::Cyan);
     assert_eq!(fg_at(&s, "⠋"), Color::Cyan);
-    assert_eq!(fg_at(&s, "▞"), Color::Magenta);
+    assert_eq!(fg_at(&s, "▞"), Color::Cyan);
     assert_eq!(fg_at(&s, "RIPPERDOC"), Color::Yellow);
     assert_eq!(fg_at(&s, "✓     14s"), Color::Green);
     assert_eq!(fg_at(&s, "✕101"), Color::Red);
@@ -470,7 +470,7 @@ fn the_brand_palette_is_rgb_and_the_default_is_the_terminals() {
         T0 + 521,
         Some(600),
         None,
-        &Palette::brand(),
+        &Palette::themed("cyberpunk"),
     );
     assert!(matches!(
         fg_at(&s, "RIPPERDOC"),
@@ -478,7 +478,7 @@ fn the_brand_palette_is_rgb_and_the_default_is_the_terminals() {
     ));
     assert!(matches!(
         fg_at(&s, "▞"),
-        Color::Rgb(0xff, 0x3f, 0x86) | Color::Indexed(_)
+        Color::Rgb(0x52, 0xbe, 0xdc) | Color::Indexed(_)
     ));
     assert_ne!(fg_at(&s, "▞"), fg_at(&s, "RIPPERDOC"));
     let a = shot(

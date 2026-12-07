@@ -230,12 +230,12 @@ Everything is put back on exit. On macOS the notification is `osascript`'s, in R
 
 The TUI is built and tested at 45 columns. Some tips:
 
-- Keep the theme at `terminal`: it uses your terminal's own colours, so light and dark mobile themes both stay readable.
+- Keep the theme at `terminal`: it uses your terminal's own colours, so light and dark mobile themes both stay readable. Paddings shrink from 2 to 1 column below 60 columns.
 - Tap instead of typing: approval options, question options, picker rows and the caption are all tappable as whole rows.
 - `Alt+n` (or `/next`) jumps to the next thread that needs you.
 - A finger drag scrolls where the terminal turns it into wheel events.
 - At narrow widths the header drops whole items (it never cuts one in half), and the footer shows fewer keys. `?` still lists them all.
-- The logo switches to a 44×4 version at 45 columns or less, and to a single line below that.
+- The logo (64 columns at most, quiet grey) switches to a 44×4 version at 45 columns or less, and to a single line below that.
 - Rex mobile has no file picker for terminals. Copy files with `rex cp FILE :dir/` from a computer, then attach the host path.
 
 See [rex.md](rex.md#rex-mobile) for the Rex side.
@@ -243,3 +243,41 @@ See [rex.md](rex.md#rex-mobile) for the Rex side.
 ## Reduced motion and colour
 
 The Home logo animates. It stays still with `anim=off`, `RIPPERDOC_NO_ANIM=1`, `RIPPERDOC_REDUCED_MOTION=1`, `NO_COLOR`, `TERM=dumb`, or no TTY. See [configuration.md](configuration.md).
+
+## Theme & layout
+
+For anyone building a screen. Colours and spacing are a small system; use it, do not style by hand. Both parts come from [Grok Build](https://github.com/xai-org/grok-build) (Apache-2.0): the palette and the roles from `xai-grok-pager-render/src/theme/`, the rows, blocks and spinner from `xai-grok-pager/src/views/{modal_list,turn_status}.rs`, `views/welcome/menu.rs`, `scrollback/blocks/{user,thinking}.rs` and `xai-grok-pager-render/src/glyphs.rs`.
+
+### Colours: `tui/theme.rs`
+
+Every colour is a `Role` (`use super::theme as th`); a theme is a palette of them (`th::NAMES`, setting `theme`). Never write `Color::`, `Rgb(`, `Modifier::REVERSED` or a hex value outside `theme.rs`: a test (`tests_design.rs`) fails on it. The one exception is `logo.rs`, which turns its inks into role colours.
+
+| Role | Use |
+| --- | --- |
+| `BG`, `RAISED`, `BAND`, `HILITE`, `HOVER` | surfaces: ground, a block or popup, a summary line, the selected row, the row under the pointer (always subtler than `HILITE`) |
+| `TEXT`, `SECONDARY`, `MUTED`, `DIM`, `FAINT` | text from strong to hardly seen; `DIM` is for decoration (rules, separators), `FAINT` for text |
+| `ACCENT` | the one accent: markers, keys, focus. `LINK` is `ACCENT` (underline it). Colour is otherwise for state and code |
+| `OK`, `WARNING`, `ERROR`, `RUNNING` | state, and the dots that show it |
+| `BORDER`, `BORDER_FOCUS`, `BAR` | frames, and the `┃` of a block (decoration, never text) |
+| `CODE`, `PATH` | inline code, paths |
+| `BRAND` | the logo and nothing else |
+
+`role.fg()` is a foreground style, `role.on(surface)` a foreground on a surface, `role.bg_style()` a fill, `role.recede(t)` / `role.blend(other, t)` a mix. `th::lift(line)` makes a line the selected row, `th::hover(line)` the hovered one: spans keep their own colours (a green dot stays green on the highlight, never inverted). Selected text of the transcript is `th::select_cells`.
+
+The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` and `HOVER` are the terminal's own ground, so a fill shows nothing there. The primitives below make up for it (a `┃` in front of a raised block, bold and a `❯` on the selected row, the accent under the pointer); build with them and a screen needs no per-theme code. A test draws every main screen in every theme and requires the same text.
+
+### Spacing: `tui/layout.rs`
+
+`PAD_X` = 2 columns left and right, `PAD_Y` = 1 row above and below a block, `GAP` = 1 blank row between blocks. `pad_x(width)` is 1 below 60 columns (`NARROW`), so a 40-45 column phone keeps its margins and its text. Content never touches the screen edge: inset by `pad_x`.
+
+| Primitive | What it is |
+| --- | --- |
+| `selectable(left, right, w, pad, state)` | one row of a list or menu, full width: padding, `❯` when selected, the left spans, the right ones flush right (a key hint, a value, an age). `RowState::{Rest, Hover, Selected}` |
+| `section_title(title, w)` | `Title ────` |
+| `raised_block(lines, w, pad, meta)` | a message: full-width raised surface, a blank row above and below, padding, `meta` (a time) flush right on the first row |
+| `left_bar_block(lines, bar, w)` | a dim `┃`, a blank, the content: live thinking, quotes |
+| `band_line(spans, w, pad, expanded)` | a summary line on the band with `›` (collapsed) or `⌄` (expanded) |
+| `card(f, layer, title, close)` | a popup: cleared, raised, framed, padded; returns the frame and the padded inside |
+| `spinner_span(tick)` | the one spinner (`icons::spinner`, Grok's braille frames), in the `RUNNING` colour |
+
+A row, a block and a card are lines of an exact width, so a selection fills edge to edge and a hit rect can be the whole row. Lists inside a card draw their rows over the card's frame, not its padded inside.

@@ -22,7 +22,6 @@ use std::{
 };
 use unicode_width::UnicodeWidthStr;
 
-pub(crate) const SPIN: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 /// What opens a line a click folds or unfolds: a tool group, a tool call (opened), a subagent.
 fn group_mark() -> String {
     format!("{} ", icon(Icon::ToolGroup))
@@ -899,7 +898,7 @@ impl App {
         };
         Some((
             Line::from(vec![
-                Span::styled(format!("{} ", self.spinner()), th::ACCENT.fg().bold()),
+                Span::styled(format!("{} ", self.spinner()), th::RUNNING.fg().bold()),
                 Span::styled(verb, th::SECONDARY.fg()),
                 Span::styled(arg, th::PATH.fg()),
                 Span::styled(phase, th::MUTED.fg()),
@@ -986,7 +985,7 @@ impl App {
             subs.events,
             if subs.running > 0 { now / 1000 } else { 0 },
             // The styles are in the lines.
-            th::theme() as u8,
+            th::theme().index(),
             th::mode() as u8,
             // A rendered diagram replaces its code.
             super::image::generation(),

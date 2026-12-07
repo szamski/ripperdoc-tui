@@ -50,10 +50,14 @@ pub enum Icon {
     Queue,
     Paused,
     Select,
+    /// A collapsed summary line (Grok Build `glyphs::chevron`).
+    Chevron,
+    /// An expanded one (`glyphs::chevron_down`).
+    ChevronDown,
 }
 
 #[cfg(test)]
-const ALL: [Icon; 20] = [
+const ALL: [Icon; 22] = [
     Icon::Prompt,
     Icon::Branch,
     Icon::Agent,
@@ -74,6 +78,8 @@ const ALL: [Icon; 20] = [
     Icon::Queue,
     Icon::Paused,
     Icon::Select,
+    Icon::Chevron,
+    Icon::ChevronDown,
 ];
 
 /// `(nerd, unicode, ascii, width)`. Every variant must be at most `width` columns wide (a test
@@ -100,6 +106,8 @@ fn def(i: Icon) -> (&'static str, &'static str, &'static str, usize) {
         Icon::Queue => ("\u{f0c9}", "≡", "=", 1),
         Icon::Paused => ("\u{f04c}", "‖", "=", 1),
         Icon::Select => ("❯", "❯", ">", 1),
+        Icon::Chevron => ("\u{f054}", "›", ">", 1),
+        Icon::ChevronDown => ("\u{f078}", "⌄", "v", 1),
     }
 }
 
@@ -149,7 +157,8 @@ pub fn icon(i: Icon) -> String {
 
 /// The frames of the work spinner; one column in every set.
 pub fn spinner(tick: u64) -> &'static str {
-    const BRAILLE: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    // Grok Build `glyphs::braille_spinner_frames`.
+    const BRAILLE: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
     const ASCII: [&str; 4] = ["|", "/", "-", "\\"];
     match set() {
         Set::Ascii => ASCII[tick as usize / 2 % ASCII.len()],

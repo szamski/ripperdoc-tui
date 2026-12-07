@@ -30,7 +30,7 @@ const RAMP: &str = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkh
 const SRC_W: usize = 267;
 const SRC_H: usize = 26;
 
-/// The colours of the brand: CORE yellow, SHADE magenta, the glitch's cyan, a white scanline.
+/// The inks of the logo: CORE the face, SHADE the extrusion, the glitch's accent, a bright scanline.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ink {
     Core,
@@ -408,28 +408,15 @@ pub fn reduced_motion() -> bool {
 
 // ---- painting -----------------------------------------------------------------------------------
 
-/// The ink as a colour, RGB (or its nearest 256 cell) whatever the theme; 16 colours are the bright
-/// yellow and magenta of the palette.
+/// The ink as a colour of the theme: the face is the text colour, the extrusion the dim one, the
+/// glitch the accent. Quiet on purpose: the logo is grey in every theme (Grok Build's start screen).
 fn color(i: Ink) -> Color {
-    if th::mode() == th::Mode::Ansi16 {
-        return match i {
-            Ink::Core => Color::LightYellow,
-            Ink::Shade => Color::LightMagenta,
-            Ink::Cyan => Color::Cyan,
-            Ink::White => Color::White,
-            Ink::Dim => Color::DarkGray,
-        };
+    match i {
+        Ink::Core | Ink::White => th::TEXT,
+        Ink::Shade | Ink::Dim => th::DIM,
+        Ink::Cyan => th::ACCENT,
     }
-    th::scoped(th::Theme::Cyberpunk, || {
-        match i {
-            Ink::Core => th::BRAND,
-            Ink::Shade => th::ERROR,
-            Ink::Cyan => th::ACCENT,
-            Ink::White => th::TEXT,
-            Ink::Dim => th::DIM,
-        }
-        .color()
-    })
+    .color()
 }
 
 fn style(c: &Cell, env: Env) -> Style {
@@ -831,7 +818,7 @@ mod tests {
     }
 
     #[test]
-    fn core_is_yellow_shade_magenta_and_never_a_background_on_empty() {
+    fn core_and_shade_are_theme_colours_and_never_a_background_on_empty() {
         let a = pick_with(120, 40, Env::default());
         let core = a.cells.iter().filter(|c| c.fg == Some(Ink::Core)).count();
         let shade = a.cells.iter().filter(|c| c.fg == Some(Ink::Shade)).count();
@@ -842,8 +829,8 @@ mod tests {
                 .iter()
                 .any(|c| c.bg == Some(Ink::Shade) && c.ch == '▀')
         );
-        // Home keeps RGB; 16 colours are the bright ones; NO_COLOR has no colour at all.
-        let l = lines(&a, 120, 5.0, false);
+        // An RGB theme draws it in RGB; `terminal` in the terminal's own colours.
+        let l = th::scoped(th::Theme::Cyberpunk, || lines(&a, 120, 5.0, false));
         let fg = |l: &Line| {
             l.spans
                 .iter()

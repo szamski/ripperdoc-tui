@@ -127,9 +127,9 @@ fn home_renders_at_all_sizes() {
         // input box has to be there.
         assert!(text.contains('╭') && text.contains('╯'), "{w}x{h}\n{text}");
     }
-    // The logo takes the width of the card (up to 76 columns inside it); the narrowest screens get
-    // the one-row mark.
-    let first = |w| logo::pick(w, 40).text()[0].trim().to_string();
+    // The logo is small (at most 68 columns of it fit the card); the narrowest screens get the
+    // one-row mark.
+    let first = |w: u16| logo::pick(w.min(68), 40).text()[0].trim().to_string();
     assert!(render(&mut a, 160, 40).contains(&first(160)));
     assert!(render(&mut a, 80, 24).contains(&first(80)));
     assert!(render(&mut a, 60, 30).contains(&first(60)));
@@ -857,7 +857,7 @@ fn the_work_indicator_sits_right_above_the_prompt() {
     a.act.insert(id.into(), working("thinking", None, 125));
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("⠹ Thinking…") && text.contains("2m05s [stop]"),
+        text.contains("⠼ Thinking…") && text.contains("2m05s [stop]"),
         "{text}"
     );
     a.act.insert(id.into(), working("writing", None, 3));
@@ -1065,10 +1065,15 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
 #[test]
 fn home_names_itself_at_the_right_of_the_header_and_tips_the_prompt_triggers() {
     let (mut a, _l) = app();
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
     for (w, name) in [(120, true), (60, true), (59, false), (45, false)] {
         let text = render(&mut a, w, 30);
         let head = text.lines().next().unwrap();
-        assert_eq!(head.trim_end().ends_with("ripperdoc"), name, "{w}\n{text}");
+        assert_eq!(head.trim_end().ends_with(version), name, "{w}\n{text}");
+        assert!(
+            !text.contains("RipperDoc"),
+            "no name above the logo\n{text}"
+        );
         if w >= 60 {
             assert!(
                 text.contains("Tip: / commands   $ skills   @ files"),
@@ -3128,7 +3133,7 @@ fn the_header_names_the_branch_and_the_folder() {
 }
 
 #[test]
-fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_they_are() {
+fn home_is_a_small_card_with_the_logo_and_the_menu_rows_it_tells_where_they_are() {
     let (mut a, _l) = app();
     a.t3 = vec![t3("a", None, true)];
     for (w, h) in [(45, 30), (80, 24), (120, 40)] {
@@ -3136,16 +3141,6 @@ fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_the
         let rows = rows_of(&text);
         assert!(
             rows[0].starts_with(if w >= 60 { "  ⎇ main " } else { " ⎇ main " }),
-            "{w}x{h}\n{text}"
-        );
-        // The name at the left of the card's first row, the version at its right end.
-        let title = rows
-            .iter()
-            .find(|r| r.contains("RipperDoc") && (w == 45 || r.contains("│")))
-            .expect("title");
-        assert!(
-            title.find(env!("CARGO_PKG_VERSION")) > title.find("RipperDoc")
-                && (w == 45 || title.trim_end().ends_with('│')),
             "{w}x{h}\n{text}"
         );
         assert!(text.contains("Tip: "), "{w}x{h}\n{text}");
@@ -3175,17 +3170,17 @@ fn home_is_a_card_with_the_logo_the_version_and_the_menu_rows_it_tells_where_the
                 .take(r.width as usize)
                 .collect();
             assert!(
-                row.contains(label) && row.ends_with(key),
+                row.contains(label) && row.trim_end().ends_with(key),
                 "{w}x{h}: {row:?}\n{text}"
             );
         }
-        assert!(geo.card.x + geo.card.width <= w && geo.card.width <= 124);
+        assert!(geo.card.x + geo.card.width <= w && geo.card.width <= 72);
     }
-    // Wide screens and tall ones get the whole logo in the card.
-    let block = logo::pick(120, 40).text()[0].trim().to_string();
+    // Wide screens get the same small logo; a narrower one a smaller.
+    let block = logo::pick(68, 40).text()[0].trim().to_string();
     assert!(render(&mut a, 120, 40).contains(&block));
-    let at80 = logo::pick(80, 40).text()[0].trim().to_string();
-    assert!(render(&mut a, 80, 30).contains(&at80) && !at80.eq(&block));
+    let at60 = logo::pick(60, 40).text()[0].trim().to_string();
+    assert!(render(&mut a, 60, 30).contains(&at60) && !at60.eq(&block));
 }
 
 #[test]

@@ -4,14 +4,16 @@
 use super::{
     App, Choice, Hit, Import, Item, OrchForm, Overlay, Picker, Screen, approval, complete,
     icons::{Icon, icon},
-    keys, logo, theme as th,
+    keys,
+    layout::{self, RowState, pad_x, selectable},
+    logo, theme as th,
     tools::short_model,
 };
 use ratatui::{
     Frame,
     buffer::Buffer,
     layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, BorderType, Clear, Paragraph},
 };
@@ -20,8 +22,11 @@ use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The widest the home card gets: 116 columns of logo, a border and a pad of 3 on each side.
-const CARD: u16 = 124;
+/// The widest the home card gets: the logo (at most `LOGO_W` columns), a border and a pad of 3 on
+/// each side. A small, quiet card in the middle, like Grok Build's start screen.
+const CARD: u16 = 72;
+/// The widest the logo is drawn (64 columns, 6 rows).
+const LOGO_W: u16 = 68;
 
 /// What the first character of the prompt opens: (key, what), as the home screen's tip.
 pub(super) const TIPS: [(&str, &str); 3] = [("/", "commands"), ("$", "skills"), ("@", "files")];
@@ -76,8 +81,6 @@ pub(super) struct HomeGeo {
     /// No frame around the card (a phone).
     pub flat: bool,
     pub logo: Rect,
-    /// The name and the version.
-    pub title: Rect,
     pub tagline: Rect,
     /// One row per menu item, in the order of `App::items`.
     pub menu: Vec<Rect>,
@@ -106,7 +109,7 @@ fn caption_rect(a: Rect, caption: &str) -> Rect {
 
 /// Columns kept free left and right of the content.
 pub(super) fn margin(w: u16) -> u16 {
-    if w >= 60 { 2 } else { 1 }
+    pad_x(w)
 }
 
 /// A rounded frame painted by hand in `a`, `st` its style.
@@ -336,8 +339,8 @@ impl App {
         // only when there is room for those too).
         let mut h = area.height;
         let (art, gaps) = loop {
-            let art = logo::pick(area.width, h);
-            let need = |g: u16| 2 * edge + 1 + art.h as u16 + 1 + n + g;
+            let art = logo::pick(area.width.min(LOGO_W), h);
+            let need = |g: u16| 2 * edge + art.h as u16 + 1 + n + g;
             if need(3) <= avail || h <= 1 {
                 break (art, 3);
             }
@@ -346,7 +349,7 @@ impl App {
             }
             h -= 1;
         };
-        let card_h = (2 * edge + 1 + art.h as u16 + 1 + n + gaps).min(avail);
+        let card_h = (2 * edge + art.h as u16 + 1 + n + gaps).min(avail);
         let [header, _, card, _, tip, chips_a, input, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
@@ -366,8 +369,7 @@ impl App {
             card.height.saturating_sub(2 * edge),
         );
         let gap = gaps / 3;
-        let title = Rect::new(content.x, content.y, content.width, 1);
-        let mut y = content.y + 1 + gap;
+        let mut y = content.y;
         let logo = Rect::new(content.x, y, content.width, art.h as u16);
         y += logo.height + gap;
         let tagline = Rect::new(content.x, y, content.width, 1);
@@ -380,7 +382,6 @@ impl App {
             card,
             flat,
             logo,
-            title,
             tagline,
             menu,
             tip: Rect::new(inset.x, tip.y, inset.width, 1),
@@ -391,13 +392,10 @@ impl App {
         }
     }
 
-    /// Home keeps its cyberpunk look, whatever the theme.
     fn draw_home(&self, f: &mut Frame) {
-        th::scoped(th::Theme::Cyberpunk, || {
-            let all = f.area();
-            th::wash(f.buffer_mut(), all);
-            self.draw_home_in(f);
-        });
+        let all = f.area();
+        th::wash(f.buffer_mut(), all);
+        self.draw_home_in(f);
     }
 
     /// The keys dim, what they open in plain text.
@@ -451,9 +449,13 @@ impl App {
                 None,
             ));
         }
-        // The name, right in the header, when there is room for it.
+        // The version, muted, in the corner of the header, when there is room for it.
         if f.area().width >= 60 {
-            busy.push((2, Span::styled("ripperdoc", th::DIM.fg()), None));
+            busy.push((
+                2,
+                Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), th::MUTED.fg()),
+                None,
+            ));
         }
         let (at_peer, at_cwd) = self.new_place();
         f.render_widget(
@@ -476,14 +478,6 @@ impl App {
                 g.card,
             );
         }
-        f.render_widget(
-            spread(
-                vec![Span::styled("RipperDoc", th::TEXT.fg().bold())],
-                vec![Span::styled(env!("CARGO_PKG_VERSION"), th::MUTED.fg())],
-                g.title.width as usize,
-            ),
-            g.title,
-        );
         // Still while typing: the glitch is for a Home at rest.
         let anim = self.anim && self.input.is_empty();
         f.render_widget(
@@ -503,29 +497,30 @@ impl App {
         let on = self.menu.min(items.len() - 1);
         for (i, (it, r)) in items.iter().zip(&g.menu).enumerate() {
             let (label, key) = item_text(*it);
-            let sel = i == on;
-            // The row under the pointer is lifted off the card across its whole width.
-            let ground = if self.hover == Some(Hit::Menu(i)) {
-                th::HILITE
+            // Label left, key hint right; the selected row is lifted across the card's width, the
+            // one under the pointer less.
+            let state = if i == on {
+                RowState::Selected
+            } else if self.hover == Some(Hit::Menu(i)) {
+                RowState::Hover
             } else {
-                th::BG
+                RowState::Rest
             };
-            let mark = if sel {
-                format!("{} ", icon(Icon::Select))
-            } else {
-                "  ".into()
-            };
-            let used = 2 + label.width() + key.width();
-            let name = if sel { th::ACCENT } else { th::TEXT };
             f.render_widget(
-                Line::from(vec![
-                    Span::styled(format!("{mark}{label}"), name.on(ground).bold()),
-                    Span::styled(
-                        " ".repeat((r.width as usize).saturating_sub(used).max(1)),
-                        th::TEXT.on(ground),
-                    ),
-                    Span::styled(key, th::MUTED.on(ground)),
-                ]),
+                selectable(
+                    vec![Span::styled(
+                        label,
+                        if i == on {
+                            th::TEXT.fg().bold()
+                        } else {
+                            th::SECONDARY.fg()
+                        },
+                    )],
+                    vec![Span::styled(key, th::MUTED.fg())],
+                    r.width as usize,
+                    1,
+                    state,
+                ),
                 *r,
             );
         }
@@ -1137,7 +1132,10 @@ impl App {
                 " ↓ ctrl+e bottom".into()
             };
             f.render_widget(
-                Line::styled(clip(&text, pos.width as usize), th::BG.on(th::ACCENT)),
+                Line::styled(
+                    clip(&text, pos.width as usize),
+                    th::ACCENT.on(th::HILITE).bold(),
+                ),
                 pos,
             );
         }
@@ -1557,24 +1555,12 @@ impl App {
             head.width.saturating_sub(2 * m),
             head.height + body.height,
         );
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(th::BORDER_FOCUS.fg())
-            .title(Line::styled(" Resume session ", th::TEXT.fg().bold()))
-            .title(Line::styled(" [x] ", th::MUTED.fg()).right_aligned());
-        let frame = block.inner(dialog);
-        f.render_widget(block, dialog);
+        let layout::Card { frame, inner } = layout::card(f, dialog, "Resume session", true);
         self.hit(
             Rect::new(dialog.right().saturating_sub(6), dialog.y, 5, 1),
             Hit::SettingsClose,
         );
-        let pad = if dialog.width >= 60 { 2 } else { 1 };
-        let inner = Rect::new(
-            frame.x + pad,
-            frame.y + 1,
-            frame.width.saturating_sub(2 * pad),
-            frame.height.saturating_sub(1),
-        );
+        let pad = pad_x(frame.width) as usize;
         let w = inner.width as usize;
         let [filter_a, rule_a, list_a] = Layout::vertical([
             Constraint::Length(1),
@@ -1616,17 +1602,32 @@ impl App {
         let sel = p.sel.min(rows.len() - 1);
         // Blocks of lines: a project header, or a thread (what its click is, its lines).
         let tall = w >= 56;
+        // The rows span the frame (the highlight reaches both edges); their text keeps the padding.
+        let list_full = Rect::new(frame.x, list_a.y, frame.width, list_a.height);
+        let fw = frame.width as usize;
+        let padded = |l: Line<'static>| {
+            let style = l.style;
+            let mut spans = vec![Span::raw(" ".repeat(pad))];
+            spans.extend(l.spans);
+            let used: usize = spans.iter().map(Span::width).sum();
+            // To the edge, so the highlight of the picked row reaches it.
+            spans.push(Span::raw(" ".repeat(fw.saturating_sub(used))));
+            Line::from(spans).style(style)
+        };
         let mut blocks: Vec<(Option<usize>, Vec<Line>)> = vec![];
         for (i, t) in rows.iter().enumerate() {
             let group = |o: &Thread| (self.host_of(&o.id), o.project.clone());
             if i == 0 || group(rows[i - 1]) != group(t) {
                 let n = rows.iter().filter(|o| group(o) == group(t)).count();
                 let host = self.host_of(&t.id).map(|i| self.peers[i].name.as_str());
-                blocks.push((None, vec![project_row(&t.project, host, n, w)]));
+                blocks.push((None, vec![padded(project_row(&t.project, host, n, w))]));
             }
             blocks.push((
                 Some(i),
-                self.picker_item(t, i == sel, w, (tall, head.width >= 60)),
+                self.picker_item(t, i == sel, w, (tall, head.width >= 60))
+                    .into_iter()
+                    .map(&padded)
+                    .collect(),
             ));
         }
         let on = blocks
@@ -1646,12 +1647,12 @@ impl App {
             if let Some(i) = i {
                 let at = list_a.y + lines.len() as u16;
                 let n = l.len().min(h - lines.len()) as u16;
-                self.hit(Rect::new(list_a.x, at, list_a.width, n), Hit::Pick(i));
+                self.hit(Rect::new(list_full.x, at, list_full.width, n), Hit::Pick(i));
             }
             lines.extend(l);
         }
         lines.truncate(h);
-        f.render_widget(Paragraph::new(lines), list_a);
+        f.render_widget(Paragraph::new(lines), list_full);
     }
 
     /// The last text of `kind` the transcript of `id` has here, in one line.
@@ -1827,14 +1828,14 @@ impl App {
                 ),
                 format!("      {}", fit(&tiers, w.saturating_sub(6))),
             ];
-            let st = match (done, i == sel) {
-                (_, true) => Style::new()
-                    .bg(th::HILITE.bg_color())
-                    .add_modifier(Modifier::BOLD),
-                (true, _) => th::MUTED.fg(),
-                _ => Style::new(),
-            };
-            lines.extend(two.into_iter().map(|s| Line::styled(s, st)));
+            lines.extend(two.into_iter().map(|s| {
+                let pad = " ".repeat(w.saturating_sub(s.width()));
+                let line = Line::styled(
+                    format!("{s}{pad}"),
+                    if done { th::MUTED.fg() } else { Style::new() },
+                );
+                if i == sel { th::lift(line) } else { line }
+            }));
         }
         f.render_widget(Paragraph::new(lines), body);
     }
@@ -1984,8 +1985,8 @@ fn project_row(project: &str, host: Option<&str>, n: usize, w: usize) -> Line<'s
 pub(super) fn bar(title: &str, right: &str, w: usize) -> Line<'static> {
     let room = w.saturating_sub(title.width() + 3);
     Line::from(vec![
-        Span::styled(format!(" {title} "), th::BG.on(th::ACCENT).bold()),
-        Span::styled(format!(" {}", clip(right, room)), th::MUTED.fg()),
+        Span::styled(format!(" {title}"), th::TEXT.fg().bold()),
+        Span::styled(format!("  {}", clip(right, room)), th::MUTED.fg()),
     ])
 }
 

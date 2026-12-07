@@ -4,7 +4,7 @@
 
 use super::{
     App, Hit, Overlay,
-    icons::{Icon, icon},
+    layout::{RowState, pad_x, selectable},
     theme as th,
     ui::{clip, fit},
     viewer::head_row,
@@ -19,7 +19,6 @@ use ratatui::{
 use rip_proto::Queued;
 use serde_json::json;
 use std::path::PathBuf;
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Kind {
@@ -274,19 +273,22 @@ pub(super) fn draw(
             app.hits
                 .borrow_mut()
                 .push((Rect::new(body.x, y, body.width, 1), Hit::Row(i)));
-            let mark = if on {
-                format!("{} ", icon(Icon::Select))
-            } else {
-                "  ".into()
+            let pad = pad_x(body.width) as usize;
+            let state = match (on, app.hover == Some(Hit::Row(i))) {
+                (true, _) => RowState::Selected,
+                (_, true) => RowState::Hover,
+                _ => RowState::Rest,
             };
-            let text = format!(" {mark}{}", clip(&it.label, w.saturating_sub(4)));
-            let pad = " ".repeat(w.saturating_sub(text.width()));
-            let st = if on {
-                th::TEXT.on(th::HILITE).bold()
-            } else {
-                th::TEXT.fg()
-            };
-            Line::from(Span::styled(format!("{text}{pad}"), st))
+            selectable(
+                vec![Span::styled(
+                    clip(&it.label, w.saturating_sub(2 * pad + 2)),
+                    th::TEXT.fg(),
+                )],
+                vec![],
+                w,
+                pad,
+                state,
+            )
         })
         .collect();
     f.render_widget(Paragraph::new(lines), body);

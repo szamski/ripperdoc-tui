@@ -315,11 +315,7 @@ fn header(f: &File, i: usize, d: &Diff, w: usize) -> Line<'static> {
         spans.push(Span::styled(format!(" -{}", f.del), th::ERROR.fg()));
     }
     let line = Line::from(spans);
-    if on {
-        line.style(Style::new().bg(th::HILITE.bg_color()))
-    } else {
-        line
-    }
+    if on { th::lift(line) } else { line }
 }
 
 /// Every row of the page at width `w`, and the row of each file's header. The first column is the

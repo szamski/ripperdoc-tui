@@ -64,9 +64,11 @@ Ask, in this order (skip any the user has no opinion on; the defaults are sensib
      repositories and machines where that is acceptable; say so plainly and do not recommend it
      as a default. `shift+tab` changes the mode per thread anyway.
 2. **Theme**, `theme`: `terminal` (default: only your terminal's own colours, readable in any
-   emulator theme) or `cyberpunk` (neon RGB; needs a truecolor terminal, `doctor` says whether
-   yours is). Home keeps its neon look in both. Related: `icons` (`unicode`, `nerd`, `ascii`),
-   `color` (`auto`, `truecolor`, `256`, `16`).
+   emulator theme) or a fixed palette (`groknight`, `tokyo-night`, `gruvbox-dark`,
+   `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`,
+   `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk`; they look best on a
+   truecolor terminal, `doctor` says whether yours is). Related: `icons` (`unicode`, `nerd`,
+   `ascii`), `color` (`auto`, `truecolor`, `256`, `16`).
 3. **Notifications**: `notify` on/off, then `notify_needs` (an approval or a question waits),
    `notify_done` (a turn ended), `notify_error`, `notify_sound`. Inside Rex it notifies by itself.
 4. **Window auto-close**, `rx_close_idle_mins` (Rex agent windows): `0` never, or `5`, `10`

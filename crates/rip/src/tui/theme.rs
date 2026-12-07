@@ -1,15 +1,28 @@
-//! Colour roles of the TUI. Every colour on screen is one of these roles. The theme `terminal` (the
-//! default) draws them with the terminal's own colours: the default foreground, the normal ANSI
-//! colours, DIM and REVERSED, never an RGB value, so every emulator theme (light or dark) stays
-//! readable. The theme `cyberpunk` draws them in RGB (dark `#111113` ground, cyan accent, yellow
-//! brand, magenta glitches), turned into what the terminal can show only at the last moment: true
-//! colour as it is, else the nearest of the 256 palette, else of the 16 ANSI colours. The Home
-//! screen and the branding keep the cyberpunk look in every theme (`scoped`).
+//! The one place where colours live. Every colour on screen is a `Role` (a semantic slot: text,
+//! muted, accent, surface, border...); nothing outside this file names a `Color` (a test in
+//! `tests_design.rs` enforces it). A theme is a `Palette`: one value per slot.
+//!
+//! The approach (one theme struct of roles, quantised to what the terminal can show at the last
+//! moment, a terminal-native palette that is only `Reset` and ANSI names) is the one of Grok Build's
+//! `xai-grok-pager-render/src/theme/{mod,tokyonight,groknight,terminal_default,color_support}.rs`
+//! (Apache-2.0); the slot values of `groknight` and `tokyo-night` are the ones of its
+//! `groknight.rs` / `tokyonight.rs`.
+//!
+//! Themes (`theme` setting): `terminal` (the default: the terminal's own foreground and ANSI
+//! colours, DIM and BOLD; no RGB, no surfaces, so every emulator palette, light or dark, stays
+//! readable and Rex matches itself), then the RGB palettes below. In an RGB theme true colour is used
+//! as it is, else the nearest of the 256 palette, else the 16 ANSI colours (`color` setting).
+//!
+//! Rules of the look (muted like Grok): a few greys and ONE accent; colour mostly lives in code, in
+//! state (ok / warning / error) and in the dots that show it. `BRAND` is for the logo only.
+//! Surfaces (`RAISED`, `BAND`, `HILITE`, `HOVER`) exist in the RGB themes; in `terminal` they are the
+//! terminal's own ground (no fill), and a selected row is told by its marker and BOLD instead.
 
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     style::{Color, Modifier, Style},
+    text::Line,
 };
 use std::{
     cell::Cell,
@@ -23,31 +36,339 @@ const fn hex(v: u32) -> Rgb {
     Rgb((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Theme {
-    /// The colours of the terminal emulator.
-    Terminal,
-    Cyberpunk,
+const fn ch(a: u8, b: u8, pct: u32) -> u8 {
+    ((a as u32 * (100 - pct) + b as u32 * pct + 50) / 100) as u8
 }
 
-/// 0 terminal, 1 cyberpunk.
+/// `pct` percent of the way from `a` to `b`.
+const fn mix(a: Rgb, b: Rgb, pct: u32) -> Rgb {
+    Rgb(ch(a.0, b.0, pct), ch(a.1, b.1, pct), ch(a.2, b.2, pct))
+}
+
+/// The semantic slots of a palette.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)]
+#[repr(u8)]
+pub enum Slot {
+    Bg,
+    Raised,
+    Band,
+    Hilite,
+    Hover,
+    Border,
+    BorderFocus,
+    Bar,
+    Text,
+    Secondary,
+    Muted,
+    Dim,
+    Faint,
+    Accent,
+    Brand,
+    Ok,
+    Warning,
+    Error,
+    Running,
+    Code,
+    Path,
+}
+
+const SLOTS: usize = 21;
+
+#[allow(dead_code)] // `label` and `source` are for Settings and the docs
+/// A theme: a name, where its colours come from, and one colour per slot (not used by `terminal`).
+pub struct Palette {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub dark: bool,
+    /// Where the colours are from.
+    pub source: &'static str,
+    c: [Rgb; SLOTS],
+}
+
+/// A palette from the base colours of a theme; the surfaces, borders and the in-between greys are
+/// mixes of ground and text, so every theme gets the same ladder. `hilite` 0 derives the selection.
+#[allow(clippy::too_many_arguments)]
+const fn pal(
+    id: &'static str,
+    label: &'static str,
+    dark: bool,
+    source: &'static str,
+    base: [u32; 6],
+    state: [u32; 3],
+    extra: [u32; 4],
+) -> Palette {
+    let [bg, fg, muted, accent, code, path] = base;
+    let [ok, warning, error] = state;
+    let [brand, hilite, band, border] = extra;
+    let (bg, fg, muted) = (hex(bg), hex(fg), hex(muted));
+    let dim = mix(bg, muted, 60);
+    let hilite = if hilite == 0 {
+        mix(bg, fg, 14)
+    } else {
+        hex(hilite)
+    };
+    let band = if band == 0 { mix(bg, fg, 5) } else { hex(band) };
+    let border = if border == 0 {
+        mix(bg, fg, 15)
+    } else {
+        hex(border)
+    };
+    Palette {
+        id,
+        label,
+        dark,
+        source,
+        c: [
+            bg,
+            mix(bg, fg, 3),
+            band,
+            hilite,
+            mix(bg, fg, 6),
+            border,
+            mix(bg, fg, 30),
+            mix(bg, fg, 22),
+            fg,
+            mix(fg, bg, 15),
+            muted,
+            dim,
+            dim,
+            hex(accent),
+            hex(brand),
+            hex(ok),
+            hex(warning),
+            hex(error),
+            hex(accent),
+            hex(code),
+            hex(path),
+        ],
+    }
+}
+
+const NONE: Palette = Palette {
+    id: "terminal",
+    label: "Terminal",
+    dark: true,
+    source: "your terminal's own colours (ANSI palette)",
+    c: [Rgb(0, 0, 0); SLOTS],
+};
+
+/// The themes, in the order Settings steps through them. Index 0 is `terminal`.
+static PALETTES: [Palette; 15] = [
+    NONE,
+    // Grok Build `groknight.rs`: neutral grey ground, TokyoNight accents.
+    pal(
+        "groknight",
+        "Grok Night",
+        true,
+        "Grok Build groknight.rs (Apache-2.0)",
+        [0x141414, 0xe1e1e1, 0x787878, 0x7aa2f7, 0x3a95ab, 0xff9e64],
+        [0x9ece6a, 0xe0af68, 0xf7768e],
+        [0x7aa2f7, 0x242424, 0, 0],
+    ),
+    // enkia / folke tokyonight "night"; Grok Build `tokyonight.rs`.
+    pal(
+        "tokyo-night",
+        "Tokyo Night",
+        true,
+        "github.com/folke/tokyonight.nvim (night); Grok Build tokyonight.rs",
+        [0x1a1b26, 0xc0caf5, 0x737aa2, 0x7aa2f7, 0x73daca, 0xff9e64],
+        [0x9ece6a, 0xe0af68, 0xf7768e],
+        [0xe0af68, 0x292e42, 0, 0],
+    ),
+    // morhetz/gruvbox, dark, medium contrast.
+    pal(
+        "gruvbox-dark",
+        "Gruvbox Dark",
+        true,
+        "github.com/morhetz/gruvbox (bg0 #282828, fg1 #ebdbb2)",
+        [0x282828, 0xebdbb2, 0x928374, 0x83a598, 0x8ec07c, 0xfe8019],
+        [0xb8bb26, 0xfabd2f, 0xfb4934],
+        [0xfabd2f, 0x3c3836, 0, 0],
+    ),
+    // catppuccin/catppuccin, flavour mocha.
+    pal(
+        "catppuccin-mocha",
+        "Catppuccin Mocha",
+        true,
+        "catppuccin.com/palette (mocha: base, text, overlay1, blue)",
+        [0x1e1e2e, 0xcdd6f4, 0x7f849c, 0x89b4fa, 0x94e2d5, 0xfab387],
+        [0xa6e3a1, 0xf9e2af, 0xf38ba8],
+        [0xcba6f7, 0x313244, 0, 0],
+    ),
+    // catppuccin/catppuccin, flavour latte (light).
+    pal(
+        "catppuccin-latte",
+        "Catppuccin Latte",
+        false,
+        "catppuccin.com/palette (latte: base, text, subtext0, blue)",
+        [0xeff1f5, 0x4c4f69, 0x6c6f85, 0x1e66f5, 0x179299, 0xfe640b],
+        [0x40a02b, 0xdf8e1d, 0xd20f39],
+        [0x8839ef, 0xccd0da, 0, 0],
+    ),
+    // nordtheme.com; the muted text is nord3 lifted for contrast (not an official value).
+    pal(
+        "nord",
+        "Nord",
+        true,
+        "nordtheme.com/docs/colors-and-palettes (nord0, nord4, nord8, nord11-14)",
+        [0x2e3440, 0xd8dee9, 0x7b88a1, 0x88c0d0, 0x8fbcbb, 0xd08770],
+        [0xa3be8c, 0xebcb8b, 0xbf616a],
+        [0xebcb8b, 0x434c5e, 0, 0],
+    ),
+    // draculatheme.com/contribute.
+    pal(
+        "dracula",
+        "Dracula",
+        true,
+        "draculatheme.com/contribute (background, foreground, comment, purple...)",
+        [0x282a36, 0xf8f8f2, 0x6c79ad, 0xbd93f9, 0x8be9fd, 0xffb86c],
+        [0x50fa7b, 0xf1fa8c, 0xff5555],
+        [0xff79c6, 0x44475a, 0, 0],
+    ),
+    // rosepinetheme.org/palette (main): there is no green, the foam stands for ok.
+    pal(
+        "rose-pine",
+        "Rose Pine",
+        true,
+        "rosepinetheme.org/palette (main: base, text, subtle, iris, foam, gold, love)",
+        [0x191724, 0xe0def4, 0x908caa, 0xc4a7e7, 0x9ccfd8, 0xebbcba],
+        [0x9ccfd8, 0xf6c177, 0xeb6f92],
+        [0xebbcba, 0x403d52, 0, 0],
+    ),
+    // Ethan Schoonover's Solarized, dark: base03 ground, base0 text.
+    pal(
+        "solarized-dark",
+        "Solarized Dark",
+        true,
+        "ethanschoonover.com/solarized (base03, base0, base01, blue, cyan, orange)",
+        [0x002b36, 0x839496, 0x586e75, 0x268bd2, 0x2aa198, 0xcb4b16],
+        [0x859900, 0xb58900, 0xdc322f],
+        [0xb58900, 0x073642, 0, 0],
+    ),
+    // Solarized, light: base3 ground, base00 text.
+    pal(
+        "solarized-light",
+        "Solarized Light",
+        false,
+        "ethanschoonover.com/solarized (base3, base00, base1, blue, cyan, orange)",
+        [0xfdf6e3, 0x657b83, 0x93a1a1, 0x268bd2, 0x2aa198, 0xcb4b16],
+        [0x859900, 0xb58900, 0xdc322f],
+        [0xb58900, 0xeee8d5, 0, 0],
+    ),
+    // Atom One Dark; the muted text is the one of its VS Code port.
+    pal(
+        "one-dark",
+        "One Dark",
+        true,
+        "github.com/atom/one-dark-syntax; github.com/Binaryify/OneDark-Pro",
+        [0x282c34, 0xabb2bf, 0x7f848e, 0x61afef, 0x56b6c2, 0xd19a66],
+        [0x98c379, 0xe5c07b, 0xe06c75],
+        [0xe5c07b, 0x3e4451, 0, 0],
+    ),
+    // rebelot/kanagawa.nvim, wave.
+    pal(
+        "kanagawa",
+        "Kanagawa",
+        true,
+        "github.com/rebelot/kanagawa.nvim (wave: sumiInk3, fujiWhite, fujiGray, crystalBlue)",
+        [0x1f1f28, 0xdcd7ba, 0x727169, 0x7e9cd8, 0x7aa89f, 0xffa066],
+        [0x98bb6c, 0xe6c384, 0xe46876],
+        [0xe6c384, 0x2d4f67, 0, 0],
+    ),
+    // sainnhe/everforest, dark, medium.
+    pal(
+        "everforest",
+        "Everforest",
+        true,
+        "github.com/sainnhe/everforest (dark medium: bg0, fg, grey1, blue, aqua)",
+        [0x2d353b, 0xd3c6aa, 0x859289, 0x7fbbb3, 0x83c092, 0xe69875],
+        [0xa7c080, 0xdbbc7f, 0xe67e80],
+        [0xdbbc7f, 0x475258, 0, 0],
+    ),
+    // The neon of the first Home: dark ground, cyan accent, yellow brand.
+    pal(
+        "cyberpunk",
+        "Cyberpunk",
+        true,
+        "ripperdoc",
+        [0x111113, 0xe2e2e7, 0x94949f, 0x52bedc, 0x6fd9a0, 0xe8a96b],
+        [0x6fd9a0, 0xfcee0a, 0xff3f86],
+        [0xfcee0a, 0x2c2c31, 0, 0],
+    ),
+];
+
+/// The names of the themes, in the order of `PALETTES` (the choices of the `theme` setting).
+pub const NAMES: &[&str] = &[
+    "terminal",
+    "groknight",
+    "tokyo-night",
+    "gruvbox-dark",
+    "catppuccin-mocha",
+    "catppuccin-latte",
+    "nord",
+    "dracula",
+    "rose-pine",
+    "solarized-dark",
+    "solarized-light",
+    "one-dark",
+    "kanagawa",
+    "everforest",
+    "cyberpunk",
+];
+
+/// A theme: an index into `PALETTES`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Theme(u8);
+
+#[allow(non_upper_case_globals)]
+impl Theme {
+    /// The colours of the terminal emulator.
+    pub const Terminal: Theme = Theme(0);
+    #[allow(dead_code)]
+    pub const Cyberpunk: Theme = Theme(14);
+
+    /// The position in `NAMES`.
+    pub fn index(self) -> u8 {
+        self.0
+    }
+
+    pub fn palette(self) -> &'static Palette {
+        &PALETTES[self.0 as usize]
+    }
+
+    /// Every theme but `terminal` has surfaces (fills); `terminal` keeps the terminal's own ground.
+    pub fn has_surfaces(self) -> bool {
+        self != Theme::Terminal
+    }
+
+    pub fn by_name(name: &str) -> Option<Theme> {
+        NAMES
+            .iter()
+            .position(|n| *n == name)
+            .map(|i| Theme(i as u8))
+    }
+}
+
 static THEME: AtomicU8 = AtomicU8::new(0);
 
 thread_local! {
-    /// A theme forced for the code running in `scoped` (Home; tests).
+    /// A theme forced for the code running in `scoped` (tests, the `rx` pane).
     static FORCED: Cell<Option<Theme>> = const { Cell::new(None) };
 }
 
 pub fn theme() -> Theme {
-    FORCED.get().unwrap_or(match THEME.load(Ordering::Relaxed) {
-        1 => Theme::Cyberpunk,
-        _ => Theme::Terminal,
-    })
+    FORCED
+        .get()
+        .unwrap_or_else(|| Theme(THEME.load(Ordering::Relaxed).min(NAMES.len() as u8 - 1)))
 }
 
-/// The setting `theme`: `terminal` or `cyberpunk` (anything else is the default).
+/// The setting `theme`: one of `NAMES` (anything else is the default, `terminal`).
 pub fn set_theme(setting: &str) {
-    THEME.store(u8::from(setting == "cyberpunk"), Ordering::Relaxed);
+    THEME.store(
+        Theme::by_name(setting).map_or(0, |t| t.0),
+        Ordering::Relaxed,
+    );
 }
 
 /// Runs `f` with `t` whatever the setting says.
@@ -58,60 +379,95 @@ pub fn scoped<R>(t: Theme, f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// What a role is in the `terminal` theme.
+/// What a slot is in the `terminal` theme.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Kind {
     /// A foreground colour (`Reset` is the terminal's own text colour).
     Fg(Color),
     /// A surface behind the text: the terminal's own background shows.
     Ground,
-    /// The row under the cursor or the pointer: the colours swapped.
-    Hilite,
 }
 
-/// A colour role: its RGB value for `cyberpunk` and what it is in `terminal`.
+/// What a slot is in `terminal`, and whether it is drawn dim.
+const fn term(s: Slot) -> (Kind, bool) {
+    use Slot::*;
+    match s {
+        Bg | Raised | Band | Hilite | Hover => (Kind::Ground, false),
+        Border | Bar | Dim => (Kind::Fg(Color::DarkGray), false),
+        BorderFocus | Text | Secondary => (Kind::Fg(Color::Reset), false),
+        Muted | Faint => (Kind::Fg(Color::Reset), true),
+        Accent | Running | Code => (Kind::Fg(Color::Cyan), false),
+        Brand | Warning => (Kind::Fg(Color::Yellow), false),
+        Ok => (Kind::Fg(Color::Green), false),
+        Error => (Kind::Fg(Color::Red), false),
+        Path => (Kind::Fg(Color::Cyan), false),
+    }
+}
+
+/// A colour role: a slot of the palette, or a mix of two (`blend`, `recede`); resolved against the
+/// theme at the moment it is drawn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Role {
-    rgb: Rgb,
-    kind: Kind,
-    /// Terminal: drawn dim (a role that fades into the ground).
+    a: Slot,
+    b: Slot,
+    /// Percent of the way from `a` to `b`.
+    t: u8,
+    /// The slot this is in `terminal`, and whether it is dim there.
+    term: Slot,
     dim: bool,
 }
 
-const fn role(v: u32, kind: Kind, dim: bool) -> Role {
-    Role {
-        rgb: hex(v),
-        kind,
-        dim,
+impl Role {
+    const fn pure(s: Slot) -> Role {
+        Role {
+            a: s,
+            b: s,
+            t: 0,
+            term: s,
+            dim: term(s).1,
+        }
     }
 }
 
 /// The ground of the whole screen.
-pub const BG: Role = role(0x111113, Kind::Ground, false);
-/// A band lifted off the ground: a card. (The terminal has none.)
-pub const BAND: Role = role(0x232327, Kind::Ground, false);
-/// The row under the pointer or the cursor.
-pub const HILITE: Role = role(0x2c2c31, Kind::Hilite, false);
+pub const BG: Role = Role::pure(Slot::Bg);
+/// A block lifted off the ground: a message, a card, a popup.
+pub const RAISED: Role = Role::pure(Slot::Raised);
+/// A band lifted off the ground: a summary line (`›`).
+pub const BAND: Role = Role::pure(Slot::Band);
+/// The selected row.
+pub const HILITE: Role = Role::pure(Slot::Hilite);
+/// The row under the pointer: subtler than the selection.
+pub const HOVER: Role = Role::pure(Slot::Hover);
 /// Frames of what has no focus: decoration only, never text.
-pub const BORDER: Role = role(0x323237, Kind::Fg(Color::DarkGray), false);
+pub const BORDER: Role = Role::pure(Slot::Border);
 /// The frame of what has the keyboard.
-pub const BORDER_FOCUS: Role = role(0x505058, Kind::Fg(Color::Reset), false);
-pub const TEXT: Role = role(0xe2e2e7, Kind::Fg(Color::Reset), false);
-pub const SECONDARY: Role = role(0xc3c3cb, Kind::Fg(Color::Reset), false);
+pub const BORDER_FOCUS: Role = Role::pure(Slot::BorderFocus);
+/// The `┃` bar at the left of a block: decoration only.
+pub const BAR: Role = Role::pure(Slot::Bar);
+pub const TEXT: Role = Role::pure(Slot::Text);
+pub const SECONDARY: Role = Role::pure(Slot::Secondary);
 /// Hints, metadata, placeholders.
-pub const MUTED: Role = role(0x94949f, Kind::Fg(Color::Reset), true);
+pub const MUTED: Role = Role::pure(Slot::Muted);
 /// Separators and what should hardly be seen: decoration, never text (see `FAINT`).
-pub const DIM: Role = role(0x5f5f6a, Kind::Fg(Color::DarkGray), false);
+pub const DIM: Role = Role::pure(Slot::Dim);
 /// Text that should hardly be seen.
-pub const FAINT: Role = role(0x5f5f6a, Kind::Fg(Color::Reset), true);
-pub const ACCENT: Role = role(0x52bedc, Kind::Fg(Color::Cyan), false);
-pub const BRAND: Role = role(0xfcee0a, Kind::Fg(Color::Yellow), false);
-/// Errors and glitches.
-pub const ERROR: Role = role(0xff3f86, Kind::Fg(Color::Red), false);
-pub const OK: Role = role(0x6fd9a0, Kind::Fg(Color::Green), false);
+pub const FAINT: Role = Role::pure(Slot::Faint);
+/// The one accent: the selection marker, keys, the focus, links (underlined).
+pub const ACCENT: Role = Role::pure(Slot::Accent);
+/// Links: the accent, underlined by the caller.
+pub const LINK: Role = ACCENT;
+/// The brand: the logo and nothing else.
+pub const BRAND: Role = Role::pure(Slot::Brand);
+pub const ERROR: Role = Role::pure(Slot::Error);
+pub const OK: Role = Role::pure(Slot::Ok);
 /// Attention: approvals, queues, warnings.
-pub const WARNING: Role = role(0xfcee0a, Kind::Fg(Color::Yellow), false);
-pub const PATH: Role = role(0xe8a96b, Kind::Fg(Color::Magenta), false);
+pub const WARNING: Role = Role::pure(Slot::Warning);
+/// Work in progress: the spinner, running dots.
+pub const RUNNING: Role = Role::pure(Slot::Running);
+/// Inline code and what is code-like.
+pub const CODE: Role = Role::pure(Slot::Code);
+pub const PATH: Role = Role::pure(Slot::Path);
 
 impl Rgb {
     /// `t` of the way from `self` to `to` (0 = self, 1 = to).
@@ -123,24 +479,46 @@ impl Rgb {
     }
 }
 
+fn slot_rgb(s: Slot) -> Rgb {
+    theme().palette().c[s as usize]
+}
+
+fn kind_of(s: Slot) -> Kind {
+    term(s).0
+}
+
 impl Role {
-    /// `t` of the way from `self` to `to` (0 = self, 1 = to). In the terminal theme there is no
-    /// in between: what is closer to `self` is `self` dimmed, else `to`.
-    pub fn blend(self, to: Role, t: f32) -> Role {
-        let near = t.clamp(0.0, 1.0) < 0.5;
-        let kind = if near || to.kind == Kind::Ground {
-            self.kind
+    fn rgb(self) -> Rgb {
+        let a = slot_rgb(self.a);
+        if self.t == 0 {
+            a
         } else {
-            to.kind
-        };
+            a.blend(slot_rgb(self.b), f32::from(self.t) / 100.0)
+        }
+    }
+
+    fn kind(self) -> Kind {
+        kind_of(self.term)
+    }
+
+    /// `t` of the way from `self` (a plain role) to `to` (0 = self, 1 = to). In the terminal theme
+    /// there is no in between: what is closer to `self` is `self` dimmed, else `to`.
+    pub fn blend(self, to: Role, t: f32) -> Role {
+        let t = t.clamp(0.0, 1.0);
+        let pct = (t * 100.0).round() as u8;
+        let near = t < 0.5;
+        let to_ground = to.kind() == Kind::Ground;
+        let keep = near || to_ground;
         Role {
-            rgb: self.rgb.blend(to.rgb, t),
-            kind,
-            dim: if near || to.kind == Kind::Ground {
-                self.dim || t >= 0.25
+            a: self.a,
+            b: if pct == 0 || self.a == to.a {
+                self.a
             } else {
-                to.dim
+                to.a
             },
+            t: if self.a == to.a { 0 } else { pct },
+            term: if keep { self.term } else { to.term },
+            dim: if keep { self.dim || t >= 0.25 } else { to.dim },
         }
     }
 
@@ -152,33 +530,32 @@ impl Role {
     /// As a foreground colour (no DIM in it: prefer `fg`).
     pub fn color(self) -> Color {
         match theme() {
-            Theme::Cyberpunk => paint(self.rgb, false),
-            Theme::Terminal => match self.kind {
+            Theme::Terminal => match self.kind() {
                 Kind::Fg(c) => c,
-                _ => Color::Reset,
+                Kind::Ground => Color::Reset,
             },
+            _ => paint(self.rgb(), false),
         }
     }
 
     /// As a background colour (the terminal's own for the roles that are none).
     pub fn bg_color(self) -> Color {
         match theme() {
-            Theme::Cyberpunk => paint(self.rgb, true),
-            Theme::Terminal => match self.kind {
+            Theme::Terminal => match self.kind() {
                 Kind::Fg(c) if c != Color::Reset => c,
                 _ => Color::Reset,
             },
+            _ => paint(self.rgb(), true),
         }
     }
 
     /// As a foreground.
     pub fn fg(self) -> Style {
         match theme() {
-            Theme::Cyberpunk => Style::new().fg(paint(self.rgb, false)),
             Theme::Terminal => {
-                let st = match self.kind {
+                let st = match self.kind() {
                     Kind::Fg(c) => Style::new().fg(c),
-                    _ => Style::new(),
+                    Kind::Ground => Style::new(),
                 };
                 if self.dim {
                     st.add_modifier(Modifier::DIM)
@@ -186,35 +563,32 @@ impl Role {
                     st
                 }
             }
+            _ => Style::new().fg(paint(self.rgb(), false)),
         }
     }
 
-    /// As a surface: a background colour; the terminal has its own, only the cursor row is
-    /// the colours swapped.
+    /// As a surface: a background colour; the terminal has its own and no fill.
     pub fn bg_style(self) -> Style {
         match theme() {
-            Theme::Cyberpunk => Style::new().bg(paint(self.rgb, true)),
-            Theme::Terminal => match self.kind {
-                Kind::Hilite => Style::new().add_modifier(Modifier::REVERSED),
+            Theme::Terminal => match self.kind() {
                 Kind::Fg(c) if c != Color::Reset => Style::new().bg(c),
                 _ => Style::new(),
             },
+            _ => Style::new().bg(paint(self.rgb(), true)),
         }
     }
 
-    /// Foreground `self` on background `bg`. The terminal draws the surfaces `BG` and `BAND` as
-    /// its own ground, the cursor row swapped, and `BG` on a colour as that colour swapped (a
-    /// button).
+    /// Foreground `self` on background `bg`. The terminal draws the surfaces as its own ground (no
+    /// fill), and `BG` on a colour as that colour swapped (a chip).
     pub fn on(self, bg: Role) -> Style {
         match theme() {
-            Theme::Cyberpunk => Style::new()
-                .fg(paint(self.rgb, false))
-                .bg(paint(bg.rgb, true)),
-            Theme::Terminal => match (self.kind, bg.kind) {
+            Theme::Terminal => match (self.kind(), bg.kind()) {
                 (Kind::Ground, Kind::Fg(_)) => bg.fg().add_modifier(Modifier::REVERSED),
-                (_, Kind::Hilite) => self.fg().add_modifier(Modifier::REVERSED),
                 _ => self.fg(),
             },
+            _ => Style::new()
+                .fg(paint(self.rgb(), false))
+                .bg(paint(bg.rgb(), true)),
         }
     }
 }
@@ -246,7 +620,7 @@ pub fn mode() -> Mode {
     }
 }
 
-/// The setting `color` (of the theme `cyberpunk` and of Home): `auto`, `truecolor`, `256` or `16`.
+/// The setting `color` (of the RGB themes): `auto`, `truecolor`, `256` or `16`.
 pub fn set_mode(setting: &str) {
     let v = match setting {
         "truecolor" => 0,
@@ -308,11 +682,10 @@ fn paint(c: Rgb, bg: bool) -> Color {
         Mode::True => Color::Rgb(c.0, c.1, c.2),
         Mode::Palette256 => indexed(c),
         Mode::Ansi16 => {
-            // The ground is the terminal's own; a band is the one grey that shows on it.
-            if bg && c == BG.rgb {
+            // The ground and the surfaces on it are the terminal's own: 16 colours have no fills.
+            let ground = slot_rgb(Slot::Bg);
+            if bg && dist(c, ground) <= dist(slot_rgb(Slot::Hilite), ground) {
                 Color::Reset
-            } else if bg && dist(c, BG.rgb) < 2 * dist(BORDER.rgb, BG.rgb) {
-                Color::DarkGray
             } else {
                 ANSI.iter()
                     .min_by_key(|(_, a)| dist(*a, c))
@@ -326,8 +699,8 @@ fn paint(c: Rgb, bg: bool) -> Color {
 /// terminal's own in its theme).
 pub fn ground() -> Style {
     match theme() {
-        Theme::Cyberpunk => Style::new().fg(TEXT.color()).bg(BG.bg_color()),
         Theme::Terminal => Style::new(),
+        _ => Style::new().fg(TEXT.color()).bg(BG.bg_color()),
     }
 }
 
@@ -336,17 +709,59 @@ pub fn wash(buf: &mut Buffer, area: Rect) {
     buf.set_style(area, ground());
 }
 
-/// `line` as the row under the cursor, whatever colours it has: in the terminal theme the colours
-/// swapped, and every span plain (a row of several colours swapped is a patchwork).
-pub fn lift(mut line: ratatui::text::Line<'static>) -> ratatui::text::Line<'static> {
-    if theme() == Theme::Terminal {
-        for s in &mut line.spans {
-            s.style.fg = None;
-            s.style.bg = None;
-            s.style.add_modifier.remove(Modifier::DIM);
+/// `line` as the selected row: the `HILITE` surface behind it, every span keeping its own colour (a
+/// status dot stays green on it, never inverted). Without surfaces (`terminal`) the row is BOLD, and
+/// its marker (see `layout::selectable`) tells the rest.
+pub fn lift(line: Line<'static>) -> Line<'static> {
+    if theme().has_surfaces() {
+        line.style(HILITE.bg_style())
+    } else {
+        line.style(Style::new().add_modifier(Modifier::BOLD))
+    }
+}
+
+/// `line` as the row under the pointer: the `HOVER` surface (nothing without surfaces).
+pub fn hover(line: Line<'static>) -> Line<'static> {
+    if theme().has_surfaces() {
+        line.style(HOVER.bg_style())
+    } else {
+        line
+    }
+}
+
+/// The pointer is over the cells of `area`: the `HOVER` surface under them, except where the selection
+/// already is (it stays the stronger). Without surfaces (`terminal`) the plain text under it turns
+/// the accent (a status colour stays what it is).
+pub fn hover_cells(buf: &mut Buffer, area: Rect) {
+    if !theme().has_surfaces() {
+        let accent = ACCENT.color();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                if let Some(cell) = buf.cell_mut((x, y)).filter(|c| c.fg == Color::Reset) {
+                    cell.set_fg(accent);
+                }
+            }
+        }
+        return;
+    }
+    let (sel, hov) = (HILITE.bg_color(), HOVER.bg_color());
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if let Some(cell) = buf.cell_mut((x, y)).filter(|c| c.bg != sel) {
+                cell.set_bg(hov);
+            }
         }
     }
-    line.style(HILITE.bg_style())
+}
+
+/// Text selected with the pointer: the `HILITE` surface behind it; without surfaces (`terminal`)
+/// the colours swapped, the one way left to show a selection there (the only REVERSED of the TUI).
+pub fn select_cells(buf: &mut Buffer, area: Rect) {
+    if theme().has_surfaces() {
+        buf.set_style(area, HILITE.bg_style());
+    } else {
+        buf.set_style(area, Style::new().add_modifier(Modifier::REVERSED));
+    }
 }
 
 /// What is behind a layer: faded toward the ground (true colour), else just dimmed.
@@ -355,9 +770,10 @@ pub fn fade(buf: &mut Buffer, area: Rect, t: f32) {
         buf.set_style(area, Style::new().add_modifier(Modifier::DIM));
         return;
     }
+    let ground = slot_rgb(Slot::Bg);
     let mix = |c: Color| match c {
         Color::Rgb(r, g, b) => {
-            let m = Rgb(r, g, b).blend(BG.rgb, t);
+            let m = Rgb(r, g, b).blend(ground, t);
             Color::Rgb(m.0, m.1, m.2)
         }
         c => c,
@@ -387,7 +803,7 @@ pub fn context(pct: f32) -> Role {
         let ((a, ca), (b, cb)) = (w[0], w[1]);
         if pct < b {
             let mut r = ca.blend(cb, (pct - a) / (b - a));
-            r.kind = ca.kind;
+            r.term = ca.term;
             r.dim = ca.dim;
             return r;
         }
@@ -399,15 +815,40 @@ pub fn context(pct: f32) -> Role {
 mod tests {
     use super::*;
 
+    const ALL: [Role; 21] = [
+        BG,
+        RAISED,
+        BAND,
+        HILITE,
+        HOVER,
+        BORDER,
+        BORDER_FOCUS,
+        BAR,
+        TEXT,
+        SECONDARY,
+        MUTED,
+        DIM,
+        FAINT,
+        ACCENT,
+        BRAND,
+        ERROR,
+        OK,
+        WARNING,
+        RUNNING,
+        CODE,
+        PATH,
+    ];
+
     #[test]
     fn blend_goes_from_one_colour_to_the_other() {
-        assert_eq!(TEXT.rgb.blend(BG.rgb, 0.0), TEXT.rgb);
-        assert_eq!(TEXT.rgb.blend(BG.rgb, 1.0), BG.rgb);
+        let (t, bg) = (slot_rgb(Slot::Text), slot_rgb(Slot::Bg));
+        assert_eq!(t.blend(bg, 0.0), t);
+        assert_eq!(t.blend(bg, 1.0), bg);
         assert_eq!(
             Rgb(0, 100, 200).blend(Rgb(100, 200, 0), 0.5),
             Rgb(50, 150, 100)
         );
-        assert_eq!(TEXT.rgb.blend(BG.rgb, 7.0), BG.rgb, "t is clamped");
+        assert_eq!(t.blend(bg, 7.0), bg, "t is clamped");
     }
 
     #[test]
@@ -415,9 +856,11 @@ mod tests {
         assert_eq!(indexed(Rgb(255, 255, 255)), Color::Indexed(231));
         assert_eq!(indexed(Rgb(255, 0, 0)), Color::Indexed(196));
         // Near grey takes the grey ramp, where the cube is coarse.
-        assert!(matches!(indexed(BG.rgb), Color::Indexed(232..=255)));
-        assert!(matches!(indexed(BAND.rgb), Color::Indexed(232..=255)));
-        assert!(matches!(indexed(ACCENT.rgb), Color::Indexed(16..=231)));
+        scoped(Theme::Cyberpunk, || {
+            assert!(matches!(indexed(BG.rgb()), Color::Indexed(232..=255)));
+            assert!(matches!(indexed(BAND.rgb()), Color::Indexed(232..=255)));
+            assert!(matches!(indexed(ACCENT.rgb()), Color::Indexed(16..=231)));
+        });
     }
 
     #[test]
@@ -430,26 +873,47 @@ mod tests {
     }
 
     #[test]
+    fn the_names_match_the_palettes_and_every_name_parses() {
+        assert_eq!(NAMES.len(), PALETTES.len());
+        for (i, n) in NAMES.iter().enumerate() {
+            assert_eq!(PALETTES[i].id, *n);
+            assert_eq!(Theme::by_name(n).map(|t| t.palette().id), Some(*n));
+        }
+        assert_eq!(Theme::Terminal.palette().id, "terminal");
+        assert_eq!(Theme::Cyberpunk.palette().id, "cyberpunk");
+        assert!(Theme::by_name("neon").is_none());
+    }
+
+    #[test]
+    fn the_surfaces_are_a_ladder_in_every_theme() {
+        for p in &PALETTES[1..] {
+            let bg = p.c[Slot::Bg as usize];
+            let d = |s: Slot| dist(p.c[s as usize], bg);
+            assert!(d(Slot::Raised) < d(Slot::Band), "{}", p.id);
+            assert!(d(Slot::Band) <= d(Slot::Hover), "{}", p.id);
+            assert!(
+                d(Slot::Hover) < d(Slot::Hilite),
+                "{}: hover under selection",
+                p.id
+            );
+            // Text reads on the ground and on the selection.
+            let t = p.c[Slot::Text as usize];
+            assert!(dist(t, bg) > 3 * d(Slot::Hilite), "{}", p.id);
+            assert!(
+                dist(p.c[Slot::Muted as usize], p.c[Slot::Hilite as usize]) > 1500,
+                "{}",
+                p.id
+            );
+            // Light themes have a light ground.
+            let lum = |c: Rgb| u32::from(c.0) + u32::from(c.1) + u32::from(c.2);
+            assert_eq!(lum(bg) > 384, !p.dark, "{}", p.id);
+        }
+    }
+
+    #[test]
     fn the_terminal_theme_uses_ansi_colours_and_modifiers_only() {
         scoped(Theme::Terminal, || {
-            for r in [
-                BG,
-                BAND,
-                HILITE,
-                BORDER,
-                BORDER_FOCUS,
-                TEXT,
-                SECONDARY,
-                MUTED,
-                DIM,
-                FAINT,
-                ACCENT,
-                BRAND,
-                ERROR,
-                OK,
-                WARNING,
-                PATH,
-            ] {
+            for r in ALL {
                 for st in [
                     r.fg(),
                     r.on(BAND),
@@ -464,11 +928,16 @@ mod tests {
                             "{r:?} {st:?}"
                         );
                     }
+                    assert!(
+                        !st.add_modifier.contains(Modifier::REVERSED)
+                            || [BG, RAISED, BAND, HILITE, HOVER].contains(&r),
+                        "{r:?}"
+                    );
                 }
             }
             assert_eq!(ACCENT.fg().fg, Some(Color::Cyan));
             assert!(MUTED.fg().add_modifier.contains(Modifier::DIM));
-            assert!(HILITE.on(HILITE).add_modifier.contains(Modifier::REVERSED));
+            assert_eq!(HILITE.bg_style(), Style::new(), "no fill, no white block");
             assert_eq!(TEXT.on(BAND), TEXT.fg(), "no band in the terminal");
             assert_eq!(context(60.0).fg().fg, Some(Color::Cyan));
             assert_eq!(context(90.0).fg().fg, Some(Color::Yellow));
@@ -479,5 +948,24 @@ mod tests {
                 Some(Color::Rgb(..) | Color::Indexed(_))
             ));
         });
+    }
+
+    #[test]
+    fn a_selected_row_keeps_the_colours_of_its_spans() {
+        use ratatui::text::Span;
+        for t in [Theme::Terminal, Theme::Cyberpunk] {
+            scoped(t, || {
+                let line = lift(Line::from(vec![
+                    Span::styled("●", OK.fg()),
+                    Span::raw(" x"),
+                ]));
+                assert_eq!(
+                    line.spans[0].style,
+                    OK.fg(),
+                    "{t:?}: the dot keeps its colour"
+                );
+                assert!(!line.style.add_modifier.contains(Modifier::REVERSED));
+            });
+        }
     }
 }

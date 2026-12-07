@@ -42,9 +42,8 @@ fn the_hint_replaces_only_the_tip_row_at_every_width() {
         assert!(!line.contains("Tip: "), "{w}x{h}: {line}");
         assert!(line.contains("rip setup skill"), "{w}x{h}: {line}");
         assert!(line.contains("rip doctor"), "{w}x{h}: {line}");
-        // Logo block, version, tagline and the menu are all still there.
+        // Logo block, tagline and the menu are all still there (the version only in the header).
         let text = hinted.join("\n");
-        assert!(text.contains("RipperDoc") && text.contains(env!("CARGO_PKG_VERSION")));
         assert!(text.contains(logo::tagline(0.0, false)) && text.contains("New thread"));
     }
 }

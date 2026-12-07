@@ -16,9 +16,10 @@ mod edit;
 mod feel;
 mod history;
 mod hosts;
-mod icons;
+pub(crate) mod icons;
 mod image;
 mod keys;
+mod layout;
 mod links;
 mod lists;
 pub(crate) mod logo;
@@ -35,6 +36,8 @@ mod tests;
 mod tests_ask;
 #[cfg(test)]
 mod tests_complete;
+#[cfg(test)]
+mod tests_design;
 #[cfg(test)]
 mod tests_diff;
 #[cfg(test)]

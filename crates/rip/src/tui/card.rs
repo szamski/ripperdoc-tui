@@ -1,7 +1,7 @@
 //! What the approval card and the question card share: a rail in the colour of the card, two
 //! blank columns, then the content (so it starts at column 3), and rows that are tapped whole.
-//! The surface is a band in the cyberpunk theme; the terminal theme has none, and its picked row is
-//! the colours swapped.
+//! The surface is a band in the themes with surfaces; the terminal theme has none, and its picked row
+//! is bold (its marker and the key tell the rest).
 
 use super::{
     Hit,
@@ -66,11 +66,7 @@ pub fn option(
         let st = role.on(surface);
         spans.push(Span::styled(
             text.clone(),
-            if picked && *role == th::TEXT {
-                st.bold()
-            } else {
-                st
-            },
+            if picked { st.bold() } else { st },
         ));
     }
     let used: usize = spans.iter().map(Span::width).sum();

@@ -3,7 +3,9 @@
 //! of options, the chosen one in brackets; `App::apply_model` sends it to ripd (`thread.switch`).
 
 use super::{
-    Hit, settings, theme as th,
+    Hit,
+    layout::{self, pad_x},
+    settings, theme as th,
     ui::{clip, hints, short_path, wrap},
 };
 use ratatui::{
@@ -12,7 +14,7 @@ use ratatui::{
     layout::Rect,
     style::{Modifier, Style},
     text::Line,
-    widgets::{Block, BorderType, Clear, Paragraph},
+    widgets::Paragraph,
 };
 use rip_proto::{CLAUDE_EFFORTS, CLAUDE_MODELS, Provider, Thread, orch::ProviderChoice};
 use std::cell::RefCell;
@@ -466,34 +468,21 @@ pub fn draw(
         w,
         h,
     );
-    f.render_widget(Clear, layer);
-    th::wash(f.buffer_mut(), layer);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(th::BORDER_FOCUS.fg())
-        .title(Line::styled(
-            if p.next {
-                " New threads "
-            } else {
-                " Agent & model "
-            },
-            th::TEXT.fg().bold(),
-        ))
-        .title(Line::styled(" [x] ", th::MUTED.fg()).right_aligned());
-    let frame = block.inner(layer);
-    f.render_widget(block, layer);
+    let layout::Card { frame, inner } = layout::card(
+        f,
+        layer,
+        if p.next {
+            "New threads"
+        } else {
+            "Agent & model"
+        },
+        true,
+    );
     let mut hit = hits.borrow_mut();
     hit.push((
         Rect::new(layer.right().saturating_sub(6), layer.y, 5, 1),
         Hit::SettingsClose,
     ));
-    // Padding, like Settings: two columns each side, a blank row on top.
-    let inner = Rect::new(
-        frame.x + 2,
-        frame.y + 1,
-        frame.width.saturating_sub(4),
-        frame.height.saturating_sub(1),
-    );
     let iw = inner.width as usize;
 
     // `Label ········ value ‹ ›`: ←→ changes it, a tap on the arrow does, a tap on the rest goes on.
@@ -510,9 +499,15 @@ pub fn draw(
                 o.clone()
             }
         });
-        let at = Rect::new(inner.x, y, inner.width, 1);
+        let at = Rect::new(frame.x, y, frame.width, 1);
         f.render_widget(
-            settings::line(label, &value, (p.row == row, dim), iw, " ‹ ›"),
+            settings::line(
+                label,
+                &value,
+                (p.row == row, dim),
+                frame.width as usize,
+                " ‹ ›",
+            ),
             at,
         );
         let (prev, next) = (p.step_to(row, -1), p.step_to(row, 1));
@@ -521,7 +516,12 @@ pub fn draw(
             Rect::new(frame.x, y, frame.width, 1),
             Hit::ModelOpt(row, next),
         ));
-        let back = Rect::new(inner.right().saturating_sub(4), y, 2, 1);
+        let back = Rect::new(
+            frame.right().saturating_sub(pad_x(frame.width) + 3),
+            y,
+            2,
+            1,
+        );
         hit.push((back, Hit::ModelOpt(row, prev)));
         y += 1;
     }

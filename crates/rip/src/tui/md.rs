@@ -108,7 +108,7 @@ impl Renderer {
             },
             Event::Code(t) => self
                 .segs
-                .push((t.into_string(), self.cur().patch(th::PATH.fg()))),
+                .push((t.into_string(), self.cur().patch(th::CODE.fg()))),
             // No HTML here: a tag is shown as the text it is.
             Event::Html(t) | Event::InlineHtml(t) => self.text(&t),
             Event::SoftBreak => self.text(" "),
@@ -207,7 +207,7 @@ impl Renderer {
             Tag::Strikethrough => self.style.push(self.cur().crossed_out()),
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
                 self.style
-                    .push(self.cur().patch(th::ACCENT.fg()).underlined());
+                    .push(self.cur().patch(th::LINK.fg()).underlined());
                 self.links.push((dest_url.into_string(), self.segs.len()));
             }
             Tag::Table(aligns) => {

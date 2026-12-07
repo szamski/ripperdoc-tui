@@ -268,7 +268,7 @@ impl App {
         if let Some(at) = at {
             if let Some((r, _)) = self.fx.links.iter().find(|(r, _)| r.contains(at)) {
                 f.buffer_mut()
-                    .set_style(*r, th::ACCENT.fg().add_modifier(Modifier::UNDERLINED));
+                    .set_style(*r, th::LINK.fg().add_modifier(Modifier::UNDERLINED));
             } else if let Some((r, h)) = self
                 .hits
                 .borrow()
@@ -277,7 +277,7 @@ impl App {
                 .find(|(r, _)| r.contains(at))
                 && !matches!(h, Hit::Input | Hit::Bar(_) | Hit::Menu(_) | Hit::Image(_))
             {
-                f.buffer_mut().set_style(*r, th::HILITE.bg_style());
+                th::hover_cells(f.buffer_mut(), *r);
             }
         }
         if self.fx.caps.links {

@@ -222,12 +222,7 @@ pub fn draw(f: &mut Frame, v: &LView) {
     for n in v.nodes {
         let c = n.cmd.map(|i| &v.cmds[i]);
         let (glyph, gs, word, ws) = match n.state {
-            St::Running => (
-                SPIN[v.tick as usize % SPIN.len()],
-                p.run.add_modifier(bold),
-                "running",
-                p.run,
-            ),
+            St::Running => (spinner(v.tick), p.run.add_modifier(bold), "running", p.run),
             St::Approval => ("!", p.attn.add_modifier(bold), "approval", p.attn),
             St::Idle => ("○", p.muted, "idle", p.muted),
             St::Failed => ("✕", p.fail.add_modifier(bold), "failed", p.fail),
@@ -354,11 +349,7 @@ pub fn event_loop(term: &mut ratatui::DefaultTerminal, client: &str, log: &Path)
         let text = std::fs::read(log).unwrap_or_default();
         let cmds = parse(&String::from_utf8_lossy(&text));
         let nodes = tree(&cmds, &info, now);
-        let pal = if rip_proto::config_value(&cfg_home, "theme").as_deref() == Some("cyberpunk") {
-            Palette::brand()
-        } else {
-            Palette::ansi()
-        };
+        let pal = Palette::themed(&rip_proto::config_value(&cfg_home, "theme").unwrap_or_default());
         let view = LView {
             cmds: &cmds,
             nodes: &nodes,

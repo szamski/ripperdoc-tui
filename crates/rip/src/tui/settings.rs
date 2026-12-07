@@ -6,7 +6,7 @@
 
 use super::{
     Hit,
-    icons::{Icon, icon},
+    layout::{self, RowState, pad_x, section_title, selectable},
     theme as th,
     ui::{clip, hints, wrap},
 };
@@ -16,7 +16,7 @@ use ratatui::{
     layout::{Constraint, Layout, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear, Paragraph},
+    widgets::Paragraph,
 };
 use std::{cell::RefCell, path::Path};
 
@@ -72,15 +72,15 @@ pub const ROWS: [Row; 24] = [
         name: "Color mode",
         kind: Kind::Choice(&["auto", "truecolor", "256", "16"]),
         default: "auto",
-        tip: "Cyberpunk and Home: auto reads COLORTERM; 256 or 16 if colours are off.",
+        tip: "Fixed themes: auto reads COLORTERM; 256 or 16 if colours are off.",
     },
     Row {
         section: "Appearance",
         key: "theme",
         name: "Theme",
-        kind: Kind::Choice(&["terminal", "cyberpunk"]),
+        kind: Kind::Choice(th::NAMES),
         default: "terminal",
-        tip: "terminal: your terminal's own colours. cyberpunk: neon. Home stays neon.",
+        tip: "terminal: your terminal's colours. Others: fixed palettes.",
     },
     Row {
         section: "Appearance",
@@ -390,12 +390,10 @@ mod tests;
 
 /// The widest the layer gets; on a narrower terminal it takes the whole width.
 const WIDE: u16 = 76;
-/// Columns of padding inside the frame, left and right.
-const PAD: u16 = 2;
 
-/// `› Name            value ›` in `w` columns; the name gives way when the line is too short. The
-/// picked row is lifted off the list (the colours swapped in the terminal theme); only there the
-/// marker and the value are in the accent. `arrows` close the row (` ›`, ` ‹ ›`).
+/// `❯ Name            value ›` in `w` columns, full width (`layout::selectable`); the name gives
+/// way when the line is too short. The picked row is lifted off the list and its value is in the
+/// accent. `arrows` close the row (` ›`, ` ‹ ›`).
 pub fn line(
     name: &str,
     value: &str,
@@ -404,21 +402,14 @@ pub fn line(
     arrows: &str,
 ) -> Line<'static> {
     let tail = value.chars().count() + arrows.chars().count();
-    let name = clip(name, w.saturating_sub(2 + tail + 1).max(1));
-    let gap = w.saturating_sub(2 + name.chars().count() + tail);
-    let mark = if on {
-        th::ACCENT.fg().bold()
-    } else {
-        th::MUTED.fg()
-    };
+    let pad = pad_x(w as u16) as usize;
+    let name = clip(name, w.saturating_sub(2 * pad + 2 + tail + 1).max(1));
     let text = if dim { th::MUTED } else { th::TEXT };
-    let line = Line::from(vec![
-        Span::styled(
-            format!("{} ", if on { icon(Icon::Select) } else { " ".into() }),
-            mark,
-        ),
-        Span::styled(name, if on { text.fg().bold() } else { text.fg() }),
-        Span::raw(" ".repeat(gap)),
+    let left = vec![Span::styled(
+        name,
+        if on { text.fg().bold() } else { text.fg() },
+    )];
+    let right = vec![
         Span::styled(
             value.to_string(),
             match (on, dim) {
@@ -428,21 +419,24 @@ pub fn line(
             },
         ),
         Span::styled(arrows.to_string(), th::MUTED.fg()),
-    ]);
-    if on { th::lift(line) } else { line }
+    ];
+    let state = if on {
+        RowState::Selected
+    } else {
+        RowState::Rest
+    };
+    selectable(left, right, w, pad, state)
+}
+
+/// `  Appearance ──────────`: the section's name, then a rule to the edge, inside the padding.
+fn heading(name: &str, w: usize, pad: usize) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ".repeat(pad))];
+    spans.extend(section_title(name, w.saturating_sub(2 * pad)).spans);
+    Line::from(spans)
 }
 
 fn row_line(r: &Row, value: &str, state: (bool, bool), w: usize) -> Line<'static> {
     line(r.name, value, state, w, " ›")
-}
-
-/// `Appearance ──────────`: the section's name, then a rule to the edge.
-fn heading(name: &str, w: usize) -> Line<'static> {
-    let rule = w.saturating_sub(name.chars().count() + 1);
-    Line::from(vec![
-        Span::styled(name.to_string(), th::MUTED.fg().bold()),
-        Span::styled(format!(" {}", "─".repeat(rule)), th::BORDER.fg()),
-    ])
 }
 
 /// Draws the layer over what the frame already shows (dimmed). Tall enough for every row, so it
@@ -463,7 +457,7 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
             wrap(
                 &mut rows,
                 r.tip,
-                (w as usize).saturating_sub(2 + 2 * PAD as usize + 1),
+                (w as usize).saturating_sub(2 + 2 * pad_x(w) as usize + 1),
                 Style::new(),
                 "",
             );
@@ -483,28 +477,13 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         w,
         h,
     );
-    f.render_widget(Clear, layer);
-    th::wash(f.buffer_mut(), layer);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(th::BORDER_FOCUS.fg())
-        .title(Line::styled(" Settings ", th::TEXT.fg().bold()))
-        .title(Line::styled(" [x] ", th::MUTED.fg()).right_aligned());
-    let frame = block.inner(layer);
-    f.render_widget(block, layer);
+    let layout::Card { frame, inner } = layout::card(f, layer, "Settings", true);
     // The ` [x] ` in the top border (right-aligned inside the corner).
     let mut hit = hits.borrow_mut();
     hit.push((
         Rect::new(layer.right().saturating_sub(6), layer.y, 5, 1),
         Hit::SettingsClose,
     ));
-    // Padding: two columns each side, a blank row on top.
-    let inner = Rect::new(
-        frame.x + PAD,
-        frame.y + 1,
-        frame.width.saturating_sub(2 * PAD),
-        frame.height.saturating_sub(1),
-    );
     let iw = inner.width as usize;
     let [search_a, rule_a, list_a, tip_a, hint_a] = Layout::vertical([
         Constraint::Length(1),
@@ -553,7 +532,11 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         f.set_cursor_position((search_a.x + 2 + shown.chars().count() as u16, search_a.y));
     }
 
-    // The list: a heading before the first row of each section, a blank row between sections.
+    // The list: a heading before the first row of each section, a blank row between sections. The
+    // rows span the frame (the highlight reaches both edges, the text keeps its padding).
+    let pad = pad_x(frame.width) as usize;
+    let fw = frame.width as usize;
+    let list_full = Rect::new(frame.x, list_a.y, frame.width, list_a.height);
     let (mut lines, mut at, mut head_before, mut last) = (vec![], 0, false, "");
     let mut row_at = vec![];
     let notify_off = ROWS
@@ -567,7 +550,7 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
             if !lines.is_empty() {
                 lines.push(Line::default());
             }
-            lines.push(heading(r.section, iw));
+            lines.push(heading(r.section, fw, pad));
             last = r.section;
         }
         if pos == sel {
@@ -576,10 +559,13 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         row_at.push(lines.len());
         // With notifications off their details do nothing: they recede.
         let dim = r.section == "Notifications" && r.key != "notify" && notify_off;
-        lines.push(row_line(r, &s.values[i], (pos == sel, dim), iw));
+        lines.push(row_line(r, &s.values[i], (pos == sel, dim), fw));
     }
     if lines.is_empty() {
-        lines.push(Line::styled("no matching settings", th::MUTED.fg()));
+        lines.push(Line::styled(
+            format!("{}no matching settings", " ".repeat(pad)),
+            th::MUTED.fg(),
+        ));
     }
     let rows = list_a.height as usize;
     let mut first = (at + 1).saturating_sub(rows);
@@ -589,10 +575,10 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
     let total = lines.len();
     f.render_widget(
         Paragraph::new(lines.into_iter().skip(first).take(rows).collect::<Vec<_>>()),
-        list_a,
+        list_full,
     );
     // More rows above or below than fit: an arrow in the last cell of the first / last row.
-    let edge = list_a.right().saturating_sub(1);
+    let edge = list_full.right().saturating_sub(pad as u16 + 1);
     if first > 0 && list_a.height > 0 {
         f.render_widget(
             Line::styled("▲", th::MUTED.fg()),

@@ -4,8 +4,9 @@
 //! the prompt; `State` keeps the selection and what was dismissed, `popup` ranks.
 
 use super::{
-    icons::{Icon, icon},
-    keys, theme as th,
+    keys,
+    layout::{self, RowState, pad_x, selectable},
+    theme as th,
     ui::clip,
 };
 use ratatui::{
@@ -13,7 +14,7 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::Rect,
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear, Paragraph},
+    widgets::Paragraph,
 };
 use rip_proto::{AgentCommand, AgentCommands};
 use std::{
@@ -630,14 +631,10 @@ pub fn draw(f: &mut Frame, input: Rect, p: Option<&Popup>) {
         Kind::Skill => " skills ",
         Kind::File => " files ",
     };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(th::BORDER_FOCUS.fg())
-        .title(Span::styled(title, th::ACCENT.fg().bold()));
-    f.render_widget(Clear, area);
-    th::wash(f.buffer_mut(), area);
-    let w = area.width as usize - 2;
-    let rows = (h - 2) as usize;
+    let layout::Card { frame, .. } = layout::card(f, area, title.trim(), false);
+    let w = frame.width as usize;
+    let pad = pad_x(area.width) as usize;
+    let rows = frame.height as usize;
     let first = (p.sel + 1).saturating_sub(rows);
     let shown = || p.rows.iter().enumerate().skip(first).take(rows);
     let col = shown()
@@ -645,18 +642,18 @@ pub fn draw(f: &mut Frame, input: Rect, p: Option<&Popup>) {
         .map(|(_, e)| e.label.width())
         .max()
         .unwrap_or(0)
-        .min(w.saturating_sub(2) * 2 / 3);
+        .min(w.saturating_sub(2 * pad + 2) * 2 / 3);
     let lines: Vec<Line> = shown()
-        .map(|(i, e)| row(e, i == p.sel, w, p.kind == Kind::File, col))
+        .map(|(i, e)| row(e, i == p.sel, w, pad, p.kind == Kind::File, col))
         .collect();
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    f.render_widget(Paragraph::new(lines), frame);
 }
 
-fn row(e: &Entry, on: bool, w: usize, path: bool, col: usize) -> Line<'static> {
-    // `▸ label  detail`: the details line up in a column as wide as the longest visible label
+fn row(e: &Entry, on: bool, w: usize, pad: usize, path: bool, col: usize) -> Line<'static> {
+    // `❯ label  detail`: the details line up in a column as wide as the longest visible label
     // (at most two thirds of the row); a row without one may use the whole width, and when less
     // than 10 columns are left for the details, none are shown (the names matter more).
-    let room = w.saturating_sub(2);
+    let room = w.saturating_sub(2 * pad + 2);
     let detail_w = room.saturating_sub(col + 2);
     let show = !e.detail.is_empty() && detail_w >= 10;
     let label_w = if show { col } else { room };
@@ -666,29 +663,23 @@ fn row(e: &Entry, on: bool, w: usize, path: bool, col: usize) -> Line<'static> {
         clip(&e.label, label_w)
     };
     let left = label.width();
-    let detail = if !show {
-        String::new()
-    } else {
-        format!(
-            "{}  {}",
-            " ".repeat(col.saturating_sub(left)),
-            clip(&e.detail, detail_w)
-        )
-    };
-    let pad = " ".repeat(room.saturating_sub(left + detail.width()));
-    if on {
-        let s = th::ACCENT.on(th::HILITE).bold();
-        Line::from(vec![Span::styled(
-            format!("{} {label}{detail}{pad}", icon(Icon::Select)),
-            s,
-        )])
-    } else {
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled(label, th::TEXT.fg()),
-            Span::styled(detail, th::MUTED.fg()),
-        ])
+    let mut spans = vec![Span::styled(label, th::TEXT.fg())];
+    if show {
+        spans.push(Span::styled(
+            format!(
+                "{}  {}",
+                " ".repeat(col.saturating_sub(left)),
+                clip(&e.detail, detail_w)
+            ),
+            th::MUTED.fg(),
+        ));
     }
+    let state = if on {
+        RowState::Selected
+    } else {
+        RowState::Rest
+    };
+    selectable(spans, vec![], w, pad, state)
 }
 
 #[cfg(test)]
@@ -1123,8 +1114,14 @@ mod tests {
                 "{rows:#?}"
             );
             assert!(rows[19].starts_with('╰'));
-            assert!(rows[11].starts_with("│❯ /command-number-0"), "{}", rows[11]);
-            assert!(rows[12].starts_with("│  /command-number-1"));
+            // Padding, the marker on the picked row, the name.
+            let pad = " ".repeat(if w >= 60 { 2 } else { 1 });
+            assert!(
+                rows[11].starts_with(&format!("│{pad}❯ /command-number-0")),
+                "{}",
+                rows[11]
+            );
+            assert!(rows[12].starts_with(&format!("│{pad}  /command-number-1")));
             assert!(rows[9].is_empty() && rows[20].is_empty());
             for r in &rows {
                 assert!(r.width() <= w as usize, "{r:?}");
@@ -1149,7 +1146,7 @@ mod tests {
         assert_eq!(p.sel, 10);
         let rows = rows_of(&p, 60, 24, 20);
         assert!(
-            rows.iter().any(|r| r.starts_with("│❯ /command-number-10")),
+            rows.iter().any(|r| r.contains("❯ /command-number-10")),
             "{rows:#?}"
         );
         assert!(!rows.iter().any(|r| r.contains("command-number-0 ")));

@@ -221,13 +221,17 @@ fn slash_filters_rows_by_section_and_name() {
 }
 
 #[test]
-fn the_theme_row_starts_on_terminal_and_toggles_to_cyberpunk_and_back() {
+fn the_theme_row_starts_on_terminal_and_steps_through_every_theme_and_back() {
     let mut s = model();
     let t = index("theme");
     assert_eq!(s.values[t], "terminal");
-    assert!(matches!(s.step(t, 1), Outcome::Set("theme", v) if v == "cyberpunk"));
-    assert!(matches!(s.step(t, 1), Outcome::Set("theme", v) if v == "terminal"));
-    assert!(ROWS[t].valid("terminal") && ROWS[t].valid("cyberpunk") && !ROWS[t].valid("neon"));
+    for name in theme::NAMES.iter().skip(1).chain(theme::NAMES.first()) {
+        assert!(
+            matches!(s.step(t, 1), Outcome::Set("theme", v) if v == *name),
+            "{name}"
+        );
+    }
+    assert!(ROWS[t].valid("terminal") && ROWS[t].valid("nord") && !ROWS[t].valid("neon"));
 }
 
 #[test]
@@ -489,41 +493,41 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     let want = [
         "╭ Settings ──────────────────────────── [x] ╮",
         "│                                           │",
-        "│  / to search                       10/24  │",
-        "│  ───────────────────────────────────────  │",
-        "│  Appearance ────────────────────────────  │",
-        "│    Tool call density         collapsed ›  │",
-        "│    Animated logo                    on ›  │",
-        "│    Color mode                     auto ›  │",
-        "│    Theme                      terminal ›  │",
-        "│    Icons                       unicode ›  │",
+        "│ / to search                         10/24 │",
+        "│ ───────────────────────────────────────── │",
+        "│ Appearance ────────────────────────────── │",
+        "│   Tool call density           collapsed › │",
+        "│   Animated logo                      on › │",
+        "│   Color mode                       auto › │",
+        "│   Theme                        terminal › │",
+        "│   Icons                         unicode › │",
         "│                                           │",
-        "│  Mouse ─────────────────────────────────  │",
-        "│    Capture mouse                    on ›  │",
-        "│    Scroll lines                      3 ›  │",
+        "│ Mouse ─────────────────────────────────── │",
+        "│   Capture mouse                      on › │",
+        "│   Scroll lines                        3 › │",
         "│                                           │",
-        "│  Editor & Input ────────────────────────  │",
-        "│    Follow-up while working       steer ›  │",
-        "│    Permission mode (new)          auto ›  │",
-        "│  ❯ Agent (new threads)          claude ›  │",
+        "│ Editor & Input ────────────────────────── │",
+        "│   Follow-up while working         steer › │",
+        "│   Permission mode (new)            auto › │",
+        "│ ❯ Agent (new threads)            claude › │",
         "│                                           │",
-        "│  Threads ───────────────────────────────  │",
-        "│    Auto title                      off ›  │",
-        "│    Resume after limit               on ›  │",
-        "│    Snapshots                        on ›  │",
-        "│    Auto-archive (days)               7 ›  │",
-        "│    Worktree cleanup (days)           8 ›  │",
-        "│    Close agent windows after        10 ›  │",
-        "│    Run commands in Rex              on ›  │",
+        "│ Threads ───────────────────────────────── │",
+        "│   Auto title                        off › │",
+        "│   Resume after limit                 on › │",
+        "│   Snapshots                          on › │",
+        "│   Auto-archive (days)                 7 › │",
+        "│   Worktree cleanup (days)             8 › │",
+        "│   Close agent windows after          10 › │",
+        "│   Run commands in Rex                on › │",
         "│                                           │",
-        "│  Notifications ─────────────────────────  │",
-        "│    Notifications                    on ›  │",
-        "│    Sound                            on ▼  │",
+        "│ Notifications ─────────────────────────── │",
+        "│   Notifications                      on › │",
+        "│   Sound                              on ▼ │",
         "│                                           │",
-        "│  Who answers in a new thread. ctrl+p on   │",
-        "│  Home picks one for this session only.    │",
+        "│ Who answers in a new thread. ctrl+p on    │",
+        "│ Home picks one for this session only.     │",
         "│                                           │",
-        "│  ↑↓:nav │ Esc:close │ Space:toggle        │",
+        "│ ↑↓:nav │ Esc:close │ Space:toggle         │",
         "╰───────────────────────────────────────────╯",
     ];
     for (i, line) in want.iter().enumerate() {
@@ -533,15 +537,15 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
     let want = [
         "╭ Settings ──────────────────────────── [x] ╮",
         "│                                           │",
-        "│  / to search                       10/24  │",
-        "│  ───────────────────────────────────────  │",
-        "│    Permission mode (new)          auto ▲  │",
-        "│  ❯ Agent (new threads)          claude ▼  │",
+        "│ / to search                         10/24 │",
+        "│ ───────────────────────────────────────── │",
+        "│   Permission mode (new)            auto ▲ │",
+        "│ ❯ Agent (new threads)            claude ▼ │",
         "│                                           │",
-        "│  Who answers in a new thread. ctrl+p on   │",
-        "│  Home picks one for this session only.    │",
+        "│ Who answers in a new thread. ctrl+p on    │",
+        "│ Home picks one for this session only.     │",
         "│                                           │",
-        "│  ↑↓:nav │ Esc:close │ Space:toggle        │",
+        "│ ↑↓:nav │ Esc:close │ Space:toggle         │",
         "╰───────────────────────────────────────────╯",
     ];
     assert_eq!(render(&mut a, 45, 12), want);

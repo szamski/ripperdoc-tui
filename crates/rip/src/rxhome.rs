@@ -15,17 +15,13 @@
 mod label;
 mod lineage;
 
-use crate::tui::{
-    chat::{SPIN, duration},
-    theme as th,
-    ui::clip,
-};
+use crate::tui::{chat::duration, icons::spinner, theme as th, ui::clip};
 use anyhow::{Result, anyhow};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ratatui::{
     Frame,
     crossterm::event::{self, Event as Term, KeyCode, KeyEventKind, KeyModifiers},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -203,35 +199,28 @@ pub struct Palette {
 }
 
 impl Palette {
+    /// The terminal's own colours: the roles of the `terminal` theme.
+    #[cfg(test)]
     pub fn ansi() -> Self {
-        let c = |c: Color| Style::new().fg(c);
-        Self {
-            ok: c(Color::Green),
-            fail: c(Color::Red),
-            run: c(Color::Cyan),
-            fg: Style::new(),
-            muted: Style::new().add_modifier(Modifier::DIM),
-            dim: c(Color::DarkGray),
-            mark1: c(Color::Magenta),
-            mark2: c(Color::Yellow),
-            attn: c(Color::Yellow),
-        }
+        Self::of(th::Theme::Terminal)
     }
 
-    pub fn brand() -> Self {
-        th::scoped(th::Theme::Cyberpunk, || {
-            let c = |r: th::Role| Style::new().fg(r.color());
-            Self {
-                ok: c(th::OK),
-                fail: c(th::ERROR),
-                run: c(th::ACCENT),
-                fg: c(th::TEXT),
-                muted: c(th::MUTED),
-                dim: c(th::DIM),
-                mark1: c(th::ERROR),
-                mark2: c(th::BRAND),
-                attn: c(th::WARNING),
-            }
+    /// The roles of the named theme (the `theme` setting).
+    pub fn themed(name: &str) -> Self {
+        Self::of(th::Theme::by_name(name).unwrap_or(th::Theme::Terminal))
+    }
+
+    fn of(theme: th::Theme) -> Self {
+        th::scoped(theme, || Self {
+            ok: th::OK.fg(),
+            fail: th::ERROR.fg(),
+            run: th::RUNNING.fg(),
+            fg: th::TEXT.fg(),
+            muted: th::MUTED.fg(),
+            dim: th::DIM.fg(),
+            mark1: th::ACCENT.fg(),
+            mark2: th::BRAND.fg(),
+            attn: th::WARNING.fg(),
         })
     }
 }
@@ -419,10 +408,7 @@ pub fn draw(f: &mut Frame, v: &View) {
         Phase::Running => {
             let c = v.cmds.iter().rev().find(|c| c.end.is_none());
             let l = c.map(&label_of).unwrap_or_default();
-            left.push(lead(
-                SPIN[v.tick as usize % SPIN.len()],
-                p.run.add_modifier(bold),
-            ));
+            left.push(lead(spinner(v.tick), p.run.add_modifier(bold)));
             left.push(seg(l.label.clone(), p.fg.add_modifier(bold)));
             if let (false, Some(ctx)) = (compact, &l.ctx) {
                 left.push(seg(format!("   in {ctx}"), p.dim));
@@ -690,11 +676,7 @@ fn event_loop(
         if left.is_some_and(|l| l < 0) {
             return Ok(());
         }
-        let pal = if rip_proto::config_value(&cfg_home, "theme").as_deref() == Some("cyberpunk") {
-            Palette::brand()
-        } else {
-            Palette::ansi()
-        };
+        let pal = Palette::themed(&rip_proto::config_value(&cfg_home, "theme").unwrap_or_default());
         let view = View {
             window,
             app,

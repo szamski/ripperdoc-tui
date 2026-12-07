@@ -2,12 +2,11 @@
 //! highlight. The selection is kept in rows of the whole transcript (as wrapped for the width of
 //! the frame) and cells, not in screen cells, so it stays on its text when the view scrolls.
 
-use super::{App, Screen, chat::IND};
+use super::{App, Screen, chat::IND, theme as th};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::MouseEvent,
     layout::{Position, Rect},
-    style::{Modifier, Style},
     text::Line,
 };
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -191,14 +190,14 @@ impl App {
             };
             let (from, to) = (from.max(gut), to.min(len).min(area.width as usize));
             if from < to {
-                buf.set_style(
+                th::select_cells(
+                    buf,
                     Rect::new(
                         area.x + from as u16,
                         area.y + i as u16,
                         (to - from) as u16,
                         1,
                     ),
-                    Style::new().add_modifier(Modifier::REVERSED),
                 );
             }
         }

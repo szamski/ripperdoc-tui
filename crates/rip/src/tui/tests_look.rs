@@ -29,7 +29,7 @@ fn app() -> (App, UnixListener) {
     (a, l)
 }
 
-fn thread(id: &str, state: State, title: &str, updated_at: i64) -> Thread {
+pub(super) fn thread(id: &str, state: State, title: &str, updated_at: i64) -> Thread {
     Thread {
         id: id.into(),
         project: "/p".into(),
@@ -126,11 +126,11 @@ fn limit(window: &str, pct: f64, status: &str) -> rip_proto::Limit {
 }
 
 /// The main screens, by name.
-const SCENES: [&str; 7] = [
-    "thread", "approval", "ask", "settings", "picker", "agent", "limit",
+pub(super) const SCENES: [&str; 8] = [
+    "home", "thread", "approval", "ask", "settings", "picker", "agent", "limit",
 ];
 
-fn scene(name: &str) -> (App, UnixListener) {
+pub(super) fn scene(name: &str) -> (App, UnixListener) {
     let (mut a, l) = app();
     let id = "5c0de000-1";
     match name {
@@ -178,18 +178,19 @@ fn scene(name: &str) -> (App, UnixListener) {
             )));
         }
         "limit" => a.net(Msg::Limits(vec![limit("five_hour", 100.0, "rejected")])),
+        "home" => a.screen = Screen::Home,
         _ => {}
     }
     (a, l)
 }
 
-fn draw(a: &mut App, w: u16, h: u16) -> Buffer {
+pub(super) fn draw(a: &mut App, w: u16, h: u16) -> Buffer {
     let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
     term.draw(|f| a.draw(f)).unwrap();
     term.backend().buffer().clone()
 }
 
-fn text(buf: &Buffer) -> String {
+pub(super) fn text(buf: &Buffer) -> String {
     let a = buf.area;
     (0..a.height)
         .map(|y| {
@@ -248,7 +249,7 @@ fn the_cyberpunk_theme_does_draw_them_so_the_check_above_means_something() {
 }
 
 /// The cell at the start of the first row with `needle`.
-fn cell_of<'a>(buf: &'a Buffer, needle: &str) -> &'a ratatui::buffer::Cell {
+pub(super) fn cell_of<'a>(buf: &'a Buffer, needle: &str) -> &'a ratatui::buffer::Cell {
     let t = text(buf);
     let (y, line) = t
         .lines()
@@ -278,11 +279,14 @@ fn the_approval_card_at_45_and_120_columns_has_whole_row_options_and_one_picked_
         }
         // The card is under a warning rail, one column of ┃ down its rows.
         assert!(t.lines().filter(|l| l.contains('┃')).count() >= 8, "{t}");
-        // The first option is the picked one: reversed, and the others are not.
-        let reversed = |s: &str| cell_of(&buf, s).modifier.contains(Modifier::REVERSED);
+        // The first option is the picked one: bold (no fill in this theme, and never reversed),
+        // and the others are not.
+        let bold = |s: &str| cell_of(&buf, s).modifier.contains(Modifier::BOLD);
+        assert!(bold("Allow once") && !bold("Deny with reason"), "{t}");
         assert!(
-            reversed("Allow once") && !reversed("Deny with reason"),
-            "{t}"
+            !cell_of(&buf, "Allow once")
+                .modifier
+                .contains(Modifier::REVERSED)
         );
         // Every option is tapped across the card, not on its words alone.
         let hits = a.hits.borrow();
@@ -325,7 +329,7 @@ fn the_question_card_at_45_and_120_columns_picks_a_row_and_taps_whole_rows() {
         assert!(
             cell_of(&buf, "( ) Summary")
                 .modifier
-                .contains(Modifier::REVERSED),
+                .contains(Modifier::BOLD),
             "{t}"
         );
         let hits = a.hits.borrow();
@@ -365,12 +369,16 @@ fn the_picker_shows_four_lines_for_the_picked_thread_at_120_and_two_at_45() {
         let t = text(&buf);
         assert!(t.lines().all(|l| l.chars().count() <= w as usize), "{t}");
         assert!(t.contains("Resume session") && t.contains("[x]"), "{t}");
-        // The picked row is reversed as a whole, the other one is not.
+        // The picked row is bold as a whole (no fill in this theme, never reversed), the other
+        // one is not.
         assert!(
             cell_of(&buf, "second job")
                 .modifier
-                .contains(Modifier::REVERSED)
+                .contains(Modifier::BOLD)
                 && !cell_of(&buf, "fix the build")
+                    .modifier
+                    .contains(Modifier::BOLD)
+                && !cell_of(&buf, "second job")
                     .modifier
                     .contains(Modifier::REVERSED),
             "{t}"
