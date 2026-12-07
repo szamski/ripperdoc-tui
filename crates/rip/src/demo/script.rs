@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 pub const BUILTIN: [(&str, &str); 8] = [
     ("tour", include_str!("../../../../contrib/demo/tour.toml")),
     (
-        "lineage",
-        include_str!("../../../../contrib/demo/lineage.toml"),
+        "commands",
+        include_str!("../../../../contrib/demo/commands.toml"),
     ),
     ("steer", include_str!("../../../../contrib/demo/steer.toml")),
     (

@@ -263,13 +263,14 @@ impl<W: Write> Player<'_, W> {
         self.end(&id, text(out), false)
     }
 
-    /// A command that really runs, through `rx` (a Rex pane) when there is one.
+    /// A command that really runs, through `rx` (a background job in Rex) when there is one.
     fn run_command(&mut self, cmd: &str) -> Result<(), Stop> {
         let id = self.start("Bash", cmd)?;
         let mut c = match &self.ctx.rx {
             Some(rx) => {
                 let mut c = Command::new(rx);
-                c.arg(cmd);
+                // What `rip rx-hook` does for Claude: the id of the call, so the card finds its job.
+                c.arg(cmd).env("RX_CALL", &id);
                 c
             }
             None => {

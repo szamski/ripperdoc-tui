@@ -67,7 +67,7 @@ impl Msg {
 /// The instruction that makes an ACP agent run its commands through `rx`.
 const RX_NOTE: &str = "[ripperdoc: run every shell command through ~/.agents/bin/rx, as \
 `~/.agents/bin/rx 'COMMAND'` (single-quote the whole command; `~/.agents/bin/rx --bg LABEL 'COMMAND'` \
-for one that keeps running, a server or a watcher). It shows the command in a Rex pane and prints \
+for one that keeps running, a server or a watcher). It runs the command in the background in Rex and prints \
 its output and exit status.]";
 
 fn rx_hook_settings(rip: &Path) -> String {

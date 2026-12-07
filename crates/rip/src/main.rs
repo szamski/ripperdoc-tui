@@ -12,7 +12,6 @@ mod reload;
 mod resume;
 mod routine;
 mod rules;
-mod rxhome;
 mod rxhook;
 mod service;
 mod setup;
@@ -55,7 +54,7 @@ enum Cli {
         thread: Option<String>,
     },
     /// Review mode: the TUI played by an autopilot on a scripted scenario, for looking at the
-    /// app's behaviour (typing, the chat, Lineage ...) the same way every time. It has its own
+    /// app's behaviour (typing, the chat, the sidebar ...) the same way every time. It has its own
     /// throwaway ripd and home and scripted agents; nothing of yours shows, nothing is left
     /// behind. Without a name the scenarios are listed.
     Demo {
@@ -245,22 +244,6 @@ enum Cli {
         #[arg(long, alias = "reload-only")]
         plain: bool,
     },
-    /// Status pane of the `rx` shell wrapper: the window's commands, live (`rx --home` in Rust).
-    RxHome {
-        /// Close the pane (exit 0) once nothing has run for this many seconds.
-        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u64).range(1..))]
-        idle_exit: Option<u64>,
-        app: String,
-        window: String,
-        /// Pid whose exit closes the pane, or `none`.
-        owner: String,
-        /// Append-only `S`/`E` command log written by `rx`.
-        log: PathBuf,
-        /// The Lineage pane of the rip client in this Rex block (`block:ID`): the threads of
-        /// that window, grouped; it lasts as long as the block, not as long as an agent.
-        #[arg(long, value_name = "BLOCK")]
-        client: Option<String>,
-    },
     /// Answer a pending approval request.
     Approve {
         thread: String,
@@ -364,18 +347,6 @@ fn main() -> Result<()> {
         }
         e.exit()
     });
-    if let Some(Cli::RxHome {
-        idle_exit,
-        app,
-        window,
-        owner,
-        log,
-        client,
-    }) = &args.cmd
-    {
-        // local pane: ignores --remote
-        return rxhome::run(app, window, owner, log, *idle_exit, client.as_deref());
-    }
     if let Some(Cli::RxHook) = &args.cmd {
         rxhook::run(); // a hook of claude: no ripd connection, never fails
         return Ok(());
@@ -481,7 +452,6 @@ fn main() -> Result<()> {
             force,
         ),
         Cli::Tui { thread } => tui::run(thread),
-        Cli::RxHome { .. } => unreachable!("handled above"),
         Cli::Daemon { args } => {
             let ripd = std::env::current_exe()?.with_file_name("ripd");
             Err(anyhow!(std::process::Command::new(&ripd).args(args).exec()))

@@ -1891,8 +1891,9 @@ fn tool_calls_between_messages_are_one_line_and_ctrl_t_opens_them() {
     a.key(ctrl('t'));
     assert!(a.tools_open && state::read_tools(&a.home));
     let open_text = render(&mut a, 80, 30);
-    assert_eq!(open_text.matches("⏺ Bash  cmd").count(), 3, "{open_text}");
-    assert!(open_text.contains("  ✕ boom"), "{open_text}");
+    // A command is a card (✓ / ✕, how long); the failure keeps its output under a bar.
+    assert_eq!(open_text.matches("cmd ·").count(), 3, "{open_text}");
+    assert!(open_text.contains("┃ boom"), "{open_text}");
     assert!(open_text.contains("⌄ Ran 3 commands"), "{open_text}");
     a.key(ctrl('t'));
     assert!(!a.tools_open && !state::read_tools(&a.home));
@@ -2040,7 +2041,7 @@ fn the_band_of_a_group_opens_that_group_alone_and_ctrl_t_folds_all_again() {
     click_at(&mut a, 70, first as u16);
     let text = render(&mut a, 80, 24);
     assert!(
-        text.contains("⏺ Bash  first") && !text.contains("⏺ Bash  second"),
+        text.contains("✓ first") && !text.contains("✓ second"),
         "{text}"
     );
     assert_eq!(text.matches("› Ran 1 command").count(), 1, "{text}");
@@ -2749,7 +2750,7 @@ fn clicking_a_tool_group_opens_the_full_output_of_its_turn() {
     click_on(&mut a, &text, "› Ran 3 commands");
     assert!(a.overlay.is_none());
     let text = render(&mut a, 80, 30);
-    click_on(&mut a, &text, "⏺ Bash  cmd");
+    click_on(&mut a, &text, "⏺ Edit  cmd");
     let Some(Overlay::Viewer(v)) = &a.overlay else {
         panic!("no layer\n{text}")
     };
@@ -3295,7 +3296,8 @@ fn a_pending_approval_is_one_line_in_the_transcript_and_the_bar_stays_the_contro
         assert!(text.contains("Allow once"), "{text}");
         assert_eq!(
             text.matches("rm -rf target").count(),
-            3 + usize::from(open_tools),
+            // The pending command is a card too, which says it once more.
+            4,
             "{text}"
         );
     }

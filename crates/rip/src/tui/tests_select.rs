@@ -172,7 +172,7 @@ fn a_press_without_movement_is_a_click_and_copies_nothing() {
     // The band is a button: it opens (no selection, nothing copied).
     assert!(a.overlay.is_none() && a.sel.is_none());
     assert!(a.emit.is_empty());
-    assert!(render(&mut a, 60, 20).contains("Bash  ls"));
+    assert!(render(&mut a, 60, 20).contains("✓ ls"));
 }
 
 #[test]

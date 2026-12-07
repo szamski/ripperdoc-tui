@@ -9,7 +9,7 @@ Format, controls and what is real or simulated: [docs/review-mode.md](../../docs
 | File | Shows |
 | --- | --- |
 | `tour.toml` | the basic life of a thread (also played headless by `crates/rip/tests/review.rs`) |
-| `lineage.toml` | rx command panes, child threads, a pop-out (needs Rex for the panes) |
+| `commands.toml` | rx background jobs as command cards (one fails), child threads in the sidebar, a pop-out in the drawer (needs Rex for the jobs) |
 | `steer.toml` | steering, queueing, an approval allowed and denied |
 | `orchestrate.toml` | the `/orchestrate` form and a running program |
 | `media.toml` | an image, a mermaid diagram, `/usage` |

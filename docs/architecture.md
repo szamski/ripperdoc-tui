@@ -18,7 +18,7 @@
 | Crate | Binary | Role |
 | --- | --- | --- |
 | `crates/ripd` | `ripd` | the daemon: event store, agent supervisor, scheduler, WebSocket and webhook listener |
-| `crates/rip` | `rip` | client: TUI (ratatui), CLI, `rip mcp`, `rip rx-home`, `rip watch`, `rip service` |
+| `crates/rip` | `rip` | client: TUI (ratatui), CLI, `rip mcp`, `rip watch`, `rip service` |
 | `crates/rip-proto` | (library) | JSON-RPC types shared by both, paths, config, rules, hosts, notifications |
 
 ## ripd

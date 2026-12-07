@@ -1,7 +1,10 @@
 //! `rip rx-hook`: the Claude Code `PreToolUse` hook (`matcher: Bash`) that ripd registers for its
 //! claude threads with `--settings`, so shell commands run through `~/.agents/bin/rx` (Rex panes)
 //! without the agent being told to. It reads the hook JSON on stdin and prints the same call with
-//! `command` replaced by `~/.agents/bin/rx '<command>'`, as `hookSpecificOutput.updatedInput`.
+//! `command` replaced by `~/.agents/bin/rx '<command>'`, as `hookSpecificOutput.updatedInput`. The
+//! call's own id (`tool_use_id`, the `id` of the `ToolCall` event) goes in front as
+//! `RX_CALL=<id>`: `rx` records it with the job it starts, so the TUI ties the command card to
+//! its Rex job exactly (without it, by command text and thread).
 //! No `permissionDecision`: Claude's normal permission evaluation (and ripd's rules, which look
 //! through the wrapper) still apply, now to the wrapped command.
 //!
@@ -35,12 +38,23 @@ pub fn rewrite(input: &str, rx_installed: bool) -> Option<String> {
     if cmd.is_empty()
         || lone_cd
         || cmd.starts_with("RX_WINDOW=")
+        || cmd.starts_with("RX_CALL=")
         || cmd.starts_with("rx ")
         || cmd.contains(".agents/bin/rx")
     {
         return None;
     }
-    tool["command"] = format!("~/.agents/bin/rx {}", rip_proto::shell_quote(cmd)).into();
+    // Only ids that are one safe word (Claude's are `toolu_01...`): `rx` also checks.
+    let call = call["tool_use_id"]
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+        })
+        .map_or(String::new(), |id| format!("RX_CALL={id} "));
+    tool["command"] = format!("{call}~/.agents/bin/rx {}", rip_proto::shell_quote(cmd)).into();
     Some(
         json!({"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput": tool}})
             .to_string(),
@@ -84,12 +98,45 @@ mod tests {
     }
 
     #[test]
+    fn the_call_id_goes_in_front_when_it_is_a_safe_word() {
+        let with = |id: Value| {
+            let c = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_use_id": id,
+                "tool_input": {"command": "git status"}});
+            rewritten(rewrite(&c.to_string(), true))["command"].clone()
+        };
+        assert_eq!(
+            with(json!("toolu_01AbC-9")),
+            "RX_CALL=toolu_01AbC-9 ~/.agents/bin/rx 'git status'"
+        );
+        // Anything that could be more than one word is left out, the command still runs.
+        for bad in [
+            json!("a b"),
+            json!("x;rm"),
+            json!("$(x)"),
+            json!(""),
+            json!(7),
+            Value::Null,
+        ] {
+            assert_eq!(with(bad), "~/.agents/bin/rx 'git status'");
+        }
+        // And what rules make of the line is what they make of the plain command.
+        let id = json!({"command": "RX_CALL=toolu_01 ~/.agents/bin/rx 'git status'"});
+        assert_eq!(
+            rip_proto::rules::rule_for("Bash", &id),
+            rip_proto::rules::rule_for("Bash", &json!({"command": "git status"}))
+        );
+    }
+
+    #[test]
     fn quotes_survive_and_rules_still_see_the_command() {
         for cmd in [
             "echo 'it'\\''s' \"$HOME\" `date`",
             "printf '%s\\n' a\nls\n  echo done",
             "grep -rn 'a b' . | head; echo $?",
             "git commit -m \"it's\"",
+            // The commands that once hung in a pane (the cause was rx, not the quoting).
+            "cd /w && git commit -q -F - <<'EOF'\nfix 'x'\nEOF\ngit log --oneline -3 && cd /r && git merge -q b",
+            "sleep 5; cd /r && git log --oneline -1 main; git status --short | head -3",
         ] {
             let out = rewritten(rewrite(&call("Bash", json!({"command": cmd})), true));
             let wrapped = out["command"].as_str().unwrap();
@@ -117,6 +164,7 @@ mod tests {
             bash(json!({"command": "ls", "run_in_background": true})),
             bash(json!({"command": "~/.agents/bin/rx 'ls'"})),
             bash(json!({"command": "RX_WINDOW='a b' ~/.agents/bin/rx 'ls'"})),
+            bash(json!({"command": "RX_CALL=toolu_1 ~/.agents/bin/rx 'ls'"})),
             bash(json!({"command": "rx --bg srv 'npm start'"})),
             bash(json!({"command": "rx --pop diff 'rip view diff --thread t'"})),
             bash(json!({"command": "~/.agents/bin/rx --pop log 'rip tail t'"})),

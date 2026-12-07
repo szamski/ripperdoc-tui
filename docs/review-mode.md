@@ -3,7 +3,7 @@
 `rip demo` plays the real TUI on a scripted scenario. An autopilot plays the person: it types
 character by character, presses keys, clicks named targets, steers and queues. The agents are
 scripted too (no LLM), so the same run looks the same every time. Use it to review how the app
-behaves: a prompt, the conversation, Lineage, approvals, Orchestrate.
+behaves: a prompt, the conversation, the thread sidebar, approvals, Orchestrate.
 
 It never touches your threads or your ripd: the demo starts a ripd of its own in a throwaway
 home under `/tmp/rip-demo-<pid>`, on a small sample project, and removes both when it ends.
@@ -32,9 +32,9 @@ the mouse wheel scrolls. The bar on the last row reads `step 4/12: <caption>`.
 - Real: the TUI, ripd, the threads, their events, approvals, steering and queueing, child threads,
   the Orchestrate program (units, inbox, gate), edits to the sample project, and the commands of
   `run` steps.
-- In Rex (the window `rip demo` runs in): the commands of `run` steps go through `rx` into Rex
-  panes of that window, so you see the Lineage column and the command panes. Outside Rex, or
-  headless, they run plainly and the caption says so.
+- In Rex (the window `rip demo` runs in): the commands of `run` steps go through `rx` as background
+  jobs of that window's Rex session, so their cards show a live tail and `[open]` puts one in the
+  drawer. Outside Rex, or headless, they run plainly and the caption says so.
 - Simulated: the agent. It plays the script and no model is called. Token counts come from the
   script. `/usage` shows thread usage only; limit windows come from Claude events.
 - Images need kitty graphics (Rex, Ghostty, kitty), so headless frames show none. A mermaid
@@ -59,7 +59,7 @@ The built-in ones are in `contrib/demo/*.toml` (embedded in the binary):
 | Name | Shows |
 | --- | --- |
 | `tour` | Home, a typed prompt, the thinking band, grouped tool calls, a code block with `[Copy]`, the answer, the per-turn summary |
-| `lineage` | four commands through `rx` (3-pane limit), two child threads in Lineage, a pop-out |
+| `commands` | four commands through `rx` (command cards, one fails and stays open), two child threads in the thread sidebar, a pop-out in the drawer |
 | `steer` | a long turn steered mid-way, a queued message, an approval allowed once and denied once |
 | `orchestrate` | the `/orchestrate` form, a program with workers, inbox and gate |
 | `media` | an image, a mermaid diagram, `/usage` |

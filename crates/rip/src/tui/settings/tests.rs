@@ -135,9 +135,9 @@ fn rows_have_valid_defaults_and_unique_keys() {
         assert_eq!(r.default, default);
         assert!(ok.iter().all(|v| r.valid(v)));
     }
-    // The pane that closes agent windows reads this key and agrees on its default.
-    let close = &ROWS[index(crate::rxhome::CLOSE_KEY)];
-    assert_eq!(close.default, crate::rxhome::DEFAULT_CLOSE_MINS.to_string());
+    // `rx` (a shell script) reads this key and agrees on its default.
+    let close = &ROWS[index("rx_close_idle_mins")];
+    assert_eq!(close.default, "10");
     assert!(!remote(close.key) && close.valid("0") && close.valid("60") && !close.valid("7"));
 }
 

@@ -166,7 +166,8 @@ pub fn apply_kill(s: &mut String, at: &mut usize, k: KeyEvent, kill: &mut String
     );
     let i = clamp(s, *at);
     *at = match (k.code, ctrl, alt) {
-        (KeyCode::Left, false, false) | (KeyCode::Char('b'), true, false) => prev(s, i),
+        // (Ctrl+b is the sidebar's, not "back".)
+        (KeyCode::Left, false, false) => prev(s, i),
         (KeyCode::Right, false, false) | (KeyCode::Char('f'), true, false) => next(s, i),
         (KeyCode::Left, ..) | (KeyCode::Char('b'), false, true) => word_back(s, i),
         (KeyCode::Right, ..) | (KeyCode::Char('f'), false, true) => word_fwd(s, i),

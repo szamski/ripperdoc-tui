@@ -5,6 +5,7 @@
 use super::{
     App, Screen,
     blocks::{self, Delivery, THOUGHT_KEY, Thought},
+    cards::{self, CARD_KEY, Card, Run},
     icons::{self, Icon, icon},
     layout::{band_line, spinner_span},
     local_ms, md,
@@ -125,7 +126,18 @@ pub(super) struct Sent {
 pub(super) struct Cache {
     pub(super) w: usize,
     /// What the lines were made with besides the width: the lines go stale when it changes.
-    sig: (bool, usize, usize, i64, u8, u8, u64, usize, Option<u64>),
+    sig: (
+        bool,
+        usize,
+        usize,
+        i64,
+        u8,
+        u8,
+        u64,
+        usize,
+        Option<u64>,
+        u64,
+    ),
     /// Events turned into `lines` so far.
     pub(super) n: usize,
     lines: Vec<Line<'static>>,
@@ -149,6 +161,18 @@ pub(super) struct Marks {
     pub msgs: Vec<usize>,
     /// The header row of each code block and the code (`[Copy]` copies it).
     pub copies: Vec<(usize, String)>,
+    /// The command cards.
+    pub cards: Vec<CardRow>,
+}
+
+/// A command card in the rows: where it is, and its job's Rex block (what `[open]` shows) while it
+/// runs or can still be shown.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CardRow {
+    pub row: usize,
+    pub n: usize,
+    pub block: Option<String>,
+    pub running: bool,
 }
 
 impl Marks {
@@ -160,6 +184,10 @@ impl Marks {
         self.msgs.extend(later.msgs.into_iter().map(|l| l + by));
         self.copies
             .extend(later.copies.into_iter().map(|(l, t)| (l + by, t)));
+        self.cards.extend(later.cards.into_iter().map(|c| CardRow {
+            row: c.row + by,
+            ..c
+        }));
     }
 }
 
@@ -243,6 +271,9 @@ struct Ctx<'a> {
     /// the ones it did not see.
     stats: &'a HashMap<u64, TurnStat>,
     model: Option<&'a str>,
+    /// A card for each shell command (by call id), and the block of the job in the drawer.
+    cards: &'a HashMap<String, Card>,
+    shown: Option<&'a str>,
 }
 
 /// One stored event (`AgentText` runs are glued by the caller).
@@ -476,6 +507,18 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
     if names.is_empty() && subs.is_empty() {
         return;
     }
+    // The card of a shell command; its result is the card's output, not a row of its own.
+    let card_of = |e: &Event| {
+        c.cards
+            .get(e.payload["id"].as_str()?)
+            .filter(|_| e.kind == EventKind::ToolCall && regular(e))
+    };
+    let result_of_card = |e: &Event| {
+        e.kind == EventKind::ToolResult
+            && e.payload["id"]
+                .as_str()
+                .is_some_and(|id| c.cards.contains_key(id))
+    };
     sep(out, last, Blk::Tool);
     let id = evs[0].seq;
     let open = c.open != c.unfolded.contains(&id);
@@ -505,6 +548,9 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                         Span::styled(text, th::MUTED.fg()),
                     ]));
                 }
+            } else if let Some(card) = card_of(e) {
+                card_rows(out, e.seq, card, c);
+            } else if result_of_card(e) {
             } else if regular(e)
                 || (e.kind == EventKind::ToolResult
                     && e.payload["parent"].is_null()
@@ -518,7 +564,32 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
         }
     } else {
         out.extend(subs.into_iter().map(|s| sub_line(s, c.w, c.now)));
+        // What runs, and what failed, stays in view under the band; a success is in its count.
+        for e in evs {
+            if let Some(card) = card_of(e).filter(|cd| cd.run != Run::Ok) {
+                card_rows(out, e.seq, card, c);
+            }
+        }
     }
+}
+
+/// A command card: its band is a fold of its own (`CARD_KEY | seq`) and the click target of the
+/// card; `[open]` is a button on it.
+fn card_rows(out: &mut Vec<Line<'static>>, seq: u64, card: &Card, c: &Ctx) {
+    let key = CARD_KEY | seq;
+    let open = card.default_open(c.open) != c.unfolded.contains(&key);
+    let shown = card.block.as_deref().map(|b| c.shown == Some(b));
+    let rows = cards::render(card, open, shown, c.w, c.tick);
+    let mut m = c.marks.borrow_mut();
+    m.folds.push((out.len(), key));
+    m.cards.push(CardRow {
+        row: out.len(),
+        n: rows.len(),
+        block: card.block.clone(),
+        running: card.run == Run::Running,
+    });
+    drop(m);
+    out.extend(rows);
 }
 
 /// `› Exploring 5 files, 2 searches, ran 3 commands · 1 failed`, a band a click opens (`⌄`): the
@@ -955,6 +1026,17 @@ impl App {
                 .iter()
                 .any(|t| t.id == id && t.state == State::Running);
         let steer = pending_steer(evs, busy);
+        // The jobs are those of this machine's `rx`: a thread of another host has none.
+        let local = self.unscope(&id).0.is_none();
+        let thread = self.unscope(&id).1.to_string();
+        let cards = cards::build(
+            evs,
+            if local { &self.jobs.list } else { &[] },
+            &self.jobs.tails,
+            &thread,
+            now,
+            super::jobs::alive,
+        );
         let no_stats = HashMap::new();
         let stats = self.tally.stats.get(&id).unwrap_or(&no_stats);
         // Elapsed times of subagents that run are in the cached lines too: they go stale each second.
@@ -971,6 +1053,8 @@ impl App {
             // A turn's summary line learns its tokens when ripd reports them.
             stats.len(),
             steer,
+            // What a card shows of its job (and whether its terminal is in the drawer).
+            self.jobs.rev,
         );
         let cache = self.chat.entry(id.clone()).or_default();
         if let Some(t) = thought {
@@ -1023,6 +1107,8 @@ impl App {
             steer,
             stats,
             model,
+            cards: &cards,
+            shown: self.jobs.shown.as_deref(),
         };
         run(
             &mut cache.lines,
@@ -1114,6 +1200,7 @@ impl App {
         self.turns = all.users.clone();
         self.group_rows = all.folds.clone();
         self.code_rows = all.copies.clone();
+        self.card_rows = all.cards.clone();
         self.queued_rows = queued
             .into_iter()
             .map(|(l, n, i)| (l + base, n, i))
@@ -1138,6 +1225,13 @@ impl App {
             self.bottom = total;
         }
         let end = total - self.scroll;
+        // The screens worth reading: the running jobs whose cards are in view.
+        self.jobs.watch = all
+            .cards
+            .iter()
+            .filter(|k| k.running && k.row < end && k.row + k.n > end.saturating_sub(h))
+            .filter_map(|k| k.block.clone())
+            .collect();
         let pick = |i: usize| {
             if i < base {
                 cache.lines[i].clone()

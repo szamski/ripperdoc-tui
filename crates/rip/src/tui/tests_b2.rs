@@ -99,7 +99,7 @@ fn help_filters_by_typing_scrolls_and_closes() {
     a.open_help();
     let before = groups(list(&a)).len();
     // A word of the key, of the text or of the group; every word must match.
-    typed(&mut a, "rex pane");
+    typed(&mut a, "drawer");
     let g = groups(list(&a));
     assert_eq!(
         g.iter().map(|(n, _)| *n).collect::<Vec<_>>(),
@@ -111,7 +111,7 @@ fn help_filters_by_typing_scrolls_and_closes() {
         t.contains("Alt+o") && t.contains("/pop") && !t.contains("Shift+Enter"),
         "{t}"
     );
-    assert!(t.contains("rex pane") && t.contains("Esc:clear"), "{t}");
+    assert!(t.contains("drawer") && t.contains("Esc:clear"), "{t}");
     // Enter on the filtered list closes it; Esc first clears the filter.
     press(&mut a, KeyCode::Esc);
     assert!(list(&a).query.is_empty() && groups(list(&a)).len() == before);

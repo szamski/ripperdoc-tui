@@ -221,6 +221,12 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "orchestrate",
                 "Orchestrate: start a program or watch one (/orchestrate)",
             ),
+            Bind(
+                "sidebar",
+                "Ctrl+b",
+                "sidebar",
+                "the thread sidebar: show it (↑↓ Enter open a thread, Esc back to the prompt) or hide it",
+            ),
         ],
     ),
     (
@@ -236,25 +242,31 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "pop_diff",
                 "Alt+o",
                 "pop out",
-                "the diff, live, in a Rex pane of its own beside this one (/pop diff)",
+                "the diff, live, in the drawer under this TUI (/pop diff)",
             ),
             Bind(
                 "pop_file",
                 "Alt+v",
                 "view file",
-                "the file of the last tool call, live, in a Rex pane (/pop file PATH[:LINE])",
+                "the file of the last tool call, live, in the drawer (/pop file PATH[:LINE])",
             ),
             Bind(
                 "pop_thread",
                 "Alt+p",
                 "pop thread",
-                "this thread in a Rex pane of its own: several transcripts at once (/pop thread)",
+                "this thread in the drawer (/pop thread)",
             ),
             Bind(
                 "pop_log",
                 "Alt+l",
                 "pop log",
-                "rip tail of this thread in a Rex pane (/pop log)",
+                "rip tail of this thread in the drawer (/pop log)",
+            ),
+            Bind(
+                "drawer",
+                "Alt+t",
+                "drawer",
+                "the terminal of a command card in the drawer, or put it away (the card's [open])",
             ),
         ],
     ),
@@ -424,13 +436,16 @@ pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
         Ctx::Approval if f.many => &["appr_answer", "appr_move", "appr_pick", "quit"],
         Ctx::Approval => &["appr_answer", "appr_move", "quit"],
         // Enter first, then Ctrl+s: the other follow-up.
-        Ctx::Busy if f.claude => &["stop", "send", "steer", "tools", "mode", "help", "quit"],
-        Ctx::Busy => &["stop", "send", "steer", "tools", "help", "quit"],
+        // The sidebar's hint is last, so a narrow footer drops it before the others.
+        Ctx::Busy if f.claude => &[
+            "stop", "send", "steer", "tools", "mode", "help", "quit", "sidebar",
+        ],
+        Ctx::Busy => &["stop", "send", "steer", "tools", "help", "quit", "sidebar"],
         Ctx::Idle if f.claude => &[
-            "home", "help", "mouse", "tools", "mode", "threads", "history", "quit",
+            "home", "help", "mouse", "tools", "mode", "threads", "history", "quit", "sidebar",
         ],
         Ctx::Idle => &[
-            "home", "help", "mouse", "tools", "threads", "history", "quit",
+            "home", "help", "mouse", "tools", "threads", "history", "quit", "sidebar",
         ],
         Ctx::Home if f.claude => &[
             "home_mode",
@@ -439,8 +454,16 @@ pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
             "home_import",
             "home_orch",
             "quit",
+            "sidebar",
         ],
-        Ctx::Home => &["home_agent", "help", "home_import", "home_orch", "quit"],
+        Ctx::Home => &[
+            "home_agent",
+            "help",
+            "home_import",
+            "home_orch",
+            "quit",
+            "sidebar",
+        ],
     }
 }
 
@@ -527,7 +550,7 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd(
         "pop",
         "diff | file PATH | thread | log",
-        "show it in a Rex pane of its own (Alt+o v p l)",
+        "show it in the drawer under the TUI (Alt+o v p l)",
         true,
     ),
     Cmd("fork", "TURN", "a new thread from this conversation", true),

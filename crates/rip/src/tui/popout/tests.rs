@@ -1,15 +1,18 @@
 //! Pop-outs: when they open and when the TUI shows the thing itself, the commands the panes run,
-//! the file of the last tool call, and the call of `rx --pop` against a fake `rx`.
+//! the file of the last tool call, and what the drawer is asked against a recording Rex.
 
 use super::*;
-use crate::tui::{App, Conn, Overlay, Screen};
+use crate::tui::{App, Conn, Overlay, Screen, drawer::fake::Fake};
 use rip_proto::{Provider, Role, State, Thread};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, Write},
     os::unix::{fs::PermissionsExt, net::UnixListener},
-    sync::atomic::{AtomicUsize, Ordering},
-    time::{Duration, Instant},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
 };
 
 fn tmp(tag: &str) -> PathBuf {
@@ -84,16 +87,47 @@ fn call(seq: u64, name: &str, input: Value) -> Event {
     }
 }
 
-/// An `rx` that records how it was called, and exits with `rc`.
-fn fake_rx(dir: &Path, rc: i32, marker: bool) -> PathBuf {
+fn env(width: u16) -> Env {
+    Env {
+        block: Some("block:abc-1".into()),
+        width,
+    }
+}
+
+#[test]
+fn a_pop_out_opens_only_in_rex_wide_enough_and_local() {
+    let ok = |block: Option<&str>, width, adhoc| {
+        let e = Env {
+            block: block.map(Into::into),
+            width,
+        };
+        decide(&e, adhoc).map(str::to_string)
+    };
+    assert_eq!(ok(Some("block:a1"), 120, false), Ok("block:a1".to_string()));
+    assert_eq!(ok(None, 120, false), Err(Why::NoRex));
+    // Anything but a block id is not Rex.
+    assert_eq!(ok(Some("a1"), 120, false), Err(Why::NoRex));
+    // A phone is about 45 columns; 60 is the edge.
+    assert_eq!(ok(Some("block:a1"), 45, false), Err(Why::Narrow));
+    assert_eq!(ok(Some("block:a1"), 59, false), Err(Why::Narrow));
+    assert!(ok(Some("block:a1"), 60, false).is_ok());
+    assert_eq!(ok(Some("block:a1"), 120, true), Err(Why::Remote));
+    // Outside Rex wins over everything else.
+    assert_eq!(ok(None, 45, true), Err(Why::NoRex));
+    // One line each, and none of them is empty.
+    for w in [Why::NoRex, Why::Narrow, Why::Remote, Why::Elsewhere] {
+        assert!(!w.say().is_empty() && !w.say().contains('\n'));
+    }
+}
+
+/// A script with the marker, or without it.
+fn fake_rx(dir: &Path, marker: bool) -> PathBuf {
     let rx = dir.join("rx");
-    let log = dir.join("calls");
     std::fs::write(
         &rx,
         format!(
-            "#!/bin/sh\n{}printf '%s\\n' \"client=$RX_CLIENT\" \"pwd=$PWD\" \"$@\" > '{}'\n[ {rc} -eq 0 ] || echo 'rx: no pane in the client window' >&2\nexit {rc}\n",
-            if marker { "# rx-pop-v1\n" } else { "" },
-            log.display()
+            "#!/bin/sh\n{}exit 0\n",
+            if marker { "# rx-jobs-v1\n" } else { "" }
         ),
     )
     .unwrap();
@@ -101,78 +135,16 @@ fn fake_rx(dir: &Path, rc: i32, marker: bool) -> PathBuf {
     rx
 }
 
-fn wait_for(path: &Path) -> String {
-    let t = Instant::now();
-    loop {
-        if let Ok(s) = std::fs::read_to_string(path)
-            && !s.is_empty()
-        {
-            return s;
-        }
-        assert!(
-            t.elapsed() < Duration::from_secs(5),
-            "{path:?} never appeared"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-fn env(rx: Option<PathBuf>, width: u16) -> Env {
-    Env {
-        block: Some("block:abc-1".into()),
-        rx,
-        width,
-    }
-}
-
 #[test]
-fn a_pop_out_opens_only_in_rex_with_a_new_rx_wide_enough_and_local() {
-    let rx = PathBuf::from("/x/rx");
-    let ok = |block: Option<&str>, rx: Option<&PathBuf>, width, adhoc| {
-        let e = Env {
-            block: block.map(Into::into),
-            rx: rx.cloned(),
-            width,
-        };
-        decide(&e, adhoc).map(|(b, r)| (b.to_string(), r.to_path_buf()))
-    };
-    assert_eq!(
-        ok(Some("block:a1"), Some(&rx), 120, false),
-        Ok(("block:a1".to_string(), rx.clone()))
-    );
-    assert_eq!(ok(None, Some(&rx), 120, false), Err(Why::NoRex));
-    // Anything but a block id is not Rex.
-    assert_eq!(ok(Some("a1"), Some(&rx), 120, false), Err(Why::NoRex));
-    assert_eq!(ok(Some("block:a1"), None, 120, false), Err(Why::OldRx));
-    // A phone is about 45 columns; 60 is the edge.
-    assert_eq!(ok(Some("block:a1"), Some(&rx), 45, false), Err(Why::Narrow));
-    assert_eq!(ok(Some("block:a1"), Some(&rx), 59, false), Err(Why::Narrow));
-    assert!(ok(Some("block:a1"), Some(&rx), 60, false).is_ok());
-    assert_eq!(ok(Some("block:a1"), Some(&rx), 120, true), Err(Why::Remote));
-    // Outside Rex wins over everything else.
-    assert_eq!(ok(None, None, 45, true), Err(Why::NoRex));
-    // One line each, and none of them is empty.
-    for w in [
-        Why::NoRex,
-        Why::OldRx,
-        Why::Narrow,
-        Why::Remote,
-        Why::Elsewhere,
-    ] {
-        assert!(!w.say().is_empty() && !w.say().contains('\n'));
-    }
-}
-
-#[test]
-fn an_rx_that_predates_pop_is_not_used() {
+fn an_rx_of_an_older_version_is_not_used() {
     let d = tmp("rx");
-    assert!(knows_pop(&fake_rx(&d, 0, true)));
+    assert!(is_current(&fake_rx(&d, true)));
     let old = tmp("rx-old");
-    assert!(!knows_pop(&fake_rx(&old, 0, false)));
-    assert!(!knows_pop(&d.join("missing")));
+    assert!(!is_current(&fake_rx(&old, false)));
+    assert!(!is_current(&d.join("missing")));
     // The marker is in the script that ships.
     let shipped = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../contrib/rex/rx");
-    assert!(knows_pop(&shipped), "contrib/rex/rx lacks {MARK}");
+    assert!(is_current(&shipped), "contrib/rex/rx lacks {MARK}");
 }
 
 #[test]
@@ -241,7 +213,6 @@ fn without_rex_the_tui_shows_the_diff_and_the_file_itself() {
     let mut a = app(&d);
     let no_rex = Env {
         block: None,
-        rx: None,
         width: 120,
     };
     // Not in a thread: a line, nothing else.
@@ -291,83 +262,116 @@ fn without_rex_the_tui_shows_the_diff_and_the_file_itself() {
     assert!(a.overlay.is_none());
     assert_eq!(a.status, Why::NoRex.say());
 
-    // A phone and an rx without --pop fall back the same way.
+    // A phone falls back the same way.
     a.overlay = None;
-    a.pop_with(Pop::Diff, &env(Some(PathBuf::from("/x/rx")), 45));
+    a.pop_with(Pop::Diff, &env(45));
     assert!(matches!(a.overlay, Some(Overlay::Diff(_))));
     assert_eq!(a.status, Why::Narrow.say());
-    a.overlay = None;
-    a.pop_with(Pop::Diff, &env(None, 120));
-    assert_eq!(a.status, Why::OldRx.say());
+}
+
+/// The Rex of a TUI that has its block `block:abc-1` in the window `main`, and the quiet window.
+fn rex(a: &mut App) -> Arc<Fake> {
+    let f = Arc::new(Fake::new(&[
+        ("main", &[("block:abc-1", "rip")]),
+        ("rip-jobs", &[("block:k0", "shell")]),
+    ]));
+    a.jobs.rex = f.clone();
+    f
 }
 
 #[test]
-fn rx_is_asked_to_open_each_kind_beside_this_client() {
+fn the_drawer_is_asked_to_open_each_kind_beside_this_client() {
     let d = tmp("spawn");
-    let log = d.join("calls");
-    let rx = fake_rx(&d, 0, true);
     let mut a = app(&d);
+    let f = rex(&mut a);
     open(&mut a, "t-1", &d);
     a.events.insert(
         "t-1".into(),
         vec![call(1, "Edit", json!({"file_path": "a.rs"}))],
     );
     std::fs::write(d.join("a.rs"), "x").unwrap();
-    let e = env(Some(rx), 120);
+    let e = env(120);
     let exe = std::env::current_exe().unwrap();
     let exe = exe.to_string_lossy();
 
+    // The `rex run` of the last call: its label and its command (the words after `sh -c`).
     let run = |a: &mut App, p: Pop| {
-        let _ = std::fs::remove_file(&log);
+        let before = f.calls().len();
         a.pop_with(p, &e);
         // Nothing is shown in the TUI when it goes to Rex.
         assert!(a.overlay.is_none() && a.status.is_empty(), "{}", a.status);
-        wait_for(&log)
+        let m = a.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        a.net(m);
+        assert!(a.status.is_empty(), "{}", a.status);
+        let call = f.calls()[before..]
+            .iter()
+            .find(|c| c.starts_with("run "))
+            .cloned()
+            .expect("rex run");
+        // Beside the TUI's block, below it, a third of the window, in the thread's folder.
+        for part in [
+            "-b block:abc-1",
+            "--split=below",
+            "--ratio 35",
+            &format!("-c {}", d.display()),
+        ] {
+            assert!(call.contains(part), "{part} in {call}");
+        }
+        let label = call
+            .split("--label ")
+            .nth(1)
+            .unwrap()
+            .split(" --json")
+            .next()
+            .unwrap()
+            .to_string();
+        let cmd = call.split(" -- sh -c ").nth(1).unwrap().to_string();
+        (label, cmd)
     };
-    let got = run(&mut a, Pop::Diff);
-    let lines: Vec<&str> = got.lines().collect();
-    assert_eq!(lines[0], "client=block:abc-1");
-    assert_eq!(lines[1], format!("pwd={}", d.display()));
-    assert_eq!(lines[2], "--pop");
-    assert_eq!(lines[3], "diff");
-    assert_eq!(lines[4], format!("'{exe}' 'view' 'diff' '--thread' 't-1'"));
+    let (label, cmd) = run(&mut a, Pop::Diff);
+    assert_eq!(label, "drawer · diff");
+    assert_eq!(cmd, format!("'{exe}' 'view' 'diff' '--thread' 't-1'"));
 
-    let got = run(&mut a, Pop::File(Some("a.rs:3".into())));
-    let l: Vec<&str> = got.lines().collect();
-    assert_eq!(l[3], "file · a.rs");
+    let (label, cmd) = run(&mut a, Pop::File(Some("a.rs:3".into())));
+    assert_eq!(label, "drawer · file · a.rs");
     assert_eq!(
-        l[4],
+        cmd,
         format!("'{exe}' 'view' 'file' '{}:3'", d.join("a.rs").display())
     );
 
-    let got = run(&mut a, Pop::File(None));
+    let (_, cmd) = run(&mut a, Pop::File(None));
     assert!(
-        got.contains(&format!("'view' 'file' '{}'", d.join("a.rs").display())),
-        "{got}"
+        cmd.contains(&format!("'view' 'file' '{}'", d.join("a.rs").display())),
+        "{cmd}"
     );
 
-    // The popped thread reports this client's block, so its agent's panes land in this column.
-    let got = run(&mut a, Pop::Thread);
-    let l: Vec<&str> = got.lines().collect();
-    assert_eq!(l[3], "thread · fix the parser");
+    // The popped thread reports this client's block, so its agent's commands land in this window.
+    let (label, cmd) = run(&mut a, Pop::Thread);
+    assert_eq!(label, "drawer · thread · fix the parser");
     assert_eq!(
-        l[4],
+        cmd,
         format!("env REX_BLOCK='block:abc-1' '{exe}' 'tui' '--thread' 't-1'")
     );
 
-    let got = run(&mut a, Pop::Tail);
-    let l: Vec<&str> = got.lines().collect();
-    assert_eq!(l[3], "log · fix the parser");
-    assert_eq!(l[4], format!("'{exe}' 'tail' 't-1'"));
+    let (label, cmd) = run(&mut a, Pop::Tail);
+    assert_eq!(label, "drawer · log · fix the parser");
+    assert_eq!(cmd, format!("'{exe}' 'tail' 't-1'"));
+
+    // Five pop-outs, one split: each replaced the one before it.
+    assert_eq!(f.blocks("main").len(), 2, "{:?}", f.blocks("main"));
+    assert!(a.jobs.shown.is_some());
 }
 
 #[test]
-fn a_failed_rx_says_so_in_the_status_line() {
+fn a_drawer_that_fails_says_so_in_the_status_line() {
     let d = tmp("fail");
     let mut a = app(&d);
+    // This TUI's block is in no window of the session.
+    a.jobs.rex = Arc::new(Fake::new(&[("main", &[("block:other", "x")])]));
     open(&mut a, "t-1", &d);
-    a.pop_with(Pop::Diff, &env(Some(fake_rx(&d, 1, true)), 120));
+    a.pop_with(Pop::Diff, &env(120));
     let m = a.rx.recv_timeout(Duration::from_secs(5)).unwrap();
     a.net(m);
-    assert_eq!(a.status, "pop-out: rx: no pane in the client window");
+    assert!(a.status.starts_with("drawer: "), "{}", a.status);
+    assert_eq!(a.jobs.shown, None);
 }

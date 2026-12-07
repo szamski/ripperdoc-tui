@@ -44,4 +44,4 @@ rip <command> --help          # e.g. rip routine add --help
 | `rip reload` | restart ripd (and rebuild, inside the repository) |
 | `rip daemon` | run ripd in the foreground (same as `ripd`) |
 | `rip orch` | Orchestrate bookkeeping |
-| `rip mcp`, `rip rx-home` | started for you by ripd and `rx` |
+| `rip mcp` | started for you by ripd |

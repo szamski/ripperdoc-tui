@@ -10,16 +10,19 @@ mod attach;
 pub mod auto;
 mod blocks;
 mod card;
+mod cards;
 mod chart;
 pub(crate) mod chat;
 mod complete;
 pub(crate) mod diff;
+mod drawer;
 mod edit;
 mod feel;
 mod history;
 mod hosts;
 pub(crate) mod icons;
 mod image;
+mod jobs;
 mod keys;
 mod layout;
 mod links;
@@ -34,6 +37,7 @@ mod orch;
 mod popout;
 mod select;
 mod settings;
+mod side;
 mod state;
 mod status;
 #[cfg(test)]
@@ -46,6 +50,8 @@ mod tests_auto;
 mod tests_b2;
 #[cfg(test)]
 mod tests_blocks;
+#[cfg(test)]
+mod tests_cmd;
 #[cfg(test)]
 mod tests_complete;
 #[cfg(test)]
@@ -74,6 +80,8 @@ mod tests_r1;
 mod tests_r2;
 #[cfg(test)]
 mod tests_select;
+#[cfg(test)]
+mod tests_side;
 #[cfg(test)]
 mod tests_welcome;
 pub(crate) mod theme;
@@ -355,6 +363,8 @@ enum Hit {
     Fold(usize),
     /// The `[Copy]` of a code block (the row of its header): copies the code.
     Copy(usize),
+    /// The `[open]` / `[close]` of a command card (its row): its terminal in the drawer, or away.
+    Open(usize),
     /// A message waiting in the queue (its index): the queue layer, on that message.
     Queued(usize),
     /// The agent / model / permission mode caption.
@@ -405,6 +415,9 @@ enum Hit {
     Orch(usize),
     /// A hint of the footer (the id of its key in `keys.rs`): does what the key does.
     Key(&'static str),
+    /// A thread of the sidebar, and the header of a program in it (the row of what was drawn).
+    Side(usize),
+    SideProg(usize),
 }
 
 /// What an approval can be answered with, in the order of the digits `1`..`4`.
@@ -455,8 +468,10 @@ enum Msg {
     Resume(u64, String, Option<i64>, bool),
     /// From the stream of the saved host with this index (its thread ids are keys already).
     Host(usize, Box<Msg>),
-    /// One line for the status row, from a helper thread (a pop-out that failed).
-    Note(String),
+    /// The screen of a running job's Rex block, read by a helper thread (`None`: it could not be).
+    Tail(String, Option<Vec<String>>),
+    /// What the drawer holds after a helper thread put something in it, or why it could not.
+    Drawer(Result<Option<String>, String>),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -788,6 +803,8 @@ struct App {
     turns: Vec<usize>,
     /// The transcript area of the last thread frame and the transcript row at its top.
     chat_at: (Rect, usize),
+    /// The thread sidebar (`side`).
+    side: side::Side,
     /// A press on text of the transcript (screen cell, transcript position) that may become a
     /// selection; and the selection (`select`).
     press: Option<(Position, select::Pt)>,
@@ -802,6 +819,11 @@ struct App {
     block_at: Option<usize>,
     /// The header rows of the code blocks of the last frame, and their code.
     code_rows: Vec<(usize, String)>,
+    /// The command cards of the last frame, and the background jobs behind them (`jobs`).
+    card_rows: Vec<chat::CardRow>,
+    jobs: jobs::Jobs,
+    /// A screen of a job was read: the frame is stale.
+    jobs_dirty: bool,
     /// The queued messages of the last frame: (first row, rows, index in the queue).
     queued_rows: Vec<(usize, usize, usize)>,
     /// What turns used (the line under a finished answer).
@@ -924,6 +946,7 @@ impl App {
             emit: vec![],
             turns: vec![],
             chat_at: Default::default(),
+            side: Default::default(),
             press: None,
             sel: None,
             group_rows: vec![],
@@ -931,6 +954,9 @@ impl App {
             blocks: vec![],
             block_at: None,
             code_rows: vec![],
+            card_rows: vec![],
+            jobs: jobs::Jobs::new(),
+            jobs_dirty: false,
             queued_rows: vec![],
             tally: Default::default(),
             edit_req: false,
@@ -1000,7 +1026,7 @@ impl App {
             for s in std::mem::take(&mut self.emit) {
                 print_now(&s);
             }
-            if self.expire() | image::poll() | self.orch_poll() {
+            if self.expire() | image::poll() | self.orch_poll() | self.jobs_poll() {
                 self.dirty = true;
             }
             self.auto_tick()?;
@@ -1035,7 +1061,7 @@ impl App {
                     (self.glitch, self.dirty) = (g, true);
                 }
             }
-            if self.spinning() {
+            if self.spinning() || self.side_spins() {
                 let t = (start.elapsed().as_millis() / 100) as u64;
                 if t != self.tick {
                     (self.tick, self.dirty) = (t, true);
@@ -1340,12 +1366,14 @@ impl App {
             None => self.raw.push(t),
         }
         self.threads = tree(self.raw.clone());
+        self.side_track(true);
     }
 
     /// A thread is gone (deleted here or elsewhere); the screen that showed it goes home.
     fn forget(&mut self, id: &str) {
         self.raw.retain(|t| t.id != id);
         self.threads = tree(self.raw.clone());
+        self.side_track(false);
         self.events.remove(id);
         self.live.remove(id);
         self.act.remove(id);
@@ -1401,6 +1429,7 @@ impl App {
         self.phase = activity::Phase::Idle;
         self.status.clear();
         self.subscribe();
+        self.side_track(false);
     }
 
     fn go_home(&mut self) {
@@ -1411,6 +1440,7 @@ impl App {
         self.scroll = 0;
         self.phase = activity::Phase::Idle;
         self.subscribe();
+        self.side_track(false);
     }
 
     fn net(&mut self, m: Msg) {
@@ -1431,7 +1461,8 @@ impl App {
                 self.replace_host(None, list);
             }
             Msg::Host(i, m) => self.net_peer(i, *m),
-            Msg::Note(s) => self.status = s,
+            Msg::Tail(block, rows) => self.job_tail(block, rows),
+            Msg::Drawer(out) => self.drawer_done(out),
             Msg::Thread(t) => {
                 if !matches!(t.state, State::Running | State::AwaitingApproval) {
                     self.act.remove(&t.id);
@@ -1784,6 +1815,10 @@ impl App {
         if self.overlay.is_some() {
             return self.overlay_key(k);
         }
+        // Ctrl+b, and the arrows and Enter while the sidebar has the keys.
+        if self.side_key(k) {
+            return;
+        }
         if k.code == KeyCode::F(2) {
             return self.open_settings();
         }
@@ -1800,6 +1835,7 @@ impl App {
                 KeyCode::Char('v') => return self.pop_out(popout::Pop::File(None)),
                 KeyCode::Char('p') => return self.pop_out(popout::Pop::Thread),
                 KeyCode::Char('l') => return self.pop_out(popout::Pop::Tail),
+                KeyCode::Char('t') => return self.toggle_drawer(),
                 KeyCode::Char('e') => {
                     self.edit_req = true;
                     return;
@@ -1894,7 +1930,7 @@ impl App {
                 self.yank();
                 return true;
             }
-            KeyCode::Char('a' | 'b' | 'f' | 'w' | 'k') => {}
+            KeyCode::Char('a' | 'f' | 'w' | 'k') => {}
             KeyCode::Char('e' | 'u') if !scrolls => {}
             _ => return false,
         }
@@ -2361,6 +2397,9 @@ impl App {
             }
             _ => return,
         };
+        if self.overlay.is_none() && self.side_wheel(Position::new(m.column, m.row), up) {
+            return;
+        }
         match self.overlay.take() {
             Some(Overlay::Picker(mut p)) => {
                 let n = self.picked_in(&p).len().saturating_sub(1);
@@ -2464,6 +2503,7 @@ impl App {
             Some(Hit::Tool(line)) => self.open_output(Some(line)),
             Some(Hit::Fold(line)) => self.toggle_fold(line),
             Some(Hit::Copy(row)) => self.copy_code(row),
+            Some(Hit::Open(row)) => self.open_card(row),
             Some(Hit::Queued(i)) => self.open_queued(i),
             Some(Hit::Row(i)) => {
                 if let Some(Overlay::Rows(r)) = self.overlay.take() {
@@ -2474,6 +2514,7 @@ impl App {
                 }
             }
             Some(Hit::Orch(i)) => self.orch_click(i),
+            Some(Hit::Side(i) | Hit::SideProg(i)) => self.side_click(i),
             Some(Hit::Bar(row)) => {
                 self.scroll = feel::bar_scroll(row, self.view_h.max(2), self.anchor.1);
             }

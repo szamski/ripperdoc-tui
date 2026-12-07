@@ -46,7 +46,7 @@ The picker reads `rip ls --json`.
 
 ## The `rx` wrapper
 
-`contrib/rex/rx` is a shell wrapper that agents run their commands through: `rx 'cargo test'`. The command runs in a pane under the window's status pane. `rx` prints the output and exits with the command's status. Nothing installs it, so put it on your `PATH` yourself:
+`contrib/rex/rx` is a shell wrapper that agents run their commands through: `rx 'cargo test'`. The command runs as a background job: a Rex window of its own (created without taking focus), in the Rex session of your `rip` or, standalone, in the session `rip-jobs`. Nothing opens next to the TUI you look at. `rx` prints the output and exits with the command's status. Nothing installs it, so put it on your `PATH` yourself:
 
 ```sh
 install -m 755 contrib/rex/rx ~/.local/bin/rx   # from a checkout
@@ -54,59 +54,56 @@ install -m 755 contrib/rex/rx ~/.local/bin/rx   # from a checkout
 curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/contrib/rex/rx -o ~/.local/bin/rx && chmod 755 ~/.local/bin/rx
 ```
 
-It needs `rex` and `jq`. When Rex is not available it runs the command locally and says so on stderr.
+It needs `rex` and `jq`. When Rex is not available, or no session, window or block can be made, it runs the command locally and says so on stderr. Every call to Rex is bounded; only the wait for the command itself can be long, and that is bounded too (`RX_MAX_WAIT`).
+
+The command gets no pager (`GIT_PAGER`, `PAGER`, `MANPAGER`, `GH_PAGER`, `BAT_PAGER`, `AWS_PAGER`) and stdin `/dev/null`, because a Rex window is a terminal and nobody would answer `less` there.
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `RX_SESSION` | Rex session | `ripperdoc` |
-| `RX_WINDOW` | window name (wins over ripd's) | the thread title from ripd, else `agent` |
+| `RX_SESSION` | Rex session of the jobs (label or id) | `rip-jobs` |
 | `RX_APP` | the `app=` reported, i.e. which agent icon Rex shows | `claude-code` |
-| `RX_OWNER` | pid whose exit closes the window | the first non-shell parent |
+| `RX_CALL` | id of the agent's tool call, recorded with the job (`rip rx-hook` sets it) | none |
+| `RX_MAX_WAIT` | seconds to wait for the command; then `rx` prints what the window shows, says it still runs there and exits 124 (0 = no limit) | 600 |
 
-ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_SESSION_FILE` and `RIPPERDOC_RX_APP` for its agents. These take priority over `RX_SESSION` and `RX_APP`, while `RX_WINDOW` beats `RIPPERDOC_RX_WINDOW`.
+ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_SESSION_FILE` and `RIPPERDOC_RX_APP` for its agents. These take priority over `RX_SESSION` and `RX_APP`.
 
-Agent windows open in the Rex session where your `rip` runs. When `rip` (TUI or CLI) runs in Rex and talks to the ripd on the same machine, `thread.create` and `thread.send` carry the pane's `REX_BLOCK` as `rex`. ripd keeps the last one per thread in `$RIPPERDOC_HOME/rx/<thread>.session`, and `rx` reads that file on every command, so a running agent follows you without a restart. A thread you resume or write to from another pane moves with you. It is never sent to a remote host. Without a client session, or when that pane is gone (you closed `rip`), `rx` uses `RIPPERDOC_RX_SESSION`: the name of the thread's folder.
+Jobs run in the Rex session where your `rip` runs. When `rip` (TUI or CLI) runs in Rex and talks to the ripd on the same machine, `thread.create` and `thread.send` carry the pane's `REX_BLOCK` as `rex`. ripd keeps the last one per thread in `$RIPPERDOC_HOME/rx/<thread>.session`, and `rx` reads that file on every command, so a running agent follows you without a restart. It is never sent to a remote host. Without a client session, or when that pane is gone (you closed `rip`), `rx` uses `RIPPERDOC_RX_SESSION`, else `rip-jobs`.
 
-When the client's pane is known (and `RX_WINDOW` is not set), `rx` opens no windows of its own. The commands of all threads of that client, delegated children included, become panes of the client's window: `rip` stays on the left at full height; on the right a Lineage pane (`rip rx-home --client BLOCK`) sits on top, with the commands stacked below it. At most 3 command panes are open: when a new one needs room, the oldest finished one closes (a running one never does, so with 3 still running the 4th opens anyway). The Lineage pane groups the commands by thread, shows children under their parent with each thread's state, elapsed time and last command, and lasts as long as the client's pane (or `q`), not as long as one agent; `rx_close_idle_mins` does not apply to it. Without ripd it groups by the log alone. `rx --bg` panes stack there too and are never closed by `rx`.
+The session also has a quiet window `rip-jobs`, where a job goes back to when the drawer is done with it (a Rex block can only move inside its session). Finished jobs stay as windows for ten minutes; the next job closes older ones, except the one the drawer shows and a job `rx` stopped waiting for (status 124).
 
-For long-running commands (servers, watchers), `rx --bg LABEL 'COMMAND'` starts the command in a labelled pane and prints its block id.
+### Jobs
 
-### Pop-outs
+Every job is recorded in a state file, one tab-separated line per event, in `~/.cache/rx/jobs-<id of the rip client's block>` (standalone: one file per session):
 
-From the TUI (`Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log, or `/pop`) a view opens as a pane of the same right column, below the others. Several transcripts, a diff and a log can be on screen at once. The TUI runs `rx --pop LABEL 'COMMAND'` with its own `$REX_BLOCK` in `RX_CLIENT`, so `rx` keeps the layout, the lock and the state in one place. A pop-out is not one of the 3 command panes, `rx` never closes it, and it goes away when its command exits. `rx --pop` exits 2 without a usable `RX_CLIENT` or without Rex.
+```
+S ID START PID SESSION BLOCK CALL THREAD CWD LABEL COMMAND   a job began
+E ID END RC                                                  it ended with status RC
+P ID                                                         its Rex block was closed
+```
 
-| Pane | Command |
+`rip` reads that file and shows each job as a command card in the conversation (see [tui.md](tui.md#command-cards-and-the-drawer)). A card is tied to its job by `CALL`, the id of the tool call that `rip rx-hook` puts in front of the command (`RX_CALL=<id> ~/.agents/bin/rx '...'`). An agent that is not hooked (ACP) runs `rx` itself, and then the command text, the thread and the time decide. The threads of the client, children under their parent, are listed by the thread sidebar inside `rip` (`Ctrl+b`, see [tui.md](tui.md#the-thread-sidebar)), not by a Rex pane.
+
+`rx --bg LABEL 'COMMAND'` starts a long-running command (server, watcher) in its own window labelled LABEL and prints its block id; stop it with `rex block close -s SESSION BLOCK`. It is not a job: it is not recorded and `rx` never closes it.
+
+### The drawer
+
+`[open]` on a card, or `Alt+t`, puts the job's terminal in the drawer: its Rex block is moved (`rex move`) under the TUI, about 35 % of the window, a real interactive terminal. There is at most one drawer: opening another job replaces it (the first goes back to `rip-jobs`), and `[close]` / `Alt+t` puts it away. Pop-outs (`Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log, or `/pop`) open in the same drawer, as a pane of their own, and are closed when replaced.
+
+| Pop-out | Command |
 | --- | --- |
 | diff | `rip view diff --thread ID [--turn N]`: all turns, `←→` walk them, read again when the next turn lands (every 5 s while the newest turn is open); `q` closes |
 | file | `rip view file PATH[:LINE]`: markdown rendered, other files numbered; read again when the file changes |
-| thread | `rip tui --thread ID`, with the pane's agent commands staying in this client's column |
+| thread | `rip tui --thread ID`, with the pane's agent commands staying in this client's session |
 | log | `rip tail ID` |
 
-The TUI finds the `rx` that knows `--pop` among `$RIPPERDOC_RX`, `~/.agents/bin/rx`, `~/.local/bin/rx` and the `PATH` (the script carries the marker `rx-pop-v1`). Without Rex, with an older `rx`, below 60 columns, with an ad-hoc `--remote` (the pane would have no token) or for a file of another host, it shows the diff, the file or the output of the last turn inside the TUI and says why. A thread of a saved host pops out with `--host NAME`. `RIPPERDOC_HOME` is passed on to the pane. The Lineage pane does not list pop-outs; they are not commands and not counted.
+Without Rex, below 60 columns, with an ad-hoc `--remote` (the pane would have no token) or for a file of another host, nothing opens: the TUI shows the diff, the file or the output of the last turn itself and says why. Outside Rex a card has no `[open]` and shows the tool result when it arrives.
 
 ## ripd makes agents use `rx`
 
 Agents do not have to be told to use `rx`: ripd makes them, when `~/.agents/bin/rx` exists and `rx_wrap` is not `off` (Settings → "Run commands in Rex"). The setting is read when an agent process starts; a running agent keeps what it started with.
 
-- **Claude threads:** ripd starts `claude` with `--settings`, an inline JSON that adds a `PreToolUse` hook on `Bash`: the hidden `rip rx-hook`. It reads the call on stdin and returns it with the command replaced by `~/.agents/bin/rx '<command>'`, without a `permissionDecision`, so the normal permission check runs on the wrapped command and always-allow rules still match (see [agents-and-permissions.md](agents-and-permissions.md)). Claude merges `--settings` hooks with your own. Left as they are: a command already going through `rx`, a lone `cd` (it would change a pane's directory, not the agent's), a `run_in_background` command (`rx --bg` returns at once with a block id, so Claude would see no output and no end), and everything when `rx` is missing or the hook cannot read its input. Only one `PreToolUse` hook's rewrite of a call wins: a hook of your own that also rewrites Bash commands competes with this one. A side effect of the pane: a plain `cd` or `export` in a wrapped command does not stay for the next command.
+- **Claude threads:** ripd starts `claude` with `--settings`, an inline JSON that adds a `PreToolUse` hook on `Bash`: the hidden `rip rx-hook`. It reads the call on stdin and returns it with the command replaced by `RX_CALL=<tool call id> ~/.agents/bin/rx '<command>'`, without a `permissionDecision`, so the normal permission check runs on the wrapped command and always-allow rules still match (see [agents-and-permissions.md](agents-and-permissions.md)). Claude merges `--settings` hooks with your own. Left as they are: a command already going through `rx`, a lone `cd` (it would change a pane's directory, not the agent's), a `run_in_background` command (`rx --bg` returns at once with a block id, so Claude would see no output and no end), and everything when `rx` is missing or the hook cannot read its input. Only one `PreToolUse` hook's rewrite of a call wins: a hook of your own that also rewrites Bash commands competes with this one. A side effect of the job window: a plain `cd` or `export` in a wrapped command does not stay for the next command.
 - **ACP agents (grok):** every message that is not a slash command starts with a short instruction to run commands through `rx`. Grok has hooks that can rewrite a command, but they are read from your own `~/.grok`, `~/.claude/settings.json` or the project, not from a per-process setting, so ripd does not use them.
-
-## The status pane (`rip rx-home`)
-
-Each `rx` window has a home pane, `rip rx-home`, which `rx` starts for you. It shows:
-
-- a state chip: `● RUNNING`, `✕ LAST CMD FAILED`, `○ IDLE` or `■ DONE`;
-- what is running now, with its directory and elapsed time;
-- for a failed command, its exit code and last output line;
-- the command history, newest first, with human-readable labels.
-
-The pane closes its window:
-
-- `rx_close_idle_mins` minutes after the last command (Settings → "Close agent windows after": 0, 5, 10, 15, 30 or 60; default 10; 0 = never). Open panes pick up changes, because the setting is read on every tick;
-- 15 seconds after the owner process exits;
-- immediately when you press `q`.
-
-Colours follow the terminal's palette, or the brand colours with `theme=cyberpunk`.
 
 ## Rex mobile
 

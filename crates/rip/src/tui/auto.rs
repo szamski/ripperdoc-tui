@@ -527,6 +527,7 @@ fn target_name(h: &Hit) -> Option<String> {
             Hit::Tool(_) => "tool",
             Hit::Fold(_) => "fold",
             Hit::Copy(_) => "copy",
+            Hit::Open(_) => "open",
             Hit::Queued(_) => "queued",
             Hit::Mode => "mode",
             Hit::Input => "input",
@@ -550,6 +551,8 @@ fn target_name(h: &Hit) -> Option<String> {
             Hit::AskNext => "ask-next",
             Hit::AskSkip => "ask-skip",
             Hit::Orch(_) => "orch",
+            Hit::Side(_) => "side",
+            Hit::SideProg(_) => "side-program",
             Hit::Key(k) => return Some(format!("key:{k}")),
             _ => return None,
         }

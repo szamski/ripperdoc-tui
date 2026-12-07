@@ -377,7 +377,8 @@ pub fn set_theme(setting: &str) {
     );
 }
 
-/// Runs `f` with `t` whatever the setting says.
+/// Runs `f` with `t` whatever the setting says (tests).
+#[cfg(test)]
 pub fn scoped<R>(t: Theme, f: impl FnOnce() -> R) -> R {
     let before = FORCED.replace(Some(t));
     let out = f();
@@ -574,6 +575,7 @@ pub const ACCENT: Role = Role::pure(Slot::Accent);
 /// Links: the accent, underlined by the caller.
 pub const LINK: Role = ACCENT;
 /// The brand: the logo and nothing else.
+#[allow(dead_code)] // no screen of the TUI draws the mark now; the role stays for the theme tests
 pub const BRAND: Role = Role::pure(Slot::Brand);
 pub const ERROR: Role = Role::pure(Slot::Error);
 pub const OK: Role = Role::pure(Slot::Ok);

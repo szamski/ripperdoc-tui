@@ -31,7 +31,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `tools` | `collapsed`, `open` | `collapsed` | TUI | tool calls and subagents as one line each, or in full (`Ctrl+t`) |
 | `anim` | `on`, `off` | `on` | TUI | the Home logo animation |
 | `color` | `auto`, `truecolor`, `256`, `16` | `auto` | TUI | colour depth for the fixed themes (every theme but `terminal`); `auto` reads `COLORTERM` |
-| `theme` | `terminal`, `groknight`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`, `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk` | `terminal` | TUI, `rx-home` | see [Themes](#themes) |
+| `theme` | `terminal`, `groknight`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`, `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk` | `terminal` | TUI | see [Themes](#themes) |
 | `icons` | `unicode`, `nerd`, `ascii` | `unicode` | TUI | `nerd` needs a Nerd Font; `RIP_ICONS` overrides |
 | `mouse` | `on`, `off` | `on` | TUI | mouse capture (`Ctrl+g`) |
 | `scroll_lines` | `1`-`10` | `3` | TUI | lines per wheel notch and per arrow press |
@@ -44,7 +44,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `auto_archive_days` | `0`, `1`, `3`, `7`, `14`, `30`, `90` | `7` | ripd | archive finished threads idle this long (0 = never); imported T3 threads are left alone |
 | `worktree_ttl_days` | `0`, `3`, `8`, `14`, `30` | `8` | ripd | remove clean worktrees idle this long (0 = never) |
 | `rx_wrap` | `on`, `off` | `on` | ripd | agents run shell commands through `rx` ([rex.md](rex.md#ripd-makes-agents-use-rx)); read when an agent process starts |
-| `rx_close_idle_mins` | `0`, `5`, `10`, `15`, `30`, `60` | `10` | `rx-home` | close an agent's Rex window after this many idle minutes (0 = never) |
+| `rx_close_idle_mins` | `0`, `5`, `10`, `15`, `30`, `60` | `10` | `rx` | close an agent's Rex window after this many idle minutes (0 = never) |
 | `notify` | `on`, `off` | `on` | TUI, `rip watch`, ripd | notifications at all |
 | `notify_sound` | `on`, `off` | `on` | TUI, `rip watch`, ripd | the Glass sound of macOS notifications (in Rex, Rex's own setting decides) |
 | `notify_needs` | `on`, `off` | `on` | TUI, `rip watch`, ripd | an approval or question waits |

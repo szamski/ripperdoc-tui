@@ -79,6 +79,18 @@ impl App {
         }
     }
 
+    /// `[open]` / `[close]` on the card whose band is on `row`: its terminal in the drawer, or away.
+    pub(super) fn open_card(&mut self, row: usize) {
+        if let Some(block) = self
+            .card_rows
+            .iter()
+            .find(|c| c.row == row)
+            .and_then(|c| c.block.clone())
+        {
+            self.open_job(block);
+        }
+    }
+
     /// `[Copy]` on the header row `row` of a code block.
     pub(super) fn copy_code(&mut self, row: usize) {
         let Some((_, code)) = self.code_rows.iter().find(|(r, _)| *r == row).cloned() else {

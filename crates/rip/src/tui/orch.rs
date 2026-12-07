@@ -299,6 +299,13 @@ impl App {
         self.overlay = Some(Overlay::Orch(o));
     }
 
+    /// The program view of `slug` (a click on a program of the sidebar).
+    pub(super) fn open_program(&mut self, slug: &str) {
+        self.status.clear();
+        let v = self.program_view(slug);
+        self.overlay = Some(Overlay::Orch(Orch::Program(v)));
+    }
+
     fn program_view(&mut self, program: &str) -> View {
         let mut v = View::new(program);
         self.orch_refresh(&mut v);
@@ -336,7 +343,7 @@ impl App {
         out
     }
 
-    fn workers_of(&self, program: &str) -> Vec<&Thread> {
+    pub(super) fn workers_of(&self, program: &str) -> Vec<&Thread> {
         self.threads
             .iter()
             .filter(|t| {
@@ -600,7 +607,7 @@ impl App {
     // ---- what the view shows -------------------------------------------------------------
 
     /// The glyph of a thread's state: the spinner while it works.
-    fn dot(&self, state: State) -> Span<'static> {
+    pub(super) fn dot(&self, state: State) -> Span<'static> {
         match state {
             State::Running => layout::spinner_span(self.tick),
             State::AwaitingApproval => Span::styled(icon(Icon::Approval), th::WARNING.fg().bold()),

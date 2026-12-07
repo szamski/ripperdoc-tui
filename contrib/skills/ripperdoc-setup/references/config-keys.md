@@ -3,7 +3,7 @@
 Generated from `crates/rip/src/tui/settings.rs` (`ROWS`) and `rip_proto::CONFIG_KEYS`; a test keeps this table in step with the code.
 The file is `$RIPPERDOC_HOME/config` (default `~/.local/share/ripperdoc/config`, or under `$XDG_DATA_HOME`): one `key=value` per line, other lines are kept.
 The same keys are rows of the TUI Settings (`F2`, or `/settings`), which is the easier way to change one; a value outside the allowed set is ignored (the default applies).
-Keys marked *ripd* are read by the daemon (`config.get` / `config.set`); the others are read by this machine's TUI, `rip watch` and `rip rx-home`.
+Keys marked *ripd* are read by the daemon (`config.get` / `config.set`); the others are read by this machine's TUI, `rip watch` and `rx`.
 
 | Key | Values | Default | Where | What it does |
 |---|---|---|---|---|

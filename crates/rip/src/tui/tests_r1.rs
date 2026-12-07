@@ -492,7 +492,8 @@ fn the_ask_tool_line_is_hidden_but_other_tools_stay() {
     );
     let text = render(&mut a, 80, 24);
     assert!(!text.contains("AskUserQuestion"), "{text}");
-    assert!(text.contains("Bash"), "{text}");
+    // The Bash call is a command card now: its band counts it.
+    assert!(text.contains("Ran 1 command"), "{text}");
 }
 
 #[test]

@@ -245,7 +245,8 @@ fn words_of(cmd: &str, mark_tilde: bool) -> Option<Vec<Vec<String>>> {
     Some(segs)
 }
 
-/// `[RX_WINDOW=..] ~/.agents/bin/rx [--bg LABEL] 'command'`: how agents here run every command.
+/// `[RX_WINDOW=..] [RX_CALL=..] ~/.agents/bin/rx [--bg LABEL] 'command'`: how agents here run every
+/// command (`RX_CALL` is the id of the tool call, put there by `rip rx-hook`).
 /// The command inside, when `cmd` is exactly that (one `rx`, nothing else on the line).
 fn unwrap_rx(cmd: &str) -> Option<String> {
     let segs = words_of(cmd, true)?;
@@ -254,7 +255,7 @@ fn unwrap_rx(cmd: &str) -> Option<String> {
     };
     let mut words = words.as_slice();
     while let Some((w, rest)) = words.split_first()
-        && w.starts_with("RX_WINDOW=")
+        && (w.starts_with("RX_WINDOW=") || w.starts_with("RX_CALL="))
     {
         words = rest;
     }
@@ -361,7 +362,7 @@ fn is_cd(seg: &[String]) -> bool {
 }
 
 /// The command a `Bash` request runs: what is inside the `rx` wrapper, else the command itself.
-fn inner(cmd: &str) -> String {
+pub fn inner(cmd: &str) -> String {
     unwrap_rx(cmd).unwrap_or_else(|| cmd.into())
 }
 
@@ -827,12 +828,16 @@ mod tests {
             "~root/.agents/bin/rx 'git status'",
             "RX_WINDOW=x ~/.agents/bin/rx 'git status' ; rm x",
             "FOO=1 ~/.agents/bin/rx 'git status'",
+            "RX_CALL=$(touch x) ~/.agents/bin/rx 'git status'",
+            "RX_CALL=toolu_1 /tmp/evil/rx 'git status'",
             "$HOME/.agents/bin/rx 'git status'",
             "~/.agents/bin/rx --bg 'git status'",
             "~/.agents/bin/rx 'git status' extra",
         ] {
             assert!(!yes(no), "{no}");
         }
+        // The id of the tool call in front (what `rip rx-hook` writes) is part of the wrapper.
+        assert!(yes("RX_CALL=toolu_01Ab-9 ~/.agents/bin/rx 'git status'"));
         // The wrapper by its absolute path under the user's own home is the same wrapper.
         if let Some(home) = std::env::var("HOME").ok().filter(|h| h.starts_with('/')) {
             assert!(yes(&format!("'{home}/.agents/bin/rx' 'git status'")));

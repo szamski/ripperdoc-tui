@@ -102,7 +102,12 @@ pub(super) fn scope_msg(host: &str, m: Msg) -> Msg {
         Msg::Queue(e, t, q) => Msg::Queue(e, k(t), q),
         Msg::Commands(e, t, c) => Msg::Commands(e, k(t), c),
         Msg::Resume(e, t, r, a) => Msg::Resume(e, k(t), r, a),
-        m @ (Msg::Daemon(_) | Msg::Down | Msg::Limits(_) | Msg::Host(..) | Msg::Note(_)) => m,
+        m @ (Msg::Daemon(_)
+        | Msg::Down
+        | Msg::Limits(_)
+        | Msg::Host(..)
+        | Msg::Tail(..)
+        | Msg::Drawer(_)) => m,
     }
 }
 
@@ -329,6 +334,8 @@ impl App {
         self.act.retain(|k, _| owner(peers, k) != host);
         self.turn_base.retain(|k, _| owner(peers, k) != host);
         self.threads = super::tree(self.raw.clone());
+        // A whole list is the new baseline of the sidebar, not news.
+        self.side_track(false);
     }
 
     /// A peer's folders, newest thread first, and this machine's cwd as the last resort (the host

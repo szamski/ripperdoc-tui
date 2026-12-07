@@ -1,6 +1,6 @@
 # The TUI
 
-`rip` (or `rip tui`) opens the terminal UI. It is a single column and works from 40 columns × 20 rows, so it fits a phone terminal.
+`rip` (or `rip tui`) opens the terminal UI. It is a single column (plus an optional thread sidebar) and works from 40 columns × 20 rows, so it fits a phone terminal.
 
 ```sh
 rip                         # Home, against this machine and every saved host
@@ -12,12 +12,19 @@ rip --host mini             # only the host "mini" (see hosts.md)
 
 - **Home**: the logo, a menu (arrows + Enter) and a prompt. From 120 columns the menu stands beside the logo in one box; below that it is under it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
 - **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to pick one from a list (`Shift+Tab` still steps to the next), or click the agent/model to change them.
+- **Thread sidebar** (`Ctrl+b`): a column of about 30 columns on the left of Home and the thread, like the thread list of a GUI app. See [The thread sidebar](#the-thread-sidebar).
 - **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, tool output, `/queue`, `/search` and the T3 import.
 - **Cards**: `/help`, `/usage`, the mode list and the agent layer are cards over the screen they were opened from. `/help` lists keys and commands by group; typing filters them, the picked row opens its whole text, `Esc` clears the filter and then closes. `/usage` shows this thread (context, tokens, cost) and each limit window as bars of its use and of the time gone by; `↑↓` scroll, `y` copies it. Clicking the context or limit chips of the header opens it too.
 
 The header of a thread always shows the context size, the account's rate-limit windows (`5h`, `7d`; warm from 80%) and, from 100 columns, the energy estimate of the thread (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` (or a click on those chips) shows the full picture, including the cost.
 
 Tool calls between two agent messages collapse into one line (`◈ Ran 3 commands, edited 2 files`). Click it, or press `Ctrl+t`, to unfold. Subagents get one line each (`⧉`).
+
+### Command cards and the drawer
+
+Each shell command of the agent is a card inside that band: a status mark (a spinner while it runs, `✓`, `✕`), the command, how long it took, and for a failure the exit code. While it runs, the last rows of its screen sit under it and update twice a second (only while the card is in view). A success is one line; a failure stays open with its last output. Click a card, or jump to it with `[` / `]` and press `Enter`, to open or close its output; `Ctrl+t` opens all of them.
+
+In Rex, `[open]` on a card (or `Alt+t`, which takes the card you jumped to, else the newest command of the thread) puts the command's terminal in the **drawer**: one split under the TUI, about a third of the window, a real interactive terminal. There is only ever one: opening another replaces it, `[close]` or `Alt+t` puts it away. Pop-outs use the same drawer. Outside Rex the commands run plainly and a card shows the tool result when it arrives, with no button. How `rx` runs the jobs: [rex.md](rex.md#the-rx-wrapper).
 
 ## Keys
 
@@ -57,13 +64,15 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Enter` | open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same) |
 | `Ctrl+t` | fold or unfold all tool groups |
 | `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
-| `Alt+o` `Alt+v` `Alt+p` `Alt+l` | pop out into a Rex pane: the diff, the file of the last tool call, this thread, its log (`/pop`) |
+| `Alt+o` `Alt+v` `Alt+p` `Alt+l` | pop out into the drawer: the diff, the file of the last tool call, this thread, its log (`/pop`) |
+| `Alt+t` | the terminal of a command card in the drawer, or put it away |
 | click | a tool line opens the full output of its turn (`/output`); `[Copy]` copies a code block; `[stop]` stops the turn |
 | `Shift+Tab` | the next permission mode; a click on it, or /mode, lists them all |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
 | `Ctrl+o` | Orchestrate: start a program or watch one (`/orchestrate`) |
 | `Ctrl+p` | agent, model and effort |
 | `Ctrl+r` | pick a thread |
+| `Ctrl+b` | the thread sidebar: show it (`↑↓` `Enter` open a thread, `Esc` back to the prompt) or hide it |
 | `Ctrl+n` | a new thread |
 | `Alt+n` | the next thread that needs you (`/next`) |
 | `Ctrl+g` | wheel and touch scrolling on or off |
@@ -98,6 +107,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Shift+Tab` | the permission mode of the next thread (a click lists them) |
 | `Ctrl+p` | agent, model, folder (and host) of the next thread |
 | `Ctrl+o` | Orchestrate: start a program or watch one (`/orchestrate`) |
+| `Ctrl+b` | the thread sidebar (it lists the threads at work) |
 | `Ctrl+t` | import T3 Code threads (in a thread it folds tools) |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
 
@@ -112,6 +122,17 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Ctrl+d` | delete the selected thread (asks `y` first) |
 
 In the T3 import list (`Ctrl+t` on Home), space marks one thread, `a` marks all, `Enter` imports.
+
+## The thread sidebar
+
+`Ctrl+b` shows a column on the left, `Ctrl+b` again hides it (`Home`, thread and the footer hint do the same; a click on the hint too). It lists the family of the open thread (its parent, siblings and children, each child under its parent) and, under `Active`, the other threads that work or wait for you. A row has the state (the spinner while it works, `●` idle, `?` waiting, `✕` failed), the title, the time it has been at it (or since it last did anything), and under the title what it is doing now (`Running cargo test`, `needs you`, `failed`). The open thread is lifted; the row under the pointer too.
+
+- **Keys**: `Ctrl+b` gives the sidebar the arrows: `↑↓` `PgUp` `PgDn` `Home` `End` move, `Enter` opens the thread, `Esc` gives the keys back to the prompt (typing does too). A click on a row opens it, the wheel over the column scrolls it (not the transcript).
+- **Programs**: when the open thread belongs to an [Orchestrate](#orchestrate) program, the first row is the program (`slug  working/total`); a click on it opens its program view.
+- **When it is there**: hidden with a single thread. It opens by itself when a child thread appears under the open thread or an Orchestrate program starts, on a terminal of 100 columns or more; on 60 to 99 columns only `Ctrl+b` shows it (24 to 26 columns wide), and under 60 the key says so. After you hide it on a thread (or on Home) it does not open again by itself there; `Ctrl+b` brings it back.
+- **Data**: the thread list the TUI already follows and the activity ripd sends for running threads. Nothing is polled. Threads of other hosts are listed too.
+
+It replaces the Lineage pane that `rx` used to open in Rex. `Ctrl+b` is no longer "cursor back" in the prompt; `←` does that.
 
 ## Slash commands
 
@@ -134,7 +155,7 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/queue [clear]` | yes | the queued messages; `clear` drops them |
 | `/diff` | yes | what the thread changed, per turn (`F3`) |
 | `/undo` | yes | the diff view on the last turn; `u` puts it back |
-| `/pop [diff \| file PATH \| thread \| log]` | yes | show it in a Rex pane of its own (`Alt+o` `v` `p` `l`) |
+| `/pop [diff \| file PATH \| thread \| log]` | yes | show it in the drawer under the TUI (`Alt+o` `v` `p` `l`) |
 | `/fork [TURN]` | yes | a new thread from this conversation |
 | `/search TEXT` | | find a message in all threads |
 | `/copy` | yes | copy the last reply to the clipboard |
@@ -242,7 +263,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 
 - **Diff** (`F3`, `/diff`): shows what the thread changed, all turns first. `←` `→` (or `[` `]`) walk the turns. `Tab`/`n` and `Shift+Tab`/`p` move between files, and `Enter`/`Space` folds a file. `u` restores the files to before the turn shown, which also undoes every later turn. It asks `y/N` first and warns about files edited outside the agent. `Esc`/`q` closes the view.
 - **Undo** (`/undo`): the diff view on the newest turn.
-- **Pop out** (`/pop`, `Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log): the same thing in a Rex pane of its own, below the Lineage pane (see [rex.md](rex.md#pop-outs)). The diff and the file (`/pop file PATH[:LINE]`, default: the file of the last tool call) update live; `q` closes a pane. Outside Rex, with an old `rx`, on a phone-sized terminal, with an ad-hoc `--remote` or for a file of another host, nothing opens: the TUI shows the diff, the file (a text layer) or the output of the last turn itself, and says why in one line.
+- **Pop out** (`/pop`, `Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log): the same thing in the drawer under the TUI (see [rex.md](rex.md#the-drawer)). The diff and the file (`/pop file PATH[:LINE]`, default: the file of the last tool call) update live; `q` closes the pane. Outside Rex, on a phone-sized terminal, with an ad-hoc `--remote` or for a file of another host, nothing opens: the TUI shows the diff, the file (a text layer) or the output of the last turn itself, and says why in one line.
 - **Fork** (`/fork [TURN]`): a new thread with the conversation up to that turn.
 - **Search** (`/search TEXT`): every word must match, and the last word matches as a prefix.
 - **Copy** (`/copy`, or `y` in a text layer): copies through OSC 52, which works over ssh if the terminal allows it (up to about 70 kB), and, when not in an ssh session, also through `pbcopy`, `wl-copy` or `xclip` (set `RIPPERDOC_NO_CLIPBOARD=1` to skip the tool). **Drag** over the transcript selects text and copies it on release (`copied N lines`); the gutter and rails are left out, and `Esc`, a click or any key lets go.

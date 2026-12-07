@@ -316,7 +316,7 @@ fn a_tool_band_counts_what_ran_and_what_runs() {
     click_on(&mut a, &screen, "› Explored");
     let screen = shown(&mut a, 100, 20);
     assert!(
-        screen.contains("⌄ Explored 1 file, ran 2 commands") && screen.contains("⏺ Bash  git diff"),
+        screen.contains("⌄ Explored 1 file, ran 2 commands") && screen.contains("✓ git diff"),
         "{screen}"
     );
 }

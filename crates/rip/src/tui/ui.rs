@@ -274,10 +274,7 @@ impl App {
         if let Some(Overlay::Settings(s)) =
             self.overlay.take_if(|o| matches!(o, Overlay::Settings(_)))
         {
-            match self.screen {
-                Screen::Home => self.draw_home(f),
-                Screen::Thread => self.draw_thread(f),
-            }
+            self.draw_base(f);
             self.hits.borrow_mut().clear();
             self.pop = None;
             super::settings::draw(f, &s, &self.status, &self.hits);
@@ -286,10 +283,7 @@ impl App {
         }
         // So is the agent layer, over the thread it switches.
         if let Some(Overlay::Model(p)) = self.overlay.take_if(|o| matches!(o, Overlay::Model(_))) {
-            match self.screen {
-                Screen::Home => self.draw_home(f),
-                Screen::Thread => self.draw_thread(f),
-            }
+            self.draw_base(f);
             self.hits.borrow_mut().clear();
             self.pop = None;
             let t = self.threads.iter().find(|t| t.id == p.thread);
@@ -299,10 +293,7 @@ impl App {
         }
         // Help, `/usage` and the list of modes are cards over the screen they were opened from.
         if matches!(self.overlay, Some(Overlay::List(_) | Overlay::Usage(_))) {
-            match self.screen {
-                Screen::Home => self.draw_home(f),
-                Screen::Thread => self.draw_thread(f),
-            }
+            self.draw_base(f);
             self.hits.borrow_mut().clear();
             self.pop = None;
             match &mut self.overlay {
@@ -330,9 +321,25 @@ impl App {
             return self.draw_overlay(f);
         }
         self.pop = self.popup();
+        self.draw_base(f);
+    }
+
+    /// Home or the thread, in what the thread sidebar leaves of the frame (`side`).
+    fn draw_base(&mut self, f: &mut Frame) {
+        let all = f.area();
+        let main = match self.side_area(all) {
+            Some(side) => {
+                self.draw_side(f, side);
+                Rect::new(side.right(), all.y, all.width - side.width, all.height)
+            }
+            None => {
+                self.side_hide();
+                all
+            }
+        };
         match self.screen {
-            Screen::Home => self.draw_home(f),
-            Screen::Thread => self.draw_thread(f),
+            Screen::Home => self.draw_home(f, main),
+            Screen::Thread => self.draw_thread(f, main),
         }
     }
 
@@ -487,10 +494,9 @@ impl App {
         })
     }
 
-    fn draw_home(&self, f: &mut Frame) {
-        let all = f.area();
-        th::wash(f.buffer_mut(), all);
-        self.draw_home_in(f);
+    fn draw_home(&self, f: &mut Frame, area: Rect) {
+        th::wash(f.buffer_mut(), area);
+        self.draw_home_in(f, area);
     }
 
     /// The keys dim, what they open in plain text.
@@ -511,8 +517,8 @@ impl App {
         f.render_widget(Line::from(tip), area);
     }
 
-    fn draw_home_in(&self, f: &mut Frame) {
-        let g = self.home_geo(f.area());
+    fn draw_home_in(&self, f: &mut Frame, area: Rect) {
+        let g = self.home_geo(area);
         let items = self.items();
         let running = self
             .threads
@@ -545,7 +551,7 @@ impl App {
             ));
         }
         // The version, muted, in the corner of the header, when there is room for it.
-        if f.area().width >= 60 {
+        if area.width >= 60 {
             busy.push((
                 2,
                 Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), th::MUTED.fg()),
@@ -1099,8 +1105,7 @@ impl App {
 
     // ---- thread view -------------------------------------------------------------------
 
-    fn draw_thread(&mut self, f: &mut Frame) {
-        let full = f.area();
+    fn draw_thread(&mut self, f: &mut Frame, full: Rect) {
         let m = margin(full.width);
         let area = Rect::new(
             full.x + m,
@@ -1213,6 +1218,17 @@ impl App {
             {
                 let w = super::md::COPY.len() as u16;
                 self.hit(Rect::new(chat.x + x, at, w, 1), Hit::Copy(row));
+            }
+            if let Some(c) = self.card_rows.iter().find(|c| c.row == row)
+                && c.block.is_some()
+                && let Some((x, label)) = [super::cards::OPEN, super::cards::CLOSE]
+                    .into_iter()
+                    .find_map(|b| super::nav::button_x(l, b).map(|x| (x, b)))
+            {
+                self.hit(
+                    Rect::new(chat.x + x, at, label.len() as u16, 1),
+                    Hit::Open(row),
+                );
             }
             if let Some(&(_, _, qi)) = self
                 .queued_rows

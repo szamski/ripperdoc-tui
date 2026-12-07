@@ -1,292 +1,145 @@
 #!/bin/sh
-# rx 'COMMAND' — run COMMAND in Rex: session $RX_SESSION (default "ripperdoc"),
-# window $RX_WINDOW (the thread's name, default "agent"), cwd = $PWD.
-# Prints its output and exits with its status. The finished pane stays visible
-# until the next command in that window finishes (state in ~/.cache/rx).
-# RIPPERDOC_RX_SESSION/_APP (set by ripd for its agents) take priority; RX_WINDOW beats
-# RIPPERDOC_RX_WINDOW. The session of the rip client the user works in (RIPPERDOC_RX_SESSION_FILE)
-# beats them all while that client's Rex block exists.
-# The window keeps a home pane: it lists the window's commands live (running
-# with elapsed time, finished with exit code and duration) and reports $RX_APP
-# (OSC 7501 app=, default claude-code), so Rex shows that agent's icon.
-# The home pane closes the window when the agent process (the first non-shell
-# ancestor, or $RX_OWNER) exits (after a short DONE countdown) and, for every
-# agent window, after `rx_close_idle_mins` idle minutes (ripperdoc Settings,
-# default 10, 0 = never; `rip rx-home` re-reads it on every tick). `q` in the
-# pane closes it at once.
-# A failed command also logs the last line of its output (`X ID EPOCH BASE64`)
-# for the pane's "LAST CMD FAILED" row; the log format stays readable by
-# older panes.
-# rx --bg LABEL 'COMMAND' starts a long-running COMMAND (server, watch, test daemon) in a
-# pane labelled LABEL in the same session/window and prints its block id; stop it with
-# `rex block close -s SESSION BLOCK` (session = the rip client's, else the folder name, under ripd).
-# Under ripd, with the rip client's Rex block known and no RX_WINDOW, nothing gets a window of its
-# own: the commands of ALL threads of that client are panes of the client's window (rip TUI left,
-# full height; right column: the `lineage` status pane, then at most 3 command panes labelled `rx`,
-# the oldest finished one closing to make room; a running one never closes). `rx --bg` panes stack
-# there too and are never closed by rx. State per client block in ~/.cache/rx (log, panes/, lock).
-# rx --pop LABEL 'COMMAND' (capability marker: rx-pop-v1) is for the rip TUI: it opens COMMAND (a
-# view, a thread, a log) as a pane of that same right column, below the others, and prints its block
-# id. The client's block comes from $RX_CLIENT (the TUI passes its own $REX_BLOCK), not from a
-# thread. A pop-out is not one of the 3 command panes and rx never closes it; it has no
-# --keep-open, so it goes away when COMMAND exits (`q` in `rip view`). Exit 2: no client / no Rex.
-# Rex down → runs locally and says so on stderr.
+# rx 'COMMAND' — run COMMAND in the background in Rex and print its output; exit with its status.
+# (capability marker: rx-jobs-v1)
+#
+# Nothing opens in the window the user looks at: the command gets a Rex window of its own (a
+# `job`), created without taking focus, in a session that is
+#   1. the session of the rip client the user works in, while its Rex block exists (ripd keeps that
+#      block in $RIPPERDOC_RX_SESSION_FILE, read on every command), else
+#   2. $RIPPERDOC_RX_SESSION (set by ripd for its agents), else $RX_SESSION, else `rip-jobs`
+#      (created when missing).
+# The session also holds a quiet window `rip-jobs`, where a job goes back to when the rip TUI's
+# drawer is done with it (a Rex block can only move inside its session). rip shows a job as a card
+# in the conversation and, on [open] / Alt+t, moves its block under the TUI (`rex move`): a real
+# terminal. Standalone, outside rip, nothing else happens: the job runs in the background session,
+# its output is printed here and the status is returned; look at it with `rex ls`.
+#
+# Every job is recorded in a state file, tab separated, one event per line (rip reads it):
+#   S ID START PID SESSION BLOCK CALL THREAD CWD LABEL COMMAND   a job began (epoch seconds; PID is
+#                                                                rx's; text fields have no tab or newline)
+#   E ID END RC                                                  it ended with status RC
+#   P ID                                                         its Rex block was closed (see below)
+# The file is ~/.cache/rx/jobs-<id of the client's block> under rip, else per session. CALL is
+# $RX_CALL, the id of the agent's tool call (rip's `rx-hook` sets it; only [A-Za-z0-9_-]), THREAD the
+# thread's id (the name of $RIPPERDOC_RX_WINDOW_FILE). Finished jobs stay as Rex windows for ten
+# minutes (rip can still show them in the drawer); the next job closes older ones, except a block
+# the TUI shows. A job is never closed while it runs.
+#
+# rx --bg LABEL 'COMMAND' starts a long-running COMMAND (server, watch, test daemon) in its own
+# window labelled LABEL and prints its block id; stop it with `rex block close -s SESSION BLOCK`.
+# It is not a job: it is not recorded and rx never closes it.
+# $RX_APP (ripd: $RIPPERDOC_RX_APP, default claude-code) is reported to Rex (OSC 7501 app=): the
+# pane shows that agent's icon.
+# Rex down, or no session / window / block could be made → runs locally and says so on stderr.
+# The wait is bounded by $RX_MAX_WAIT seconds (default 600, 0 = no limit): then rx prints what the
+# window shows so far, says on stderr that the command still runs there, and exits 124.
 osc_def='printf "\033]7501;state=%s:app=%s\033\\\\" "$1" "$2"'
-osc() { printf '\033]7501;state=%s:app=%s\033\\' "$1" "$2"; }
 
-if [ "${1:-}" = --home ] || [ "${1:-}" = --lineage ]; then
-  # rx --home APP WINDOW OWNER LOG: the window's status pane. ripperdoc's styled
-  # `rip rx-home` when installed; this plain listing otherwise.
-  # Idle close is rx-home's: the Settings key rx_close_idle_mins.
-  # rx --lineage CLIENT APP LOG: the shared window's pane; it lasts as long as the CLIENT block.
-  client=
-  if [ "$1" = --lineage ]; then
-    client=$2
-    set -- --home "$3" lineage none "$4"
-    rip rx-home --help 2>&1 | grep -q -- --client && exec rip rx-home --client "$client" "$2" "$3" "$4" "$5"
-  else
-    rip rx-home --help >/dev/null 2>&1 && exec rip rx-home "$2" "$3" "$4" "$5"
-  fi
-  app=$2 window=$3 owner=$4 log=$5
-  osc idle "$app"
-  printf '\033[?1049h\033[?25l'
-  while { [ "$owner" = none ] || kill -0 "$owner" 2>/dev/null; } &&
-    { [ -z "$client" ] || rex window ls -s "$client" >/dev/null 2>&1; }; do
-    size=$(stty size 2>/dev/null) || size="10 80"
-    rows=${size% *} cols=${size#* }
-    printf '\033[H\033[1m%s\033[0m\033[2m · %s · pid %s\033[0m\033[K\n' "$window" "$app" "$owner"
-    [ -f "$log" ] && awk -v now="$(date +%s)" -v w="$cols" -v n=$((rows - 2)) '
-      function dur(s) { return s < 60 ? s "s" : int(s / 60) "m" (s % 60) "s" }
-      $1 == "S" { c = $0; sub(/^S [^ ]+ [^ ]+ /, "", c); t[$2] = $3; cmd[$2] = c; ord[++k] = $2 }
-      $1 == "E" { e[$2] = $3; rc[$2] = $4 }
-      END {
-        from = k - n + 1; if (from < 1) from = 1
-        for (i = from; i <= k; i++) {
-          id = ord[i]
-          if (id in rc) { ic = rc[id] == 0 ? "\033[32m✓\033[0m  " : sprintf("\033[31m✗%-2s\033[0m", rc[id]); d = dur(e[id] - t[id]) }
-          else { ic = "\033[33m▶\033[0m  "; d = dur(now - t[id]) }
-          s = cmd[id]; m = w - 12; if (m < 8) m = 8
-          if (length(s) > m) s = substr(s, 1, m - 1) "…"
-          printf "%s %6s  %s\033[K\n", ic, d, s
-        }
-      }' "$log"
-    printf '\033[J'
-    sleep 1
-  done
-  exit 0
-fi
-
-bg= pop=
+bg=
 if [ "${1:-}" = --bg ]; then bg=$2; shift 2; fi
-if [ "${1:-}" = --pop ]; then
-  [ $# -ge 3 ] || { echo "usage: rx --pop LABEL 'COMMAND'" >&2; exit 2; }
-  pop=$2; shift 2
-fi
-if ! rex whoami >/dev/null 2>&1; then
-  [ -z "$pop" ] || { echo "rx: Rex unavailable" >&2; exit 2; }
-  echo "rx: Rex unavailable, running locally" >&2
-  exec sh -c "$*"
-fi
-session=${RIPPERDOC_RX_SESSION:-${RX_SESSION:-ripperdoc}}
-# Under ripd: the session of the rip client that last wrote to this thread. ripd keeps that
-# client's Rex block id in $RIPPERDOC_RX_SESSION_FILE (read on every command, like the window
-# file); `rex` takes a block id for -s and its JSON names the session's label, the one name used
-# from here on. No file, or the block is gone (rip closed): the session chosen above.
+case ${1:-} in
+  --pop|--home|--lineage) echo "rx: $1 is gone: rip opens its drawer itself (rx-jobs-v1)" >&2; exit 2 ;;
+esac
+# The pane is a tty, the Bash tool of an agent is not, and nobody answers a pager there: in a short
+# pane even `git log --oneline -3` does not fit one screen, `less` waited for a key for ever and the
+# command never returned. So the command gets no pager and (not for --bg) stdin /dev/null, and the
+# wait for it is bounded too (below).
+nopager='GIT_PAGER=cat PAGER=cat MANPAGER=cat GH_PAGER=cat BAT_PAGER=cat AWS_PAGER='
+# Every call to Rex is bounded (5 s; `rex wait` is the one that is not: it lasts as long as the
+# command does), and when Rex fails before the command has started it runs plainly, here: rx never
+# hangs on Rex and never loses a command to it.
+rex() { command rex --timeout 5s "$@"; }
+# shellcheck disable=SC2086 # $nopager is assignments
+plain() { echo "rx: $1, running locally" >&2; exec env $nopager sh -c "$cmdline"; }
+cmdline=$*
+rex whoami >/dev/null 2>&1 || plain "Rex unavailable"
+
+session=${RIPPERDOC_RX_SESSION:-${RX_SESSION:-rip-jobs}}
+# Under ripd: the session of the rip client that last wrote to this thread. `rex` takes a block id
+# for -s and its JSON names the session's id, the one name used from here on (a label can be shared
+# by two sessions, an id cannot). No file, or the block is gone (rip closed): the session chosen
+# above (a label).
 cblock=
-if [ -n "$pop" ]; then
-  cblock=${RX_CLIENT:-}
-  client=
-  [ -z "$cblock" ] || client=$(rex window ls -s "$cblock" --json 2>/dev/null | jq -r '.label // empty' 2>/dev/null)
-  [ -n "$client" ] || { echo "rx: --pop needs RX_CLIENT, the Rex block of the rip client" >&2; exit 2; }
-  session=$client
-elif [ -n "${RIPPERDOC_RX_SESSION_FILE:-}" ] && [ -s "$RIPPERDOC_RX_SESSION_FILE" ]; then
+if [ -n "${RIPPERDOC_RX_SESSION_FILE:-}" ] && [ -s "$RIPPERDOC_RX_SESSION_FILE" ]; then
   cblock=$(head -n 1 "$RIPPERDOC_RX_SESSION_FILE")
-  client=$(rex window ls -s "$cblock" --json 2>/dev/null | jq -r '.label // empty' 2>/dev/null)
-  if [ -n "$client" ]; then session=$client; else cblock=; fi
+  # The block id becomes part of a file name.
+  case ${cblock#block:} in '' | *[!A-Za-z0-9-]*) cblock= ;; esac
+  [ -z "$cblock" ] || client=$(rex window ls -s "$cblock" --json 2>/dev/null | jq -r '.session_id // empty' 2>/dev/null)
+  if [ -n "$cblock" ] && [ -n "${client:-}" ]; then session=$client; else cblock=; fi
 fi
-# Shared window of the client (see the top), unless the caller names its own window.
-[ -n "$pop" ] || [ -z "${RX_WINDOW:-}" ] || cblock=
-# An explicit RX_WINDOW wins (subagents name their own windows); otherwise the
-# thread title from ripd, which rewrites the file when the generated title arrives.
-window=${RIPPERDOC_RX_WINDOW:-agent}
-[ -n "${RIPPERDOC_RX_WINDOW_FILE:-}" ] && [ -s "$RIPPERDOC_RX_WINDOW_FILE" ] && window=$(head -n 1 "$RIPPERDOC_RX_WINDOW_FILE")
-window=${RX_WINDOW:-$window}
 app=${RIPPERDOC_RX_APP:-${RX_APP:-claude-code}}
-owner=${RX_OWNER:-}
-p=$PPID
-while [ -z "$owner" ] && [ "${p:-1}" -gt 1 ]; do
-  case $(basename "$(ps -o comm= -p "$p")") in
-    sh|zsh|bash|dash|-zsh|-bash) p=$(ps -o ppid= -p "$p" | tr -d ' ') ;;
-    *) owner=$p ;;
-  esac
-done
+call=${RX_CALL:-}
+case $call in *[!A-Za-z0-9_-]*) call= ;; esac
+thread=
+[ -z "${RIPPERDOC_RX_WINDOW_FILE:-}" ] || thread=$(basename "$RIPPERDOC_RX_WINDOW_FILE")
 mkdir -p ~/.cache/rx
 if [ -n "$cblock" ]; then
-  state=~/.cache/rx/$(printf 'lineage/%s' "$cblock" | shasum | cut -c1-16)
+  jobs=~/.cache/rx/jobs-${cblock#block:}
 else
-  state=~/.cache/rx/$(printf '%s/%s' "$session" "$window" | shasum | cut -c1-16)
+  jobs=~/.cache/rx/jobs-$(printf '%s' "$session" | shasum | cut -c1-16)
 fi
-log=$state.log
-self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
-cmdline=$*
+keeper='printf "rx: the background commands of this session run in windows of their own\n"; exec tail -f /dev/null'
+# One line of text for the state file.
+flat() { printf '%s' "$1" | tr '\t\n' '  '; }
 
-home_block() {
-  rex window ls -s "$session" --json 2>/dev/null |
-    jq -r --arg w "$window" 'first(.windows[] | select(.label == $w) | .layers[0].blocks[0].block_id) // empty'
-}
-
-# ponytail: one mkdir lock per client window around deciding and opening a pane (not the command);
-# a holder that died, or one older than 30 s, is stolen with an atomic rename. Two thieves in the
-# same instant can still both win: a pane then opens a little out of place, nothing breaks.
-lock_take() {
-  n=0
-  until mkdir "$1" 2>/dev/null; do
-    n=$((n + 1))
-    holder=$(cat "$1/pid" 2>/dev/null)
-    if [ "$n" -ge 150 ] || { [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; }; then
-      mv "$1" "$1.dead.$$" 2>/dev/null && rm -rf "$1.dead.$$"
-      n=0
-    else
-      sleep 0.2
-    fi
-  done
-  printf '%s' "$$" > "$1/pid"
-}
-
-# lineage_open KIND LABEL COMMAND...: opens a pane for COMMAND below the last pane of the right
-# column of the client's window (creating the `lineage` status pane first, right of the client, or
-# above the column when the pane was closed) and prints its block id. KIND run (a command: at most
-# 3 of them, the oldest finished closes first), bg (never closed here) or pop (a pop-out of the TUI:
-# never closed here, not counted, no --keep-open, RIPPERDOC_HOME passed on, placed by halving the
-# tallest pane of the column). A pane is a file in
-# $state.panes: `run PID`, `done EPOCH` (written by the command's rx at its end) or `bg`; a `run`
-# whose rx is gone counts as finished. When all 3 still run, the 4th opens anyway: a command never
-# waits for a slot.
-lineage_open() {
-  kind=$1 label=$2; shift 2
-  panes=$state.panes
-  mkdir -p "$panes"
-  lock_take "$state.lock"
-  trap 'rm -rf "$state.lock"' EXIT
-  win=$(rex window ls -s "$session" --json 2>/dev/null |
-    jq -c --arg c "$cblock" 'first(.windows[] | select(any(.layers[0].blocks[]; .block_id == $c))) // empty')
-  [ -n "$win" ] || return 1
-  col=$(printf '%s' "$win" | jq -r --arg c "$cblock" '[.layers[0].layout | .. | objects | select(.block_id? and .rect?) | select(.block_id != $c) | [.rect[1], .block_id]] | sort_by(.[0]) | .[][1]')
-  lin=$(printf '%s' "$win" | jq -r 'first(.layers[0].blocks[] | select(.label == "lineage") | .block_id) // empty')
-  if [ -z "$lin" ]; then
-    top=$(printf '%s\n' "$col" | head -n 1)
-    if [ -n "$top" ]; then at=$top dir=above pct=25; else at=$cblock dir=right pct=33; fi
-    lin=$(rex run -s "$session" -b "$at" --split="$dir" --ratio "$pct" --focus=false --label lineage --json -- \
-      "$self" --lineage "$cblock" "$app" "$log" | jq -r '.block_ids[0] // empty')
-    [ -n "$lin" ] || return 1
-    col=$(printf '%s\n%s\n' "$lin" "$col")
-  fi
-  running=0 fin=
-  for f in "$panes"/*; do
-    [ -f "$f" ] || continue
-    b=${f##*/}
-    printf '%s\n' "$col" | grep -qxF "$b" || { rm -f "$f"; continue; }
-    read -r st v < "$f"
-    case $st in
-      bg|pop) continue ;;
-      done) ;;
-      run) if kill -0 "$v" 2>/dev/null; then running=$((running + 1)); continue; fi; v=0 ;;
-      *) running=$((running + 1)); continue ;;
-    esac
-    fin="$fin$v $b
-"
-  done
-  if [ "$kind" = run ]; then
-    total=$((running + $(printf '%s' "$fin" | awk NF | wc -l)))
-    while [ "$total" -ge 3 ] && [ -n "$(printf '%s' "$fin" | awk NF)" ]; do
-      old=$(printf '%s' "$fin" | awk NF | sort -n | head -n 1 | cut -d' ' -f2)
-      rex block close -s "$session" "$old" >/dev/null 2>&1
-      rm -f "$panes/$old"
-      col=$(printf '%s\n' "$col" | grep -vxF "$old")
-      fin=$(printf '%s' "$fin" | grep -vF " $old")
-      total=$((total - 1))
-    done
-  fi
-  bottom=$(printf '%s\n' "$col" | awk NF | tail -n 1)
-  pct=60; [ "$bottom" = "$lin" ] && pct=70
-  keep=--keep-open envs=
-  if [ "$kind" = pop ]; then
-    # Split the tallest other pane in half (not always the bottom one, which would end up a sliver),
-    # the first one the column's bottom; the Lineage pane keeps its rows.
-    big=$(printf '%s' "$win" | jq -r --arg c "$cblock" --arg l "$lin" '[.layers[0].layout | .. | objects | select(.block_id? and .rect?) | select(.block_id != $c and .block_id != $l) | [.rect[3], .block_id]] | sort_by(-.[0]) | first // empty | .[1]')
-    [ -z "$big" ] || bottom=$big
-    keep= pct=50 envs=${RIPPERDOC_HOME:+--env RIPPERDOC_HOME}
-    [ "$bottom" != "$lin" ] || pct=70
-  fi
-  # shellcheck disable=SC2086 # $keep and $envs are flags or nothing
-  new=$(rex run -s "$session" -b "$bottom" --split=below --ratio "$pct" -c "$PWD" $keep $envs --focus=false --label "$label" --json -- "$@" | jq -r '.block_ids[0] // empty')
-  if [ -n "$new" ]; then
-    if [ "$kind" = run ]; then printf 'run %s' "$$" > "$panes/$new"; else printf '%s' "$kind" > "$panes/$new"; fi
-  fi
-  rm -rf "$state.lock"
-  trap - EXIT
-  printf '%s' "$new"
-}
-
-if [ -n "$cblock" ]; then
-  : # panes are made by lineage_open below
-elif ! rex ls --json | jq -e --arg s "$session" '.sessions[] | select(.label == $s)' >/dev/null; then
-  rex new "$session" --window "$window" -- "$self" --home "$app" "$window" "${owner:-none}" "$log" >/dev/null || exit 1
-elif [ -z "$(home_block)" ]; then
-  rex window new -s "$session" "$window" --focus=false -- "$self" --home "$app" "$window" "${owner:-none}" "$log" >/dev/null || exit 1
-fi
-if [ -z "$cblock" ]; then
-  anchor=$(home_block)
-  [ -n "$anchor" ] || { echo "rx: no window '$window' in session '$session'" >&2; exit 1; }
+# The session, and in it the window `rip-jobs`.
+if ! rex ls --json 2>/dev/null | jq -e --arg s "$session" '.sessions[] | select(.label == $s or .session_id == $s)' >/dev/null 2>&1; then
+  rex new "$session" --window rip-jobs -- sh -c "$keeper" >/dev/null 2>&1 || plain "Rex has no session $session"
+elif ! rex window ls -s "$session" --json 2>/dev/null | jq -e 'any(.windows[]; .label == "rip-jobs")' >/dev/null 2>&1; then
+  rex window new -s "$session" rip-jobs --focus=false -- sh -c "$keeper" >/dev/null 2>&1 || plain "Rex has no window rip-jobs"
 fi
 
-# ponytail: trim is not atomic with concurrent appends; a lost line only drops one history entry.
-[ -f "$log" ] && [ "$(wc -l < "$log")" -gt 400 ] && tail -n 100 "$log" > "$log.tmp" && mv "$log.tmp" "$log"
-runner="$osc_def; shift 2; exec sh -c \"\$*\""
-if [ -n "$pop" ]; then
-  lineage_open pop "$pop" sh -c "$cmdline" || { echo "rx: no pane in the client's window" >&2; exit 1; }
-  exit
-fi
+runner="$osc_def; shift 2; exec env $nopager sh -c \"\$*\""
 if [ -n "$bg" ]; then
-  if [ -n "$cblock" ]; then
-    lineage_open bg "$bg" sh -c "$runner" rx working "$app" "$cmdline" || { echo "rx: no pane in the client's window" >&2; exit 1; }
-    exit
-  fi
-  rex run -s "$session" -b "$anchor" --split=right -c "$PWD" --keep-open --focus=false --label "$bg" --json -- \
+  rex run -s "$session" -c "$PWD" --keep-open --focus=false --label "$bg" --json -- \
     sh -c "$runner" rx working "$app" "$cmdline" | jq -r '.block_ids[0] // empty'
   exit
 fi
-id=$$.$(date +%s)
-printf 'S %s %s %s\n' "$id" "$(date +%s)" "$(printf '%s' "$cmdline" | tr '\n' ' ')" >> "$log"
-shown="$osc_def; shift 2; printf '\033[2m$ %s\033[0m\n' \"\$(printf '%s' \"\$*\" | head -n 1)\"; exec sh -c \"\$*\""
-if [ -n "$cblock" ]; then
-  # The thread (the window file is named after it) and its title, for the Lineage pane.
-  thread=$(basename "${RIPPERDOC_RX_WINDOW_FILE:-agent}")
-  printf 'T %s %s %s %s\n' "$id" "$(date +%s)" "$thread" "$(printf '%s' "$window" | tr '\n' ' ')" >> "$log"
-  block=$(lineage_open run rx sh -c "$shown" rx working "$app" "$cmdline")
-  [ -n "$block" ] || { printf 'E %s %s 1\n' "$id" "$(date +%s)" >> "$log"; echo "rx: no pane in the client's window" >&2; exit 1; }
-  rex wait -s "$session" "$block" >/dev/null 2>&1
-  rc=$?
-else
-  json=$(rex run -s "$session" -b "$anchor" --split=below --ratio 70 -c "$PWD" --keep-open --focus=false --json --wait -- \
-    sh -c "$shown" rx working "$app" "$cmdline" 2>/dev/null)
-  rc=$?
-  block=$(printf '%s' "$json" | jq -r '.block_ids[0] // empty')
+
+# ponytail: trim is not atomic with concurrent appends, and a job still running whose `S` line is
+# among the oldest loses it (rip then shows its card as a plain command).
+[ -f "$jobs" ] && [ "$(wc -l < "$jobs")" -gt 400 ] && tail -n 200 "$jobs" > "$jobs.tmp" && mv "$jobs.tmp" "$jobs"
+
+# Close the jobs that ended more than ten minutes ago, but not a block the TUI shows (it is in the
+# client's window).
+if [ -f "$jobs" ]; then
+  old=$(awk -F'\t' -v now="$(date +%s)" '
+    $1 == "S" { b[$2] = $6 } $1 == "E" { e[$2] = $3; rc[$2] = $4 } $1 == "P" { p[$2] = 1 }
+    END { for (i in e) if (!(i in p) && rc[i] != 124 && now - e[i] > 600) print i, b[i] }' "$jobs")
+  if [ -n "$old" ]; then
+    shown_blocks=
+    [ -z "$cblock" ] || shown_blocks=$(rex window ls -s "$session" --json 2>/dev/null |
+      jq -r --arg c "$cblock" 'first(.windows[] | select(any(.layers[0].blocks[]; .block_id == $c))) | .layers[0].blocks[].block_id')
+    printf '%s\n' "$old" | while read -r i b; do
+      printf '%s\n' "$shown_blocks" | grep -qxF "$b" && continue
+      rex block close -s "$session" "$b" >/dev/null 2>&1
+      printf 'P\t%s\n' "$i" >> "$jobs"
+    done
+  fi
 fi
-printf 'E %s %s %s\n' "$id" "$(date +%s)" "$rc" >> "$log"
-[ -n "$block" ] || { echo "rx: rex run failed (rc=$rc)" >&2; exit "$rc"; }
+
+id=$$.$(date +%s)
+shown="$osc_def; shift 2; printf '\033[2m$ %s\033[0m\n' \"\$(printf '%s' \"\$*\" | head -n 1)\"; exec env $nopager sh -c \"\$*\" </dev/null"
+label="rx · $(flat "$cmdline" | cut -c1-40)"
+json=$(rex run -s "$session" -c "$PWD" --keep-open --focus=false --label "$label" --json -- \
+  sh -c "$shown" rx working "$app" "$cmdline" 2>/dev/null)
+block=$(printf '%s' "$json" | jq -r '.block_ids[0] // empty')
+[ -n "$block" ] || plain "rex run failed"
+printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(date +%s)" "$$" "$session" "$block" "$call" \
+  "$thread" "$(flat "$PWD")" "$(flat "$label")" "$(flat "$cmdline")" >> "$jobs"
+# The wait is bounded by $RX_MAX_WAIT seconds (default 600, 0 = no limit): `rex wait --for` fails
+# with "wait timed out" on stderr. Then rx prints what the pane shows so far, says the command still
+# runs there, leaves the block alone (the pruning above skips status 124) and exits 124.
+max=${RX_MAX_WAIT:-600} limit=
+[ "$max" -gt 0 ] 2>/dev/null && limit="--for ${max}s"
+# shellcheck disable=SC2086 # $limit is a flag and its value, or nothing
+err=$(rex wait -s "$session" $limit "$block" 2>&1 >/dev/null)
+rc=$?
+timedout=
+case $err in *"wait timed out"*) timedout=1 rc=124 ;; esac
+printf 'E\t%s\t%s\t%s\n' "$id" "$(date +%s)" "$rc" >> "$jobs"
+# The pane's first line is the command; rex gives stdout and stderr as one stream.
 out=$(rex capture -s "$session" -b "$block" --trim --unwrap | tail -n +2)
 printf '%s\n' "$out"
-if [ "$rc" -ne 0 ]; then
-  # The pane shows the last line of a failed command; rex gives stdout and stderr as one stream.
-  last=$(printf '%s' "$out" | awk 'NF { l = $0 } END { print substr(l, 1, 300) }' | base64 | tr -d '\n')
-  [ -n "$last" ] && printf 'X %s %s %s\n' "$id" "$(date +%s)" "$last" >> "$log"
-fi
-if [ -n "$cblock" ]; then
-  printf 'done %s' "$(date +%s)" > "$state.panes/$block"
-else
-  prev=$(cat "$state" 2>/dev/null || true)
-  printf '%s' "$block" > "$state"
-  [ -n "$prev" ] && [ "$prev" != "$block" ] && rex block close -s "$session" "$prev" >/dev/null 2>&1
-fi
+[ -z "$timedout" ] || echo "rx: still running in its Rex window after ${max}s (RX_MAX_WAIT), not waiting any longer" >&2
 exit "$rc"

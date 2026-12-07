@@ -1,7 +1,9 @@
-title = "Commands in Rex panes, child threads in Lineage, a pop-out"
-about = """Four commands go through rx (at most 3 panes: the oldest finished one closes), two child \
-threads appear under their parent in the thread list and in the Lineage pane, and a pop-out opens \
-the diff in the same column. Needs Rex for the panes; without it the commands run plainly."""
+title = "Commands as cards, child threads in the sidebar, a pop-out in the drawer"
+about = """Four commands go through rx as background jobs and show as cards in the conversation (a \
+running one has a live tail, a passing one is a line, the failing one stays open). Two child \
+threads appear under their parent in the thread sidebar, and a pop-out opens the diff in the drawer. \
+Needs Rex for the jobs and 100 columns or more for the sidebar to open by itself; without Rex \
+the commands run plainly."""
 agent = "main"
 
 [agents.main]
@@ -40,13 +42,13 @@ run = "echo 'build: compiling 12 crates' && sleep 3 && echo 'build: ok'"
 run = "ls -1 | head -5; sleep 2; echo 'listing: done'"
 
 [[agents.main.scene.step]]
-run = "echo 'tests: 41 passed' && sleep 2"
+run = "printf 'tests: %s passed\\n' 41; printf 'FAIL %s\\n' parser::empty_input >&2; sleep 2; exit 1"
 
 [[agents.main.scene.step]]
-run = "echo 'lint: clean' && sleep 2"
+run = "printf 'lint: %s\\n' clean; sleep 2"
 
 [[agents.main.scene.step]]
-say = "My own checks are green; waiting for the two children.\n"
+say = "Build and lint are fine, one test fails (parser::empty_input); waiting for the two children.\n"
 
 # Scenes 2 and 3: a child reported (ripd tells the parent when a child's turn ends).
 [[agents.main.scene]]
@@ -57,7 +59,7 @@ say = "One child has reported.\n"
 [[agents.main.scene]]
 
 [[agents.main.scene.step]]
-say = "Both children are done: build, docs and examples are all fine.\n"
+say = "Both children are done: docs and examples are fine; the one failing test is left to fix.\n"
 
 [agents.docs]
 
@@ -67,7 +69,7 @@ say = "Both children are done: build, docs and examples are all fine.\n"
 think = "A link check over the docs folder."
 
 [[agents.docs.scene.step]]
-run = "echo 'docs: 14 links checked' && sleep 4 && echo 'docs: no broken links'"
+run = "echo 'docs: 14 links checked' && sleep 11 && echo 'docs: no broken links'"
 
 [[agents.docs.scene.step]]
 say = "No broken links in the docs.\n"
@@ -80,7 +82,7 @@ say = "No broken links in the docs.\n"
 think = "Run each example once."
 
 [[agents.examples.scene.step]]
-run = "echo 'examples: 3 found' && sleep 6 && echo 'examples: all passed'"
+run = "echo 'examples: 3 found' && sleep 15 && echo 'examples: all passed'"
 
 [[agents.examples.scene.step]]
 say = "All three examples run.\n"
@@ -96,18 +98,22 @@ until = "thread_create"
 within = 90
 
 [[person]]
-caption = "The children are real threads of ripd: they nest under their parent in the thread list"
+caption = "The children are real threads of ripd: the sidebar opens by itself and lists them under their parent"
 when = "Run the examples"
-key = "ctrl+r"
 wait = 2500
 
 [[person]]
-caption = "Back to the parent"
-key = "esc"
+caption = "A click on a row of the sidebar opens that thread"
+click = "side:1"
+wait = 2500
 
 [[person]]
-caption = "The parent's commands run through rx: at most 3 panes, the oldest finished one closes for the 4th"
-until = "lint: clean"
+caption = "Back to the parent: its row in the sidebar"
+click = "side:0"
+
+[[person]]
+caption = "The parent's commands are cards: the passing ones a line, the failing one open with its last rows"
+until = "FAIL parser"
 within = 120
 rex = true
 
@@ -117,7 +123,7 @@ until = "Both children are done"
 within = 120
 
 [[person]]
-caption = "A pop-out (rx --pop): the diff opens as a pane of the same right column"
+caption = "A pop-out: the diff opens in the drawer under the TUI"
 key = "alt+o"
 wait = 4000
 rex = true

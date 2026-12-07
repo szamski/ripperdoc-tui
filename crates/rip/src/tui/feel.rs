@@ -183,6 +183,7 @@ fn key_clickable(id: &str) -> bool {
             | "mode"
             | "home_mode"
             | "threads"
+            | "sidebar"
             | "quit"
             | "home_agent"
             | "home_import"
@@ -457,6 +458,7 @@ impl App {
             "tools" => self.toggle_tools(),
             "mode" | "home_mode" => self.open_mode(),
             "threads" => self.open_picker(),
+            "sidebar" => self.side_toggle(),
             "quit" => self.quit = true,
             "home_agent" => self.open_model(),
             "home_import" => self.open_import(),

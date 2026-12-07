@@ -1,23 +1,20 @@
-//! Pop-outs: the diff, a file, this thread or its log in a Rex pane of their own, below the
-//! Lineage pane in the right column of the TUI's window. Placement is `rx --pop` (contrib/rex/rx),
-//! which owns the layout, the lock and the state of that column; this module only decides whether
-//! a pop-out is possible here and runs rx with the client's block (`RX_CLIENT`, our own
-//! `$REX_BLOCK`). The panes run `rip view diff|file`, `rip tui --thread` and `rip tail`.
+//! Pop-outs: the diff, a file, this thread or its log in a Rex pane of their own: the drawer under
+//! the TUI (`drawer`: one split at a time, opening another replaces it). This module decides
+//! whether a pop-out is possible here and hands the drawer the command of the pane (our own
+//! `$REX_BLOCK` is the block it opens beside). The panes run `rip view diff|file`,
+//! `rip tui --thread` and `rip tail`.
 //!
-//! Without Rex (no `$REX_BLOCK`), with an `rx` that predates `--pop`, on a phone-sized terminal or
-//! for what lives on another machine, nothing opens: the TUI's own view shows the same thing
-//! (the diff overlay, a text layer with the file, the output of the last turn) and one line says why.
+//! Without Rex (no `$REX_BLOCK`), on a phone-sized terminal or for what lives on another machine,
+//! nothing opens: the TUI's own view shows the same thing (the diff overlay, a text layer with the
+//! file, the output of the last turn) and one line says why.
 
-use super::{App, Msg, Overlay, Screen, hosts, viewer::Viewer};
+use super::{App, Overlay, Screen, drawer::Put, hosts, viewer::Viewer};
 use crate::{conn, view};
 use rip_proto::{Event, EventKind};
-use std::{
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
-};
+use std::path::{Path, PathBuf};
 
-/// What an `rx` that can pop out has in it (a comment of the script).
-const MARK: &str = "rx-pop-v1";
+/// What an `rx` that runs commands as background jobs has in it (a comment of the script).
+const MARK: &str = "rx-jobs-v1";
 /// Narrower than this (a phone is about 45 columns) a split would be useless.
 const MIN_WIDTH: u16 = 60;
 /// A file in the text layer of the fallback is cut here.
@@ -36,7 +33,6 @@ pub(super) enum Pop {
 #[derive(Debug, PartialEq)]
 pub(super) enum Why {
     NoRex,
-    OldRx,
     Narrow,
     /// An ad-hoc `--remote`: the pane would have no token.
     Remote,
@@ -48,7 +44,6 @@ impl Why {
     fn say(&self) -> &'static str {
         match self {
             Why::NoRex => "not in Rex: shown here instead",
-            Why::OldRx => "rx is too old for pop-outs (install contrib/rex/rx): shown here instead",
             Why::Narrow => "too narrow for a split: shown here instead",
             Why::Remote => "no pop-out for --remote (its token stays here): shown here instead",
             Why::Elsewhere => "that file is on another machine: shown here instead",
@@ -60,8 +55,6 @@ impl Why {
 pub(super) struct Env {
     /// `$REX_BLOCK` of this TUI.
     pub block: Option<String>,
-    /// An `rx` that knows `--pop`.
-    pub rx: Option<PathBuf>,
     pub width: u16,
 }
 
@@ -69,15 +62,14 @@ impl Env {
     pub fn here() -> Self {
         Self {
             block: std::env::var("REX_BLOCK").ok(),
-            rx: find_rx(),
             // Unknown (not a terminal): do not block on it.
             width: ratatui::crossterm::terminal::size().map_or(u16::MAX, |(w, _)| w),
         }
     }
 }
 
-/// Does this `rx` script know `--pop`?
-fn knows_pop(path: &Path) -> bool {
+/// Is this `rx` the one that makes background jobs (the one of this version)?
+fn is_current(path: &Path) -> bool {
     use std::io::Read;
     let mut buf = vec![];
     std::fs::File::open(path)
@@ -86,8 +78,8 @@ fn knows_pop(path: &Path) -> bool {
         && String::from_utf8_lossy(&buf).contains(MARK)
 }
 
-/// The `rx` to use: `$RIPPERDOC_RX`, the installed `~/.agents/bin/rx`, `~/.local/bin/rx`, then the
-/// `PATH`; the first that knows `--pop`.
+/// The `rx` to use (review mode runs its commands through it): `$RIPPERDOC_RX`, the installed
+/// `~/.agents/bin/rx`, `~/.local/bin/rx`, then the `PATH`; the first of this version.
 pub(super) fn find_rx() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -99,11 +91,11 @@ pub(super) fn find_rx() -> Option<PathBuf> {
                 .flat_map(|h| [h.join(".agents/bin/rx"), h.join(".local/bin/rx")]),
         )
         .chain(std::env::split_paths(&path).map(|d| d.join("rx")))
-        .find(|p| knows_pop(p))
+        .find(|p| is_current(p))
 }
 
-/// Can a pop-out open here? The block to put it beside and the `rx` to ask, or why not.
-pub(super) fn decide(env: &Env, adhoc_remote: bool) -> Result<(&str, &Path), Why> {
+/// Can a pop-out open here? The block to put it beside, or why not.
+pub(super) fn decide(env: &Env, adhoc_remote: bool) -> Result<&str, Why> {
     let block = env
         .block
         .as_deref()
@@ -115,8 +107,7 @@ pub(super) fn decide(env: &Env, adhoc_remote: bool) -> Result<(&str, &Path), Why
     if env.width < MIN_WIDTH {
         return Err(Why::Narrow);
     }
-    let rx = env.rx.as_deref().ok_or(Why::OldRx)?;
-    Ok((block, rx))
+    Ok(block)
 }
 
 /// `s` as one shell word.
@@ -246,7 +237,7 @@ impl App {
                 Ok(ok)
             }
         });
-        let (block, rx) = match gate {
+        let block = match gate {
             Ok(ok) => ok,
             Err(why) => return self.fall_back(&p, why, file.map(|f| f.0)),
         };
@@ -287,27 +278,9 @@ impl App {
             ),
         };
 
-        // rx takes a second or two (several `rex` calls, a lock): not on the UI thread.
-        let mut c = Command::new(rx);
-        c.args(["--pop", &label, &cmd])
-            .env("RX_CLIENT", block)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let say = match c.output() {
-                Ok(o) if o.status.success() => return,
-                Ok(o) => String::from_utf8_lossy(&o.stderr)
-                    .lines()
-                    .last()
-                    .unwrap_or("rx failed")
-                    .to_string(),
-                Err(e) => format!("rx: {e}"),
-            };
-            let _ = tx.send(Msg::Note(format!("pop-out: {say}")));
-        });
+        // The drawer takes a second or so (several `rex` calls): not on the UI thread.
+        let block = block.to_string();
+        self.drawer_do(&block, Put::Pane { label, cmd, cwd });
     }
 
     /// The same thing in the TUI, and the reason in one line.
