@@ -199,7 +199,8 @@ pub fn tool_label(name: &Value, input: &Value) -> String {
 
 pub enum Cmd {
     Send(Msg),
-    /// Cut the turn in flight short and start a new one with this message.
+    /// Put this message into the turn in flight (Claude), or cut it short and start a new one (ACP,
+    /// and Claude when it waits on an approval).
     Steer(Msg),
     /// Cut the turn in flight short; the thread goes Idle.
     Interrupt,

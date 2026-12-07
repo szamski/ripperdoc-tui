@@ -27,7 +27,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 
 | Key | What it does |
 | --- | --- |
-| `Enter` | send; in a turn it steers (cuts the turn short), or queues: Settings |
+| `Enter` | send; in a turn it steers (the agent takes it after its current step), or queues: Settings |
 | `Shift+Enter` | new line (also `Alt+Enter`, `Ctrl+j`) |
 | `Ctrl+c` | clear the prompt (`Ctrl+z` brings it back); empty: stop a turn, twice quit |
 | `Ctrl+z` | undo the last edit of the prompt |
@@ -130,7 +130,7 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/mode` | | pick the permission mode (`Shift+Tab`: the next one) |
 | `/tools` | yes | fold or unfold the tool groups (`Ctrl+t`) |
 | `/output` | yes | the full output of the tools of the last turn |
-| `/steer TEXT` | yes | send TEXT now, cutting the turn short (`Ctrl+s`) |
+| `/steer TEXT` | yes | send TEXT into the running turn (`Ctrl+s`) |
 | `/queue [clear]` | yes | the queued messages; `clear` drops them |
 | `/diff` | yes | what the thread changed, per turn (`F3`) |
 | `/undo` | yes | the diff view on the last turn; `u` puts it back |
@@ -235,7 +235,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 ## Working with a running agent
 
 - **Queue**: `Ctrl+s` while the agent works queues the message (`Enter` queues instead, if `follow_up=queue`). The queue shows above the prompt. `Ctrl+x` takes the last message back, and `/queue` lists them all (`x` removes, `e` edits, `Enter` steers with that entry).
-- **Steer**: `Enter` (`Ctrl+s` with `follow_up=queue`) or `/steer TEXT` interrupts the turn and sends the message at once.
+- **Steer**: `Enter` (`Ctrl+s` with `follow_up=queue`) or `/steer TEXT` sends the message into the running turn: Claude takes it after the tool calls it is running, and its background subagents keep going (ACP agents have the turn cancelled first; `Esc Esc` still stops the turn).
 - **Stop**: `Esc Esc`, or `Ctrl+c` on an empty prompt. After a stop the queue is paused; press `Enter` on the empty prompt to resume it.
 
 ## Diff, undo, fork, search, copy

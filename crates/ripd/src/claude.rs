@@ -126,8 +126,7 @@ async fn session(
     let mut cmds = Cmds::default();
 
     // The message that replaces the turn being interrupted; it goes out when that turn's `result`
-    // arrives. (A message written to stdin mid-turn is not taken into the turn: the CLI keeps it
-    // for a turn of its own after the current one, so a steer has to cut the turn short first.)
+    // arrives. Only a steer that has to interrupt is kept here (see the `Cmd::Steer` arms).
     let mut steer: Option<Msg> = None;
     let mut interrupts = 0;
     // The model of the main agent (a subagent's calls are not its context), to pick its context
@@ -162,6 +161,16 @@ async fn session(
                 }
                 // The turn ended while the request was on its way.
                 Some(Cmd::Interrupt) if sent.is_none() => {}
+                // A steer does not interrupt: an interrupt also stops the background subagents, and
+                // their work is lost. The CLI (checked on 2.1.337; `SDKUserMessage.priority`, default
+                // `next`) reads a message written mid-turn in that same turn, once the tool calls it
+                // is running finish. Only a turn stuck on an approval is still cut short, unless
+                // subagents run: there the message waits behind the approval, and Stop is explicit.
+                Some(Cmd::Steer(m)) if pending.is_empty() || !subagents.is_empty() => {
+                    let m = Msg { text: hub.seeded(&t.id, m.text)?, files: m.files };
+                    write(&mut stdin, &user_msg(hub, &t.id, &m).await).await?;
+                    deadline = Instant::now() + hub.idle;
+                }
                 Some(cmd @ (Cmd::Steer(_) | Cmd::Interrupt)) => {
                     interrupts += 1;
                     let request = json!({"type": "control_request", "request_id": format!("ripd-int-{interrupts}"), "request": {"subtype": "interrupt"}});

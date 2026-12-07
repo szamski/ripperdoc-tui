@@ -464,7 +464,8 @@ pub enum SendMode {
     /// Keep it in the thread's queue (delivered one by one after each turn); sent at once only
     /// when the thread is idle and nothing waits.
     Queue,
-    /// Cut the turn in flight short and send it now (stored as a `user_msg` with `steer: true`).
+    /// Send it into the turn in flight now (stored as a `user_msg` with `steer: true`): Claude takes
+    /// it after the tool calls it is running, ACP agents get the turn cancelled first.
     Steer,
 }
 
