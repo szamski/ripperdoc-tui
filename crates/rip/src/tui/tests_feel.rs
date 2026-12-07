@@ -816,7 +816,10 @@ fn copy_sends_the_last_reply_as_an_osc_52_sequence() {
     press(&mut a, KeyCode::Enter);
     let want = format!("\x1b]52;c;{}\x07", STANDARD.encode("final\n\nanswer"));
     assert_eq!(a.emit, [want]);
-    assert_eq!(a.status, "copied 3 lines");
+    assert_eq!(
+        a.toast.as_ref().map(|t| t.0.as_str()),
+        Some("Copied 3 lines")
+    );
     // `y` in a text layer copies all of it.
     a.emit.clear();
     a.open_usage();

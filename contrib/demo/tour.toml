@@ -88,13 +88,13 @@ wait = 1500
 
 [[person]]
 caption = "A code block has a [Copy] button; the person clicks it"
-when = "[Copy]"
+when = "seq);"
 click = "copy"
 wait = 1200
 live = true
 
 [[person]]
-caption = "The answer ends; the per-turn summary sits under it"
-until = "Worked for"
+caption = "The answer ends; the per-turn summary (model, time, tokens a second) sits under it"
+until = "tok/s"
 within = 90
 live = true

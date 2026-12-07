@@ -6,7 +6,7 @@ use super::{
     App, Hit, Overlay,
     layout::{RowState, pad_x, selectable},
     theme as th,
-    ui::{clip, fit},
+    ui::{clip, foot_hints},
     viewer::head_row,
 };
 use ratatui::{
@@ -298,18 +298,17 @@ pub(super) fn draw(
             th::ERROR.fg(),
         )
     } else {
-        let opts: &[&str] = match r.kind {
+        let items: &[(&str, &str)] = match r.kind {
             Kind::Queue => &[
-                "↑↓ select · e edit · x remove · enter steer now · esc close",
-                "e edit · x remove · enter steer · esc",
-                "e · x · enter · esc",
+                ("Enter", "steer now"),
+                ("Esc", "close"),
+                ("↑↓", "select"),
+                ("e", "edit"),
+                ("x", "remove"),
             ],
-            Kind::Search => &["↑↓ select · enter open · esc close", "enter open · esc"],
+            Kind::Search => &[("Enter", "open"), ("Esc", "close"), ("↑↓", "select")],
         };
-        Line::styled(
-            format!(" {}", fit(opts, w.saturating_sub(1))),
-            th::MUTED.fg(),
-        )
+        foot_hints(items, w)
     };
     f.render_widget(line, foot);
     r

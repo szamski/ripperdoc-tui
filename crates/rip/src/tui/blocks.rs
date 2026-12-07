@@ -19,6 +19,7 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
+use rip_proto::orch::{COORDINATOR_PROMPT, NOTICE, WORKER_PROMPT};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
@@ -43,6 +44,51 @@ pub(super) struct Thought {
     pub at: u64,
     pub dur: Duration,
     pub text: String,
+}
+
+/// A message ripd wrote into the thread (a notice such as `[ripd] inbox: 1 new`, a thread's report,
+/// the brief of a coordinator or a worker) is not the person's: no bar, no surface, muted. One line
+/// is a line (`ripd · inbox: 1 new`); a longer one is a band (`› Brief · coordinator`) that
+/// `system_fold` says opens on a click, with the rest of the text behind a dim bar.
+pub(super) fn system_block(text: &str, w: usize, open: bool) -> Vec<Line<'static>> {
+    let t = text.trim();
+    let notice = t.strip_prefix(NOTICE);
+    let (first, rest) = notice
+        .unwrap_or(t)
+        .split_once('\n')
+        .unwrap_or((notice.unwrap_or(t), ""));
+    if !system_fold(text) {
+        return vec![Line::styled(
+            clip(&format!("ripd · {}", first.trim()), w),
+            th::MUTED.fg(),
+        )];
+    }
+    let (label, body) = if t.starts_with(COORDINATOR_PROMPT) {
+        ("Brief · coordinator".to_string(), t)
+    } else if t.starts_with(WORKER_PROMPT) {
+        ("Brief · worker".to_string(), t)
+    } else {
+        (
+            format!("ripd · {}", first.trim().trim_end_matches(':')),
+            rest,
+        )
+    };
+    let mut out = vec![band_line(
+        vec![Span::styled(label, th::MUTED.fg().bold())],
+        w,
+        0,
+        open,
+    )];
+    if open {
+        out.extend(thinking_body(body, w, usize::MAX));
+    }
+    out
+}
+
+/// Is `text` (see `system_block`) long enough to be a band that opens?
+pub(super) fn system_fold(text: &str) -> bool {
+    let t = text.trim();
+    t.starts_with(COORDINATOR_PROMPT) || t.starts_with(WORKER_PROMPT) || t.contains('\n')
 }
 
 /// The `┃` in the lead of every row of `lines` (a `raised_block`) in the colour of `bar`.
@@ -115,16 +161,29 @@ pub(super) fn user_block(
             .into_iter()
             .map(|r| Line::styled(clip(&r, room), th::PATH.fg())),
     );
+    // Steering goes in now (the accent bar and tag: it is on its way into the turn); a queued
+    // message waits behind it (the dim bar and tag).
     let tag = match delivery {
         Delivery::Sent => None,
-        Delivery::Steer => Some("steering · the agent takes it after this step"),
-        Delivery::Queued => Some("queued · click to steer now, edit or delete"),
+        Delivery::Steer => Some((
+            "steering · the agent takes it after this step",
+            th::ACCENT.fg().italic(),
+        )),
+        Delivery::Queued => Some((
+            "queued · click to steer now, edit or delete",
+            th::MUTED.fg().italic(),
+        )),
     };
-    if let Some(t) = tag {
-        body.push(Line::styled(clip(t, room), th::MUTED.fg().italic()));
+    if let Some((t, style)) = tag {
+        body.push(Line::styled(clip(t, room), style));
     }
     let mut lines = raised_block(body, w, pad, time.as_deref());
-    colour_bar(&mut lines, pad, if pending { th::BAR } else { th::ACCENT });
+    let bar = if delivery == Delivery::Queued {
+        th::BAR
+    } else {
+        th::ACCENT
+    };
+    colour_bar(&mut lines, pad, bar);
     lines
 }
 
@@ -167,7 +226,7 @@ pub(super) fn thought(t: &Thought, open: bool, w: usize) -> Vec<Line<'static>> {
             Span::styled(format!(" for {}", thought_time(t.dur)), th::MUTED.fg()),
         ],
         w,
-        1,
+        0,
         open,
     )];
     if open && !t.text.trim().is_empty() {

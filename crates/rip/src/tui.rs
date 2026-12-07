@@ -63,6 +63,8 @@ mod tests_feel;
 #[cfg(test)]
 mod tests_fx;
 #[cfg(test)]
+mod tests_grid;
+#[cfg(test)]
 mod tests_hosts;
 #[cfg(test)]
 mod tests_image;
@@ -350,6 +352,8 @@ enum Item {
 enum Hit {
     /// A row of the home menu.
     Menu(usize),
+    /// A recent thread listed on Home (index in `App::recent`).
+    Recent(usize),
     /// A row of the resume picker (index in the filtered list).
     Pick(usize),
     /// A row of the import list (index in `App::t3`).
@@ -478,6 +482,7 @@ const PAUSE: Duration = Duration::from_millis(250);
 /// How long the first Esc waits for the second, and the first ctrl+c for its second.
 const ARM: Duration = Duration::from_millis(800);
 const QUIT: Duration = Duration::from_secs(1);
+const TOAST: Duration = Duration::from_secs(2);
 /// 30 fps, only while the logo moves (the boot and a burst); at rest the loop wakes 10 times a
 /// second and draws nothing.
 const FRAME: Duration = Duration::from_millis(33);
@@ -723,8 +728,8 @@ struct App {
     job: Option<Job>,
     /// Tenth of a second since start while something spins; the spinner frame.
     tick: u64,
-    /// (thread, seq) of approval requests this TUI already answered.
-    answered: HashSet<(String, u64)>,
+    /// (thread, seq) of approval requests this TUI already answered, and whether it allowed.
+    answered: HashMap<(String, u64), bool>,
     /// Index into the open thread's pending approvals.
     req: usize,
     /// The picked option row of the approval card (0 = allow once).
@@ -793,6 +798,9 @@ struct App {
     armed: Option<Instant>,
     /// ctrl+c on an empty prompt (when): a second one within a second leaves.
     quit_at: Option<Instant>,
+    /// A short confirmation (`Copied 2 lines`) at the end of the footer, hints and all: gone after
+    /// `TOAST`.
+    toast: Option<(String, Instant)>,
     /// What each thread's prompt held when it was left (Home: the empty key).
     drafts: HashMap<String, history::Draft>,
     /// Undo stack, kill ring and the walk through earlier messages of the prompt.
@@ -941,6 +949,7 @@ impl App {
             pop: None,
             armed: None,
             quit_at: None,
+            toast: None,
             drafts: Default::default(),
             ed: Default::default(),
             emit: vec![],
@@ -1651,7 +1660,7 @@ impl App {
                 };
                 let p = json!({"thread": id, "request_id": rid, "answers": answers});
                 if self.call("approval.answer", p).is_some() {
-                    self.answered.insert((id, seq));
+                    self.answered.insert((id, seq), true);
                     self.status.clear();
                 }
             }
@@ -1666,7 +1675,7 @@ impl App {
         let evs = self.events.get(id).map_or(&[][..], Vec::as_slice);
         pending_approvals(evs)
             .into_iter()
-            .filter(|e| !self.answered.contains(&(id.clone(), e.seq)))
+            .filter(|e| !self.answered.contains_key(&(id.clone(), e.seq)))
             .collect()
     }
 
@@ -1831,6 +1840,7 @@ impl App {
         if k.modifiers.contains(KeyModifiers::ALT) {
             match k.code {
                 KeyCode::Char('n') => return self.open_next(),
+                KeyCode::Char('i') if self.screen == Screen::Home => return self.open_import(),
                 KeyCode::Char('o') => return self.pop_out(popout::Pop::Diff),
                 KeyCode::Char('v') => return self.pop_out(popout::Pop::File(None)),
                 KeyCode::Char('p') => return self.pop_out(popout::Pop::Thread),
@@ -1895,7 +1905,6 @@ impl App {
                 KeyCode::Char('r') => self.open_picker(),
                 KeyCode::Char('o') => self.open_orch(),
                 KeyCode::Char('t') if self.screen == Screen::Thread => self.toggle_tools(),
-                KeyCode::Char('t') => self.open_import(),
                 KeyCode::Char('p') => self.open_model(),
                 KeyCode::Char('s') if self.screen == Screen::Thread => {
                     self.send_mode(Some(self.other_mode()))
@@ -2025,10 +2034,24 @@ impl App {
 
     /// The first Esc or ctrl+c still waits for its second.
     fn expire(&mut self) -> bool {
-        let old = (self.armed.is_some(), self.quit_at.is_some());
+        let old = (
+            self.armed.is_some(),
+            self.quit_at.is_some(),
+            self.toast.is_some(),
+        );
         self.armed.take_if(|t| t.elapsed() >= ARM);
         self.quit_at.take_if(|t| t.elapsed() >= QUIT);
-        old != (self.armed.is_some(), self.quit_at.is_some())
+        self.toast.take_if(|(_, t)| t.elapsed() >= TOAST);
+        old != (
+            self.armed.is_some(),
+            self.quit_at.is_some(),
+            self.toast.is_some(),
+        )
+    }
+
+    /// `text` at the end of the footer for a moment (neutral news, not an error: `status`).
+    fn toast(&mut self, text: String) {
+        self.toast = Some((text, Instant::now()));
     }
 
     /// The first-run hint is gone for good (a marker in the ripperdoc home; a home that cannot be
@@ -2477,6 +2500,11 @@ impl App {
                     self.activate(item);
                 }
             }
+            Some(Hit::Recent(i)) => {
+                if let Some(id) = self.recent().get(i).map(|t| t.id.clone()) {
+                    self.open_thread(id);
+                }
+            }
             Some(Hit::Pick(i)) => {
                 let id = match &self.overlay {
                     Some(Overlay::Picker(p)) => self.picked_in(p).get(i).map(|t| t.id.clone()),
@@ -2646,6 +2674,7 @@ impl App {
             .as_ref()
             .filter(|t| !t.is_empty() || !files.is_empty())
         {
+            self.tally.fresh.insert(id.clone());
             let at = Instant::now();
             let chips = chip_names(files);
             self.sent.insert(
@@ -2920,7 +2949,7 @@ impl App {
             p["reason"] = json!(r);
         }
         if self.call("approval.respond", p).is_some() {
-            self.answered.insert((id, seq));
+            self.answered.insert((id, seq), decision == Decision::Allow);
             self.opt = 0;
             self.status.clear();
             if self.choice.take() == Some(Choice::Reason) {

@@ -242,6 +242,19 @@ pub struct StatusReport {
     pub changed: String,
 }
 
+/// How the prompts ripd writes into an orchestrate thread begin, and how its notices begin
+/// (`[ripd] inbox: 1 new`): the person did not type them, and the TUI shows them as system lines.
+pub const COORDINATOR_PROMPT: &str = "You are the coordinator of the orchestrate program \"";
+pub const WORKER_PROMPT: &str = "You are a worker on unit \"";
+pub const NOTICE: &str = "[ripd] ";
+
+/// Was this user message written by ripd (a notice or a brief) rather than by the person?
+pub fn is_system_message(text: &str) -> bool {
+    [NOTICE, COORDINATOR_PROMPT, WORKER_PROMPT]
+        .iter()
+        .any(|p| text.starts_with(p))
+}
+
 /// The brief of the Orchestrate playbook. STANDING is not a field: ripd pastes the program's
 /// standing orders into every worker prompt itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

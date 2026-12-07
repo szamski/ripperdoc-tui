@@ -10,7 +10,7 @@ use super::{
     chat::duration,
     icons::{Icon, icon},
     jobs::{self, Job, TAIL_ROWS},
-    layout::{band_line, left_bar_block, spinner_span},
+    layout::{PAD_RIGHT, band_line, left_bar_block, spinner_span},
     theme as th,
     ui::{clip, flat},
 };
@@ -188,8 +188,8 @@ pub(super) fn render(
         _ => {}
     }
     let button = shown.map(|s| if s { CLOSE } else { OPEN });
-    // The band's own width: padding and the chevron.
-    let room = w.saturating_sub(4);
+    // The band's own width: the chevron and a blank, and the blank the right rail keeps.
+    let room = w.saturating_sub(2 + PAD_RIGHT as usize);
     let side: usize = lead.iter().chain(&meta).map(Span::width).sum::<usize>()
         + button.map_or(0, |b| b.width() + 2);
     let cmd = clip(&c.cmd.replace('\t', " "), room.saturating_sub(side).max(8));
@@ -208,7 +208,7 @@ pub(super) fn render(
         ));
         spans.push(Span::styled(b, th::ACCENT.fg()));
     }
-    let mut out = vec![band_line(spans, w, 1, open)];
+    let mut out = vec![band_line(spans, w, 0, open)];
     if open && !c.tail.is_empty() {
         let rows: Vec<Line<'static>> = c
             .tail
@@ -220,7 +220,12 @@ pub(super) fn render(
                 KEPT
             })
             .rev()
-            .map(|r| Line::styled(clip(r.trim_end(), w.saturating_sub(4)), th::MUTED.fg()))
+            .map(|r| {
+                Line::styled(
+                    clip(r.trim_end(), w.saturating_sub(2 + PAD_RIGHT as usize)),
+                    th::MUTED.fg(),
+                )
+            })
             .collect();
         let bar = (c.run == Run::Failed).then_some(th::ERROR);
         out.extend(left_bar_block(rows, bar, w));

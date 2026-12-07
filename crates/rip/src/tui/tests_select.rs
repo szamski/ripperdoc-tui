@@ -93,7 +93,10 @@ fn a_drag_over_two_partial_rows_copies_them_without_the_gutter() {
     up(&mut a, x1 + 5, y1);
     let want = "line of the answer\n\nsecond";
     assert_eq!(a.emit, [osc(want)]);
-    assert_eq!(a.status, "copied 3 lines");
+    assert_eq!(
+        a.toast.as_ref().map(|t| t.0.as_str()),
+        Some("Copied 3 lines")
+    );
     assert_eq!(lit(&mut a, 45, 20), ["line of the answer", "second"]);
 
     // Starting on the message's row from its first cell: the bar and the padding are not copied
@@ -105,7 +108,10 @@ fn a_drag_over_two_partial_rows_copies_them_without_the_gutter() {
     up(&mut a, x1 + 5, y1);
     let want = "hello there\n\n\nfirst line of the answer\n\nsecond";
     assert_eq!(a.emit, [osc(want)]);
-    assert_eq!(a.status, "copied 6 lines");
+    assert_eq!(
+        a.toast.as_ref().map(|t| t.0.as_str()),
+        Some("Copied 6 lines")
+    );
 }
 
 #[test]
@@ -214,8 +220,8 @@ fn the_selection_survives_a_scroll() {
     drag(&mut a, x0, 0);
     assert_eq!(a.scroll, was + a.scroll_lines);
     up(&mut a, x0, 0);
-    let text = a.status.clone();
-    assert!(text.starts_with("copied ") && a.emit.len() == 1, "{text}");
+    let text = a.toast.as_ref().map_or(String::new(), |t| t.0.clone());
+    assert!(text.starts_with("Copied ") && a.emit.len() == 1, "{text}");
     let copied = String::from_utf8(
         base64::Engine::decode(
             &base64::engine::general_purpose::STANDARD,

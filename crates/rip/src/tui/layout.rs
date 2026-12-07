@@ -6,6 +6,13 @@
 //! column phone terminal keeps its margins without losing the text. Grok Build uses the same numbers (`xai-grok-pager-render/src/appearance/config.rs`: `outer_hpad` 2, `block_pad` 2,
 //! `outer_vpad` 1).
 //!
+//! # The grid
+//! One left rail (`pad_x(w)` columns in: header, prompt, footer, the `┃` of a message, cards,
+//! layers), one content column (`INDENT` columns after it: message text, the chevron of a band,
+//! the bar of a thought, prose) and one right rail (`pad_x(w)` columns from the edge: boxes, the
+//! header's chips). Text inside a block on a surface keeps `PAD_RIGHT` before the surface's
+//! edge. The test `the_screens_share_one_grid` (tests_grid.rs) holds the screens to it.
+//!
 //! # Colours
 //! Only through `theme` roles. Surfaces (`RAISED`, `BAND`, `HILITE`, `HOVER`) are fills in the RGB
 //! themes and nothing in `terminal` (the terminal's own ground); the primitives below make up for
@@ -43,6 +50,12 @@ pub const PAD_X: u16 = 2;
 pub const PAD_Y: u16 = 1;
 /// Below this width paddings are 1.
 pub const NARROW: u16 = 60;
+/// Blank columns between the text of a block on a surface and the surface's right edge.
+pub const PAD_RIGHT: u16 = 1;
+/// Where content starts, counted from the chrome's left rail (`pad_x`): the prompt, the footer
+/// and the header sit on the rail; messages, bands and prose are set in by this much, so the
+/// chevron of a band, the bar of a thought and the text of a message share one column.
+pub const INDENT: u16 = 3;
 
 /// Columns of padding left and right at width `w`.
 pub fn pad_x(w: u16) -> u16 {
@@ -157,7 +170,8 @@ pub fn raised_block(
         spans.push(blanks(w.saturating_sub(pad)));
         Line::from(spans)
     };
-    let room = w.saturating_sub(2 * pad);
+    let right = pad.min(PAD_RIGHT as usize);
+    let room = w.saturating_sub(pad + right);
     let mut out = vec![blank()];
     for (i, line) in body.into_iter().enumerate() {
         let mut spans = lead(pad);
@@ -174,7 +188,7 @@ pub fn raised_block(
         if let (true, Some(m)) = (fits, meta) {
             spans.push(m);
         }
-        spans.push(blanks(pad));
+        spans.push(blanks(right));
         out.push(Line::from(spans));
     }
     out.push(blank());

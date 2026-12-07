@@ -10,7 +10,7 @@ rip --host mini             # only the host "mini" (see hosts.md)
 
 ## Layout
 
-- **Home**: the logo, a menu (arrows + Enter) and a prompt. From 120 columns the menu stands beside the logo in one box; below that it is under it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
+- **Home**: the logo, a menu (arrows + Enter), the last three threads (finished ones too; a click opens one) and a prompt. From 120 columns the menu stands beside the logo in one box; below that it is under it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
 - **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to pick one from a list (`Shift+Tab` still steps to the next), or click the agent/model to change them.
 - **Thread sidebar** (`Ctrl+b`): a column of about 30 columns on the left of Home and the thread, like the thread list of a GUI app. See [The thread sidebar](#the-thread-sidebar).
 - **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, tool output, `/queue`, `/search` and the T3 import.
@@ -39,7 +39,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Ctrl+c` | clear the prompt (`Ctrl+z` brings it back); empty: stop a turn, twice quit |
 | `Ctrl+z` | undo the last edit of the prompt |
 | `Ctrl+y` | paste what `Ctrl+w`, `Ctrl+u`, `Ctrl+k` or `Alt+d` cut last |
-| `↑` `↓` | an empty prompt recalls your earlier messages |
+| `↑↓` | an empty prompt recalls your earlier messages |
 | `Alt+←` `→` | a word at a time; `Ctrl+a` / `Ctrl+e`: line start / end |
 | `Ctrl+w` `u` `k` | cut a word, to the line start, to the line end |
 | `Ctrl+v` | an image or the text from the clipboard |
@@ -47,7 +47,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Alt+e` | write the prompt in `$VISUAL` / `$EDITOR` (`/edit`) |
 | `?` | this list (on an empty prompt) |
 | `Tab` | complete the word: `/` commands, `$` skills, `@` files |
-| `↑` `↓` | move in the list |
+| `↑↓` | move in the list |
 | `Esc` | close the list |
 
 ### Thread
@@ -108,20 +108,32 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Ctrl+p` | agent, model, folder (and host) of the next thread |
 | `Ctrl+o` | Orchestrate: start a program or watch one (`/orchestrate`) |
 | `Ctrl+b` | the thread sidebar (it lists the threads at work) |
-| `Ctrl+t` | import T3 Code threads (in a thread it folds tools) |
+| `Alt+i` | import T3 Code threads (`/import`; `Ctrl+t` is the tools key of a thread only) |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
 
 ### Thread picker
 
-`Ctrl+r` opens it. Type to filter; threads are grouped by project.
+`Ctrl+r` opens it. Type to filter; threads are grouped by project. The card is as tall as its list (one line says so when there is none).
 
 | Key | What it does |
 | --- | --- |
+| `Enter` | open the selected thread |
+| `↑↓` | move in the list; typing filters it |
+| `Esc` | close the list |
 | `Tab` | show or hide archived threads |
 | `Ctrl+a` | archive or unarchive the selected thread |
 | `Ctrl+d` | delete the selected thread (asks `y` first) |
 
-In the T3 import list (`Ctrl+t` on Home), space marks one thread, `a` marks all, `Enter` imports.
+### T3 import
+
+`Alt+i` on Home (or `/import`) opens the list.
+
+| Key | What it does |
+| --- | --- |
+| `Enter` | import the marked threads and open the first |
+| `Space` | mark or unmark the selected thread |
+| `a` | mark every thread |
+| `Esc` | close the list |
 
 ## The thread sidebar
 
@@ -181,35 +193,48 @@ An Orchestrate **program** is one big task done by several agents. A **coordinat
 | Task | What the whole program should get done, in plain words: "move every screen to the new design system, one PR per screen". | none: required |
 | Folder | Where the agents work: the folder `rip` was started in. Shown, not editable. | |
 
-Every field has its explanation under it, and what is wrong is said under the field: nothing is complained about before you press `Enter`, a bad or taken name is told while you type. `Enter` starts the coordinator and shows the program; if ripd refuses, its reason is under the Start button. `Tab` / `↑` `↓` move between fields, `Ctrl+p` switches the agent anywhere, `Esc` goes back.
+The field with the focus has one line of help under it; the others are just their label and value. What is wrong is said under the field: nothing is complained about before you press `Enter`, a bad or taken name is told while you type. `Enter` starts the coordinator and shows the program; if ripd refuses, its reason is under the Start button. `Tab` / `↑` `↓` move between fields, `Ctrl+p` switches the agent anywhere, `Esc` goes back.
 
 ### The program view
 
 ```
- Orchestrate  login · 1 working · 2 need you
+ Orchestrate  login · 1 working · needs you: 1 gate, 1 approval
  Coordinator ─────────────────────────────
- ● coordinator                          waiting 2m ago
-     idle, waiting for a worker to report
+ ● coordinator                        waiting · 2m ago
+     waiting for 1 worker
  Workers · 3 ─────────────────────────────
  ⠋ u1  Move the login screen …         working 1m02s
      Running cargo test
- ● u2  Rewrite the signup form                   done
-     unit done · feat/signup · PR #42
+ ✓ u2  Rewrite the signup form        done · 2m ago
+     feat/signup · PR #42
  ◆ u3                                  needs you 12s
+     asks to run a tool: open its thread to allow or deny
  Inbox · 1 unread ────────────────────────
- ✓ u2 → coordinator                              done
+ ● u2 → coordinator                              done
      Signup form rewritten, tests pass.
  Gates · 2 ───────────────────────────────
- ◆ g1  Merge the login PR now?                   open
-     options yes|no · default no · answer: rip orch gate resolve g1 <answer>
+ ◆ g1  Merge the login PR now?              needs you
+     yes / no · default no
 ```
 
-- **Coordinator**: its state and what it is doing. The program lives as long as this thread.
-- **Workers**: one row per unit: a dot for the thread (a spinner while it works), the unit id, what the unit is for (the GOAL of its brief), the state in a word and how long. The line under it is what the worker does right now (`Running cargo test`), or, once it stopped, the coordinator's score for it: unit state, branch, PR.
-- **Inbox**: reports the coordinator has not read yet. Once it reads them (`inbox_drain`) they leave; the worker's thread keeps its whole answer.
-- **Gates**: questions the coordinator parked for you, and every thread of the program that waits for an approval. A gate is answered with `rip orch gate resolve ID ANSWER`; an approval is answered in the thread.
+Every row has one state, shown as the same glyph and colour in every section:
 
-`↑` `↓` select a row, `Enter` or a click opens its thread (a gate opens the coordinator; an inbox row opens the worker that wrote it), `Esc` goes back to the list. The view reads ripd every two seconds and is live for the threads; a row never changes ripd's data. Without ripd's bookkeeping (`ripd gave no program data` in the header) the coordinator and the workers are still listed from the thread list.
+| Glyph | Word | Meaning |
+| --- | --- | --- |
+| `⠋` | `working` | the thread is at its turn |
+| `◆` | `needs you` | a gate or an approval waits for you |
+| `✕` | `failed` | the turn or the unit failed |
+| `✓` | `done`, `reported` | the unit is done; or the worker ended its turn and its report is in the inbox |
+| `●` | `idle`, `waiting` | nothing is running: a worker whose turn ended without a report, a unit not started, or the coordinator waiting for workers or for you |
+
+- **Coordinator**: its state, and what it waits for (`waiting for 2 workers`, `waiting for your answer at gate ship`, `all 3 units done`).
+- **Workers**: one row per unit: the glyph of its state, the unit id, what the unit is for (the GOAL of its brief), the state in a word and how long. The line under it is what the worker does right now (`Running cargo test`), or, once it stopped, the unit's branch and PR.
+- **Inbox**: reports the coordinator has not read yet, counted in the section title and nowhere else. Once it reads them (`inbox_drain`) they leave; the worker's thread keeps its whole answer.
+- **Gates**: questions the coordinator parked for you, and every thread of the program that waits for an approval. A gate is answered here: `Enter` on it (or a click) opens its choices, `↑` `↓` and `Enter` or a digit answer, `Esc` leaves it unanswered (`rip orch gate resolve ID ANSWER` does the same on the command line). An approval is answered in its thread.
+
+`↑` `↓` select a row, `Enter` or a click opens its thread (an inbox row opens the worker that wrote it), `Esc` goes back to the list. The view reads ripd every two seconds and is live for the threads; only answering a gate changes ripd's data. Without ripd's bookkeeping (`ripd gave no program data` in the header) the coordinator and the workers are still listed from the thread list.
+
+In a coordinator's or a worker's thread, what ripd wrote there (`inbox: 1 new`, a thread's report, the brief the agent started with) is a muted line or a band that opens on a click, never a message with the bar of your own.
 
 ## Completion
 
@@ -347,5 +372,9 @@ The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` a
 | `band_line(spans, w, pad, expanded)` | a summary line on the band with `›` (collapsed) or `⌄` (expanded) |
 | `card(f, layer, title, close)` | a popup: cleared, raised, framed, padded; returns the frame and the padded inside |
 | `spinner_span(tick)` | the one spinner (`icons::spinner`, Grok's braille frames), in the `RUNNING` colour |
+
+**The grid.** One left rail (`pad_x` columns in: header, prompt box, footer, the `┃` of a message, cards, layers), one content column (`INDENT` = 3 columns after it: the text of a message, the chevron of a band, the bar of a thought, prose) and one right rail (`pad_x` from the edge: boxes, the header's chips). Text inside a surface keeps `PAD_RIGHT` = 1 before its edge. Home's card is as wide as the prompt below it. A folder is written by `ui::short_path` only (`~` for home, the middle as `…`, the last folders whole). `tests_grid.rs` holds the main screens to this.
+
+**Key hints** read one way everywhere: the bold key (`Ctrl+a`, `Shift+Tab`, `↑↓`, `Esc`), a colon, the lowercase action, ` │ ` between pairs: `Enter:open │ Esc:close │ ↑↓:select`. The footer, the pickers, the menus and the cards all go through `ui::hints` / `ui::foot_hints`; the keys of the footers and pickers are in `keys.rs`, and a chord (`Ctrl+`, `Alt+`, `Shift+`, F-key) means one action on every screen.
 
 A row, a block and a card are lines of an exact width, so a selection fills edge to edge and a hit rect can be the whole row. Lists inside a card draw their rows over the card's frame, not its padded inside.

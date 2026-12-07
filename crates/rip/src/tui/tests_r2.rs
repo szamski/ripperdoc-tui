@@ -226,7 +226,7 @@ fn the_request_and_the_rule_to_save_are_wrapped_whole_before_confirming() {
     assert!(rule.len() > 90, "{rule}");
     for (w, h) in [(40, 24), (45, 24), (45, 36)] {
         let text = render(&mut a, w, h);
-        assert!(text.contains("always allow?"), "{w}x{h}\n{text}");
+        assert!(text.contains("Always allow?"), "{w}x{h}\n{text}");
         assert!(
             squeezed(&text).contains(&squeezed(&rule)),
             "{w}x{h} rule:\n{text}"

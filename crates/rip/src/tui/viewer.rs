@@ -5,7 +5,7 @@
 
 use super::{
     App, Hit, Overlay, STEP, lists, theme as th,
-    ui::{bar, clip, fit, wrap},
+    ui::{bar, clip, foot_hints, wrap},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ratatui::{
@@ -143,7 +143,7 @@ impl App {
             return;
         };
         let n = self.copy_out(&text);
-        self.status = format!("copied {n} lines");
+        self.toast(format!("Copied {n} line{}", if n == 1 { "" } else { "s" }));
     }
 
     fn last_reply(&self) -> Option<String> {
@@ -308,15 +308,7 @@ impl App {
                     .collect();
                 f.render_widget(Paragraph::new(shown), body);
                 let line = if v.note.is_empty() {
-                    let opts = [
-                        "↑↓ PgUp PgDn scroll · y copy · esc close",
-                        "↑↓ scroll · y copy · esc",
-                        "esc close",
-                    ];
-                    Line::styled(
-                        format!(" {}", fit(&opts, w.saturating_sub(1))),
-                        th::MUTED.fg(),
-                    )
+                    foot_hints(&[("Esc", "close"), ("↑↓", "scroll"), ("y", "copy")], w)
                 } else {
                     Line::styled(
                         format!(" {}", clip(&v.note, w.saturating_sub(1))),

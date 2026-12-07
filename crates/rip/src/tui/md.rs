@@ -15,9 +15,10 @@ fn dim() -> Style {
     th::MUTED.recede(0.25).fg()
 }
 
-/// The terminal theme has no band: a code block is set off by a gutter on its left instead.
+/// Without surfaces (the terminal theme on a ground it did not report) a code block is no raised
+/// panel: a gutter on its left sets it off instead.
 fn gutter() -> bool {
-    th::theme() == th::Theme::Terminal
+    !th::theme().has_surfaces()
 }
 
 /// Styled inline text of the block being collected; a `\n` is a hard line break.
@@ -350,20 +351,25 @@ impl Renderer {
             }
         }
         // One column of margin on each side (the left one a `│ ` gutter where there is no band);
-        // the right one carries the `↩` of a wrapped line.
+        // the right one is the `↩` of a token that had to be cut; the `[Copy]` button stops before
+        // it (`PAD_RIGHT`, as the time of a message does), so it sits in the column of every
+        // other right edge on a surface.
         let lead = if gutter() { 2 } else { 1 };
         let inner = self.avail().saturating_sub(lead + 1).max(1);
         let bg = th::RAISED.bg_style();
-        let row = |spans: Vec<Span<'static>>, more: bool| {
-            let used: usize = spans.iter().map(Span::width).sum();
-            let mut v = vec![if gutter() {
+        let left = || {
+            if gutter() {
                 Span::styled("│ ", th::DIM.fg())
             } else {
                 Span::styled(" ", bg)
-            }];
+            }
+        };
+        let row = |spans: Vec<Span<'static>>, cut: bool| {
+            let used: usize = spans.iter().map(Span::width).sum();
+            let mut v = vec![left()];
             v.extend(spans);
             v.push(Span::styled(" ".repeat(inner.saturating_sub(used)), bg));
-            v.push(if more {
+            v.push(if cut {
                 Span::styled("↩", bg.patch(dim()))
             } else {
                 Span::styled(" ", bg)
@@ -371,24 +377,31 @@ impl Renderer {
             v
         };
         // The header row: the language left, `[Copy]` right (a click copies the code).
-        let button = inner >= COPY.len() + 2;
-        let room = inner.saturating_sub(if button { COPY.len() + 1 } else { 0 });
+        let button = inner > COPY.len() + 2;
+        let room = (inner + 1).saturating_sub(if button { COPY.len() + 2 } else { 0 });
         let label = clip_to(&c.lang, room);
-        let mut head = vec![Span::styled(label.clone(), bg.patch(dim()).italic())];
+        let mut head = vec![
+            left(),
+            Span::styled(label.clone(), bg.patch(dim()).italic()),
+        ];
         if button {
             let fill = inner.saturating_sub(label.width() + COPY.len());
             head.push(Span::styled(" ".repeat(fill), bg));
             head.push(Span::styled(COPY, bg.patch(th::MUTED.fg()).bold()));
+            head.push(Span::styled(" ", bg));
+        } else {
+            head.push(Span::styled(
+                " ".repeat((inner + 1).saturating_sub(label.width())),
+                bg,
+            ));
         }
         self.copies
             .push((self.out.len(), c.text.trim_end_matches('\n').to_string()));
-        self.emit(row(head, false));
+        self.emit(head);
         let mut hl = Hl::new(&c.lang);
         for line in c.text.trim_end_matches('\n').split('\n') {
-            let rows = split_width(hl.line(&line.replace('\t', "    "), bg), inner);
-            let n = rows.len();
-            for (i, r) in rows.into_iter().enumerate() {
-                self.emit(row(r, i + 1 < n));
+            for (r, cut) in wrap_code(hl.line(&line.replace('\t', "    "), bg), inner) {
+                self.emit(row(r, cut));
             }
         }
         if let Some(h) = hint {
@@ -549,22 +562,59 @@ fn wrap_segs(segs: &[Seg], width: usize) -> Vec<Vec<Span<'static>>> {
     rows
 }
 
-/// Cut styled spans into rows of at most `max` columns (code is never re-flowed at words).
-fn split_width(spans: Vec<Span<'static>>, max: usize) -> Vec<Vec<Span<'static>>> {
-    let (mut rows, mut cur, mut n) = (vec![], vec![], 0usize);
-    for s in spans {
-        for c in s.content.chars() {
-            let cw = c.width().unwrap_or(0);
-            if n > 0 && n + cw > max {
-                rows.push(std::mem::take(&mut cur));
-                n = 0;
-            }
-            push_styled(&mut cur, c.encode_utf8(&mut [0; 4]), s.style);
-            n += cw;
+/// A line of code in rows of at most `max` columns. A line that does not fit breaks at a space (the
+/// rows after the first hang two columns past the line's own indent); a token longer than a row is
+/// cut at the edge and its row is marked (`true`: the `↩`). Code is never re-flowed otherwise.
+fn wrap_code(spans: Vec<Span<'static>>, max: usize) -> Vec<(Vec<Span<'static>>, bool)> {
+    let cells: Vec<(char, Style)> = spans
+        .iter()
+        .flat_map(|s| s.content.chars().map(|c| (c, s.style)))
+        .collect();
+    let lead = cells.iter().take_while(|(c, _)| *c == ' ').count();
+    let hang = (lead + 2).min(max / 2);
+    let (mut rows, mut at) = (vec![], 0);
+    loop {
+        let pad = if rows.is_empty() { 0 } else { hang };
+        let rest = &cells[at..];
+        let mut width = pad;
+        let fit = rest
+            .iter()
+            .take_while(|(c, _)| {
+                width += c.width().unwrap_or(0);
+                width <= max
+            })
+            .count();
+        // The break: the last space the row can end at (a space right after it ends the row too).
+        let first = if rows.is_empty() { lead } else { 0 };
+        let space = rest[..(fit + 1).min(rest.len())]
+            .iter()
+            .rposition(|(c, _)| *c == ' ')
+            .filter(|p| *p > first);
+        let (take, skip, cut) = match space {
+            _ if fit == rest.len() => (rest.len(), 0, false),
+            Some(p) => (p, 1, false),
+            None => (fit.max(1), 0, true),
+        };
+        let mut row: Vec<Span<'static>> = vec![];
+        if pad > 0 {
+            row.push(Span::styled(
+                " ".repeat(pad),
+                cells.first().map_or(Style::new(), |c| c.1),
+            ));
+        }
+        for (c, st) in &rest[..take] {
+            push_styled(&mut row, c.encode_utf8(&mut [0; 4]), *st);
+        }
+        rows.push((row, cut));
+        at += take + skip;
+        // Spaces at the break are not carried to the next row.
+        while skip > 0 && cells.get(at).is_some_and(|(c, _)| *c == ' ') {
+            at += 1;
+        }
+        if at >= cells.len() {
+            return rows;
         }
     }
-    rows.push(cur);
-    rows
 }
 
 fn clip_to(s: &str, w: usize) -> String {

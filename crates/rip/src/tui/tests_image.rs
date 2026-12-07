@@ -314,7 +314,7 @@ fn a_tool_screenshot_shows_in_the_transcript_and_f4_opens_it() {
     testing::settle();
     term.draw(|f| a.draw(f)).unwrap();
     term.draw(|f| a.draw(f)).unwrap();
-    assert!(screen(&term).contains("esc close"));
+    assert!(screen(&term).contains("Esc:close"));
     a.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     assert!(a.imgview.is_none());
     a.key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));

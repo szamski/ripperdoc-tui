@@ -111,11 +111,12 @@ impl Usage {
             }
             out.push(Line::default());
             out.push(section_title("Tokens", w));
-            out.extend(indent(chart::rows(
-                &chart::token_rows(u),
-                w.saturating_sub(2),
-                None,
-            )));
+            let tokens = chart::token_rows(u);
+            if tokens.is_empty() {
+                out.push(Line::styled("  not reported by this agent", th::MUTED.fg()));
+            } else {
+                out.extend(indent(chart::rows(&tokens, w.saturating_sub(2), None)));
+            }
             out.push(Line::default());
         }
         out.push(section_title("Limits", w));

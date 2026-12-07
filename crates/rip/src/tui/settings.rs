@@ -56,7 +56,7 @@ pub const ROWS: [Row; 24] = [
         name: "Tool call density",
         kind: Kind::Choice(&["collapsed", "open"]),
         default: "collapsed",
-        tip: "Tool calls and subagents: one line each, or in full. Also ctrl+t in a thread.",
+        tip: "Tool calls and subagents: one line each, or in full. Also Ctrl+t in a thread.",
     },
     Row {
         section: "Appearance",
@@ -96,7 +96,7 @@ pub const ROWS: [Row; 24] = [
         name: "Capture mouse",
         kind: Kind::Choice(ON_OFF),
         default: "on",
-        tip: "Wheel scrolls the transcript. Off lets you select text freely. Also ctrl+g.",
+        tip: "Wheel scrolls the transcript. Off lets you select text freely. Also Ctrl+g.",
     },
     Row {
         section: "Mouse",
@@ -112,7 +112,7 @@ pub const ROWS: [Row; 24] = [
         name: "Follow-up while working",
         kind: Kind::Choice(&["steer", "queue"]),
         default: "steer",
-        tip: "Enter while working: steer (cut the turn short), or queue. ctrl+s does the other.",
+        tip: "Enter while working: steer (cut the turn short), or queue. Ctrl+s does the other.",
     },
     Row {
         section: "Editor & Input",
@@ -120,7 +120,7 @@ pub const ROWS: [Row; 24] = [
         name: "Permission mode (new)",
         kind: Kind::Choice(&["default", "acceptEdits", "auto", "plan", "full-access"]),
         default: super::state::DEFAULT_MODE,
-        tip: "Mode of new threads; full-access never asks. shift+tab on Home too.",
+        tip: "Mode of new threads; full-access never asks. Shift+Tab on Home too.",
     },
     Row {
         section: "Editor & Input",
@@ -128,7 +128,7 @@ pub const ROWS: [Row; 24] = [
         name: "Agent (new threads)",
         kind: Kind::Choice(&["claude", "grok"]),
         default: "claude",
-        tip: "Who answers in a new thread. ctrl+p on Home picks one for this session only.",
+        tip: "Who answers in a new thread. Ctrl+p on Home picks one for this session only.",
     },
     Row {
         section: "Threads",

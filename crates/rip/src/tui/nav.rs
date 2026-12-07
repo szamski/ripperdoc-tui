@@ -97,7 +97,7 @@ impl App {
             return;
         };
         let n = self.copy_out(&code);
-        self.status = format!("copied {n} line{}", if n == 1 { "" } else { "s" });
+        self.toast(format!("Copied {n} line{}", if n == 1 { "" } else { "s" }));
     }
 
     /// A click on the `i`th message of the queue: the queue layer, with that message chosen (Enter

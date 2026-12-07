@@ -328,7 +328,7 @@ fn the_approval_card_at_45_and_120_columns_has_whole_row_options_and_one_picked_
         let t = text(&buf);
         assert!(t.lines().all(|l| l.chars().count() <= w as usize), "{t}");
         for want in [
-            "approval",
+            "Approval needed",
             "Bash rm -rf target",
             "1 Allow once",
             "2 Always allow rm -rf target",

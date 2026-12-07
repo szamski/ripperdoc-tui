@@ -278,7 +278,12 @@ impl App {
                 .find(|(r, _)| r.contains(at))
                 && !matches!(
                     h,
-                    Hit::Input | Hit::Bar(_) | Hit::Menu(_) | Hit::Image(_) | Hit::ModalRow(_)
+                    Hit::Input
+                        | Hit::Bar(_)
+                        | Hit::Menu(_)
+                        | Hit::Recent(_)
+                        | Hit::Image(_)
+                        | Hit::ModalRow(_)
                 )
             {
                 th::hover_cells(f.buffer_mut(), *r);

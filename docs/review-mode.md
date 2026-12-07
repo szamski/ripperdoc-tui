@@ -47,10 +47,13 @@ never touches Rex. It writes `NN-<caption>.txt` (the screen as text) and `.ansi`
 per step, `index.txt` (one line per step), and `final.txt` / `final.ansi`. A target that is not on
 screen or a text that never comes fails the run with the screen printed.
 
-`RIPPERDOC_DEMO_FAST=1` removes every pause: the whole scenario plays in a couple of seconds.
+`RIPPERDOC_DEMO_FAST=1` shortens every pause of the agent to a fifth: the whole scenario plays in
+a few seconds, and the thought band, the spinner and the per-turn summary still have time to show.
 Steps marked `live = true` (what they wait for or click is only there at the agent's own pace)
-skip their waits and a missing target in a fast run. `crates/rip/tests/review.rs` plays `tour`
-this way.
+still wait for it in a fast run, but only a few seconds, and a text or target that never shows does
+not fail the run. The agent reports the usage of every finished turn (`turn_completed`: tokens
+from what it said, the context from its `used` steps), so the summary line under an answer and
+`/usage` show numbers. `crates/rip/tests/review.rs` plays `tour` this way.
 
 ## Scenarios
 

@@ -280,8 +280,9 @@ pub struct Person {
     /// Seconds `when` and `until` may take (default 60).
     pub within: Option<u64>,
     /// What this step waits for or clicks is only on screen at the agent's own pace (a spinner,
-    /// a thought band, a hover): with `RIPPERDOC_DEMO_FAST` (no pauses at all) it would be gone
-    /// before the look, so a fast run skips the step's `when`, `until` and a missing click target.
+    /// a thought band, a hover): `RIPPERDOC_DEMO_FAST` (pauses a fifth as long) may miss it, so a
+    /// fast run waits for it only a few seconds and a text or target that never shows does not
+    /// fail the run (the caption says so).
     #[serde(default)]
     pub live: bool,
     /// Hold, in milliseconds.

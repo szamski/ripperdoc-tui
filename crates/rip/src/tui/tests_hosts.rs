@@ -275,7 +275,7 @@ fn messages_approvals_and_the_rest_go_to_the_machine_of_their_thread() {
         (p["thread"].as_str(), p["request_id"].as_str()),
         (Some("m1"), Some("r1"))
     );
-    assert!(a.answered.contains(&("mini/m1".to_string(), 1)));
+    assert!(a.answered.contains_key(&("mini/m1".to_string(), 1)));
     assert!(quiet(&local));
 
     // /fork makes a thread on that machine: its key says where.

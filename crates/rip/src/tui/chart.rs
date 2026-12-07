@@ -80,7 +80,8 @@ pub(super) fn window_rows(l: &Limit, now: i64) -> Vec<Row> {
     rows
 }
 
-/// The tokens of a thread by kind.
+/// The tokens of a thread by kind. A kind at 0 is left out: the agent does not report it (or has
+/// not yet), and an empty bar would say it used none.
 pub(super) fn token_rows(u: &Usage) -> Vec<Row> {
     [
         ("input", u.input_tokens),
@@ -89,6 +90,7 @@ pub(super) fn token_rows(u: &Usage) -> Vec<Row> {
         ("cache write", u.cache_write_tokens),
     ]
     .into_iter()
+    .filter(|(_, n)| *n > 0)
     .map(|(label, n)| Row {
         label: label.into(),
         value: n,
@@ -174,8 +176,10 @@ mod tests {
             ..Default::default()
         };
         let d = token_rows(&u);
-        assert_eq!(d.len(), 4);
+        // Cache write is 0: not reported, so not drawn as an empty bar.
+        assert_eq!(d.len(), 3);
         assert_eq!(d[2].value, 1_200_000);
+        assert!(token_rows(&Usage::default()).is_empty());
     }
 
     #[test]

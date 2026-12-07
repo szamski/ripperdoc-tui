@@ -16,6 +16,13 @@ use std::{
     time::Duration,
 };
 
+/// `RIPPERDOC_DEMO_FAST`: every pause is a fifth. Not none: a thought, a spinner or a turn that
+/// lasts no time at all leaves nothing for a frame to show (no `Thought for`, no turn summary).
+const FAST: u64 = 5;
+
+/// The model the scripted turns report their usage under.
+const MODEL: &str = "grok-4.7-build";
+
 /// What it says once the script has run out.
 fn closing() -> Vec<Step> {
     vec![
@@ -46,7 +53,11 @@ pub fn run(file: &str, agent: &str) -> Result<()> {
     serve(
         &sc.scenes(&name)?,
         &std::env::current_dir()?,
-        std::env::var_os("RIPPERDOC_DEMO_FAST").is_some(),
+        if std::env::var_os("RIPPERDOC_DEMO_FAST").is_some() {
+            FAST
+        } else {
+            1
+        },
         ctx,
         BufReader::new(std::io::stdin()),
         std::io::stdout(),
@@ -112,18 +123,22 @@ struct Player<'a, W: Write> {
     out: W,
     rx: Receiver<Rpc>,
     cwd: &'a Path,
-    fast: bool,
+    /// Every pause is `ms / pace`; 0 drops them (the tests).
+    pace: u64,
     ctx: Ctx,
     /// Tool calls so far; their ids.
     calls: u64,
+    /// Words said or thought in this turn, and the context the script last reported.
+    words: u64,
+    used: u64,
 }
 
 /// Answers the handshake, and plays `scenes[n]` for the n-th prompt (then the closing). Returns
-/// when the client closes its end. `fast` drops every pause.
+/// when the client closes its end. `pace`: see `Player`.
 fn serve<R: BufRead + Send + 'static, W: Write>(
     scenes: &[Vec<Step>],
     cwd: &Path,
-    fast: bool,
+    pace: u64,
     ctx: Ctx,
     input: R,
     out: W,
@@ -143,9 +158,11 @@ fn serve<R: BufRead + Send + 'static, W: Write>(
         out,
         rx,
         cwd,
-        fast,
+        pace,
         ctx,
         calls: 0,
+        words: 0,
+        used: 0,
     };
     let closing = closing();
     let mut turn = 0;
@@ -159,7 +176,8 @@ fn serve<R: BufRead + Send + 'static, W: Write>(
             "session/prompt" => {
                 let scene = scenes.get(turn).unwrap_or(&closing);
                 turn += 1;
-                let stop = match p.play(scene) {
+                p.words = 0;
+                let stop = match p.play(scene).and_then(|()| p.usage()) {
                     Ok(()) => "end_turn",
                     Err(Stop::Cancelled) => "cancelled",
                     Err(Stop::Gone) => return,
@@ -194,10 +212,10 @@ impl<W: Write> Player<'_, W> {
     }
 
     fn pause(&mut self, ms: u64) -> Result<(), Stop> {
-        if self.fast {
+        if self.pace == 0 {
             return Ok(());
         }
-        match self.rx.recv_timeout(Duration::from_millis(ms)) {
+        match self.rx.recv_timeout(Duration::from_millis(ms / self.pace)) {
             Err(RecvTimeoutError::Timeout) => Ok(()),
             Err(RecvTimeoutError::Disconnected) => Err(Stop::Gone),
             Ok(m) if m.method.as_deref() == Some("session/cancel") => Err(Stop::Cancelled),
@@ -207,6 +225,7 @@ impl<W: Write> Player<'_, W> {
 
     fn stream(&mut self, kind: &str, text: &str, ms_per_word: u64) -> Result<(), Stop> {
         for word in text.split_inclusive(' ') {
+            self.words += 1;
             self.update(json!({"sessionUpdate": kind, "content": {"type": "text", "text": word}}))?;
             self.pause(ms_per_word)?;
         }
@@ -345,8 +364,12 @@ impl<W: Write> Player<'_, W> {
                 Step::Think(t) => self.stream("agent_thought_chunk", t, 40)?,
                 Step::Say(t) => self.stream("agent_message_chunk", t, 55)?,
                 Step::Wait(ms) => self.pause(*ms)?,
-                Step::Used(n) => self
-                    .update(json!({"sessionUpdate": "usage_update", "used": n, "size": 200_000}))?,
+                Step::Used(n) => {
+                    self.used = *n;
+                    self.update(
+                        json!({"sessionUpdate": "usage_update", "used": n, "size": 200_000}),
+                    )?
+                }
                 Step::Tool { name, arg, out } => self.tool(name, arg, out, None)?,
                 Step::Edit { path, from, to } => {
                     self.tool("Edit", path, &format!("Updated {path}"), Some((from, to)))?
@@ -408,6 +431,24 @@ impl<W: Write> Player<'_, W> {
         Ok(())
     }
 
+    /// What the turn cost, as Grok reports it when a turn ends (`turn_completed`): ripd turns it
+    /// into the thread's usage, the per-turn summary line and `/usage`. About 1.3 tokens a word,
+    /// the context the script reported as the prompt (most of it cached), list prices.
+    fn usage(&mut self) -> Result<(), Stop> {
+        let output = self.words * 13 / 10;
+        let input = self.used.max(8_000);
+        let cached = input * 7 / 10;
+        let usd = (input - cached) as f64 * 3e-6 + cached as f64 * 3e-7 + output as f64 * 1.5e-5;
+        let one = json!({"inputTokens": input, "outputTokens": output, "cachedReadTokens": cached,
+            "cacheCreationTokens": 0, "costUsdTicks": (usd * 1e10) as u64});
+        let mut usage = one.clone();
+        usage["modelUsage"] = json!({ MODEL: one });
+        self.send(&Rpc::notification(
+            "_x.ai/session/update",
+            json!({"sessionId": "demo", "update": {"sessionUpdate": "turn_completed", "usage": usage}}),
+        ))
+    }
+
     /// `session/request_permission`: true when the client picked an allow option.
     fn ask(&mut self, name: &str, arg: &str) -> Result<bool, Stop> {
         self.calls += 1;
@@ -467,6 +508,8 @@ mod tests {
         id: u64,
         /// What the tool calls of the prompts so far returned (their `content`, as JSON).
         tools: String,
+        /// The `usage` of the last `turn_completed` the agent reported.
+        usage: Value,
     }
 
     impl Client {
@@ -488,13 +531,14 @@ mod tests {
                 file: String::new(),
                 rx,
             };
-            std::thread::spawn(move || serve(&scenes, &cwd, true, ctx, BufReader::new(a), out));
+            std::thread::spawn(move || serve(&scenes, &cwd, 0, ctx, BufReader::new(a), out));
             let mut c = Self {
                 r: BufReader::new(b.try_clone().unwrap()),
                 w: b,
                 dir,
                 id: 0,
                 tools: String::new(),
+                usage: Value::Null,
             };
             c.call("initialize", json!({"protocolVersion": 1}));
             assert_eq!(
@@ -547,6 +591,12 @@ mod tests {
                             self.tools += &u["content"].to_string();
                         }
                     }
+                    (Some("_x.ai/session/update"), None) => {
+                        let u = &m.params.unwrap()["update"];
+                        if u["sessionUpdate"] == "turn_completed" {
+                            self.usage = u["usage"].clone();
+                        }
+                    }
                     (Some("session/request_permission"), Some(ask)) => {
                         let options = m.params.unwrap()["options"].clone();
                         assert!(
@@ -585,6 +635,24 @@ mod tests {
         assert_eq!(done["stopReason"], "end_turn");
         assert!(said.contains("Fixed."), "{said}");
         assert!(c.file("src/routes/billing.js").contains("Math.round"));
+    }
+
+    /// What a finished turn used reaches ripd as Grok's `turn_completed` does, so the summary line
+    /// under the answer and `/usage` have numbers: tokens from what was said, the context the
+    /// script reported as the prompt.
+    #[test]
+    fn a_finished_turn_reports_its_usage() {
+        let mut c = Client::new("tour", "usage");
+        let (said, done) = c.prompt("allow");
+        assert_eq!(done["stopReason"], "end_turn");
+        let m = &c.usage["modelUsage"]["grok-4.7-build"];
+        assert_eq!(m["inputTokens"], 26_100, "{}", c.usage);
+        let out = m["outputTokens"].as_u64().unwrap();
+        // More than the words of the answer alone, as the thinking counts.
+        assert!(out as usize > said.split_whitespace().count(), "{out}");
+        assert!(
+            m["costUsdTicks"].as_u64().unwrap() > 0 && m["cachedReadTokens"].as_u64().unwrap() > 0
+        );
     }
 
     #[test]

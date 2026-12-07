@@ -13,7 +13,7 @@ rip import t3 --all                 # every thread of this project not imported 
 rip import t3 --all-projects --all  # every project, plus threads with no project
 ```
 
-In the TUI, use `Ctrl+t` on Home or `/import`. There, `Space` marks a thread, `a` marks all, and `Enter` imports and opens the first one.
+In the TUI, use `Alt+i` on Home or `/import`. There, `Space` marks a thread, `a` marks all, and `Enter` imports and opens the first one.
 
 Each T3 thread is imported **once**. Importing it again returns the existing ripd thread. The ripd thread is labelled with the T3 title.
 

@@ -7,16 +7,16 @@ Keys marked *ripd* are read by the daemon (`config.get` / `config.set`); the oth
 
 | Key | Values | Default | Where | What it does |
 |---|---|---|---|---|
-| `tools` | collapsed, open | `collapsed` | TUI | Tool call density: Tool calls and subagents: one line each, or in full. Also ctrl+t in a thread. |
+| `tools` | collapsed, open | `collapsed` | TUI | Tool call density: Tool calls and subagents: one line each, or in full. Also Ctrl+t in a thread. |
 | `anim` | on, off | `on` | TUI | Animated logo: The glitch of the Home logo. RIPPERDOC_NO_ANIM=1 overrides. |
 | `color` | auto, truecolor, 256, 16 | `auto` | TUI | Color mode: Fixed themes: auto reads COLORTERM; 256 or 16 if colours are off. |
 | `theme` | terminal, groknight, tokyo-night, gruvbox-dark, catppuccin-mocha, catppuccin-latte, nord, dracula, rose-pine, solarized-dark, solarized-light, one-dark, kanagawa, everforest, cyberpunk | `terminal` | TUI | Theme: terminal: your terminal's colours. Others: fixed palettes. |
 | `icons` | unicode, nerd, ascii | `unicode` | TUI | Icons: nerd needs a Nerd Font; ascii for plain terminals. RIP_ICONS overrides. |
-| `mouse` | on, off | `on` | TUI | Capture mouse: Wheel scrolls the transcript. Off lets you select text freely. Also ctrl+g. |
+| `mouse` | on, off | `on` | TUI | Capture mouse: Wheel scrolls the transcript. Off lets you select text freely. Also Ctrl+g. |
 | `scroll_lines` | 1-10 | `3` | TUI | Scroll lines: Lines per wheel notch and per arrow press in a thread. |
-| `follow_up` | steer, queue | `steer` | TUI | Follow-up while working: Enter while working: steer (into the running turn), or queue. ctrl+s does the other. |
-| `permission_mode` | default, acceptEdits, auto, plan, full-access | `auto` | TUI | Permission mode (new): Mode of new threads (grok: default or full-access); full-access never asks. shift+tab on Home too. |
-| `agent` | claude, grok | `claude` | TUI | Agent (new threads): Who answers in a new thread. ctrl+p on Home picks one for this session only. |
+| `follow_up` | steer, queue | `steer` | TUI | Follow-up while working: Enter while working: steer (into the running turn), or queue. Ctrl+s does the other. |
+| `permission_mode` | default, acceptEdits, auto, plan, full-access | `auto` | TUI | Permission mode (new): Mode of new threads (grok: default or full-access); full-access never asks. Shift+Tab on Home too. |
+| `agent` | claude, grok | `claude` | TUI | Agent (new threads): Who answers in a new thread. Ctrl+p on Home picks one for this session only. |
 | `auto_title` | on, off | `on` | ripd | Auto title: ripd titles a new thread from its first message (a short claude call). |
 | `auto_resume` | on, off | `on` | ripd | Resume after limit: A turn that a usage limit stopped is continued by ripd when the limit resets. |
 | `snapshots` | on, off | `on` | ripd | Snapshots: ripd snapshots the working tree around each turn, so a turn can be undone. |

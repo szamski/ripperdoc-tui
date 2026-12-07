@@ -86,10 +86,10 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
 
     // The title, and `[ ] pick` at its right end when there is more than one request.
     let title = match (r.choice, n) {
-        (Some(Choice::Always), _) => "always allow?".to_string(),
-        (Some(Choice::Reason), _) => "deny, say why".to_string(),
-        (None, 0 | 1) => "approval".to_string(),
-        (None, n) => format!("approvals {}/{n}", sel + 1),
+        (Some(Choice::Always), _) => "Always allow?".to_string(),
+        (Some(Choice::Reason), _) => "Deny, say why".to_string(),
+        (None, 0 | 1) => "Approval needed".to_string(),
+        (None, n) => format!("Approval needed {}/{n}", sel + 1),
     };
     let pick = if n > 1 && r.choice.is_none() {
         fit(
@@ -103,7 +103,7 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
     lines.push(card::row(
         color,
         vec![
-            Span::styled(title, th::TEXT.fg().bold()),
+            Span::styled(title, th::WARNING.fg().bold()),
             Span::raw(" ".repeat(gap)),
             Span::styled(pick, th::MUTED.fg()),
         ],
@@ -188,5 +188,7 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
         hits.push((0, lines.len() as u16, w as u16, *hit));
         lines.push(card::option(color, i == picked, &key(r, i), &parts, w));
     }
+    // The card closes as it opened: a blank row of its own, so the prompt never touches an option.
+    lines.push(card::pad(color));
     View { lines, hits }
 }

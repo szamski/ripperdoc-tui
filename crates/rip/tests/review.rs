@@ -31,8 +31,23 @@ fn tour_plays_headless_and_dumps_its_frames() {
     let all = frames.join("\n");
     assert!(all.contains("why is the build slow"), "{all}");
     assert!(all.contains("[Copy]"), "{all}");
+    // The turn's whole life is in the frames, though the run is fast: the thought band (step 4
+    // waits for it), the toast of the copy next to the hints, and under the answer the summary
+    // line with the usage the scripted agent reported (model, time, rate).
+    assert!(frames[3].contains("Thought for"), "{}", frames[3]);
+    assert!(
+        frames[5].contains("✓ Copied 2 lines") && frames[5].contains("Ctrl+t:tools"),
+        "{}",
+        frames[5]
+    );
     let last = read("final.txt");
     assert!(last.contains("Explored"), "{last}");
     assert!(last.contains("Done. The index"), "{last}");
+    assert!(last.contains("Thought for"), "{last}");
+    assert!(
+        last.lines()
+            .any(|l| l.contains("grok-4.7-build · ") && l.contains(" tok/s")),
+        "{last}"
+    );
     let _ = fs::remove_dir_all(&dir);
 }

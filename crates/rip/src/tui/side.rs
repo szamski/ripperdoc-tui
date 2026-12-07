@@ -28,7 +28,7 @@ use super::{
     icons::{Icon, icon},
     layout::{self, RowState},
     theme as th,
-    ui::fit,
+    ui::hints,
 };
 use ratatui::{
     Frame,
@@ -558,18 +558,15 @@ impl App {
                 _ => {}
             }
         }
-        let foot = if self.side.focus {
-            fit(
-                &["↑↓ Enter open · Esc back", "↑↓ Enter · Esc"],
-                w.saturating_sub(1),
-            )
+        // The footer grammar of the rest of the screen; the arrows go first when the column is narrow.
+        let items: &[(&str, &str)] = if self.side.focus {
+            &[("Enter", "open"), ("Esc", "back"), ("↑↓", "move")]
         } else {
-            fit(&["Ctrl+b hides this", "^b hides"], w.saturating_sub(1))
+            &[("Ctrl+b", "hide")]
         };
-        f.render_widget(
-            Line::styled(format!(" {foot}"), th::DIM.fg()),
-            Rect::new(x, rect.bottom() - 1, w as u16, 1),
-        );
+        let mut foot = hints(items, w.saturating_sub(2));
+        foot.spans.insert(0, Span::raw(" "));
+        f.render_widget(foot, Rect::new(x, rect.bottom() - 1, w as u16, 1));
         for y in rect.top()..rect.bottom() {
             f.render_widget(
                 Line::styled("│", th::BORDER.fg()),

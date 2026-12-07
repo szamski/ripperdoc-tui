@@ -121,7 +121,7 @@ live = true
 
 [[person]]
 caption = "The turn is under way: the answer streams in"
-until = "reject unknown keys"
+until = "check the ranges"
 live = true
 
 [[person]]
@@ -141,6 +141,8 @@ type = "Add a test for it"
 [[person]]
 caption = "Ctrl+S queues it: it waits behind the running turn instead of cutting it"
 key = "ctrl+s"
+until = "queued ·"
+live = true
 wait = 1500
 
 [[person]]

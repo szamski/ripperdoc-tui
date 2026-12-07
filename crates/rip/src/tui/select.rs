@@ -171,7 +171,7 @@ impl App {
         let text = text(&rows, a, b);
         if !text.trim().is_empty() {
             let n = self.copy_out(&text);
-            self.status = format!("copied {n} lines");
+            self.toast(format!("Copied {n} line{}", if n == 1 { "" } else { "s" }));
         }
     }
 

@@ -12,7 +12,7 @@ use super::{
     status::TurnStat,
     theme as th,
     tools::{self, Status, Subs, is_agent_call, summary_in},
-    ui::{approval_what, brief, clip, error_text, flat, wrap},
+    ui::{approval_what, brief, clip, error_text, flat, fold, wrap},
 };
 use ratatui::{
     style::Style,
@@ -36,7 +36,7 @@ fn sub_mark() -> String {
 }
 /// What agent work is set in under the user's message: the column the user's text, the agent's
 /// and the cards' content all start at.
-pub(super) const IND: usize = 3;
+pub(super) const IND: usize = super::layout::INDENT as usize;
 
 /// The most of a thought that is kept to be opened (bytes).
 const STORY: usize = 12_000;
@@ -247,7 +247,9 @@ struct Ctx<'a> {
     /// Every stored event of the thread (a turn's start is looked up in it).
     all: &'a [Event],
     thoughts: &'a [Thought],
-    chosen: Option<u64>,
+    /// What this TUI answered to the requests of the thread (`seq` to allowed): known before the
+    /// log says anything.
+    decided: &'a HashMap<u64, bool>,
     /// Tool groups and subagent blocks shown in full (`ctrl+t`).
     open: bool,
     subs: &'a Subs,
@@ -275,6 +277,14 @@ struct Ctx<'a> {
     cards: &'a HashMap<String, Card>,
     shown: Option<&'a str>,
 }
+
+/// What ripd stores when the person stopped the turn (`Info`, whatever the agent).
+fn is_stop(e: &Event) -> bool {
+    e.kind == EventKind::Info && e.payload["message"] == "interrupted"
+}
+
+/// Where a stopped turn ends: not muted, so a cut answer is not taken for a finished one.
+const STOPPED: &str = "Stopped by you";
 
 /// One stored event (`AgentText` runs are glued by the caller).
 fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
@@ -347,6 +357,10 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
                 ]));
             }
         }
+        EventKind::Info if is_stop(ev) => {
+            sep(out, last, Blk::Note);
+            out.push(Line::styled(STOPPED, th::WARNING.fg()));
+        }
         EventKind::Info => {
             sep(out, last, Blk::Note);
             wrap(out, &flat(&p["message"]), w, th::MUTED.fg().italic(), "");
@@ -376,51 +390,45 @@ fn outcome(all: &[Event], req: &Event) -> Option<bool> {
     }
 }
 
-/// `◆ Approval: Bash rm -rf target` in full (it is what the user decides on), wrapped under the
-/// mark; once answered `✓ allowed` / `✕ denied` closes it. The keys live in the bar below the
-/// transcript, so a pending request is not drawn as a second set of buttons.
+/// A request that is answered: `✓ Allowed  Bash rm -rf target` or `✕ Denied  ...` (a question:
+/// answered, skipped), the command whole and wrapped under the first word. A request still waiting
+/// is not drawn here: the card above the prompt is the one place it is asked, so the command
+/// is not on the screen twice.
 fn approval(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
-    sep(out, last, Blk::Tool);
-    let pending = pending_approvals(c.all).iter().any(|p| p.seq == ev.seq);
-    // Pending it is the one thing that asks for the user; answered it is history.
-    let mut st = th::WARNING.fg();
-    if !pending {
-        st = th::MUTED.fg();
-    } else if Some(ev.seq) == c.chosen {
-        st = st.bold();
-    }
-    let from = out.len();
-    // An AskUserQuestion is a question: answered or skipped rather than allowed or denied.
-    let ask = ev.payload["questions"].is_array();
-    wrap(
-        out,
-        &format!(
-            "{}: {}",
-            if ask { "Question" } else { "Approval" },
-            approval_what(&ev.payload)
-        ),
-        c.w,
-        st,
-        "◆ ",
-    );
-    let Some(allowed) = outcome(c.all, ev) else {
+    let waiting = pending_approvals(c.all).iter().any(|p| p.seq == ev.seq);
+    if waiting && !c.decided.contains_key(&ev.seq) && outcome(c.all, ev).is_none() {
         return;
+    }
+    sep(out, last, Blk::Note);
+    // An AskUserQuestion is a question: answered or skipped rather than allowed or denied. What this
+    // TUI sent is known at once; else the log says (a tool that ran, ripd's own "Denied").
+    let ask = ev.payload["questions"].is_array();
+    let allowed = c
+        .decided
+        .get(&ev.seq)
+        .copied()
+        .or_else(|| outcome(c.all, ev));
+    let (mark, word, role) = match (allowed, ask) {
+        (Some(true), false) => (Icon::Check, "Allowed", th::OK),
+        (Some(false), false) => (Icon::Cross, "Denied", th::ERROR),
+        (Some(true), true) => (Icon::Check, "Answered", th::OK),
+        (Some(false), true) => (Icon::Cross, "Skipped", th::ERROR),
+        // Answered by someone else and the log says no more.
+        (None, _) => (Icon::Approval, "Answered", th::MUTED),
     };
-    let (check, cross) = (icon(Icon::Check), icon(Icon::Cross));
-    let text = match (allowed, ask) {
-        (true, false) => format!("{check} allowed"),
-        (false, false) => format!("{cross} denied"),
-        (true, true) => format!("{check} answered"),
-        (false, true) => format!("{cross} skipped"),
-    };
-    let used = out[from..].last().map_or(0, Line::width);
-    if used + 2 + text.width() <= c.w {
-        out[from..]
-            .last_mut()
-            .unwrap()
-            .push_span(Span::styled(format!("  {text}"), th::MUTED.fg()));
-    } else {
-        out.push(Line::styled(format!("  {text}"), th::MUTED.fg()));
+    let head = format!("{} {word}  ", icon(mark));
+    let lead = head.width();
+    let what = approval_what(&ev.payload);
+    for (i, row) in fold(&what, c.w.saturating_sub(lead).max(1))
+        .into_iter()
+        .enumerate()
+    {
+        let first = if i == 0 {
+            Span::styled(head.clone(), role.fg().bold())
+        } else {
+            Span::raw(" ".repeat(lead))
+        };
+        out.push(Line::from(vec![first, Span::styled(row, th::MUTED.fg())]));
     }
 }
 
@@ -651,7 +659,7 @@ fn group_band(
             spans.push(Span::styled(clip(&d, left), th::MUTED.fg()));
         }
     }
-    band_line(spans, c.w, 1, open)
+    band_line(spans, c.w, 0, open)
 }
 
 /// Rows of agent work are set in under the message of the user.
@@ -685,9 +693,16 @@ fn thoughts(out: &mut Vec<Line<'static>>, last: &mut Blk, c: &Ctx, first: u64, e
 }
 
 /// `opus-4.7 · 36s · 41 tok/s` after a turn that ended: from the message that started it to the
-/// idle state.
+/// idle state. A turn the person stopped ends in the `Stopped by you` marker instead.
 fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
     if e.kind != EventKind::StateChanged || e.payload["state"] != "idle" || e.ts <= 0 {
+        return;
+    }
+    // The marker of a stopped turn (`event`) is its end.
+    if c.all[..(e.seq as usize - 1).min(c.all.len())]
+        .last()
+        .is_some_and(is_stop)
+    {
         return;
     }
     let start = c.all[..(e.seq as usize - 1).min(c.all.len())]
@@ -718,6 +733,9 @@ fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
 /// A message of the user: the block, and the pictures under it a few columns in.
 fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     let p = &ev.payload;
+    if rip_proto::orch::is_system_message(p["text"].as_str().unwrap_or_default()) {
+        return system(out, last, ev, c);
+    }
     sep(out, last, Blk::User);
     let delivery = if c.steer == Some(ev.seq) {
         Delivery::Steer
@@ -748,6 +766,23 @@ fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
         out.extend(super::image::block(&path, &name, c.w.saturating_sub(IND)));
         indent(out, from);
     }
+}
+
+/// A message ripd wrote (a notice, a brief): a muted line, or a band that opens on a click. It is
+/// not the person's, so it has no bar and is not a message to jump to or copy.
+fn system(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
+    let text = ev.payload["text"].as_str().unwrap_or_default();
+    sep(out, last, Blk::User);
+    let from = out.len();
+    if blocks::system_fold(text) {
+        c.marks.borrow_mut().folds.push((from, ev.seq));
+    }
+    out.extend(blocks::system_block(
+        text,
+        c.w.saturating_sub(IND),
+        c.unfolded.contains(&ev.seq),
+    ));
+    indent(out, from);
 }
 
 /// A message of the agent: markdown, code blocks with a copy button.
@@ -965,7 +1000,12 @@ impl App {
         let Some(id) = self.current.clone() else {
             return (vec![], vec![]);
         };
-        let chosen = self.chosen().map(|e| e.seq);
+        let decided: HashMap<u64, bool> = self
+            .answered
+            .iter()
+            .filter(|((t, _), _)| *t == id)
+            .map(|((_, seq), allowed)| (*seq, *allowed))
+            .collect();
         let evs = self.events.get(&id).map_or(&[][..], Vec::as_slice);
         // The thinking so far is kept against the event that will come after it (the next `seq`),
         // so it is still there when that event is stored and ripd's stream is dropped.
@@ -1093,7 +1133,7 @@ impl App {
             w,
             all: evs,
             thoughts: &marks,
-            chosen,
+            decided: &decided,
             open: self.tools_open,
             subs: &subs,
             now,
@@ -1114,11 +1154,7 @@ impl App {
             &mut cache.lines,
             &mut cache.last,
             &evs[cache.n..cut],
-            &Ctx {
-                chosen: None,
-                live: None,
-                ..ctx
-            },
+            &Ctx { live: None, ..ctx },
             false,
         );
         cache.marks.add(gmarks.take(), 0);
@@ -1140,31 +1176,6 @@ impl App {
             let mut m = gmarks.borrow_mut();
             m.users.push(at);
             m.msgs.push(at);
-        }
-        // The messages that wait in the queue, as they will look when they are sent.
-        let mut queued = vec![];
-        for (i, q) in self
-            .queue
-            .get(&id)
-            .into_iter()
-            .flat_map(|q| &q.items)
-            .enumerate()
-        {
-            sep(&mut tail, &mut last, Blk::User);
-            let chips: Vec<String> = q
-                .attachments
-                .iter()
-                .map(|a| {
-                    format!(
-                        "[{}: {}]",
-                        if a.is_image() { "img" } else { "file" },
-                        a.name
-                    )
-                })
-                .collect();
-            let block = blocks::user_block(&q.text, &chips, w, false, Delivery::Queued, None);
-            queued.push((tail.len(), block.len(), i));
-            tail.extend(block);
         }
         if let Some(l) = self.live.get(&id) {
             let at = evs.len() as u64 + 1;
@@ -1188,6 +1199,32 @@ impl App {
                 ));
                 indent(&mut tail, from);
             }
+        }
+        // The messages that wait in the queue, as they will look when they are sent: under the
+        // turn they wait for, not above what it is writing.
+        let mut queued = vec![];
+        for (i, q) in self
+            .queue
+            .get(&id)
+            .into_iter()
+            .flat_map(|q| &q.items)
+            .enumerate()
+        {
+            sep(&mut tail, &mut last, Blk::User);
+            let chips: Vec<String> = q
+                .attachments
+                .iter()
+                .map(|a| {
+                    format!(
+                        "[{}: {}]",
+                        if a.is_image() { "img" } else { "file" },
+                        a.name
+                    )
+                })
+                .collect();
+            let block = blocks::user_block(&q.text, &chips, w, false, Delivery::Queued, None);
+            queued.push((tail.len(), block.len(), i));
+            tail.extend(block);
         }
         if cache.lines.is_empty() && tail.is_empty() {
             tail.push(Line::styled(" no messages yet", th::MUTED.fg()));

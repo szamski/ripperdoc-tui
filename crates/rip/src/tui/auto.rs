@@ -42,6 +42,8 @@ const SPEEDS: [f32; 5] = [0.5, 1.0, 2.0, 4.0, 8.0];
 const CHAR: Duration = Duration::from_millis(40);
 const HOVER: Duration = Duration::from_millis(500);
 const HOLD: Duration = Duration::from_millis(900);
+/// What a live step waits for in a fast run.
+const LIVE_WAIT: Duration = Duration::from_secs(8);
 
 /// Where the frames of a headless run go.
 pub struct Dump {
@@ -363,10 +365,11 @@ impl App {
             return Ok(());
         }
         let step = a.steps[a.i].clone();
-        // What is only on screen at the agent's own pace (a thought band, a hover) cannot be waited
-        // for without pauses: a fast run skips such a step's waits and its missing targets.
+        // What is only on screen at the agent's own pace (a thought band, a hover) may be missed in
+        // a fast run (its pauses are a fifth): such a step waits for it all the same, but briefly,
+        // and a text or target that never shows does not fail the run.
         let skip = a.fast && step.live;
-        let wait = step.until.is_some() && !skip;
+        let wait = step.until.is_some();
         let doing = std::mem::replace(&mut a.doing, Doing::Begin);
         a.doing = match doing {
             Doing::Begin => {
@@ -378,10 +381,8 @@ impl App {
                     a.caption += "  (no Rex here: the commands run without panes)";
                 }
                 match step.when {
-                    Some(_) if !skip => {
-                        Doing::When(Instant::now() + Duration::from_secs(step.within.unwrap_or(60)))
-                    }
-                    _ => Doing::Act,
+                    Some(_) => Doing::When(Instant::now() + patience(a, &step)),
+                    None => Doing::Act,
                 }
             }
             Doing::When(deadline) => {
@@ -474,6 +475,16 @@ impl App {
     }
 }
 
+/// How long a step waits for its `when` or `until` text: `within` (default 60 s); a live step of a
+/// fast run (see `Person::live`) only a few seconds, as it may never show.
+fn patience(a: &Auto, step: &Person) -> Duration {
+    if a.fast && step.live {
+        LIVE_WAIT
+    } else {
+        Duration::from_secs(step.within.unwrap_or(60))
+    }
+}
+
 /// A step could not do what it says: a headless run fails with the screen it looked at, on a
 /// terminal the caption says so and the script goes on.
 fn gave_up(a: &mut Auto, step: &Person, what: &str, want: &str) -> Result<()> {
@@ -488,7 +499,7 @@ fn gave_up(a: &mut Auto, step: &Person, what: &str, want: &str) -> Result<()> {
             step.within.unwrap_or(60)
         ),
     };
-    if a.headless {
+    if a.headless && !(a.fast && step.live) {
         bail!("{m}\n{}", a.screen);
     }
     a.caption = format!("{} ({m})", a.caption);
@@ -500,9 +511,8 @@ fn after_action(a: &mut Auto, wait: bool) -> Doing {
     // The app needs a pass of its loop to show what the action did.
     a.fresh = false;
     if wait {
-        let within = a.steps[a.i].within.unwrap_or(60);
         a.due = Instant::now();
-        Doing::Until(Instant::now() + Duration::from_secs(within))
+        Doing::Until(Instant::now() + patience(a, &a.steps[a.i]))
     } else {
         hold(a)
     }
@@ -521,6 +531,7 @@ fn target_name(h: &Hit) -> Option<String> {
     Some(
         match h {
             Hit::Menu(_) => "menu",
+            Hit::Recent(_) => "recent",
             Hit::Pick(_) => "pick",
             Hit::Import(_) => "import",
             Hit::Image(_) => "image",

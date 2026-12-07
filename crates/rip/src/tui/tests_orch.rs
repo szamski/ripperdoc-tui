@@ -1,6 +1,7 @@
-//! Stage B3: `/orchestrate`. The form explains every field and says what is wrong inline; the
-//! program view shows the coordinator, the workers, the inbox and the gates, and opens a thread
-//! from a row. `RIP_DUMP_DIR` makes `dump_orchestrate` write the screens to look at.
+//! Stage B3: `/orchestrate`. The form helps the field that has the focus and says what is wrong
+//! inline; the program view shows the coordinator, the workers, the inbox and the gates with one
+//! state per row, opens a thread from a row and answers a gate from a choice list.
+//! `RIP_DUMP_DIR` makes `dump_orchestrate` write the screens to look at.
 
 use super::{
     orch::{Orch, Snap, View},
@@ -105,34 +106,40 @@ fn form(a: &mut App) {
 }
 
 #[test]
-fn the_form_explains_every_field_in_plain_words() {
+fn the_form_helps_the_focused_field_only_and_the_placeholders_repeat_nothing() {
     let (mut a, _l) = app();
     form(&mut a);
     for (w, h) in [(100, 30), (60, 24), (40, 20)] {
         let text = render(&mut a, w, h);
-        for want in [
-            "Name",
-            "Agent",
-            "Task",
-            "Folder",
-            "login-redesign",
-            "Default: claude",
-            "Required",
-            "Start the program",
-            "enter",
-        ] {
+        for want in ["Name", "Agent", "Task", "Folder", "Start program", "Enter:"] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
     }
-    // The roomy screen says what a program is, and an example of a task.
-    let text = render(&mut a, 100, 30);
-    for want in [
-        "coordinator agent",
-        "Example: login-redesign",
-        "Example: move every screen",
-    ] {
+    // One line of help, for the field with the focus; the example is the placeholder, once.
+    let helps = [
+        "letters, digits",
+        "Runs the coordinator",
+        "get done, in plain",
+    ];
+    for (stop, want) in helps.iter().enumerate() {
+        let text = render(&mut a, 100, 30);
+        for (i, h) in helps.iter().enumerate() {
+            assert_eq!(text.contains(h), i == stop, "stop {stop}, {h:?}\n{text}");
+        }
+        assert_eq!(text.matches("login-redesign").count(), 1, "{text}");
+        assert!(text.contains("e.g. move every screen"), "{text}");
         assert!(text.contains(want), "{text}");
+        press(&mut a, KeyCode::Tab);
     }
+    // On the button: only what Start does.
+    let text = render(&mut a, 100, 30);
+    assert!(text.contains("Starts the coordinator"), "{text}");
+    assert!(!text.contains("letters, digits") && !text.contains("Runs the coordinator"));
+    // A roomy screen says what a program is, in one line.
+    assert!(
+        text.contains("A coordinator splits your task into units"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -269,20 +276,22 @@ fn the_program_view_shows_the_coordinator_the_workers_the_inbox_and_the_gates() 
             "Signup form rewritten",
             "Gates · 2",
             "Merge the login PR now?",
-            "default no",
+            "yes / no · default no",
+            "needs you",
             "needs you",
         ] {
             assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
         }
     }
-    // One line under each title says what the section is (when the screen is tall enough).
+    // The same rows at any height: no explainer lines under the titles.
     let text = render(&mut a, 100, 40);
-    for want in [
+    for gone in [
         "plans the work",
-        "reports the coordinator has not read",
+        "has not read",
         "wait for you",
+        "keeps score",
     ] {
-        assert!(text.contains(want), "{text}");
+        assert!(!text.contains(gone), "{text}");
     }
     // A phone still names every section and the thing that waits.
     let text = render(&mut a, 40, 20);
@@ -299,8 +308,8 @@ fn an_empty_program_says_what_is_missing_and_a_dead_ripd_still_shows_the_threads
     let text = render(&mut a, 100, 30);
     for want in [
         "ripd gave no program data",
-        "none yet: the coordinator has not handed anything out",
-        "empty: every report was read",
+        "none yet: the coordinator has not delegated anything",
+        "no reports waiting",
         "nothing waits for you",
         "idle until a worker reports",
     ] {
@@ -376,6 +385,249 @@ fn the_list_comes_first_when_there_are_programs_and_the_form_when_there_are_none
     press(&mut a, KeyCode::Esc);
     press(&mut a, KeyCode::Esc);
     assert!(a.overlay.is_none());
+}
+
+/// A program whose coordinator is idle with its workers' turns over: u1 done and read, u2 reported
+/// (its report is unread in the inbox), u3 ended its turn without one; a gate waits for the person.
+fn finished_program() -> App {
+    let (mut a, l) = app();
+    drop(l);
+    a.now_ms = Some(1_795_000_000_000 + 125_000);
+    a.upsert(coordinator("login", State::Idle));
+    for (i, u) in ["u1", "u2", "u3"].iter().enumerate() {
+        a.upsert(worker(
+            &format!("w0000000-{}", i + 1),
+            "login",
+            u,
+            State::Idle,
+        ));
+    }
+    let mut v = View::new("login");
+    v.snap = Snap {
+        units: vec![
+            unit("u1", "done", "feat/one", "41"),
+            unit("u2", "in-flight", "feat/two", ""),
+            unit("u3", "in-flight", "", ""),
+        ],
+        inbox: vec![InboxRow {
+            pointer: InboxPointer {
+                ts: "2026-12-07T10:00:00.000Z".into(),
+                agent: "w0000000-2".into(),
+                unit: "u2".into(),
+                status: "done".into(),
+                report: "/r/u2-1.md".into(),
+            },
+            text: Some("U2: all green.".into()),
+        }],
+        gates: vec![Gate::Open {
+            id: "ship".into(),
+            question: "Ship it?".into(),
+            options: "yes,no".into(),
+            default_answer: "no".into(),
+        }],
+        ok: true,
+    };
+    a.overlay = Some(Overlay::Orch(Orch::Program(v)));
+    a
+}
+
+#[test]
+fn every_row_has_one_state_and_unread_is_counted_on_the_inbox_only() {
+    let mut a = finished_program();
+    for (w, h) in [(120, 40), (80, 30)] {
+        let text = render(&mut a, w, h);
+        let row = |needle: &str| {
+            text.lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("no {needle:?}\n{text}"))
+                .to_string()
+        };
+        // A worker's word follows the unit and its report; never `finished` beside `in-flight`.
+        for gone in [
+            "finished",
+            "in-flight",
+            "unit in",
+            "need you",
+            "keeps score",
+        ] {
+            assert!(!text.contains(gone), "{w}x{h} has {gone:?}\n{text}");
+        }
+        assert!(row("u1  ").contains("done"), "{text}");
+        assert!(row("u2  ").contains("reported"), "{text}");
+        assert!(row("u3  ").contains("idle"), "{text}");
+        assert!(text.contains("its turn ended without a report"), "{text}");
+        assert!(text.contains("U2: all green."), "{text}");
+        // The coordinator waits, and says for what; the inbox carries the only count of unread.
+        assert!(row("coordinator").contains("waiting"), "{text}");
+        assert!(
+            text.contains("waiting for your answer at gate ship"),
+            "{text}"
+        );
+        assert_eq!(text.matches("unread").count(), 1, "{w}x{h}\n{text}");
+        assert!(text.contains("Inbox · 1 unread"), "{text}");
+        // The header says what needs the person.
+        assert!(text.contains("needs you: 1 gate"), "{text}");
+        assert!(
+            text.contains("◆ ship") && row("◆ ship").contains("needs you"),
+            "{text}"
+        );
+    }
+    // The coordinator is done once every unit is, and workers still working are waited for.
+    let Some(Overlay::Orch(Orch::Program(v))) = &mut a.overlay else {
+        panic!()
+    };
+    v.snap.gates.clear();
+    for u in &mut v.snap.units {
+        u.state = "done".into();
+    }
+    let text = render(&mut a, 100, 30);
+    assert!(text.contains("all 3 units done"), "{text}");
+    a.upsert(worker("w0000000-3", "login", "u3", State::Running));
+    let Some(Overlay::Orch(Orch::Program(v))) = &mut a.overlay else {
+        panic!()
+    };
+    v.snap.units[2].state = "in-flight".into();
+    let text = render(&mut a, 100, 30);
+    assert!(text.contains("waiting for 1 worker"), "{text}");
+}
+
+#[test]
+fn glyph_and_colour_say_the_same_thing_in_every_section() {
+    let mut a = finished_program();
+    let t = th::Theme::by_name("groknight").unwrap();
+    let buf = th::scoped(t, || draw(&mut a, 100, 40));
+    let text = tests_look::text(&buf);
+    let fg = |needle: &str, back: usize| {
+        let (y, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains(needle))
+            .unwrap();
+        let x = line[..line.find(needle).unwrap()].chars().count() - back;
+        (
+            buf[(x as u16, y as u16)].symbol().to_string(),
+            buf[(x as u16, y as u16)].fg,
+        )
+    };
+    th::scoped(t, || {
+        let color = |r: th::Role| r.fg().fg.unwrap();
+        // Idle is muted, never green; done is green; what needs the person is the warning colour.
+        assert_eq!(fg("coordinator", 2), ("●".into(), color(th::MUTED)));
+        assert_eq!(fg("u1 ", 2), ("✓".into(), color(th::OK)));
+        assert_eq!(fg("u3 ", 2), ("●".into(), color(th::MUTED)));
+        assert_eq!(fg("ship  Ship", 2), ("◆".into(), color(th::WARNING)));
+    });
+}
+
+#[test]
+fn a_gate_is_answered_from_the_program_view_through_ripd() {
+    let (mut a, l) = running_program();
+    let rx = serving(l, |m, p| match (m, p["op"]["op"].as_str()) {
+        ("orch", Some("gate_resolve")) => json!({
+            "kind": "resolved", "id": "g1", "question": "Merge the login PR now?",
+            "options": "yes|no", "defaultAnswer": "no", "answer": p["op"]["answer"],
+        }),
+        _ => json!([]),
+    });
+    let text = render(&mut a, 100, 30);
+    // Rows: the coordinator, u1..u3, the inbox's u2, then the gate.
+    for _ in 0..5 {
+        press(&mut a, KeyCode::Down);
+    }
+    let text2 = render(&mut a, 100, 30);
+    assert!(text2.contains("Enter:answer"), "{text}\n{text2}");
+    press(&mut a, KeyCode::Enter);
+    // The choices open over the view; the default has the focus, and nothing was sent yet.
+    let text = render(&mut a, 100, 30);
+    for want in [
+        "Gate · g1",
+        "Merge the login PR now?",
+        "1 yes",
+        "2 no",
+        "default",
+    ] {
+        assert!(text.contains(want), "lacks {want:?}\n{text}");
+    }
+    let line = text.lines().find(|l| l.contains("2 no")).unwrap();
+    assert!(line.contains("❯"), "the default has the focus: {line}");
+    assert!(quiet(&rx));
+    // Up to `yes`, Enter: ripd is told which program, which gate and which answer.
+    press(&mut a, KeyCode::Up);
+    press(&mut a, KeyCode::Enter);
+    let (m, p) = call(&rx);
+    assert_eq!(m, "orch");
+    assert_eq!(p["program"], "login");
+    assert_eq!(p["op"]["op"], "gate_resolve");
+    assert_eq!(p["op"]["id"], "g1");
+    assert_eq!(p["op"]["answer"], "yes");
+    // The view read the program again and the choices are gone.
+    let ops: Vec<String> = (0..3)
+        .map(|_| call(&rx).1["op"]["op"].as_str().unwrap().to_string())
+        .collect();
+    assert!(ops.contains(&"gate_list".to_string()), "{ops:?}");
+    let Some(Overlay::Orch(Orch::Program(v))) = &a.overlay else {
+        panic!("the view closed")
+    };
+    assert!(v.pick.is_none());
+}
+
+#[test]
+fn a_digit_answers_a_gate_and_escape_leaves_it_unanswered() {
+    let (mut a, l) = running_program();
+    let rx = serving(l, |_, _| json!([]));
+    render(&mut a, 100, 30);
+    for _ in 0..5 {
+        press(&mut a, KeyCode::Down);
+    }
+    press(&mut a, KeyCode::Enter);
+    press(&mut a, KeyCode::Esc);
+    assert!(matches!(&a.overlay, Some(Overlay::Orch(Orch::Program(v))) if v.pick.is_none()));
+    assert!(quiet(&rx));
+    press(&mut a, KeyCode::Enter);
+    typed(&mut a, "2");
+    let (_, p) = call(&rx);
+    assert_eq!(p["op"]["id"], "g1");
+    assert_eq!(p["op"]["answer"], "no");
+}
+
+#[test]
+fn a_gate_with_free_text_options_still_gets_its_default_as_a_choice() {
+    let p = super::orch::Pick::new("g", "q", "approve, reject | defer", "reject");
+    assert_eq!(p.options, ["approve", "reject", "defer"]);
+    assert_eq!((p.default, p.sel), (1, 1));
+    // A default the options do not name is added, so it can always be chosen.
+    let p = super::orch::Pick::new("g", "q", "yes|no", "maybe");
+    assert_eq!(p.options, ["yes", "no", "maybe"]);
+    assert_eq!(p.default, 2);
+}
+
+#[test]
+fn a_narrow_screen_shows_every_action_whole() {
+    let (mut a, _l) = running_program();
+    // The gate row and its footer at 80 columns: nothing the person must act on is cut.
+    let text = render(&mut a, 80, 30);
+    let gate = text.lines().find(|l| l.contains("yes / no")).unwrap();
+    assert!(gate.contains("default no") && !gate.contains('…'), "{text}");
+    assert!(!text.contains("rip orch gate resolve"), "{text}");
+    for _ in 0..5 {
+        press(&mut a, KeyCode::Down);
+    }
+    let text = render(&mut a, 80, 30);
+    let foot = text.lines().rev().find(|l| l.contains("Enter:")).unwrap();
+    assert!(
+        foot.contains("Enter:answer") && foot.contains("Esc:programs"),
+        "{text}"
+    );
+    // The choices fit a phone as well.
+    press(&mut a, KeyCode::Enter);
+    for (w, h) in [(80, 30), (40, 20)] {
+        let text = render(&mut a, w, h);
+        for want in ["Gate · g1", "1 yes", "2 no", "default"] {
+            assert!(text.contains(want), "{w}x{h} lacks {want:?}\n{text}");
+        }
+        let foot = text.lines().rev().find(|l| l.contains("Enter:")).unwrap();
+        assert!(foot.contains("answer"), "{w}x{h}\n{text}");
+    }
 }
 
 #[test]

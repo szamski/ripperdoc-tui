@@ -192,7 +192,7 @@ fn ctrl_b_shows_it_with_the_keys_and_hides_it_again() {
         "{side}"
     );
     assert!(
-        side.contains("Esc back"),
+        side.contains("Esc:back"),
         "the keys are the sidebar's: {side}"
     );
     // The cursor is on the open thread; Down goes to its child, Enter opens it.
@@ -202,7 +202,7 @@ fn ctrl_b_shows_it_with_the_keys_and_hides_it_again() {
     assert_eq!(a.current.as_deref(), Some(C1));
     let side = left(&render(&mut a, 120, 30), 30);
     assert!(
-        side.contains("Ctrl+b hides"),
+        side.contains("Ctrl+b:hide"),
         "it keeps its place, the prompt has the keys: {side}"
     );
     // Typing goes to the prompt; Esc from the sidebar does not leave the thread.

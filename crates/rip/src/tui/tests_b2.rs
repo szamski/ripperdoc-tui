@@ -359,6 +359,95 @@ fn usage_fits_a_phone_and_scrolls_where_the_screen_is_short() {
 }
 
 #[test]
+fn usage_opened_from_the_slash_popup_closes_it_covers_the_transcript_and_shows_real_tokens() {
+    use super::tests_feel::ev;
+    let (mut a, _l) = app();
+    let id = "5c0de000-9";
+    open(&mut a, id, State::Idle);
+    let long =
+        "BLEEDWORD in the middle of a line of the answer that runs on and on, wider than the card";
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "hello"})),
+            ev(id, 2, EventKind::AgentText, json!({"text": long})),
+        ],
+    );
+    // What a turn of Claude reports: every kind of token, the context against its window.
+    a.usage.insert(
+        id.into(),
+        rip_proto::Usage {
+            provider: "claude".into(),
+            model: Some("claude-opus-4-7".into()),
+            input_tokens: 12_400,
+            output_tokens: 3_400,
+            cache_read_tokens: 48_000,
+            cache_write_tokens: 0,
+            context_window: Some(200_000),
+            context_used: 61_000,
+            ..Default::default()
+        },
+    );
+    typed(&mut a, "/usage");
+    let before = render(&mut a, 120, 30);
+    assert!(
+        before.contains("commands") && before.contains("Tab:accept"),
+        "{before}"
+    );
+    press(&mut a, KeyCode::Enter);
+    assert!(matches!(a.overlay, Some(Overlay::Usage(_))));
+    let t = render(&mut a, 120, 30);
+    // The popup and its footer are gone with the prompt's line they completed.
+    assert!(!t.contains("commands") && !t.contains("Tab:accept"), "{t}");
+    // The card has a ground of its own: nothing of the transcript shows around it.
+    assert!(!t.contains("BLEEDWORD") && !t.contains("hello"), "{t}");
+    let card = t.lines().find(|l| l.contains("Usage")).unwrap();
+    let (x0, x1) = (card.find('╭').unwrap(), card.rfind('╮').unwrap());
+    for (row, l) in t.lines().enumerate() {
+        let cells: Vec<char> = l.chars().collect();
+        let outside = cells
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i < x0 || *i > x1 + 2)
+            .all(|(_, c)| *c == ' ');
+        assert!(outside, "row {row} has cells outside the card\n{t}");
+    }
+    // Real numbers, and only the kinds that were reported (cache write was 0: no empty bar).
+    for want in [
+        "61K / 200K",
+        "input",
+        "12K",
+        "output",
+        "3.4K",
+        "cache read",
+        "48K",
+    ] {
+        assert!(t.contains(want), "lacks {want}\n{t}");
+    }
+    assert!(!t.contains("cache write"), "{t}");
+    // An agent that reports no tokens at all says so in one row instead of four empty bars.
+    a.usage.insert(
+        id.into(),
+        rip_proto::Usage {
+            context_window: Some(200_000),
+            context_used: 61_000,
+            ..Default::default()
+        },
+    );
+    press(&mut a, KeyCode::Esc);
+    a.open_usage();
+    let t = render(&mut a, 120, 30);
+    assert!(
+        t.contains("not reported by this agent") && !t.contains("░░░░ 0"),
+        "{t}"
+    );
+    // Esc gives the prompt back, with no popup.
+    press(&mut a, KeyCode::Esc);
+    let t = render(&mut a, 120, 30);
+    assert!(t.contains("BLEEDWORD") && !t.contains("commands"), "{t}");
+}
+
+#[test]
 fn a_wide_home_puts_the_menu_beside_the_logo_and_a_narrow_one_stacks_them() {
     let (mut a, _l) = app();
     a.t3 = vec![];

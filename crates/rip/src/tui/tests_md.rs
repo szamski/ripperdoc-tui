@@ -174,24 +174,30 @@ fn task_lists_quotes_and_rules() {
 }
 
 #[test]
-fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
+fn code_blocks_keep_indentation_and_wrap_at_spaces() {
     let src = "```rust\nfn main() {\n    let greeting = \"hello there\"; println!(\"{}\", greeting);\n}\n```";
-    // The header row: the language, and `[Copy]` flush right.
+    // The header row: the language, and `[Copy]` flush right, one column in from where the prose ends (PAD_RIGHT, like a time).
     for w in [45, 100] {
         let head = rows(src, w).remove(0);
         assert!(
             head.starts_with("│ rust ") && head.trim_end().ends_with("[Copy]"),
             "{head:?}"
         );
-        assert_eq!(head.chars().count(), w - 1, "{head:?}");
+        assert_eq!(
+            head.trim_end().chars().count(),
+            w - 1,
+            "[Copy] ends inside the edge: {head:?}"
+        );
     }
     let body = |w| rows(src, w).split_off(1);
+    // A line that does not fit breaks at a space and hangs two columns past its own indent: no
+    // token is cut, so no marker.
     assert_eq!(
         body(45),
         [
             "│ fn main() {",
-            "│     let greeting = \"hello there\"; println!↩",
-            "│ (\"{}\", greeting);",
+            "│     let greeting = \"hello there\";",
+            "│       println!(\"{}\", greeting);",
             "│ }",
         ]
     );
@@ -202,6 +208,19 @@ fn code_blocks_keep_indentation_and_wrap_with_a_marker() {
             "│     let greeting = \"hello there\"; println!(\"{}\", greeting);",
             "│ }",
         ]
+    );
+    // A token longer than a row has no space to break at: it is cut at the edge and says so.
+    let long = format!("```\nx = {}\n```", "a".repeat(60));
+    let b = rows(&long, 30).split_off(1);
+    assert!(b[1..b.len() - 1].iter().all(|r| r.ends_with("↩")), "{b:?}");
+    assert!(
+        !b[0].contains('↩') && !b.last().unwrap().contains('↩'),
+        "{b:?}"
+    );
+    assert_eq!(
+        b.iter().map(|r| r.matches('a').count()).sum::<usize>(),
+        60,
+        "{b:?}"
     );
     // Every row is as wide as the screen, so the background is one block.
     for w in [45, 100] {
@@ -349,4 +368,48 @@ fn the_cyberpunk_theme_keeps_the_band_behind_code_and_the_terminal_theme_has_non
             .flat_map(|l| &l.spans)
             .all(|s| s.style.bg.is_none())
     );
+}
+
+#[test]
+fn prose_breaks_between_words_never_inside_one() {
+    let src = "Every word of this sentence, including `inline_code` and a-hyphenated-word, stays whole when it fits the row: sequence, configuration, internationalisation.";
+    let words: Vec<&str> = src.split_whitespace().collect();
+    for w in 24..70 {
+        let got = rows(src, w).join(" ");
+        let got = got.split_whitespace().collect::<Vec<_>>();
+        assert_eq!(
+            got.len(),
+            words.len(),
+            "a word was cut at {w}: {:?}",
+            rows(src, w)
+        );
+    }
+}
+
+#[test]
+fn code_has_a_gutter_without_surfaces_and_a_raised_panel_with_them() {
+    use th::Rgb;
+    let src = "```rust\nfn x() {}\n```";
+    let has_bg = |l: &[Line<'static>]| {
+        l.iter()
+            .flat_map(|l| &l.spans)
+            .any(|s| s.style.bg.is_some())
+    };
+    let gutter = |l: &[Line<'static>]| l[1].spans[0].content == "│ ";
+    // An RGB theme: the panel, no gutter.
+    let rgb = th::scoped(th::Theme::Cyberpunk, || render(src, 45));
+    assert!(has_bg(&rgb) && !gutter(&rgb));
+    // The terminal theme that does not know its ground: the gutter, never a fill.
+    let plain = th::scoped(th::Theme::Terminal, || {
+        th::with_reported_bg(None, || render(src, 45))
+    });
+    assert!(!has_bg(&plain) && gutter(&plain));
+    // The same theme on a ground it reported: the panel (when it has surfaces at all here).
+    let ground = th::scoped(th::Theme::Terminal, || {
+        th::with_reported_bg(Some(Rgb(20, 20, 24)), || {
+            (th::theme().has_surfaces(), render(src, 45))
+        })
+    });
+    assert_eq!(ground.0, has_bg(&ground.1));
+    assert_eq!(ground.0, !gutter(&ground.1));
 }

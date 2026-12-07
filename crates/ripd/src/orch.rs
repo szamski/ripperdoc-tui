@@ -1000,6 +1000,24 @@ mod tests {
         run(db, "p", op)
     }
 
+    /// The TUI shows what ripd writes into a thread as system lines, by how it begins.
+    #[test]
+    fn the_prompts_ripd_writes_are_system_messages_to_the_tui() {
+        use rip_proto::orch::is_system_message;
+        assert!(is_system_message(&render_coordinator_prompt(
+            "p",
+            &[],
+            "task"
+        )));
+        assert!(is_system_message(&render_prompt(
+            "p",
+            "u",
+            &Brief::default(),
+            &[]
+        )));
+        assert!(!is_system_message("fix the build"));
+    }
+
     #[test]
     fn units_keep_orch_semantics() {
         let db = db();

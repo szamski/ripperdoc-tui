@@ -563,11 +563,16 @@ pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
             .file_name()
             .map_or(String::new(), |n| n.to_string_lossy().into_owned());
         let dims = s.dims(path, false);
+        // The name and size, then the way out in the footers' own grammar.
         let help = format!(
-            " {name} {}  ·  esc close",
+            " {name} {}",
             dims.map_or(String::new(), |(w, h)| format!("{w}×{h}"))
         );
         buf.set_stringn(foot.x, foot.y, &help, foot.width as usize, th::MUTED.fg());
+        let keys = super::ui::hints(&[("Esc", "close")], foot.width as usize);
+        let x = foot.x
+            + (unicode_width::UnicodeWidthStr::width(help.as_str()) as u16 + 3).min(foot.width);
+        buf.set_line(x, foot.y, &keys, foot.right().saturating_sub(x));
         let Some(d) = dims else {
             buf.set_stringn(
                 body.x,

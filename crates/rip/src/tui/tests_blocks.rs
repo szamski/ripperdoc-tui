@@ -359,7 +359,11 @@ fn code_panel() {
     );
     // A click on [Copy] copies the code: three lines.
     click_on(&mut a, &screen, "[Copy]");
-    assert_eq!(a.status, "copied 3 lines");
+    assert_eq!(
+        a.toast.as_ref().map(|t| t.0.as_str()),
+        Some("Copied 3 lines")
+    );
+    assert!(a.status.is_empty(), "a copy is no error: {}", a.status);
 }
 
 #[test]
@@ -678,4 +682,134 @@ fn dump(dir: &str) {
     }
     std::fs::write(format!("{dir}/conversation.ansi"), all).unwrap();
     std::fs::write(format!("{dir}/conversation.txt"), plain).unwrap();
+}
+
+#[test]
+fn what_ripd_writes_into_a_thread_is_a_muted_system_line_never_the_persons_bar() {
+    let (mut a, _l) = app();
+    let id = "b1000077-1";
+    open(&mut a, id, State::Idle);
+    let brief = format!(
+        "{}p\", run by ripd.\n\nSTANDING\n(none)\n\nTASK\nship it\n",
+        rip_proto::orch::COORDINATOR_PROMPT
+    );
+    let msgs = [
+        (1, brief.as_str()),
+        (2, "[ripd] inbox: 1 new"),
+        (3, "fix the build"),
+    ];
+    a.events.insert(
+        id.into(),
+        msgs.iter()
+            .map(|(n, t)| evt(id, *n, 1_000_000, EventKind::UserMsg, json!({ "text": t })))
+            .collect(),
+    );
+    let screen = shown(&mut a, 100, 24);
+    let row = |s: &str, needle: &str| s.lines().find(|l| l.contains(needle)).unwrap().to_string();
+    // The notice is one muted line, the brief a closed band; only the person's message has the bar.
+    assert!(
+        !row(&screen, "ripd · inbox: 1 new").contains('┃'),
+        "{screen}"
+    );
+    assert!(
+        !row(&screen, "Brief · coordinator").contains('┃'),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("STANDING") && !screen.contains("[ripd]"),
+        "{screen}"
+    );
+    assert!(screen.contains("┃  fix the build"), "{screen}");
+    assert_eq!(screen.matches('┃').count(), 3, "{screen}");
+    // The band opens on a click, its text behind a dim bar of its own.
+    click_on(&mut a, &screen, "› Brief · coordinator");
+    let screen = shown(&mut a, 100, 24);
+    assert!(
+        screen.contains("STANDING") && screen.contains("ship it"),
+        "{screen}"
+    );
+    assert!(
+        !row(&screen, "Brief · coordinator").contains('┃'),
+        "{screen}"
+    );
+    // The muted line is muted: not the text colour of the person's message.
+    let buf = draw(&mut a, 100, 24);
+    let y = screen
+        .lines()
+        .position(|l| l.contains("ripd · inbox"))
+        .unwrap();
+    let x = screen.lines().nth(y).unwrap().find("ripd").unwrap();
+    assert_eq!(
+        buf[(x as u16, y as u16)].fg,
+        th::MUTED.fg().fg.unwrap_or_default()
+    );
+}
+
+#[test]
+fn sent_steering_and_queued_messages_look_different() {
+    use super::blocks::{Delivery, user_block};
+    let bar = |steer, d| {
+        let l = user_block("go", &[], 60, steer, d, Some("12:00".into()));
+        let bar = l
+            .iter()
+            .find_map(|l| l.spans.first().map(|s| s.style.fg))
+            .unwrap();
+        (bar, l.iter().map(|l| l.to_string()).collect::<Vec<_>>())
+    };
+    let (sent, rows) = bar(false, Delivery::Sent);
+    assert!(
+        rows.iter()
+            .all(|r| !r.contains("steering") && !r.contains("queued"))
+    );
+    let (steer, rows) = bar(true, Delivery::Steer);
+    assert!(
+        rows.iter().any(|r| r.contains("↪ go")) && rows.iter().any(|r| r.contains("steering ·"))
+    );
+    let (queued, rows) = bar(false, Delivery::Queued);
+    assert!(rows.iter().any(|r| r.contains("queued ·")), "{rows:?}");
+    // A steer is on its way into the turn: the accent bar of a sent message. A queued one waits:
+    // the dim bar.
+    assert_eq!(steer, sent);
+    assert_ne!(queued, sent);
+    assert_eq!(queued, Some(th::BAR.color()));
+}
+
+#[test]
+fn a_copy_is_a_toast_beside_the_hints_not_an_error_in_their_place() {
+    let (mut a, _l) = app();
+    let id = "b1000042-1";
+    open(&mut a, id, State::Idle);
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "show"})),
+            ev(
+                id,
+                2,
+                EventKind::AgentText,
+                json!({"text": "```sh\nls\npwd\n```"}),
+            ),
+        ],
+    );
+    let screen = shown(&mut a, 100, 20);
+    click_on(&mut a, &screen, "[Copy]");
+    assert!(a.status.is_empty());
+    let screen = shown(&mut a, 100, 20);
+    let foot = screen.lines().last().unwrap();
+    assert!(
+        foot.contains("Esc:home") && foot.trim_end().ends_with("✓ Copied 2 lines"),
+        "{foot}"
+    );
+    // Neutral news: the OK colour, never the error one.
+    let buf = draw(&mut a, 100, 20);
+    let x = foot.chars().position(|c| c == '✓').unwrap() as u16;
+    assert_ne!(buf[(x, 19)].fg, th::ERROR.color());
+    // It goes by itself; the hints keep the whole row.
+    a.toast = a
+        .toast
+        .take()
+        .map(|(t, at)| (t, at - Duration::from_secs(3)));
+    assert!(a.expire() && a.toast.is_none());
+    let foot = shown(&mut a, 100, 20);
+    assert!(!foot.contains("Copied"), "{foot}");
 }

@@ -20,6 +20,10 @@ pub(super) enum Ctx {
     Always,
     /// The prompt takes the reason of a deny.
     Reason,
+    /// The thread picker layer.
+    Picker,
+    /// The T3 import layer.
+    Import,
 }
 
 /// What decides the context: the same facts the key handler looks at, in the order it looks.
@@ -99,7 +103,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "history",
-                "↑ ↓",
+                "↑↓",
                 "history",
                 "an empty prompt recalls your earlier messages",
             ),
@@ -168,7 +172,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "accept",
                 "complete the word: / commands, $ skills, @ files",
             ),
-            Bind("popup_move", "↑ ↓", "pick", "move in the list"),
+            Bind("popup_move", "↑↓", "pick", "move in the list"),
             Bind("popup_close", "Esc", "close", "close the list"),
         ],
     ),
@@ -308,7 +312,13 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "appr_answer",
                 "1-4",
                 "answer",
-                "allow once, always allow, deny, deny with a reason",
+                "Claude: allow once, always allow, deny, deny with a reason",
+            ),
+            Bind(
+                "appr_answer2",
+                "1-2",
+                "answer",
+                "other agents: allow once, deny",
             ),
             Bind(
                 "appr_move",
@@ -381,9 +391,9 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "home_import",
-                "Ctrl+t",
+                "Alt+i",
                 "import",
-                "import T3 Code threads (in a thread it folds tools)",
+                "import T3 Code threads (/import)",
             ),
             Bind(
                 "home_settings",
@@ -396,6 +406,14 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
     (
         "Thread picker",
         &[
+            Bind("pick_open", "Enter", "open", "open the selected thread"),
+            Bind(
+                "pick_move",
+                "↑↓",
+                "select",
+                "move in the list; typing filters it",
+            ),
+            Bind("pick_close", "Esc", "close", "close the list"),
             Bind(
                 "pick_archived",
                 "Tab",
@@ -416,7 +434,31 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
         ],
     ),
+    (
+        "T3 import",
+        &[
+            Bind(
+                "imp_go",
+                "Enter",
+                "import",
+                "import the marked threads and open the first",
+            ),
+            Bind(
+                "imp_mark",
+                "Space",
+                "mark",
+                "mark or unmark the selected thread",
+            ),
+            Bind("imp_all", "a", "all", "mark every thread"),
+            Bind("imp_close", "Esc", "close", "close the list"),
+        ],
+    ),
 ];
+
+/// The key of `id`, as the footer, `/help` and the menus write it.
+pub(super) fn key(id: &str) -> &'static str {
+    find(id).1
+}
 
 fn find(id: &str) -> &'static Bind {
     SECTIONS
@@ -429,12 +471,24 @@ fn find(id: &str) -> &'static Bind {
 /// The ids of the footer of `ctx`, most important first (the caller cuts what does not fit).
 pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
     match ctx {
+        Ctx::Picker => &[
+            "pick_open",
+            "pick_close",
+            "pick_move",
+            "pick_archived",
+            "pick_archive",
+            "pick_delete",
+        ],
+        Ctx::Import => &["imp_go", "imp_close", "imp_mark", "imp_all"],
         Ctx::Popup => &["popup_accept", "popup_move", "popup_close"],
         Ctx::Always => &["always_yes", "cancel"],
         Ctx::Reason => &["reason_send", "cancel"],
         Ctx::Ask => &["ask_move", "ask_pick", "ask_next", "ask_skip"],
-        Ctx::Approval if f.many => &["appr_answer", "appr_move", "appr_pick", "quit"],
-        Ctx::Approval => &["appr_answer", "appr_move", "quit"],
+        // Claude offers four answers, the other agents two: the digits say how many.
+        Ctx::Approval if f.many && f.claude => &["appr_answer", "appr_move", "appr_pick", "quit"],
+        Ctx::Approval if f.many => &["appr_answer2", "appr_move", "appr_pick", "quit"],
+        Ctx::Approval if f.claude => &["appr_answer", "appr_move", "quit"],
+        Ctx::Approval => &["appr_answer2", "appr_move", "quit"],
         // Enter first, then Ctrl+s: the other follow-up.
         // The sidebar's hint is last, so a narrow footer drops it before the others.
         Ctx::Busy if f.claude => &[
@@ -478,8 +532,8 @@ pub(super) fn footer(ctx: Ctx, f: Flags) -> Vec<(&'static str, &'static str)> {
                 "send" if ctx == Ctx::Busy => "queue",
                 // Ctrl+s does what Enter does not.
                 "steer" if f.steer => "queue",
-                "mouse" if f.mouse => "mouse:on",
-                "mouse" => "mouse:off",
+                "mouse" if f.mouse => "mouse on",
+                "mouse" => "mouse off",
                 _ => b.2,
             };
             (b.1, word)

@@ -16,7 +16,7 @@ use super::{
 };
 use ratatui::text::{Line, Span};
 use rip_proto::{EventKind, State};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use unicode_width::UnicodeWidthStr;
 
 /// What a finished turn used, for its summary line.
@@ -38,6 +38,9 @@ pub(super) struct Tally {
     ended: HashMap<String, (u64, Option<u64>)>,
     /// Per thread, per message that started a turn.
     pub stats: HashMap<String, HashMap<u64, TurnStat>>,
+    /// Threads this TUI created with a message: their first turn starts from no usage at all, even
+    /// when its events are not here yet to say so.
+    pub fresh: HashSet<String>,
 }
 
 impl Tally {
@@ -45,6 +48,7 @@ impl Tally {
         self.base.remove(id);
         self.ended.remove(id);
         self.stats.remove(id);
+        self.fresh.remove(id);
     }
 }
 
@@ -63,7 +67,7 @@ impl App {
         };
         let base = match self.usage.get(id) {
             Some(u) => Some(u.output_tokens),
-            None => first().then_some(0),
+            None => (self.tally.fresh.remove(id) || first()).then_some(0),
         };
         self.tally.ended.remove(id);
         self.tally.base.entry(id.into()).or_insert(base);

@@ -451,11 +451,15 @@ fn card_keys_follow_the_questions() {
 #[test]
 fn a_question_in_the_transcript_is_answered_or_skipped() {
     let (mut a, _rx, id) = asking(questions());
+    // Pending, the question is the card's alone: the transcript does not say it a second time.
     let text = render(&mut a, 100, 30);
-    assert!(
-        text.contains("◆ Question: How should I format the output of the report? (+1)"),
+    assert_eq!(
+        text.matches("How should I format the output of the report?")
+            .count(),
+        1,
         "{text}"
     );
+    assert!(!text.contains("◆ Question"), "{text}");
     // The turn goes on after the answer: the tool's result closes the request.
     a.threads.clear();
     a.raw.clear();
@@ -477,7 +481,7 @@ fn a_question_in_the_transcript_is_answered_or_skipped() {
     );
     let text = render(&mut a, 100, 30);
     assert!(
-        text.contains("Question: ") && text.contains("✓ answered"),
+        text.contains("✓ Answered  How should I format the output of the report? (+1)"),
         "{text}"
     );
     a.events.insert(
@@ -488,7 +492,7 @@ fn a_question_in_the_transcript_is_answered_or_skipped() {
         ],
     );
     a.chat.clear();
-    assert!(render(&mut a, 100, 30).contains("✕ skipped"));
+    assert!(render(&mut a, 100, 30).contains("✕ Skipped"));
 }
 
 #[test]
