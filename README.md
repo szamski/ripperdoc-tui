@@ -48,7 +48,7 @@ You need:
 Ripperdoc is not published on crates.io. Install both binaries from a clone:
 
 ```sh
-git clone https://github.com/OWNER/ripperdoc-tui.git
+git clone https://github.com/szamski/ripperdoc-tui.git
 cd ripperdoc-tui
 cargo install --locked --path crates/ripd
 cargo install --locked --path crates/rip
@@ -104,7 +104,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports should include `rip doctor -
 
 ## License
 
-License: TBD.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
 
 Created in [T3 Code](https://t3.codes). Brand assets (wordmark, the `R` glyph, app icon, banner) are in [docs/assets](docs/assets).
 `uv run scripts/readme_header.py` renders the animated header.

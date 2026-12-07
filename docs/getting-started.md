@@ -12,7 +12,7 @@ Prerequisites:
 Install from a clone (ripperdoc is not on crates.io):
 
 ```sh
-git clone https://github.com/OWNER/ripperdoc-tui.git
+git clone https://github.com/szamski/ripperdoc-tui.git
 cd ripperdoc-tui
 cargo install --locked --path crates/ripd
 cargo install --locked --path crates/rip

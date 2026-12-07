@@ -7,7 +7,7 @@ Thanks for helping. This page covers the dev setup, the checks a PR must pass, a
 You need Rust 1.85 or newer (edition 2024) and `git`. You don't need `claude` or `grok` to build or test.
 
 ```sh
-git clone https://github.com/OWNER/ripperdoc-tui.git
+git clone https://github.com/szamski/ripperdoc-tui.git
 cd ripperdoc-tui
 cargo build --workspace
 ```
@@ -66,4 +66,4 @@ Each commit should be one coherent change that builds and passes the checks. Use
 
 ## License
 
-The project has no license file yet. Until one is added, ask the maintainers before contributing substantial code.
+ripperdoc-tui is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion is dual-licensed as above, without any additional terms or conditions.
