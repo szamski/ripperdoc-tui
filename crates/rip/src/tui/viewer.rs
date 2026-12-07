@@ -38,6 +38,8 @@ pub(super) struct Viewer {
     total: usize,
     h: usize,
     pub note: String,
+    /// Bars above the text (`/usage`).
+    pub chart: Option<super::chart::Data>,
 }
 
 impl Viewer {
@@ -49,6 +51,7 @@ impl Viewer {
             total: 0,
             h: 10,
             note: String::new(),
+            chart: None,
         }
     }
 
@@ -245,7 +248,14 @@ impl App {
         if !any {
             t.push_str("  none reported\n");
         }
-        self.overlay = Some(Overlay::Viewer(Viewer::new("Usage", t)));
+        let mut v = Viewer::new("Usage", t);
+        let d = super::chart::data(
+            &self.limits,
+            self.current.as_ref().and_then(|id| self.usage.get(id)),
+            super::chart::now(),
+        );
+        v.chart = Some(d).filter(|d| super::chart::height(d) > 0);
+        self.overlay = Some(Overlay::Viewer(v));
     }
 
     /// The tool calls and results of the turn that holds line `at` of the transcript (the last
@@ -352,6 +362,17 @@ impl App {
         let w = area.width as usize;
         match self.overlay.take() {
             Some(Overlay::Viewer(mut v)) => {
+                // The charts go above the text when the screen has room for both.
+                let body = match v.chart.as_ref().map(|d| (super::chart::height(d), d)) {
+                    Some((h, d)) if body.height >= h + 10 => {
+                        let [top, rest] =
+                            Layout::vertical([Constraint::Length(h + 1), Constraint::Fill(1)])
+                                .areas(body);
+                        super::chart::draw(f.buffer_mut(), top, d);
+                        rest
+                    }
+                    _ => body,
+                };
                 let rows = rows_of(&v.text, w.saturating_sub(2));
                 (v.total, v.h) = (rows.len(), body.height as usize);
                 v.top = v.top.min(v.max());

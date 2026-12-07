@@ -452,6 +452,7 @@ pub(super) const CMDS: &[Cmd] = &[
         true,
     ),
     Cmd("diff", "", "what the thread changed, per turn (F3)", true),
+    Cmd("image", "", "the last image of the thread, full screen (F4)", true),
     Cmd(
         "undo",
         "",

@@ -15,12 +15,15 @@ mod edit;
 mod feel;
 mod history;
 mod hosts;
+mod chart;
 mod icons;
+mod image;
 mod keys;
 mod links;
 mod lists;
 pub(crate) mod logo;
 mod md;
+mod mermaid;
 mod model;
 mod select;
 mod settings;
@@ -39,6 +42,8 @@ mod tests_feel;
 mod tests_fx;
 #[cfg(test)]
 mod tests_hosts;
+#[cfg(test)]
+mod tests_image;
 #[cfg(test)]
 mod tests_life;
 #[cfg(test)]
@@ -197,6 +202,7 @@ fn pop_enhancement() {
 
 /// Everything `init` switched on, off again (but the alternate screen and raw mode: ratatui's).
 fn restore_modes() {
+    image::clear();
     pop_enhancement();
     let _ = execute!(
         std::io::stdout(),
@@ -305,6 +311,8 @@ enum Hit {
     Pick(usize),
     /// A row of the import list (index in `App::t3`).
     Import(usize),
+    /// A picture of the transcript (its key in `image`): the full-screen view.
+    Image(u64),
     /// A tool group or subagent line of the transcript (its line, counted from the top of the
     /// transcript): the full output of its turn.
     Tool(usize),
@@ -680,6 +688,8 @@ struct App {
     /// Images waiting to go with the next message (`/attach`, a pasted path, ctrl+v); image paths
     /// typed into the text count too, see `found`.
     attached: Vec<PathBuf>,
+    /// The picture shown full screen (`image::view`).
+    imgview: Option<PathBuf>,
     /// Provider of the next new thread (claude or grok).
     claude: bool,
     /// Permission mode of the next new Claude thread; kept in the config file.
@@ -827,6 +837,7 @@ impl App {
             input: String::new(),
             cursor: usize::MAX,
             attached: vec![],
+            imgview: None,
             claude: true,
             mode: "default".into(),
             new_model: None,
@@ -913,7 +924,7 @@ impl App {
             for s in std::mem::take(&mut self.emit) {
                 print_now(&s);
             }
-            if self.expire() {
+            if self.expire() | image::poll() {
                 self.dirty = true;
             }
             if std::mem::take(&mut self.edit_req) {
@@ -1670,6 +1681,10 @@ impl App {
         if ctrl && k.code == KeyCode::Char('g') {
             return self.toggle_mouse();
         }
+        // The full-screen picture: any key puts it away.
+        if self.imgview.take().is_some() {
+            return;
+        }
         if self.overlay.is_some() {
             return self.overlay_key(k);
         }
@@ -1678,6 +1693,9 @@ impl App {
         }
         if k.code == KeyCode::F(3) {
             return self.open_diff();
+        }
+        if k.code == KeyCode::F(4) {
+            return self.open_image();
         }
         if k.modifiers.contains(KeyModifiers::ALT) {
             match k.code {
@@ -2054,6 +2072,7 @@ impl App {
             "queue" if arg == "clear" => self.unqueue(true),
             "queue" => self.open_queue(),
             "diff" => self.open_diff(),
+            "image" => self.open_image(),
             "undo" => self.open_undo(),
             "fork" => self.fork_thread(arg.parse().ok()),
             "search" => self.open_search(arg),
@@ -2209,6 +2228,12 @@ impl App {
     /// A left click does what was drawn under it (`hits`, recorded by the last frame); the wheel
     /// scrolls the transcript, or the list of an overlay.
     fn mouse_event(&mut self, m: MouseEvent) {
+        if self.imgview.is_some() {
+            if matches!(m.kind, MouseEventKind::Down(_)) {
+                self.imgview = None;
+            }
+            return;
+        }
         let up = match m.kind {
             MouseEventKind::ScrollUp => true,
             MouseEventKind::ScrollDown => false,
@@ -2318,6 +2343,7 @@ impl App {
                     self.overlay = self.import_key(m, k).map(Overlay::Import);
                 }
             }
+            Some(Hit::Image(key)) => self.imgview = image::path_of(key),
             Some(Hit::Tool(line)) => self.open_output(Some(line)),
             // The `ctrl+t` at the end of a collapsed group's line unfolds that group alone.
             Some(Hit::Fold(line)) => {

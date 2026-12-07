@@ -26,6 +26,7 @@ pub use switch::agents_installed;
 use switch::valid_mode;
 pub use usage::Spent;
 mod fork;
+mod images;
 mod life;
 pub use life::NeedsForce;
 mod remote;
@@ -782,7 +783,11 @@ impl Hub {
         Ok(ev)
     }
 
-    pub fn emit(&self, thread: &str, kind: EventKind, payload: Value) -> Result<Event> {
+    pub fn emit(&self, thread: &str, kind: EventKind, mut payload: Value) -> Result<Event> {
+        // Image data of a tool result goes to a file before the event is stored (not under the lock).
+        if let (EventKind::ToolResult, Some(content)) = (kind, payload.get_mut("content")) {
+            images::store(&self.home.join("attachments").join(thread), content);
+        }
         self.append(&self.db.lock().unwrap(), thread, kind, payload)
     }
 

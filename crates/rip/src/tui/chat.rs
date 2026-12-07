@@ -109,7 +109,7 @@ pub(super) struct Sent {
 pub(super) struct Cache {
     pub(super) w: usize,
     /// What the lines were made with besides the width: the lines go stale when it changes.
-    sig: (bool, usize, usize, i64, u8, u8),
+    sig: (bool, usize, usize, i64, u8, u8, u64),
     /// Events turned into `lines` so far.
     pub(super) n: usize,
     lines: Vec<Line<'static>>,
@@ -282,6 +282,12 @@ fn event(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, w: usize) {
                 p["steer"] == true,
                 clock(ev.ts),
             );
+            // The images of the message under it, a few columns in.
+            for (path, name) in super::image::files(ev) {
+                let from = out.len();
+                out.extend(super::image::block(&path, &name, w.saturating_sub(IND)));
+                indent(out, from);
+            }
         }
         EventKind::AgentText => {
             sep(out, last, Blk::Agent);
@@ -717,6 +723,11 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                         matches!(e.kind, EventKind::ApprovalRequest | EventKind::StateChanged)
                     });
                 group(out, last, &evs[i..j], &ci, growing);
+                // What a tool returned as a picture (a screenshot) is shown whether the group is
+                // folded or not.
+                for (path, name) in evs[i..j].iter().flat_map(super::image::files) {
+                    out.extend(super::image::block(&path, &name, ci.w));
+                }
                 indent(out, from);
                 for e in &evs[i..j] {
                     worked(out, last, e, c);
@@ -977,6 +988,8 @@ impl App {
             // The styles are in the lines.
             th::theme() as u8,
             th::mode() as u8,
+            // A rendered diagram replaces its code.
+            super::image::generation(),
         );
         let cache = self.chat.entry(id.clone()).or_default();
         if let Some(d) = thought {

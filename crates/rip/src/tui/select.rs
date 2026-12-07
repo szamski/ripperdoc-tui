@@ -26,6 +26,10 @@ pub(super) struct Sel {
 
 /// The plain text of a transcript row.
 pub(super) fn row_text(l: &Line) -> String {
+    // The rows of a picture have no text to copy.
+    if super::image::is_row(l) {
+        return String::new();
+    }
     l.spans.iter().map(|s| s.content.as_ref()).collect()
 }
 

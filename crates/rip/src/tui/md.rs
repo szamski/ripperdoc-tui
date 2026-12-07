@@ -29,7 +29,10 @@ pub(super) fn render(src: &str, w: usize) -> Vec<Line<'static>> {
         ..Default::default()
     };
     let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for ev in Parser::new_ext(src, opts) {
+    for (ev, range) in Parser::new_ext(src, opts).into_offset_iter() {
+        if matches!(ev, Event::End(TagEnd::CodeBlock)) {
+            r.fenced = super::mermaid::closed(&src[range]);
+        }
         r.event(ev);
     }
     r.flush();
@@ -64,6 +67,8 @@ struct Table {
 #[derive(Default)]
 struct Renderer {
     w: usize,
+    /// The code block that just ended has its closing fence (a streaming message may not yet).
+    fenced: bool,
     out: Vec<Line<'static>>,
     /// The last line written is an empty separator.
     blank: bool,
@@ -324,6 +329,16 @@ impl Renderer {
     }
 
     fn code_block(&mut self, c: &Code) {
+        // A mermaid diagram that is rendered replaces its code; else a line under it says why not.
+        let mut hint = None;
+        if c.lang == "mermaid" {
+            match super::mermaid::show(&c.text, self.fenced, self.avail()) {
+                super::mermaid::Shown::Image(lines) => {
+                    return lines.into_iter().for_each(|l| self.emit(l.spans));
+                }
+                super::mermaid::Shown::Code(h) => hint = h,
+            }
+        }
         // One column of margin on each side (the left one a `│ ` gutter where there is no band);
         // the right one carries the `↩` of a wrapped line.
         let lead = if gutter() { 2 } else { 1 };
@@ -356,6 +371,9 @@ impl Renderer {
             for (i, r) in rows.into_iter().enumerate() {
                 self.emit(row(r, i + 1 < n));
             }
+        }
+        if let Some(h) = hint {
+            self.emit(h.spans);
         }
     }
 

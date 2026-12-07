@@ -252,6 +252,11 @@ impl App {
         self.hits.borrow_mut().clear();
         let all = f.area();
         th::wash(f.buffer_mut(), all);
+        // A picture shown full screen covers everything.
+        if let Some(p) = &self.imgview {
+            self.pop = None;
+            return super::image::view(f.buffer_mut(), all, p);
+        }
         // Settings is a layer: the screen it was opened from stays visible around it.
         if let Some(Overlay::Settings(s)) =
             self.overlay.take_if(|o| matches!(o, Overlay::Settings(_)))
@@ -1038,6 +1043,13 @@ impl App {
             })
         });
         let chips = self.chips_line(area.width as usize);
+        // Thumbnails of the pending images sit above the chips (graphics terminals).
+        let pending = if chips.is_some() {
+            self.split_input().1
+        } else {
+            vec![]
+        };
+        let thumbs = super::image::thumb_rows(&pending, area.height);
         let working = self.activity_line(area.width as usize);
         let agents = self.agents_running();
         let queued = self.queue_line(area.width as usize);
@@ -1071,7 +1083,7 @@ impl App {
             Constraint::Length(u16::from(working.is_some())),
             Constraint::Length(card.as_ref().map_or(0, |c| c.lines.len() as u16)),
             Constraint::Length(u16::from(queued.is_some())),
-            Constraint::Length(u16::from(chips.is_some())),
+            Constraint::Length(u16::from(chips.is_some()) + thumbs),
             Constraint::Length(self.input_h(area.width)),
             Constraint::Length(1),
         ])
@@ -1106,7 +1118,16 @@ impl App {
                 }
             }
         }
+        // The pictures of the transcript: their rows are blank lines, painted over after the text.
+        let pics = super::image::scan(&lines);
+        for p in &pics {
+            self.hit(
+                super::image::rect(p, chat),
+                Hit::Image(super::image::key(p)),
+            );
+        }
         f.render_widget(Paragraph::new(lines), chat);
+        super::image::paint(f.buffer_mut(), chat, &pics);
         self.sel_paint(f.buffer_mut(), &extents);
         if off_bottom && self.scroll > 0 {
             let new = self.anchor.1.saturating_sub(self.bottom);
@@ -1159,7 +1180,12 @@ impl App {
         }
 
         if let Some(c) = chips {
-            f.render_widget(c, chips_a);
+            if chips_a.height > thumbs && thumbs > 0 {
+                let top = Rect::new(chips_a.x, chips_a.y, chips_a.width, thumbs);
+                super::image::thumbs(f.buffer_mut(), top, &pending);
+            }
+            let row = Rect::new(chips_a.x, chips_a.bottom().saturating_sub(1), chips_a.width, 1);
+            f.render_widget(c, row.intersection(chips_a));
         }
         let caption = self.thread_mode((input.width as usize).saturating_sub(5));
         let rich = self.rich_approvals();
@@ -2174,6 +2200,8 @@ pub(super) fn flat(v: &Value) -> String {
         Value::Null => String::new(),
         Value::String(s) => s.clone(),
         Value::Array(a) => a.iter().map(flat).collect::<Vec<_>>().join(" "),
+        // An image of a tool result (a file of ripd, or data from before it stored files).
+        Value::Object(o) if o.get("type").is_some_and(|t| t == "image") => "[image]".into(),
         Value::Object(o) => o
             .get("text")
             .or_else(|| o.get("content"))
