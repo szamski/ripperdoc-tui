@@ -612,4 +612,50 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    /// A TUI that subscribes to the thread list gets the stored usage of every thread with it
+    /// (context size, energy estimate): the header's chips come from nothing else.
+    #[tokio::test]
+    async fn threads_subscribe_replays_the_stored_usage_of_each_thread() {
+        let dir = std::env::temp_dir().join(format!("ripd-usage-sub-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+        let thread = hub
+            .create(CreateParams {
+                provider: rip_proto::Provider::Acp {
+                    command: vec!["true".into()],
+                },
+                cwd: dir.display().to_string(),
+                prompt: None,
+                worktree: None,
+                parent: None,
+            })
+            .await
+            .unwrap()
+            .id;
+        hub.set_window(&thread, 226_670, 1_000_000).unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        tokio::spawn(serve(hub.clone(), server));
+        let (r, mut w) = client.into_split();
+        let mut lines = BufReader::new(r).lines();
+        let req = serde_json::to_string(&Rpc::request(1, "threads.subscribe", json!({}))).unwrap();
+        w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+        let mut seen = None;
+        for _ in 0..20 {
+            let l = tokio::time::timeout(Duration::from_secs(3), lines.next_line())
+                .await
+                .expect("a notification")
+                .unwrap()
+                .unwrap();
+            let m: Rpc = serde_json::from_str(&l).unwrap();
+            if m.method.as_deref() == Some("usage") {
+                seen = m.params;
+                break;
+            }
+        }
+        let p = seen.expect("a usage notification");
+        assert_eq!(p["thread"], json!(thread));
+        assert_eq!(p["usage"]["context_used"], json!(226_670));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

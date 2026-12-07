@@ -35,7 +35,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `icons` | `unicode`, `nerd`, `ascii` | `unicode` | TUI | `nerd` needs a Nerd Font; `RIP_ICONS` overrides |
 | `mouse` | `on`, `off` | `on` | TUI | mouse capture (`Ctrl+g`) |
 | `scroll_lines` | `1`-`10` | `3` | TUI | lines per wheel notch and per arrow press |
-| `follow_up` | `queue`, `steer` | `queue` | TUI | what `Enter` does while the agent works |
+| `follow_up` | `steer`, `queue` | `steer` | TUI | what `Enter` does while the agent works (`Ctrl+s` does the other) |
 | `permission_mode` | `default`, `acceptEdits`, `auto`, `plan`, `full-access` | `auto` | TUI | mode of new threads, including those agents make and `rip thread new` without a mode (Grok has no `auto` and asks about everything); existing threads and routines keep theirs |
 | `agent` | `claude`, `grok` | `claude` | TUI | agent of new threads |
 | `auto_title` | `on`, `off` | `on` | ripd | title a new thread from its first message (a short `claude` call using haiku) |

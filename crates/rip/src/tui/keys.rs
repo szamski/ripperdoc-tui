@@ -76,7 +76,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "send",
                 "Enter",
                 "send",
-                "send; in a turn it queues (or steers: Settings)",
+                "send; in a turn it steers (cuts the turn short), or queues: Settings",
             ),
             Bind(
                 "newline",
@@ -158,7 +158,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "steer",
                 "Ctrl+s",
                 "steer",
-                "send now, cutting the turn short",
+                "in a turn, the follow-up Enter does not do: queue it (or steer, when Settings make Enter queue)",
             ),
             Bind(
                 "scroll",
@@ -359,17 +359,18 @@ fn find(id: &str) -> &'static Bind {
         .unwrap_or_else(|| panic!("no key {id}"))
 }
 
-/// The footer of `ctx`, most important first (the caller cuts what does not fit).
-pub(super) fn footer(ctx: Ctx, f: Flags) -> Vec<(&'static str, &'static str)> {
-    let ids: &[&str] = match ctx {
+/// The ids of the footer of `ctx`, most important first (the caller cuts what does not fit).
+pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
+    match ctx {
         Ctx::Popup => &["popup_accept", "popup_move", "popup_close"],
         Ctx::Always => &["always_yes", "cancel"],
         Ctx::Reason => &["reason_send", "cancel"],
         Ctx::Ask => &["ask_move", "ask_pick", "ask_next", "ask_skip"],
         Ctx::Approval if f.many => &["appr_answer", "appr_move", "appr_pick", "quit"],
         Ctx::Approval => &["appr_answer", "appr_move", "quit"],
-        Ctx::Busy if f.claude => &["stop", "steer", "send", "tools", "mode", "help", "quit"],
-        Ctx::Busy => &["stop", "steer", "send", "tools", "help", "quit"],
+        // Enter first, then Ctrl+s: the other follow-up.
+        Ctx::Busy if f.claude => &["stop", "send", "steer", "tools", "mode", "help", "quit"],
+        Ctx::Busy => &["stop", "send", "steer", "tools", "help", "quit"],
         Ctx::Idle if f.claude => &[
             "home", "help", "mouse", "tools", "mode", "threads", "history", "quit",
         ],
@@ -385,13 +386,20 @@ pub(super) fn footer(ctx: Ctx, f: Flags) -> Vec<(&'static str, &'static str)> {
             "quit",
         ],
         Ctx::Home => &["home_agent", "help", "home_import", "home_orch", "quit"],
-    };
-    ids.iter()
+    }
+}
+
+/// The footer of `ctx`: key and word of each id of `footer_ids`.
+pub(super) fn footer(ctx: Ctx, f: Flags) -> Vec<(&'static str, &'static str)> {
+    footer_ids(ctx, f)
+        .iter()
         .map(|id| {
             let b = find(id);
             let word = match *id {
-                "send" if f.steer => "steer",
+                "send" if f.steer && ctx == Ctx::Busy => "steer",
                 "send" if ctx == Ctx::Busy => "queue",
+                // Ctrl+s does what Enter does not.
+                "steer" if f.steer => "queue",
                 "mouse" if f.mouse => "mouse:on",
                 "mouse" => "mouse:off",
                 _ => b.2,
@@ -434,7 +442,7 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd(
         "steer",
         "TEXT",
-        "send TEXT now, cutting the turn short (Ctrl+s)",
+        "send TEXT now, cutting the turn short",
         true,
     ),
     Cmd(

@@ -14,7 +14,7 @@ rip --host mini             # only the host "mini" (see hosts.md)
 - **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to cycle it, or click the agent/model to change them.
 - **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, `/help`, tool output, `/usage`, `/queue`, `/search` and the T3 import.
 
-The header warns about usage from 70% of a rate-limit window. At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` shows the full picture, including the energy estimate (`eco` in [configuration](configuration.md)).
+The header of a thread always shows the context size, the account's rate-limit windows (`5h`, `7d`; warm from 80%) and, from 100 columns, the energy estimate of the thread (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` shows the full picture, including the cost.
 
 Tool calls between two agent messages collapse into one line (`◈ Ran 3 commands, edited 2 files`). Click it, or press `Ctrl+t`, to unfold. Subagents get one line each (`⧉`).
 
@@ -26,7 +26,7 @@ This table matches `crates/rip/src/tui/keys.rs`. The footer, `/help` and this pa
 
 | Key | What it does |
 | --- | --- |
-| `Enter` | send; in a turn it queues (or steers: Settings) |
+| `Enter` | send; in a turn it steers (cuts the turn short), or queues: Settings |
 | `Shift+Enter` | new line (also `Alt+Enter`, `Ctrl+j`) |
 | `Ctrl+c` | clear the prompt (`Ctrl+z` brings it back); empty: stop a turn, twice quit |
 | `Ctrl+z` | undo the last edit of the prompt |
@@ -48,7 +48,7 @@ This table matches `crates/rip/src/tui/keys.rs`. The footer, `/help` and this pa
 | --- | --- |
 | `Esc` | back to Home |
 | `Esc Esc` | stop the turn (the second `Esc` within 0.8 s) |
-| `Ctrl+s` | send now, cutting the turn short |
+| `Ctrl+s` | in a turn, the follow-up `Enter` does not do: queue it (or steer, when Settings make `Enter` queue) |
 | `PgUp` `PgDn` | the transcript (also `Alt+↑` `↓` and the wheel) |
 | `Ctrl+u` `d` | half a page up, down (empty prompt) |
 | `Ctrl+e` | the end of the transcript |
@@ -185,8 +185,8 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 
 ## Working with a running agent
 
-- **Queue**: `Enter` while the agent works queues the message (or steers, if `follow_up=steer`). The queue shows above the prompt. `Ctrl+x` takes the last message back, and `/queue` lists them all (`x` removes, `e` edits, `Enter` steers with that entry).
-- **Steer**: `Ctrl+s` or `/steer TEXT` interrupts the turn and sends the message at once.
+- **Queue**: `Ctrl+s` while the agent works queues the message (`Enter` queues instead, if `follow_up=queue`). The queue shows above the prompt. `Ctrl+x` takes the last message back, and `/queue` lists them all (`x` removes, `e` edits, `Enter` steers with that entry).
+- **Steer**: `Enter` (`Ctrl+s` with `follow_up=queue`) or `/steer TEXT` interrupts the turn and sends the message at once.
 - **Stop**: `Esc Esc`, or `Ctrl+c` on an empty prompt. After a stop the queue is paused; press `Enter` on the empty prompt to resume it.
 
 ## Diff, undo, fork, search, copy
@@ -206,7 +206,22 @@ From the shell: `rip send <thread> "look at this" --attach shot.png`.
 
 ## Mouse
 
-Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options and the caption. Drag over the transcript to select and copy text. To use the terminal's own selection instead, hold Shift (Option on macOS), or turn capture off with `Ctrl+g` (saved as `mouse=off`).
+Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options, the caption and the hints of the footer (a hint does what its key does). Drag the scrollbar at the right edge to move through the thread. Drag over the transcript to select and copy text. What a click would hit is lifted under the pointer. To use the terminal's own selection instead, hold Shift (Option on macOS), or turn capture off with `Ctrl+g` (saved as `mouse=off`).
+
+## Links and terminal features
+
+A `path:line` of a file that exists (relative paths are of the thread's folder), a URL and the id of another thread are links in the transcript, the diff and the text layers. A click opens a path in VS Code (`vscode://file/…`) and a URL in the browser, on this machine; a thread id opens that thread. They are also OSC 8 hyperlinks, so a terminal's own modifier-click works, over ssh too. Paths of a thread on another machine are not linked. Only `http(s)` and `vscode://file/` are ever opened.
+
+Besides OSC 8, the TUI sends these only to terminals that understand them (it looks at `TERM` and `TERM_PROGRAM`; nothing at all for `TERM=dumb`):
+
+| Sequence | What | Sent to |
+| --- | --- | --- |
+| DEC 2026 | every frame is drawn at once, no flicker while text streams | everything but dumb terminals |
+| OSC 22 | pointer shape: a hand over what a click does, the text cursor over the prompt and the transcript | Rex, Ghostty, kitty, foot |
+| OSC 9;4 | the tab's progress: running (indeterminate), waiting for you (warning), failed (error) | Rex, Ghostty, Windows Terminal |
+| OSC 777 | a desktop notification when a thread needs you or finishes while the window is unfocused, on a host without `osascript` (Linux); a thread that is open is announced by the status above instead | not Rex |
+
+Everything is put back on exit. On macOS the notification is `osascript`'s, in Rex the status (OSC 7501).
 
 ## On a phone (about 45 columns)
 

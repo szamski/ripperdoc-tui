@@ -238,11 +238,17 @@ impl App {
     }
 
     /// Make `r` clickable for this frame.
-    fn hit(&self, r: Rect, h: Hit) {
+    pub(super) fn hit(&self, r: Rect, h: Hit) {
         self.hits.borrow_mut().push((r, h));
     }
 
+    /// The screen, then what the terminal makes of it (`feel`): links and the pointer's highlight.
     pub(super) fn draw(&mut self, f: &mut Frame) {
+        self.draw_screen(f);
+        self.fx_pass(f);
+    }
+
+    fn draw_screen(&mut self, f: &mut Frame) {
         self.hits.borrow_mut().clear();
         let all = f.area();
         th::wash(f.buffer_mut(), all);
@@ -589,7 +595,9 @@ impl App {
                 claude: self.claude,
                 ..Default::default()
             };
-            hints(&keys::footer(facts.ctx(), flags), room)
+            let items = keys::footer(facts.ctx(), flags);
+            self.foot_hits(g.foot, keys::footer_ids(facts.ctx(), flags), &items, room);
+            hints(&items, room)
         };
         f.render_widget(spread(left.spans, right.into_iter().collect(), w), g.foot);
     }
@@ -728,17 +736,12 @@ impl App {
     }
 
     /// `5h ▓▓▓░ 75% ↻1h12m · 7d 18% · $0.42 · ~3 Wh`, as much of it as `w` columns allow (at
-    /// 45 only the 5-hour percentage); warm from 80% used. The cost and the estimate (`full` only,
-    /// for the `/usage` view) are of this thread, the windows of the account. Without `full`
-    /// only the windows, and only from 70% used.
-    #[allow(dead_code)] // `full`: for the /usage view
+    /// 45 only the 5-hour percentage); warm from 80% used. The cost (`full` only, for the `/usage`
+    /// view) and the estimate (when `eco` is on, from 100 columns) are of this thread, the windows
+    /// of the account. The header always shows the windows that run.
     fn usage_chip(&self, w: usize, full: bool) -> Option<Span<'static>> {
         let limits = self.live_limits();
         let worst = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
-        // The header only warns, from 70%; the whole picture is the `/usage` view's.
-        if !full && worst < 70.0 {
-            return None;
-        }
         let u = self.usage.get(self.current.as_ref()?);
         let short = |name: &str| match name {
             "five_hour" => "5h".to_string(),
@@ -776,8 +779,8 @@ impl App {
                 format!("{name} {}%", pct(l))
             });
         }
-        if let Some(u) = u.filter(|_| full) {
-            if (tier > 0 || limits.is_empty()) && u.cost_usd > 0.0 {
+        if let Some(u) = u {
+            if full && (tier > 0 || limits.is_empty()) && u.cost_usd > 0.0 {
                 parts.push(if u.cost_usd < 0.01 {
                     "<$0.01".into()
                 } else {
@@ -1218,7 +1221,9 @@ impl App {
                 steer: self.steer,
                 many: pend.len() > 1,
             };
-            hints(&keys::footer(facts.ctx(), flags), w)
+            let items = keys::footer(facts.ctx(), flags);
+            self.foot_hits(foot, keys::footer_ids(facts.ctx(), flags), &items, w);
+            hints(&items, w)
         };
         f.render_widget(line, foot);
     }

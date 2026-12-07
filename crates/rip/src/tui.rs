@@ -12,10 +12,12 @@ pub(crate) mod chat;
 mod complete;
 mod diff;
 mod edit;
+mod feel;
 mod history;
 mod hosts;
 mod icons;
 mod keys;
+mod links;
 mod lists;
 pub(crate) mod logo;
 mod md;
@@ -33,6 +35,8 @@ mod tests_complete;
 mod tests_diff;
 #[cfg(test)]
 mod tests_feel;
+#[cfg(test)]
+mod tests_fx;
 #[cfg(test)]
 mod tests_hosts;
 #[cfg(test)]
@@ -109,6 +113,8 @@ pub fn run(thread: Option<String>) -> Result<()> {
     app.default_model = state::claude_default_model();
     app.hint = !state::welcomed(&app.home);
     catch_signals();
+    app.fx.caps = feel::Caps::detect();
+    feel::enable(app.fx.caps);
     let mut term = init(app.mouse);
     let res = app.run(&mut term);
     restore();
@@ -199,6 +205,7 @@ fn restore_modes() {
         DisableFocusChange
     );
     print_now("\x1b[23;0t\x1b]7501;state=clear\x1b\\");
+    print_now(&feel::reset());
 }
 
 fn restore() {
@@ -343,6 +350,8 @@ enum Hit {
     /// The card's next / submit button, and its skip button.
     AskNext,
     AskSkip,
+    /// A hint of the footer (the id of its key in `keys.rs`): does what the key does.
+    Key(&'static str),
 }
 
 /// What an approval can be answered with, in the order of the digits `1`..`4`.
@@ -576,6 +585,9 @@ fn events_stream(
                     Some("queue") => queue(epoch, m),
                     Some("commands") => commands(epoch, m),
                     Some("resume") => resume(epoch, m),
+                    // ripd also sends the open thread's usage on this stream (at once and on each
+                    // change), so its context chip does not depend on the list stream alone.
+                    Some("usage") => usage(m),
                     _ => decode::<Event>(m, "event").map(|ev| {
                         next = ev.seq + 1;
                         Msg::Event(epoch, ev)
@@ -600,7 +612,7 @@ struct Job {
     files: Vec<PathBuf>,
     raw: String,
     chips: Vec<PathBuf>,
-    /// `thread.send` mode: `queue` for a thread in a turn, `steer` for ctrl+s, else `auto`.
+    /// `thread.send` mode: `queue` or `steer` for a thread in a turn, else `auto`.
     mode: &'static str,
 }
 
@@ -747,7 +759,7 @@ struct App {
     hits: RefCell<Vec<(Rect, Hit)>>,
     /// Lines per wheel notch and arrow press in a thread (Settings).
     scroll_lines: usize,
-    /// Enter on a working thread steers instead of queueing (Settings).
+    /// Enter on a working thread steers instead of queueing (Settings); ctrl+s does the other.
     steer: bool,
     /// Wheel and touch scrolling (mouse capture); `ctrl+g` switches it and the config keeps it.
     mouse: bool,
@@ -765,6 +777,8 @@ struct App {
     focus: bool,
     /// What is under the pointer, by the hitboxes of the last frame.
     hover: Option<Hit>,
+    /// What the terminal is told besides the frame: pointer, progress, links (`feel`).
+    fx: feel::Fx,
     /// The logo frame last drawn (see `logo::frame`): a new one asks for a redraw.
     glitch: u32,
     /// Seconds since start, set before each draw; fixed at 0 without animation.
@@ -852,7 +866,7 @@ impl App {
             interrupted: false,
             hits: RefCell::default(),
             scroll_lines: STEP,
-            steer: false,
+            steer: true,
             mouse: true,
             mouse_sync: false,
             status: String::new(),
@@ -865,6 +879,7 @@ impl App {
             hint: false,
             focus: true,
             hover: None,
+            fx: Default::default(),
             glitch: 0,
             t: 0.0,
             dirty: true,
@@ -944,14 +959,25 @@ impl App {
                 } else {
                     0.0
                 };
-                term.draw(|f| self.draw(f))?;
+                // One frame is applied at once, so streaming text does not flicker.
+                let sync = self.fx.caps.sync;
+                if sync {
+                    print_now("\x1b[?2026h");
+                }
+                let drawn = term.draw(|f| self.draw(f)).map(|_| ());
+                if sync {
+                    print_now("\x1b[?2026l");
+                }
+                drawn?;
                 self.dirty = false;
                 let osc = self.osc();
                 if osc != self.osc {
                     print_now(&osc);
                     self.osc = osc;
                 }
+                self.pointer_sync();
             }
+            self.progress_sync();
             if self.job.is_some() {
                 self.run_job();
                 self.dirty = true;
@@ -975,10 +1001,13 @@ impl App {
                     }
                     // Motion reports (mouse capture sends them all) only move the hover.
                     Term::Mouse(m) if m.kind == MouseEventKind::Moved => {
-                        let h = self.hit_at(Position::new(m.column, m.row));
-                        if h != self.hover {
+                        let at = Position::new(m.column, m.row);
+                        let (h, l) = (self.hit_at(at), self.link_at(at));
+                        if h != self.hover || l != self.fx.at.and_then(|p| self.link_at(p)) {
                             (self.hover, self.dirty) = (h, true);
                         }
+                        self.fx.at = Some(at);
+                        self.pointer_sync();
                     }
                     Term::FocusGained => (self.focus, self.dirty) = (true, true),
                     Term::FocusLost => (self.focus, self.dirty) = (false, true),
@@ -1412,9 +1441,11 @@ impl App {
         // error), and a second one would be a duplicate; the others are not in that status at
         // all, so they get the system notification.
         let open = self.screen == Screen::Thread && self.current.as_deref() == Some(&t.id);
+        // Where the terminal does the notifying (Rex, or OSC 777 on a host without `osascript`),
+        // the open thread is already announced by its status.
         if let Some(kind) = notify::kind_of(was, t.state)
             && notify::decide(&cfg, kind, self.focus)
-            && !(self.in_rex && open)
+            && !(open && (self.in_rex || feel::osc_notify_on()))
         {
             self.notices
                 .push(notify::notice(kind, &self.titled(t), &cfg));
@@ -1426,7 +1457,10 @@ impl App {
         if std::env::var_os("RIPPERDOC_NO_NOTIFY").is_some_and(|v| !v.is_empty() && v != "0") {
             return;
         }
-        rip_proto::notify::system(n);
+        match feel::osc_notify(n) {
+            Some(osc) => print_now(&osc),
+            None => rip_proto::notify::system(n),
+        }
     }
 
     /// The request is an `AskUserQuestion`: it has `questions` to show as a card.
@@ -1709,7 +1743,9 @@ impl App {
                 KeyCode::Char('t') if self.screen == Screen::Thread => self.toggle_tools(),
                 KeyCode::Char('t') => self.open_import(),
                 KeyCode::Char('p') => self.open_model(),
-                KeyCode::Char('s') if self.screen == Screen::Thread => self.send_with(true),
+                KeyCode::Char('s') if self.screen == Screen::Thread => {
+                    self.send_mode(Some(self.other_mode()))
+                }
                 KeyCode::Char('e') if self.screen == Screen::Thread => self.scroll = 0,
                 KeyCode::Char('u') if self.screen == Screen::Thread => {
                     self.scroll += (self.view_h / 2).max(1)
@@ -2178,11 +2214,21 @@ impl App {
             MouseEventKind::ScrollDown => false,
             MouseEventKind::Down(MouseButton::Left) => {
                 let at = Position::new(m.column, m.row);
+                self.fx.at = Some(at);
                 self.sel_press(at);
+                self.bar_press(at);
+                self.link_press(at);
                 return self.click(at);
             }
+            MouseEventKind::Drag(MouseButton::Left) if self.fx.drag => {
+                return self.bar_drag(m.row);
+            }
             MouseEventKind::Drag(MouseButton::Left) => return self.sel_drag(m),
-            MouseEventKind::Up(MouseButton::Left) => return self.sel_release(),
+            MouseEventKind::Up(MouseButton::Left) => {
+                self.fx.drag = false;
+                self.sel_release();
+                return self.link_release(Position::new(m.column, m.row));
+            }
             _ => return,
         };
         match self.overlay.take() {
@@ -2291,9 +2337,7 @@ impl App {
                 }
             }
             Some(Hit::Bar(row)) => {
-                let h = self.view_h.max(2);
-                let max = self.anchor.1.saturating_sub(h);
-                self.scroll = max * h.saturating_sub(1 + row) / (h - 1);
+                self.scroll = feel::bar_scroll(row, self.view_h.max(2), self.anchor.1);
             }
             Some(Hit::Mode) => self.cycle_mode(),
             Some(Hit::Model) => self.open_model(),
@@ -2339,6 +2383,7 @@ impl App {
                     self.card_out(out);
                 }
             }
+            Some(Hit::Key(id)) => self.key_act(id),
             Some(Hit::Diff(a)) => self.diff_act(a),
             Some(Hit::SettingsClose) => self.overlay = None,
             Some(Hit::SettingsRow(i)) => {
@@ -2613,9 +2658,14 @@ impl App {
         }
     }
 
-    /// Enter (`steer`: ctrl+s). A thread in a turn queues the message, or with `steer` has the turn
-    /// cut short for it; an idle one just starts a turn.
+    /// `/steer`: the turn is cut short for the message, whatever Enter does.
     fn send_with(&mut self, steer: bool) {
+        self.send_mode(steer.then_some("steer"))
+    }
+
+    /// Enter (`forced`: ctrl+s, `/steer`). A thread in a turn has the message steer it (the turn is
+    /// cut short for it) or queued, as Enter does (Settings); an idle one just starts a turn.
+    fn send_mode(&mut self, forced: Option<&'static str>) {
         let Some(id) = self.current.clone() else {
             return;
         };
@@ -2653,10 +2703,11 @@ impl App {
             files,
             raw,
             chips,
-            mode: match (steer, busy) {
-                (true, _) => "steer",
-                (false, true) => self.enter_mode(),
-                (false, false) => "auto",
+            mode: match (forced, busy) {
+                (Some(m), true) => m,
+                (Some("steer"), false) => "steer",
+                (Some(_), false) | (None, false) => "auto",
+                (None, true) => self.enter_mode(),
             },
         });
     }
@@ -2664,6 +2715,11 @@ impl App {
     /// What Enter does with a message for a thread in a turn.
     fn enter_mode(&self) -> &'static str {
         if self.steer { "steer" } else { "queue" }
+    }
+
+    /// What ctrl+s does: the other one.
+    fn other_mode(&self) -> &'static str {
+        if self.steer { "queue" } else { "steer" }
     }
 
     /// The send the last frame showed. A failure takes the message off the screen again and puts

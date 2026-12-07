@@ -994,8 +994,8 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
     for want in ["58K / 256K", "5h ▓▓▓░ 75% ↻1h12m · 7d 18%"] {
         assert!(head.contains(want), "{want}\n{wide}");
     }
-    // The cost and the energy are not header chips any more.
-    assert!(!head.contains('$') && !head.contains("Wh"), "{wide}");
+    // The cost is not a header chip; the energy estimate is, at 100 columns and more.
+    assert!(!head.contains('$') && head.contains("~3.0 Wh"), "{wide}");
     assert!(!wide.contains("opus") && !wide.contains("limit"), "{wide}");
     // The tokens the turn has added to the context.
     assert!(
@@ -1554,24 +1554,38 @@ fn what_you_read_stays_put_while_news_arrives_and_is_counted() {
 }
 
 #[test]
-fn enter_queues_in_a_turn_ctrl_s_steers_and_an_idle_thread_just_sends() {
+fn enter_steers_in_a_turn_ctrl_s_queues_and_an_idle_thread_just_sends() {
     let (mut a, _l) = app();
     let id = "6600ff66-1";
     open(&mut a, id, State::Running);
-    a.input = "next step".into();
+    a.input = "no, this instead".into();
     a.key(key(KeyCode::Enter));
     let j = a.job.take().unwrap();
-    assert_eq!((j.mode, j.text.as_str()), ("queue", "next step"));
-    assert!(a.sent.is_empty(), "a queued message is not shown as sent");
+    assert_eq!((j.mode, j.text.as_str()), ("steer", "no, this instead"));
     assert!(a.input.is_empty());
-    a.input = "no, this instead".into();
+    a.input = "next step".into();
+    a.key(ctrl('s'));
+    assert_eq!(a.job.take().unwrap().mode, "queue");
+    assert!(a.sent.is_empty(), "a queued message is not shown as sent");
+    let text = render(&mut a, 45, 20);
+    assert!(
+        text.contains("Esc Esc:stop │ Enter:steer │ Ctrl+s:queue"),
+        "{text}"
+    );
+    // Settings can swap them back: Enter queues, ctrl+s steers.
+    a.set_field("follow_up", "queue");
+    a.input = "later".into();
+    a.key(key(KeyCode::Enter));
+    assert_eq!(a.job.take().unwrap().mode, "queue");
+    a.input = "now".into();
     a.key(ctrl('s'));
     assert_eq!(a.job.take().unwrap().mode, "steer");
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("Esc Esc:stop │ Ctrl+s:steer │ Enter:queue"),
+        text.contains("Esc Esc:stop │ Enter:queue │ Ctrl+s:steer"),
         "{text}"
     );
+    a.set_field("follow_up", "steer");
 
     open(&mut a, "6600ff66-2", State::Idle);
     a.input = "hello".into();
@@ -2734,14 +2748,14 @@ fn clicking_the_caption_cycles_the_permission_mode() {
     let text = render(&mut a, 40, 20);
     click_on(&mut a, &text, "claude · default");
     assert_eq!(a.mode, "acceptEdits");
-    // The key hint on the right is not a button; grok has no modes.
+    // The key hint of the footer is a button too: the next mode. Grok has no modes.
     let text = render(&mut a, 80, 24);
     click_on(&mut a, &text, "Shift+Tab");
-    assert_eq!(a.mode, "acceptEdits");
+    assert_eq!(a.mode, "auto");
     a.claude = false;
     let text = render(&mut a, 40, 20);
     click_on(&mut a, &text, "grok · acp");
-    assert_eq!(a.mode, "acceptEdits");
+    assert_eq!(a.mode, "auto");
     // In a thread it is a call to ripd.
     let (mut a, l) = app();
     let rx = answering(l, json!({}));
@@ -3082,7 +3096,7 @@ fn the_prompt_box_carries_its_caption_and_the_footer_drops_hints_that_do_not_fit
     let foot = rows_of(&text).pop().unwrap();
     assert!(
         foot.trim().starts_with(
-            "Esc Esc:stop │ Ctrl+s:steer │ Enter:queue │ Ctrl+t:tools │ Shift+Tab:mode"
+            "Esc Esc:stop │ Enter:steer │ Ctrl+s:queue │ Ctrl+t:tools │ Shift+Tab:mode"
         ),
         "{foot:?}"
     );

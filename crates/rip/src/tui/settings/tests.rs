@@ -306,7 +306,7 @@ fn each_setting_acts_and_is_kept_in_the_config() {
 
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Enter);
-    assert!(a.steer && saved(&a, "follow_up").as_deref() == Some("steer"));
+    assert!(!a.steer && saved(&a, "follow_up").as_deref() == Some("queue"));
 
     press(&mut a, KeyCode::Down);
     press(&mut a, KeyCode::Left);
@@ -349,7 +349,7 @@ fn what_was_kept_is_loaded_at_the_next_start() {
     )
     .unwrap();
     a.load_settings();
-    assert_eq!((a.scroll_lines, a.steer), (STEP, false));
+    assert_eq!((a.scroll_lines, a.steer), (STEP, true));
 }
 
 #[test]
@@ -360,11 +360,11 @@ fn follow_up_sets_what_enter_sends_to_a_working_thread() {
     a.threads = vec![thread(State::Running, None)];
     a.input = "one more thing".into();
     a.send_with(false);
-    assert_eq!(a.job.take().unwrap().mode, "queue");
-    a.set_field("follow_up", "steer");
+    assert_eq!(a.job.take().unwrap().mode, "steer");
+    a.set_field("follow_up", "queue");
     a.input = "one more thing".into();
     a.send_with(false);
-    assert_eq!(a.job.take().unwrap().mode, "steer");
+    assert_eq!(a.job.take().unwrap().mode, "queue");
 }
 
 #[test]
@@ -445,7 +445,7 @@ fn layer_over_a_thread_at_100x32() {
         "│    Scroll lines                                                     3 ›  │",
         "│                                                                          │",
         "│  Editor & Input ───────────────────────────────────────────────────────  │",
-        "│    Follow-up while working                                      queue ›  │",
+        "│    Follow-up while working                                      steer ›  │",
         "│    Permission mode (new)                                         auto ›  │",
         "│    Agent (new threads)                                         claude ›  │",
         "│                                                                          │",
@@ -503,7 +503,7 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
         "│    Scroll lines                      3 ›  │",
         "│                                           │",
         "│  Editor & Input ────────────────────────  │",
-        "│    Follow-up while working       queue ›  │",
+        "│    Follow-up while working       steer ›  │",
         "│    Permission mode (new)          auto ›  │",
         "│  ❯ Agent (new threads)          claude ›  │",
         "│                                           │",
