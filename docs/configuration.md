@@ -54,7 +54,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `eco_mix` | `auto`, `USA`, `WOR`, `POL` | `auto` | ripd | electricity mix of the estimate: the provider's own, USA, world average, Poland |
 | `routine_tz` | an IANA zone | unset | ripd | zone for `--at` routines without `--tz`; not in Settings, so edit the file |
 
-Keys read by ripd (`auto_title`, `auto_resume`, `snapshots`, `auto_archive_days`, `worktree_ttl_days`, `eco_mix`) are stored in **ripd's** config, on the machine running ripd. When the TUI is connected to a remote host, it changes them there. The other keys stay in the config of the machine running the TUI.
+Keys read by ripd (`auto_title`, `auto_resume`, `snapshots`, `auto_archive_days`, `worktree_ttl_days`, `eco_mix`, `rx_wrap`) are stored in **ripd's** config, on the machine running ripd. When the TUI is connected to a remote host, it changes them there. The other keys stay in the config of the machine running the TUI.
 
 ## Themes
 

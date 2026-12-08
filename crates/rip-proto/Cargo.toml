@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+description = "Protocol types, paths and config shared by ripperdoc's rip and ripd"
 
 [dependencies]
 serde = { version = "1.0.229", features = ["derive"] }

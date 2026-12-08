@@ -13,7 +13,7 @@
 
 ## Screenshots (TUI changes)
 
-<!-- One at 45 columns and one at 120 columns. Note the theme (terminal / cyberpunk). -->
+<!-- One at 45 columns and one at 120 columns. Note the theme (e.g. ripperdoc / terminal). -->
 
 | 45 columns | 120 columns |
 | --- | --- |

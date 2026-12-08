@@ -33,7 +33,7 @@ In Rex, `[open]` on a card (or `Alt+t`, which takes the card you jumped to, else
 
 ## Keys
 
-These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply; `/help` groups the same list by what the keys do (Conversation, Navigation, Threads, Panes, Settings). The footer, `/help` and this page all come from that list.
+These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply; `/help` groups the same list by what the keys do (Conversation, Navigation, Threads, Panes, Settings and more), followed by the commands. The footer, `/help` and this page all come from that list.
 
 ### Prompt
 
@@ -69,6 +69,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Enter` | open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same) |
 | `Ctrl+t` | expand or fold all tool calls and subagents (footer: `expand tools` / `fold tools`) |
 | `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
+| `F4` | the last image of the thread, full screen (`/image`) |
 | `Alt+o` `Alt+v` `Alt+p` `Alt+l` | pop out into the drawer: the diff, the file of the last tool call, this thread, its log (`/pop`) |
 | `Alt+t` | the terminal of a command card in the drawer, or put it away |
 | click | a tool line opens the full output of its turn (`/output`); `[Copy]` copies a code block; `[stop]` stops the turn |
@@ -149,7 +150,7 @@ A section lists eight threads; the quiet ones after them fold under `+ N more` (
 
 - **Keys**: `Ctrl+b` gives the sidebar the arrows: `↑↓` `PgUp` `PgDn` `Home` `End` move, `Enter` opens the thread, `Esc` gives the keys back to the prompt (typing does too). A click on a row opens it, the wheel over the column scrolls it (not the transcript).
 - **Programs**: when the open thread belongs to an [Orchestrate](#orchestrate) program, the first row is the program (`slug  working/total`); a click on it opens its program view.
-- **When it is there**: hidden with a single thread. It opens by itself when a child thread appears under the open thread or an Orchestrate program starts, on a terminal of 100 columns or more; on 60 to 99 columns only `Ctrl+b` shows it (24 to 26 columns wide), and under 60 the key says so. After you hide it on a thread (or on Home) it does not open again by itself there; `Ctrl+b` brings it back.
+- **When it is there**: hidden with a single thread. It opens by itself when a child thread appears under the open thread or an Orchestrate program starts, on a terminal of 100 columns or more; on 60 to 99 columns only `Ctrl+b` shows it (a third of the width, 24 to 30 columns), and under 60 the key says so. After you hide it on a thread (or on Home) it does not open again by itself there; `Ctrl+b` brings it back.
 - **Data**: the thread list the TUI already follows and the activity ripd sends for running threads. Nothing is polled. Threads of other hosts are listed too.
 
 It replaces the Lineage pane that `rx` used to open in Rex. `Ctrl+b` is no longer "cursor back" in the prompt; `←` does that.
@@ -184,6 +185,7 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/steer TEXT` | yes | send TEXT into the running turn (`Ctrl+s`) |
 | `/queue [clear]` | yes | the queued messages; `clear` drops them |
 | `/diff` | yes | what the thread changed, per turn (`F3`) |
+| `/image` | yes | the last image of the thread, full screen (`F4`) |
 | `/undo` | yes | the diff view on the last turn; `u` puts it back |
 | `/pop [diff \| file PATH \| thread \| log]` | yes | show it in the drawer under the TUI (`Alt+o` `v` `p` `l`) |
 | `/fork [TURN]` | yes | a new thread from this conversation |

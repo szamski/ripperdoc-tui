@@ -5,15 +5,17 @@
   </picture>
 </p>
 
-<!-- The tagline lives in one constant: TAGLINE in crates/rip/src/tui/logo.rs (a test checks this line). -->
+<!-- The tagline lives in one constant: TAGLINE in crates/rip/src/tui/logo.rs (a test checks this line). `uv run scripts/readme_header.py` renders the animated header. -->
 <p align="center"><b>Many agents. One nervous system.</b></p>
 
-# Ripperdoc_TUI
+# Ripperdoc
 
 Ripperdoc runs many coding-agent threads (Claude Code, Grok, any ACP agent) side by side and tells you which one needs you.
 It has two parts. `ripd` is a daemon that owns the agent processes, keeps every thread in SQLite and survives restarts.
 `rip` is the client: a terminal UI that works from 40 columns, so from a phone, plus a CLI for scripts.
 One `ripd` runs per machine, and one `rip` can follow several machines at once.
+
+Website and docs: [www.ripperdoc.dev](https://www.ripperdoc.dev).
 
 <img src="docs/assets/banner.png" width="100%" alt="RIPPERDOC: TUI and daemon for Claude Code and Grok agents">
 
@@ -29,6 +31,8 @@ One `ripd` runs per machine, and one `rip` can follow several machines at once.
 - **Routines**: agent tasks on a schedule or from a webhook. A turn stopped by a usage limit resumes when the limit resets.
 - **Several machines**: `rip host invite` / `rip host link` (or `add`), `--host`, `--all-hosts`, one merged thread list in the TUI, and agents that delegate a thread to another machine.
 - **Rex integration**: a key mode, program status and resume, the `rx` command wrapper, Rex mobile at ~45 columns, `rip watch` and per-thread status records for notifications on every Rex client, and `contrib/rex/rip.lua` actions (open, send, approve).
+- **Orchestrate**: `Ctrl+o` starts a coordinator thread that runs a program of worker threads, with an inbox and gates; `rip orch` is its bookkeeping.
+- **Share a Rex terminal**: `rip share` lets a thread read your terminal; typing into it asks you first.
 - **Themes**: `ripperdoc` (the default), `terminal` (your terminal's own colours), `cyberpunk` and a dozen more.
 - **T3 Code import**: threads with their history, and scheduled tasks.
 
@@ -121,5 +125,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports should include `rip doctor -
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
 
-Created in [T3 Code](https://t3.codes). Brand assets (wordmark, the `R` glyph, app icon, banner) are in [docs/assets](docs/assets).
-`uv run scripts/readme_header.py` renders the animated header.
+Brand assets (wordmark, the `R` glyph, app icon, banner) are in [docs/assets](docs/assets).
