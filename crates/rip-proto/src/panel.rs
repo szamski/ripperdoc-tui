@@ -14,7 +14,8 @@ pub struct GitInfo {
 }
 
 /// `agent.tail`: `path` is the `output_file` one of the thread's own tool results named.
-/// `offset` is where the last answer ended; without it the answer is the end of the file.
+/// `offset` is where the last answer ended; without it the answer starts at the beginning of the
+/// file (the end of one too big to read whole).
 #[derive(Debug, Serialize, Deserialize)]
 pub struct AgentParams {
     pub thread: ThreadId,
@@ -23,14 +24,17 @@ pub struct AgentParams {
     pub offset: Option<u64>,
 }
 
-/// A line of what a subagent did. `kind`: `prompt`, `text`, `tool` (`name`, `text` its argument),
-/// `result` or `error` (`text` what came back).
+/// A line of what a subagent did. `kind`: `prompt`, `text`, `thinking`, `tool` (`name`, `text` its
+/// argument, `input` the whole input), `result` or `error` (`text` what came back).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentLine {
     pub kind: String,
     #[serde(default)]
     pub name: String,
     pub text: String,
+    /// The input of a `tool` (strings cut at what a line keeps); `null` from an older ripd.
+    #[serde(default)]
+    pub input: serde_json::Value,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -43,4 +47,8 @@ pub struct AgentTail {
     pub fresh: bool,
     /// Earlier work was left out of a `fresh` answer.
     pub skipped: bool,
+    /// The size of the file at this answer: more than `offset` says the answer was cut at what one
+    /// answer holds, and the next ask has the rest.
+    #[serde(default)]
+    pub len: u64,
 }

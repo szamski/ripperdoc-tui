@@ -112,6 +112,41 @@ fn a_picture_fits_the_width_and_the_height_and_is_never_enlarged() {
 }
 
 #[test]
+fn the_zoomed_picture_is_sent_once_at_its_own_size_and_placed_in_the_whole_box() {
+    // Live bug: a 400x200 picture was sent as 400x200 pixels (`ratatui-image`'s `Fit` never
+    // enlarges) and drawn in the top-left of the window, while the hint sat under the full box.
+    let d = dir("zoom");
+    let f = d.join("small.png");
+    png(&f, 400, 200);
+    testing::on(&d);
+    let area = Rect::new(0, 0, 120, 40);
+    let mut buf = Buffer::empty(area);
+    image::view(&mut buf, area, &f);
+    testing::settle();
+    testing::sent();
+    image::view(&mut buf, area, &f);
+    let sent = testing::sent();
+    let (pic, _) = image::zoom(area, (400, 200), (10, 20), 9);
+    assert_eq!(pic, Rect::new(0, 4, 120, 30));
+    let apc = &sent[0];
+    // The terminal gets the source pixels and the cells of the whole box, and scales them itself.
+    assert!(apc.contains("s=400,v=200,c=120,r=30"), "{apc}");
+    // And its placeholders cover the picture's rect, centred.
+    assert_ne!(buf[(pic.x, pic.y)].symbol(), " ");
+    assert_ne!(buf[(pic.right() - 1, pic.bottom() - 1)].symbol(), " ");
+    assert_eq!(buf[(0, 0)].symbol(), " ");
+}
+
+#[test]
+fn a_cell_size_comes_from_the_report_or_falls_back_to_10_by_20() {
+    assert_eq!(image::cell_px(Some((100, 50, 1800, 1800))), (18, 36));
+    // No report, zeros (Rex before it knows its pixels, ssh, tmux) or less than a pixel per cell.
+    assert_eq!(image::cell_px(None), (10, 20));
+    assert_eq!(image::cell_px(Some((100, 50, 0, 0))), (10, 20));
+    assert_eq!(image::cell_px(Some((0, 0, 800, 600))), (10, 20));
+}
+
+#[test]
 fn the_zoomed_picture_is_as_large_as_fits_centred_with_its_hint_right_under_it() {
     let font = (10, 20);
     let hint = 9; // `Esc:close`

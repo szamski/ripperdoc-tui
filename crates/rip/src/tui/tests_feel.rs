@@ -1094,7 +1094,7 @@ fn brackets_jump_between_the_users_messages() {
     // (The selected block is framed: the frame is not part of the row.)
     let first_row = |a: &mut App| {
         let row = render(a, 45, 16).lines().nth(1).unwrap().to_string();
-        row.trim_matches(|c: char| c.is_whitespace() || "│┆".contains(c))
+        row.trim_matches(|c: char| c.is_whitespace() || "│┆┌┐└┘[]".contains(c))
             .to_string()
     };
     let mut seen = vec![];

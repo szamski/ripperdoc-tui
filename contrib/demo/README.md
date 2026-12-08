@@ -10,7 +10,7 @@ Format, controls and what is real or simulated: [docs/review-mode.md](../../docs
 | --- | --- |
 | `tour.toml` | the basic life of a thread, with a subagent in the card at the right and its live view (also played headless by `crates/rip/tests/review.rs`) |
 | `commands.toml` | rx background jobs as command cards (one fails), child threads in the sidebar, a pop-out in the drawer (needs Rex for the jobs) |
-| `panels.toml` | many threads in the sidebar (the quiet ones fold under `N more`), many agents in the card (a group of finished ones), an agent's view (140 columns or more) |
+| `panels.toml` | many threads in the sidebar (the quiet ones fold under `N more`), many agents in the card (a group of finished ones), an agent's view and the tools layer (`/output`) with its folds (140 columns or more) |
 | `steer.toml` | steering, queueing, an approval allowed and denied |
 | `keys.toml` | Up and Down through the conversation, the prompt's two focus states, the Alt+h history finder, the bottom pill |
 | `orchestrate.toml` | the `/orchestrate` form and a running program |

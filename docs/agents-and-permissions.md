@@ -81,7 +81,7 @@ After `rm`, the next matching request asks again.
 In a thread, `Ctrl+p` (or `/model`, or a click on the agent/model in the prompt's caption) opens the agent layer. It has three rows:
 
 - **Agent**: the agents ripd found.
-- **Model**: `default`, `opus`, `sonnet`, `haiku`, `fable`.
+- **Model**: `default`, then for each family (Opus, Sonnet, Haiku, Fable) its alias, shown as `Opus (latest)`, and the versions the CLI accepts as full ids (`Opus 5.5` is `claude-opus-5-5`, `Sonnet 5.5`, `Haiku 5.5`, `Fable 5.2`, and the generation before). The list is `CLAUDE_MODELS` in `crates/rip-proto/src/lib.rs`; a model a thread already has that is not in it stays in the row. The same row is in the `New threads` layer of Home (`Ctrl+p` there).
 - **Effort**: `default`, `low`, `medium`, `high`, `xhigh`, `max`.
 
 `←→` change a row, `↑↓` move between rows, `Enter` applies and `Esc` closes. Model and effort apply to Claude only. The thread must be idle, so stop a running turn first.

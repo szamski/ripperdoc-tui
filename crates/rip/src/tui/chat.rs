@@ -4,7 +4,7 @@
 
 use super::{
     App, Screen,
-    blocks::{self, Delivery, THOUGHT_KEY, Thought},
+    blocks::{self, Delivery, REPORTS_KEY, REPORTS_MAX, THOUGHT_KEY, Thought},
     cards::{self, CARD_KEY, Card, Run},
     edits::{self, EDIT_KEY, Edit},
     icons::{self, Icon, icon},
@@ -164,6 +164,8 @@ pub(super) struct Marks {
     pub copies: Vec<(usize, String)>,
     /// The command cards.
     pub cards: Vec<CardRow>,
+    /// The rows of a thread's report whose `[open]` goes to that thread: (row, the thread's id).
+    pub threads: Vec<(usize, String)>,
     /// What a click selects: (first row, rows) of each message, band, tool line, card and thought.
     pub exts: Vec<(usize, usize)>,
 }
@@ -193,6 +195,8 @@ impl Marks {
             row: c.row + by,
             ..c
         }));
+        self.threads
+            .extend(later.threads.into_iter().map(|(l, t)| (l + by, t)));
         self.exts
             .extend(later.exts.into_iter().map(|(l, n)| (l + by, n)));
     }
@@ -550,9 +554,12 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
     sep(out, last, Blk::Tool);
     let id = evs[0].seq;
     let open = c.open != c.unfolded.contains(&id);
+    // The band and its row in `exts`: an open band is one block with what it opened.
+    let mut band = None;
     if !names.is_empty() {
         let mut m = c.marks.borrow_mut();
         m.folds.push((out.len(), id));
+        band = Some((out.len(), m.exts.len()));
         m.exts.push((out.len(), 1));
         drop(m);
         out.push(group_band(&names, evs, (failed, open, growing), c));
@@ -599,6 +606,9 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                     c.marks.borrow_mut().exts.push((from, out.len() - from));
                 }
             }
+        }
+        if let Some((row, i)) = band {
+            c.marks.borrow_mut().exts[i].1 = out.len() - row;
         }
     } else {
         for s in subs {
@@ -821,6 +831,53 @@ fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     c.marks.borrow_mut().exts.push((from, out.len() - from));
 }
 
+/// The thread report a stored message is, if it is one.
+fn report_of(e: &Event) -> Option<rip_proto::orch::ThreadReport<'_>> {
+    (e.kind == EventKind::UserMsg)
+        .then(|| rip_proto::orch::thread_report(e.payload["text"].as_str().unwrap_or_default()))
+        .flatten()
+}
+
+/// How many of `evs` from the first on are thread reports.
+fn report_run(evs: &[Event]) -> usize {
+    evs.iter().take_while(|e| report_of(e).is_some()).count()
+}
+
+/// The reports of finished threads (`evs`, all of them reports): a row each, or with more than
+/// `REPORTS_MAX` one row that opens into them. They are not the person's: no bar, no surface.
+fn reports(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx) {
+    sep(out, last, Blk::Note);
+    let from = out.len();
+    let w = c.w.saturating_sub(IND);
+    let key = REPORTS_KEY | evs[0].seq;
+    let grouped = evs.len() > REPORTS_MAX;
+    let open = c.unfolded.contains(&key);
+    let mut m = c.marks.borrow_mut();
+    if grouped {
+        let failed = evs
+            .iter()
+            .filter(|e| report_of(e).is_some_and(|r| r.failed))
+            .count();
+        m.folds.push((out.len(), key));
+        m.exts.push((out.len(), 1));
+        out.push(blocks::reports_group(evs.len(), failed, w, open));
+    }
+    if !grouped || open {
+        for e in evs {
+            let Some(r) = report_of(e) else { continue };
+            let rows = blocks::report_rows(&r, w, c.unfolded.contains(&e.seq), false);
+            if blocks::report_folds(&r) {
+                m.folds.push((out.len(), e.seq));
+            }
+            m.threads.push((out.len(), r.thread.to_string()));
+            m.exts.push((out.len(), rows.len()));
+            out.extend(rows);
+        }
+    }
+    drop(m);
+    indent(out, from);
+}
+
 /// A message ripd wrote (a notice, a brief): a muted line, or a band that opens on a click. It is
 /// not the person's, so it has no bar and is not a message to jump to or copy.
 fn system(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
@@ -925,8 +982,14 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
             }
             EventKind::UserMsg => {
                 thoughts(out, last, c, evs[i].seq, evs[i].seq);
-                user(out, last, &evs[i], c);
-                i += 1;
+                let n = report_run(&evs[i..]);
+                if n > 0 {
+                    reports(out, last, &evs[i..i + n], c);
+                    i += n;
+                } else {
+                    user(out, last, &evs[i], c);
+                    i += 1;
+                }
             }
             kind => {
                 thoughts(out, last, c, evs[i].seq, evs[i].seq);
@@ -944,39 +1007,6 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
             }
         }
     }
-}
-
-/// What a subagent did (`events`: its prompt, text and tool calls, none of them a child of anything),
-/// as the conversation draws agent work: the user block of the prompt, markdown for the text, and the
-/// tool calls and results as the rows of an opened group. The view of an agent of the card (`panel`)
-/// is made of these.
-pub(super) fn agent_rows(events: &[Event], w: usize) -> Vec<Line<'static>> {
-    let subs = tools::subs(events);
-    let (decided, unfolded, stats, cards) = Default::default();
-    let marks = RefCell::new(Marks::default());
-    let ctx = Ctx {
-        w,
-        all: events,
-        thoughts: &[],
-        decided: &decided,
-        open: true,
-        subs: &subs,
-        now: 0,
-        live: None,
-        tick: 0,
-        busy: false,
-        waiting: false,
-        unfolded: &unfolded,
-        marks: &marks,
-        steer: None,
-        stats: &stats,
-        model: None,
-        cards: &cards,
-        shown: None,
-    };
-    let (mut out, mut last) = (vec![], Blk::None);
-    run(&mut out, &mut last, events, &ctx, false);
-    out
 }
 
 /// `12s`, `2m05s`, `1h02m`.
@@ -1147,6 +1177,10 @@ impl App {
         while cut > 0 && evs[cut - 1].kind == EventKind::AgentText {
             cut -= 1;
         }
+        // A run of reports at the end may still grow into a group.
+        while cut > 0 && report_of(&evs[cut - 1]).is_some() {
+            cut -= 1;
+        }
         let subs = tools::subs(evs);
         let now = self.ripd_now();
         let busy = self.sent.contains_key(&id)
@@ -1294,13 +1328,40 @@ impl App {
         // The messages that wait in the queue, as they will look when they are sent: under the
         // turn they wait for, not above what it is writing.
         let mut queued = vec![];
-        for (i, q) in self
-            .queue
-            .get(&id)
-            .into_iter()
-            .flat_map(|q| &q.items)
-            .enumerate()
-        {
+        let items: &[rip_proto::Queued] = self.queue.get(&id).map_or(&[], |q| &q.items);
+        let mut i = 0;
+        while i < items.len() {
+            let q = &items[i];
+            // Reports of finished threads: a row each (a click still opens the queue), or one
+            // row for many.
+            let run = items[i..]
+                .iter()
+                .take_while(|q| rip_proto::orch::thread_report(&q.text).is_some())
+                .count();
+            if run > 0 {
+                sep(&mut tail, &mut last, Blk::Note);
+                let w = w.saturating_sub(IND);
+                let from = tail.len();
+                if run > REPORTS_MAX {
+                    let failed = items[i..i + run]
+                        .iter()
+                        .filter(|q| {
+                            rip_proto::orch::thread_report(&q.text).is_some_and(|r| r.failed)
+                        })
+                        .count();
+                    tail.push(blocks::reports_group(run, failed, w, false));
+                    queued.push((from, 1, i));
+                } else {
+                    for (k, q) in items[i..i + run].iter().enumerate() {
+                        let r = rip_proto::orch::thread_report(&q.text).unwrap();
+                        queued.push((tail.len(), 1, i + k));
+                        tail.extend(blocks::report_rows(&r, w, false, true));
+                    }
+                }
+                indent(&mut tail, from);
+                i += run;
+                continue;
+            }
             sep(&mut tail, &mut last, Blk::User);
             let chips: Vec<String> = q
                 .attachments
@@ -1316,6 +1377,7 @@ impl App {
             let block = blocks::user_block(&q.text, &chips, w, false, Delivery::Queued, None);
             queued.push((tail.len(), block.len(), i));
             tail.extend(block);
+            i += 1;
         }
         if cache.lines.is_empty() && tail.is_empty() {
             tail.push(Line::styled(" no messages yet", th::MUTED.fg()));
@@ -1327,6 +1389,7 @@ impl App {
         all.add(gmarks.take(), base);
         self.turns = all.users.clone();
         self.group_rows = all.folds.clone();
+        self.thread_rows = all.threads.clone();
         self.code_rows = all.copies.clone();
         self.card_rows = all.cards.clone();
         self.exts = all.exts.clone();

@@ -10,7 +10,7 @@ rip --host mini             # only the host "mini" (see hosts.md)
 
 ## Layout
 
-- **Home**: the logo, a menu (arrows + Enter), the last three threads (finished ones too; a click opens one) and a prompt. From 120 columns the menu stands beside the logo in one box; below that it is under it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
+- **Home**: the logo, a menu (arrows + Enter), the last three threads (finished ones too; a click opens one) and a prompt. The card sits high on the screen: the logo and the tagline centred at its top, under them the menu on the left and the recent threads on the right (stacked under the menu below about 76 columns). A short screen shrinks the logo first, then drops it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
 - **Thread view**: the transcript, a status line, the prompt, and a footer with the keys that work right now. The prompt's border shows `agent · model · effort · mode`. Click the mode to pick one from a list (`Shift+Tab` still steps to the next), or click the agent/model to change them.
 - **Thread sidebar** (`Ctrl+b`): a column of about 30 columns on the left of Home and the thread, like the thread list of a GUI app. See [The thread sidebar](#the-thread-sidebar).
 - **Thread card** (`Alt+a`): on a terminal with 110 columns or more, a card floats at the right of the transcript, like the one in T3 Code's thread view. See [The thread card](#the-thread-card).
@@ -161,7 +161,7 @@ On a terminal of 110 columns or more (what the sidebar leaves of it) the thread 
 - **Machine**: the name of the machine the thread runs on (this one, the `--host` / `--remote` name, or the saved host) and, for a thread on this machine, `Open in editor`: the thread's directory in `$VISUAL` (unless it is a terminal editor such as `vim`), else `code`, else the system opener.
 - **Git**: the branch of the thread's directory and `Changes +N −M`, the lines added and removed since `HEAD` (staged, unstaged and new files). A click on it opens the diff view (`/diff`). ripd answers (`thread.git`), so it is right for threads on other hosts too. It is asked when a thread opens, when a turn ends and when an `Edit`, `Write` or `Bash` call returns; never on a timer.
 - **Agents**: the subagents of the thread, a bounded list. The running ones come first, two lines each (the state spinner, the task, the time, the last tool call), four of them, then `+N more` (a click or `Enter` lists them all, `show fewer` folds them again). The finished ones are a group of their own under `Finished N` (one line each: `✓`, `✕`, the task, the time); it is open by itself when three or fewer finished or nothing runs, folded otherwise, and a click or `Enter` on its header folds or opens it; it too lists four and `+N more`. The header and the `more` rows are rows of the list like the agents (`↑↓` `PgUp` `PgDn` `Home` `End` move over all of them). What does not fit the card (at most 16 lines of the list) scrolls: with the cursor, or with the wheel over the card; `↑ N` in the header and `↓ N more` below say so.
-- **An agent's view**: `Enter` or a click on an agent opens what it did, read-only, in a text layer (`Esc` closes it, `y` copies it as plain text) laid out like the conversation: the task as a message block, its text as markdown, its tool calls and results as the same rows the conversation uses (`⏺ Read  src/db.rs`, `↳ 42 lines`, `✕` for a failure). A foreground agent's view lists its tool calls from the stream (claude does not forward its text). A background agent's tool result names its transcript (`output_file`): while its view is open ripd reads that file from the last offset once a second (`agent.tail`; the first read takes the end of a big file) until the agent ends, and the view shows its prompt, text, tool calls and results.
+- **An agent's view**: `Enter` or a click on an agent opens everything it did, read-only, in a text layer (`Esc` closes it, `y` copies it as plain text), from the start (a running agent's view follows the end; `Home` goes back). It is laid out like the tools layer below: its task as a message block, its text as markdown, its thinking, and each tool call as a header with its input and its result. A foreground agent's view is its prompt (from its `Agent` call) and every event of the stream with its id as `parent` (claude does not forward its text, so these are its tool calls and results). A background agent's tool result names its transcript (`output_file`): while its view is open ripd (`agent.tail`) reads that file from its beginning (a file over 32 MB from its end), in pages of 512 kB that the view asks for one after the other, and then from the last offset once a second until the agent ends.
 
 ## Slash commands
 
@@ -180,7 +180,7 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/mode` | | pick the permission mode (`Shift+Tab`: the next one) |
 | `/tools` | yes | expand or fold the tool calls (`Ctrl+t`) |
 | `/history` | | find an earlier message and reuse it (`Alt+h`) |
-| `/output` | yes | the full output of the tools of the last turn |
+| `/output` | yes | the tools of the last turn in a text layer (also a click on a tool line): each call is a header (the tool and its description, command or path), its input under it (a command as a code block with its real lines, a JSON input as `key: value` with strings unescaped), its result in muted rows; what is long is cut with `⋯ N more lines`, a click on that row opens it, `e` opens or closes every fold, `y` copies the plain text |
 | `/steer TEXT` | yes | send TEXT into the running turn (`Ctrl+s`) |
 | `/queue [clear]` | yes | the queued messages; `clear` drops them |
 | `/diff` | yes | what the thread changed, per turn (`F3`) |
@@ -254,6 +254,8 @@ Every row has one state, shown as the same glyph and colour in every section:
 
 In a coordinator's or a worker's thread, what ripd wrote there (`inbox: 1 new`, a thread's report, the brief the agent started with) is a muted line or a band that opens on a click, never a message with the bar of your own.
 
+A child thread's report to its creator (`[ripd] thread ID (TITLE) finished:` and its answer) is one row in the parent's conversation, `› ✓ Check the config notes · finished  [open]` (`✕ … failed` for one that did not make it): `✓`/`✕` is how it ended, a click (or `Enter` on the selected row) shows the text behind it, `[open]` goes to that thread. One with no text is `↳ ✓ …`. While the parent is busy the reports wait in its queue as `↳ ✓ … · queued` rows (a click opens the queue); more than three in a row are one `› N threads reported` row that opens into them. They never show the `queued · click to steer` line.
+
 ## Completion
 
 The last word of the prompt opens a popup (at most 8 rows, fuzzy match):
@@ -320,7 +322,7 @@ From the shell: `rip send <thread> "look at this" --attach shot.png`.
 
 ## Mouse
 
-The prompt and the conversation take turns having the keys. With the keys the prompt is bright and has a cursor and no placeholder; while you browse (a block selected, or the view scrolled away with an empty prompt) its frame and text are dim, `message` shows and there is no cursor. When the view is off the end of the thread a small pill, `↓ bottom` (or `↓ 3 new` while rows arrive), sits above the prompt: click it, or press `Ctrl+e`. The scrollbar at the right edge is a thin column in the theme's quiet greys, fainter while the view follows the end; a terminal's own scrollbar cannot be used in the alternate screen.
+The prompt and the conversation take turns having the keys. With the keys the prompt is bright and has a cursor and no placeholder; while you browse (a block selected, or the view scrolled away with an empty prompt) its frame and text are dim, `message` shows and there is no cursor. When the view is off the end of the thread a small pill, `↓ bottom` (or `↓ 3 new` while rows arrive), sits above the prompt: click it, or press `Ctrl+e`. The selected block is framed in the margins beside it (`┌┐` above, `│` down both sides, `└┘` below); a band that is open is one block with the rows it opened. When no empty row sits above or below it (blocks of one kind sit together) the corners go on its own first and last row instead, and a block of one row is bracketed `[ ]`, so the frame is always whole. The scrollbar at the right edge is a thin column in the theme's quiet greys, fainter while the view follows the end; a terminal's own scrollbar cannot be used in the alternate screen.
 
 Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options, the caption and the hints of the footer (a hint does what its key does). Drag the scrollbar at the right edge to move through the thread. Drag over the transcript to select and copy text. What a click would hit is lifted under the pointer. To use the terminal's own selection instead, hold Shift (Option on macOS), or turn capture off in Settings (Capture mouse) or with `Ctrl+g` (saved as `mouse=off`); the footer does not list it.
 
@@ -348,7 +350,7 @@ The TUI is built and tested at 45 columns. Some tips:
 - `Alt+n` (or `/next`) jumps to the next thread that needs you.
 - A finger drag scrolls where the terminal turns it into wheel events.
 - At narrow widths the header drops whole items (it never cuts one in half), and the footer shows fewer keys. `?` still lists them all.
-- The logo (64 columns at most, quiet grey) switches to a 44×4 version at 45 columns or less, and to a single line below that.
+- The logo (up to 116 columns, 2×3 sextants in Rex and Ghostty, 2×2 quadrants elsewhere) switches to a 44×4 version at 45 columns or less, and to a single line below that.
 - Rex mobile has no file picker for terminals. Copy files with `rex cp FILE :dir/` from a computer, then attach the host path.
 
 See [rex.md](rex.md#rex-mobile) for the Rex side.

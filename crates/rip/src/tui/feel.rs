@@ -249,6 +249,7 @@ fn hover_look(h: &Hit) -> Option<th::Look> {
         Hit::Pick(_)
         | Hit::Import(_)
         | Hit::Fold(_)
+        | Hit::ViewFold(_)
         | Hit::Queued(_)
         | Hit::Approval(_)
         | Hit::AskOpt(_)
@@ -266,6 +267,7 @@ fn hover_look(h: &Hit) -> Option<th::Look> {
         Hit::Tool(_)
         | Hit::Copy(_)
         | Hit::Open(_)
+        | Hit::Thread(_)
         | Hit::Url(_)
         | Hit::Mode
         | Hit::Model

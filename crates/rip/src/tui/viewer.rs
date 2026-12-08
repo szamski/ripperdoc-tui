@@ -5,6 +5,7 @@
 
 use super::{
     App, Hit, Overlay, STEP, lists, theme as th,
+    toolview::{self, Rows},
     ui::{bar, clip, foot_hints, wrap},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -18,6 +19,7 @@ use ratatui::{
 };
 use rip_proto::{Event, EventKind, is_whole};
 use std::{
+    collections::HashSet,
     io::Write,
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -37,10 +39,12 @@ pub(super) struct Viewer {
     h: usize,
     pub note: String,
     /// What the layer draws instead of `text` (which is then what `y` copies): the events of an
-    /// agent's work, laid out as the conversation lays out agent work (`chat::agent_rows`), with
-    /// the rows kept for the width they were made for.
+    /// agent's work, laid out by `toolview`, with the rows kept for the width they were made for.
     pub src: Option<Vec<Event>>,
-    rich: Option<(usize, Vec<Line<'static>>)>,
+    rich: Option<(usize, Rows)>,
+    /// The folds the person opened (`toolview` keys), and whether `e` opened all of them.
+    open: HashSet<String>,
+    all: bool,
 }
 
 impl Viewer {
@@ -54,6 +58,23 @@ impl Viewer {
             note: String::new(),
             src: None,
             rich: None,
+            open: HashSet::new(),
+            all: false,
+        }
+    }
+
+    /// The fold on row `row` of the rich rows, opened or closed.
+    fn flip(&mut self, row: usize) {
+        let key = self
+            .rich
+            .as_ref()
+            .and_then(|(_, r)| r.folds.iter().find(|(i, _)| *i == row))
+            .map(|(_, k)| k.clone());
+        if let Some(k) = key {
+            if !self.open.remove(&k) {
+                self.open.insert(k);
+            }
+            self.rich = None;
         }
     }
 
@@ -68,7 +89,7 @@ impl Viewer {
 
     /// The view shows the last row (a live layer then keeps following the text as it grows).
     pub fn at_end(&self) -> bool {
-        self.top >= self.max()
+        self.total > 0 && self.top >= self.max()
     }
 }
 
@@ -251,10 +272,16 @@ impl App {
             self.status = "no tool output in this turn".into();
             return;
         }
-        self.overlay = Some(Overlay::Viewer(Viewer::new(
-            &format!("Tools · turn {}", turn.max(1)),
-            text,
-        )));
+        let mut v = Viewer::new(&format!("Tools · turn {}", turn.max(1)), text);
+        // What the layer draws: the calls and results of the turn (a subagent's keep their parent).
+        v.src = Some(
+            evs[from..to]
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::ToolCall | EventKind::ToolResult))
+                .cloned()
+                .collect(),
+        );
+        self.overlay = Some(Overlay::Viewer(v));
     }
 
     pub(super) fn viewer_key(&mut self, mut v: Viewer, k: KeyEvent) -> Option<Viewer> {
@@ -275,6 +302,11 @@ impl App {
             KeyCode::Char('y') => {
                 let n = self.copy_out(&v.text);
                 v.note = format!("copied {n} lines");
+            }
+            // Every fold open, or every fold as it was.
+            KeyCode::Char('e') if v.src.is_some() => {
+                v.all = !v.all;
+                v.rich = None;
             }
             _ => {}
         }
@@ -309,11 +341,19 @@ impl App {
                 let inner = w.saturating_sub(2);
                 let shown: Vec<Line> = if let Some(src) = &v.src {
                     if v.rich.as_ref().is_none_or(|(rw, _)| *rw != inner) {
-                        v.rich = Some((inner, super::chat::agent_rows(src, inner)));
+                        v.rich = Some((inner, toolview::rows(src, inner, &v.open, v.all)));
                     }
-                    let rows = v.rich.as_ref().map_or(&[][..], |(_, r)| r);
+                    let rows = v.rich.as_ref().map_or(&[][..], |(_, r)| &r.lines[..]);
                     (v.total, v.h) = (rows.len(), body.height as usize);
                     v.top = v.top.min(v.max());
+                    // The fold rows in view are buttons.
+                    for (r, _) in v.rich.iter().flat_map(|(_, r)| &r.folds) {
+                        if (v.top..v.top + v.h).contains(r) {
+                            let at = Rect::new(body.x, body.y + (r - v.top) as u16, body.width, 1);
+                            self.hit(at, Hit::ViewFold(*r));
+                        }
+                    }
+                    let rows = v.rich.as_ref().map_or(&[][..], |(_, r)| &r.lines[..]);
                     rows.iter()
                         .skip(v.top)
                         .take(v.h)
@@ -343,7 +383,17 @@ impl App {
                 let right = format!("{}/{}", (v.top + v.h).min(v.total), v.total);
                 head_row(f, self, head, &v.title, &right);
                 f.render_widget(Paragraph::new(shown), body);
-                let line = if v.note.is_empty() {
+                let line = if v.note.is_empty() && v.src.is_some() {
+                    foot_hints(
+                        &[
+                            ("Esc", "close"),
+                            ("↑↓", "scroll"),
+                            ("e", "unfold all"),
+                            ("y", "copy"),
+                        ],
+                        w,
+                    )
+                } else if v.note.is_empty() {
                     foot_hints(&[("Esc", "close"), ("↑↓", "scroll"), ("y", "copy")], w)
                 } else {
                     Line::styled(
@@ -359,6 +409,13 @@ impl App {
                 self.overlay = Some(Overlay::Rows(r));
             }
             o => self.overlay = o,
+        }
+    }
+
+    /// A click on a fold row of the layer.
+    pub(super) fn view_fold(&mut self, row: usize) {
+        if let Some(Overlay::Viewer(v)) = &mut self.overlay {
+            v.flip(row);
         }
     }
 

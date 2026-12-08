@@ -9,6 +9,7 @@
 //! while a message has not been delivered.
 
 use super::{
+    cards::OPEN,
     chat::{IND, duration},
     icons::{Icon, icon},
     layout::{band_line, left_bar_block, pad_x, raised_block},
@@ -19,7 +20,7 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
-use rip_proto::orch::{COORDINATOR_PROMPT, NOTICE, WORKER_PROMPT};
+use rip_proto::orch::{COORDINATOR_PROMPT, NOTICE, ThreadReport, WORKER_PROMPT};
 use std::time::Duration;
 use unicode_width::UnicodeWidthStr;
 
@@ -36,6 +37,10 @@ pub(super) enum Delivery {
 
 /// The fold key of a thought, apart from the keys of tool groups (those are event numbers).
 pub(super) const THOUGHT_KEY: u64 = 1 << 62;
+/// The fold key of a group of thread reports (`REPORTS_KEY | seq of the first`).
+pub(super) const REPORTS_KEY: u64 = 1 << 60;
+/// More reports than this in a row fold into one `N threads reported` row.
+pub(super) const REPORTS_MAX: usize = 3;
 
 /// What the agent thought before event `at` (the one that came after it): how long, and what of it
 /// we saw (ripd stores no thinking, so this is a record of the stream).
@@ -83,6 +88,82 @@ pub(super) fn system_block(text: &str, w: usize, open: bool) -> Vec<Line<'static
         out.extend(thinking_body(body, w, usize::MAX));
     }
     out
+}
+
+/// The report of a thread that ended a turn (ripd's `[ripd] thread ID (TITLE) finished:` message to
+/// its creator) as one row: `↳ ✓ Check the config notes · finished`, with `[open]` at the right end
+/// (the thread). One with a report to read is a band (`›` for `↳`) that opens on a click, the text
+/// behind a dim bar. `queued`: it has not been delivered yet, and there is nothing to open or fold.
+pub(super) fn report_rows(
+    r: &ThreadReport,
+    w: usize,
+    open: bool,
+    queued: bool,
+) -> Vec<Line<'static>> {
+    let body = r.body.trim();
+    let fold = !queued && report_folds(r);
+    let (glyph, color, verb) = if r.failed {
+        (Icon::Cross, th::ERROR, "failed")
+    } else {
+        (Icon::Check, th::OK, "finished")
+    };
+    // No title: the id, short.
+    let title = match r.title.trim() {
+        "" => r
+            .thread
+            .rsplit('/')
+            .next()
+            .unwrap_or(r.thread)
+            .chars()
+            .take(8)
+            .collect(),
+        t => t.to_string(),
+    };
+    let button = if queued { "" } else { OPEN };
+    let tail = if queued { " · queued" } else { "" };
+    // The row is `› ` or `↳ `, the glyph, the title, the verb and the button, with the title cut.
+    let fixed = 2 + 2 + 3 + verb.width() + tail.width() + button.width() + 1;
+    let title = clip(&title, w.saturating_sub(fixed).max(4));
+    let mut spans = vec![
+        Span::styled(icon(glyph), color.fg()),
+        Span::raw(" "),
+        Span::styled(title, th::TEXT.fg()),
+        Span::styled(format!(" · {verb}{tail}"), th::MUTED.fg()),
+    ];
+    let used: usize = spans.iter().map(Span::width).sum();
+    let room = w.saturating_sub(2);
+    if !button.is_empty() && room > used + button.width() {
+        spans.push(Span::raw(" ".repeat(room - used - button.width())));
+        spans.push(Span::styled(button, th::FAINT.fg()));
+    }
+    let mut out = vec![if fold {
+        band_line(spans, w, 0, open)
+    } else {
+        spans.insert(0, Span::styled("↳ ", th::MUTED.fg()));
+        Line::from(spans)
+    }];
+    if fold && open {
+        out.extend(thinking_body(body, w, usize::MAX));
+    }
+    out
+}
+
+/// Is there a report to read behind the row of `r` (a band that opens)?
+pub(super) fn report_folds(r: &ThreadReport) -> bool {
+    !r.body.trim().is_empty()
+}
+
+/// `› 5 threads reported · 1 failed`: more than `REPORTS_MAX` reports in a row as one band, which
+/// opens (a click) into the rows of `report_rows`.
+pub(super) fn reports_group(n: usize, failed: usize, w: usize, open: bool) -> Line<'static> {
+    let mut spans = vec![Span::styled(
+        format!("{n} threads reported"),
+        th::MUTED.fg().bold(),
+    )];
+    if failed > 0 {
+        spans.push(Span::styled(format!(" · {failed} failed"), th::ERROR.fg()));
+    }
+    band_line(spans, w, 0, open)
 }
 
 /// Is `text` (see `system_block`) long enough to be a band that opens?

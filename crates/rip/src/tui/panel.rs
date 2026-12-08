@@ -69,7 +69,7 @@ const LEAST_H: u16 = 14;
 /// How often the open view of a running background agent asks for more.
 const TAIL_EVERY: Duration = Duration::from_secs(1);
 /// Lines of a transcript the view keeps (the oldest go).
-const KEEP: usize = 2000;
+const KEEP: usize = 50_000;
 /// Tools that change the work tree: their result is a reason to look at git again.
 const WRITES: [&str; 5] = ["Edit", "MultiEdit", "Write", "NotebookEdit", "Bash"];
 /// A command in `$VISUAL` that is a terminal program cannot be started from here.
@@ -136,6 +136,8 @@ struct View {
     last: Option<Instant>,
     /// The agent had ended at the last question: one more was asked and no more are needed.
     closed: bool,
+    /// The last answer was cut at what one holds: the next ask has the rest, at once.
+    more: bool,
     /// Why the transcript cannot be read.
     err: Option<String>,
     /// Events of the thread the text was made from.
@@ -264,8 +266,8 @@ fn indent(text: &str, by: usize, lines: usize) -> String {
     out.join("\n")
 }
 
-/// A transcript as the text layer reads it: a heading per tool call, what came back and what the
-/// agent said under it, indented.
+/// A transcript as plain text, what the layer copies: a heading per tool call, what came back and
+/// what the agent said under it, indented.
 fn transcript(lines: &[AgentLine], skipped: bool) -> String {
     let mut out = String::new();
     if skipped {
@@ -273,36 +275,54 @@ fn transcript(lines: &[AgentLine], skipped: bool) -> String {
     }
     for l in lines {
         match l.kind.as_str() {
-            "prompt" => out.push_str(&format!("Task\n{}\n\n", indent(&l.text, 2, 8))),
+            "prompt" => out.push_str(&format!("Task\n{}\n\n", indent(&l.text, 2, usize::MAX))),
             "text" => out.push_str(&format!("{}\n\n", indent(&l.text, 2, usize::MAX))),
-            "tool" => out.push_str(&format!(
-                "▸ {}  {}\n",
-                l.name,
-                clip(&l.text.replace('\n', " "), 300)
+            "thinking" => {
+                out.push_str(&format!("Thinking\n{}\n\n", indent(&l.text, 2, usize::MAX)))
+            }
+            "tool" => out.push_str(&format!("▸ {}  {}\n", l.name, l.text.replace('\n', " "))),
+            "error" => out.push_str(&format!(
+                "{}\n",
+                indent(&format!("✕ {}", l.text), 4, usize::MAX)
             )),
-            "error" => out.push_str(&format!("{}\n", indent(&format!("✕ {}", l.text), 4, 4))),
-            _ => out.push_str(&format!("{}\n", indent(&l.text, 4, 4))),
+            _ => out.push_str(&format!("{}\n", indent(&l.text, 4, usize::MAX))),
         }
     }
     out
 }
 
-/// What the stream has of an agent whose own work does not come through it: its tool calls (and
-/// their results), as events with no parent so that the conversation's rows draw them.
+/// What the stream has of an agent whose own work does not come through it: the prompt of its
+/// `Agent` call and everything with its id as `parent` (its tool calls and their results, and its
+/// text where the stream has it), as events with no parent so that `toolview` draws them.
 fn call_events(evs: &[Event], agent: &str) -> Vec<Event> {
-    let note = Event {
+    let info = |message: &str| Event {
         thread: String::new(),
         seq: 0,
         ts: 0,
         kind: EventKind::Info,
-        payload: json!({"message": "The text of this agent is not in the stream; these are its tool calls."}),
+        payload: json!({"message": message}),
     };
-    std::iter::once(note)
+    let prompt = evs
+        .iter()
+        .find(|e| e.kind == EventKind::ToolCall && e.payload["id"] == agent)
+        .and_then(|e| e.payload["input"]["prompt"].as_str())
+        .map(|text| Event {
+            kind: EventKind::UserMsg,
+            payload: json!({"text": text}),
+            ..info("")
+        });
+    prompt
+        .into_iter()
+        .chain([info(
+            "The text of this agent is not in the stream; these are its tool calls.",
+        )])
         .chain(
             evs.iter()
                 .filter(|e| {
-                    matches!(e.kind, EventKind::ToolCall | EventKind::ToolResult)
-                        && e.payload["parent"] == agent
+                    matches!(
+                        e.kind,
+                        EventKind::ToolCall | EventKind::ToolResult | EventKind::AgentText
+                    ) && e.payload["parent"] == agent
                 })
                 .map(|e| {
                     let mut e = e.clone();
@@ -364,13 +384,22 @@ fn tail_events(thread: &str, lines: &[AgentLine], skipped: bool) -> Vec<Event> {
         match l.kind.as_str() {
             "prompt" => push(EventKind::UserMsg, json!({"text": l.text})),
             "text" => push(EventKind::AgentText, json!({"text": l.text, "whole": true})),
+            "thinking" => push(
+                EventKind::Info,
+                json!({"message": l.text, "thinking": true}),
+            ),
             "tool" => {
                 let id = format!("t{n}");
                 waiting.push_back(id.clone());
-                // `brief` finds the argument under `command`.
+                // An older ripd sends the argument alone: `brief` finds it under `command`.
+                let input = if l.input.is_null() {
+                    json!({"command": l.text})
+                } else {
+                    l.input.clone()
+                };
                 push(
                     EventKind::ToolCall,
-                    json!({"id": id, "name": l.name, "input": {"command": l.text}}),
+                    json!({"id": id, "name": l.name, "input": input}),
                 );
             }
             kind => push(
@@ -979,12 +1008,18 @@ impl App {
             busy: false,
             last: None,
             closed: false,
+            more: false,
             err: None,
             seen: usize::MAX,
         });
         self.panel.focus = false;
         let mut v = Viewer::new(&title, String::new());
-        v.top = usize::MAX;
+        // From the start, which is what a finished agent is read from; a running one is followed.
+        v.top = if s.status() == Status::Running {
+            usize::MAX
+        } else {
+            0
+        };
         self.overlay = Some(Overlay::Viewer(v));
         self.view_text();
         self.tail_ask();
@@ -1052,6 +1087,13 @@ impl App {
                 .and_then(|v| serde_json::from_value(v).map_err(|e| e.to_string()));
             let _ = tx.send(Msg::Panel(Box::new(Reply::Tail(thread, agent, got))));
         });
+    }
+
+    /// The answer was cut at what one holds: asks for the rest, at once.
+    fn tail_more(&mut self) {
+        if self.panel.view.as_ref().is_some_and(|v| v.more) {
+            self.tail_ask();
+        }
     }
 
     // ---- git ---------------------------------------------------------------------------------
@@ -1145,6 +1187,7 @@ impl App {
                     return;
                 };
                 v.busy = false;
+                let mut first = false;
                 match got {
                     Ok(t) => {
                         if t.fresh {
@@ -1154,11 +1197,19 @@ impl App {
                         v.lines.extend(t.lines);
                         let n = v.lines.len().saturating_sub(KEEP);
                         v.lines.drain(..n);
+                        v.skipped |= n > 0;
+                        first = v.offset.is_none();
+                        v.more = t.offset < t.len;
                         v.offset = Some(t.offset);
                     }
                     Err(e) => v.err = Some(e),
                 }
-                self.view_text();
+                // A long transcript comes in pages: the first one is shown at once, the rest when
+                // the last is in (the rows are made again for each page else).
+                if first || !self.panel.view.as_ref().is_some_and(|v| v.more) {
+                    self.view_text();
+                }
+                self.tail_more();
                 self.panel.dirty = true;
             }
         }
@@ -1251,6 +1302,7 @@ mod tests {
             kind: kind.into(),
             name: name.into(),
             text: text.into(),
+            input: serde_json::Value::Null,
         }
     }
 
@@ -1275,7 +1327,7 @@ mod tests {
                 2,
                 "ag1",
                 "Agent",
-                json!({"description": "Map the query paths"}),
+                json!({"description": "Map the query paths", "prompt": "Find every query path.\nList the handlers first."}),
                 None,
             ),
             call(
@@ -1479,6 +1531,7 @@ mod tests {
             offset: 100,
             fresh: true,
             skipped: true,
+            ..Default::default()
         };
         a.panel_reply(Reply::Tail(T.into(), "ag3".into(), Ok(first)));
         let t = view_text(&a);
@@ -1657,12 +1710,12 @@ mod tests {
             lines,
             offset: 10,
             fresh: true,
-            skipped: false,
+            ..Default::default()
         };
         a.panel_reply(Reply::Tail(T.into(), "ag3".into(), Ok(tail)));
         let screen = render(&mut a, 120, 30);
-        // Markdown, not its marks: no asterisks, a bullet list, the code in its block; the tool calls
-        // are the rows of the conversation (`⏺ Bash  ls | wc -l`, `↳ 42`, a failure with its cross).
+        // Markdown, not its marks: no asterisks, a bullet list, the code in its block; a tool call
+        // is a header with its result under it (`⌄ Bash  ls | wc -l`, `↳ 42`, a failure with its cross).
         assert!(screen.contains("Counting all the files:"), "{screen}");
         assert!(!screen.contains("**"), "{screen}");
         assert!(
@@ -1670,9 +1723,9 @@ mod tests {
             "the task is a block of its own\n{screen}"
         );
         for needle in [
-            "⏺ Bash  ls | wc -l",
+            "⌄ Bash  ls | wc -l",
             "↳ 42",
-            "⏺ Read  src/db.rs",
+            "⌄ Read ✕  src/db.rs",
             "✕ no such file",
             "Done: 42 files.",
         ] {
@@ -1757,7 +1810,83 @@ mod tests {
         );
         assert_eq!(
             t,
-            "Task\n  count the files\n\n  Looking.\n\n▸ Bash  ls\n    1\n    2\n    3\n    4\n    … 2 more lines\n    ✕ boom\n"
+            "Task\n  count the files\n\n  Looking.\n\n▸ Bash  ls\n    1\n    2\n    3\n    4\n    5\n    6\n    ✕ boom\n"
         );
+    }
+
+    #[test]
+    fn a_foreground_agents_view_starts_with_its_prompt_and_has_every_call() {
+        let (mut a, _l) = thread_with_agents();
+        render(&mut a, 120, 40);
+        let at = row_of(&a, &Nav::Agent("ag1".into()));
+        a.panel_act(Act::Row(at));
+        let screen = render(&mut a, 120, 40);
+        // The prompt as the message it was (real lines), then each call under a header.
+        let order: Vec<usize> = [
+            "Find every query path.",
+            "List the handlers first.",
+            "⌄ Grep  fn handle",
+            "⌄ Read  src/db.rs",
+        ]
+        .iter()
+        .map(|n| screen.find(n).unwrap_or_else(|| panic!("{n}\n{screen}")))
+        .collect();
+        assert!(order.windows(2).all(|w| w[0] < w[1]), "{screen}");
+        assert!(!screen.contains("\\n"), "{screen}");
+    }
+
+    #[test]
+    fn a_long_transcript_is_read_from_its_start_page_by_page() {
+        let (mut a, _l) = thread_with_agents();
+        render(&mut a, 120, 40);
+        let at = row_of(&a, &Nav::Agent("ag3".into()));
+        a.panel_act(Act::Row(at));
+        let page = |lines: Vec<AgentLine>, offset, len| AgentTail {
+            lines,
+            offset,
+            len,
+            fresh: offset <= 100,
+            skipped: false,
+        };
+        let mut call = line("tool", "Bash", "cargo test");
+        call.input =
+            json!({"command": "cargo test -p rip\ncargo clippy", "description": "Run the checks"});
+        // The first page is shown, and the rest is asked for at once (the file is longer).
+        a.panel_reply(Reply::Tail(
+            T.into(),
+            "ag3".into(),
+            Ok(page(
+                vec![
+                    line("prompt", "", "Scan the repo"),
+                    line("thinking", "", "Start with the crates."),
+                ],
+                100,
+                300,
+            )),
+        ));
+        let v = a.panel.view.as_ref().unwrap();
+        assert!(v.more && v.busy, "the next page is out");
+        let screen = render(&mut a, 120, 40);
+        assert!(
+            screen.contains("Scan the repo") && screen.contains("Thinking"),
+            "{screen}"
+        );
+        // The last page: nothing more is asked, the transcript is whole and read from its start.
+        a.panel_reply(Reply::Tail(
+            T.into(),
+            "ag3".into(),
+            Ok(page(vec![call, line("result", "", "ok")], 300, 300)),
+        ));
+        assert!(!a.panel.view.as_ref().unwrap().more);
+        let screen = render(&mut a, 120, 40);
+        for needle in [
+            "Scan the repo",
+            "Start with the crates.",
+            "⌄ Bash  Run the checks",
+            "cargo clippy",
+            "↳ ok",
+        ] {
+            assert!(screen.contains(needle), "{needle}\n{screen}");
+        }
     }
 }

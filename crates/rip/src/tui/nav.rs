@@ -164,17 +164,29 @@ impl App {
             (start + n).saturating_sub(first),
         );
         let (cut_top, cut_end) = (start < first, end > h);
+        // Grok draws the corners in the padding rows around a block; here blocks of one kind sit
+        // together with no row between them. The corners go on the rows above and below only when
+        // both are empty (a complete box); else on the first and last row of the block itself, and
+        // a block of one row is bracketed. Either way the frame is whole, whatever is next to it.
+        // A row past the last of the transcript is empty too.
+        let free = |y: usize| blank.get(y).copied().unwrap_or(true);
+        let outer = !cut_top && !cut_end && top > 0 && end < h && free(top - 1) && free(end);
         for y in top..end.min(h) {
+            let (first_row, last_row) = (y == top && !cut_top, y + 1 == end && !cut_end);
             let dashed = (y == top && cut_top) || (y + 1 == end && cut_end);
-            put(y, if dashed { "┆" } else { "│" }, [lx, rx]);
+            let (l, r) = match (dashed, outer, first_row, last_row) {
+                (true, ..) => ("┆", "┆"),
+                (_, false, true, true) => ("[", "]"),
+                (_, false, true, false) => ("┌", "┐"),
+                (_, false, false, true) => ("└", "┘"),
+                _ => ("│", "│"),
+            };
+            put(y, l, [lx, lx]);
+            put(y, r, [rx, rx]);
         }
-        // The rows above and below the block, when it is all in view and they are empty.
-        let free = |y: usize| blank.get(y).copied().unwrap_or(false);
-        if !cut_top && top > 0 && free(top - 1) {
+        if outer {
             put(top - 1, "┌", [lx, lx]);
             put(top - 1, "┐", [rx, rx]);
-        }
-        if !cut_end && end < h && free(end) {
             put(end, "└", [lx, lx]);
             put(end, "┘", [rx, rx]);
         }
@@ -209,6 +221,23 @@ impl App {
             .and_then(|c| c.block.clone())
         {
             self.open_job(block);
+        }
+    }
+
+    /// `[open]` on the report of a finished thread (on `row`): that thread, if this ripd lists it.
+    pub(super) fn open_report_thread(&mut self, row: usize) {
+        let Some(id) = self
+            .thread_rows
+            .iter()
+            .find(|(r, _)| *r == row)
+            .map(|(_, id)| id.clone())
+        else {
+            return;
+        };
+        if self.threads.iter().any(|t| t.id == id) {
+            self.open_thread(id);
+        } else {
+            self.status = format!("thread {id} is not in the list (deleted?)");
         }
     }
 

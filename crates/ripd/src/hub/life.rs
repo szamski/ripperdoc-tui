@@ -496,6 +496,18 @@ async fn ensure_clean(path: &Path, shown: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn clients_read_what_report_text_writes() {
+        for (what, failed) in [("finished", false), ("failed", true)] {
+            let text = report_text("mini/abc", "build (it)", what, "done\nline 2");
+            let r = rip_proto::orch::thread_report(&text).unwrap();
+            assert_eq!(
+                (r.thread, r.title, r.failed, r.body),
+                ("mini/abc", "build (it)", failed, "done\nline 2")
+            );
+        }
+    }
+
     async fn thread(hub: &Arc<Hub>, home: &Path) -> String {
         hub.create(rip_proto::CreateParams {
             provider: Provider::Acp {

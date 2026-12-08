@@ -12,15 +12,17 @@ use super::*;
 use rip_proto::panel::{AgentLine, AgentTail, GitInfo};
 use std::io::{Read, Seek, SeekFrom};
 
-/// What the first read of a transcript takes of its end, and the most one read takes.
-const FIRST: u64 = 128 * 1024;
+/// A transcript is read from its beginning up to this size; a bigger one from its last `FIRST`
+/// bytes. The most one answer takes.
+const WHOLE: u64 = 32 * 1024 * 1024;
+const FIRST: u64 = 256 * 1024;
 const MOST: u64 = 512 * 1024;
 /// Untracked files counted, and how much of each is read (the rest is not counted).
 const UNTRACKED: usize = 100;
 const UNTRACKED_BYTES: u64 = 256 * 1024;
-/// Longest text kept of a line of a transcript.
-const TEXT: usize = 2000;
-const RESULT: usize = 600;
+/// Longest text kept of a line of a transcript (characters).
+const TEXT: usize = 20_000;
+const RESULT: usize = 20_000;
 
 async fn git_out(dir: &Path, args: &[&str]) -> Option<String> {
     let o = tokio::process::Command::new("git")
@@ -116,6 +118,16 @@ fn brief(input: &Value) -> String {
     .map_or_else(|| input.to_string(), str::to_string)
 }
 
+/// `v` with every string cut at what a line keeps.
+fn shorten(v: &Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(cut(s, TEXT)),
+        Value::Array(a) => Value::Array(a.iter().map(shorten).collect()),
+        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), shorten(v))).collect()),
+        v => v.clone(),
+    }
+}
+
 /// The text of a tool result: a string, or the `text` of its blocks.
 fn flat(v: &Value) -> String {
     match v {
@@ -139,31 +151,41 @@ fn lines_in(line: &str) -> Vec<AgentLine> {
         kind: kind.into(),
         name: name.into(),
         text,
+        input: Value::Null,
     };
     let content = &v["message"]["content"];
     match (v["type"].as_str(), content) {
         (Some("user"), Value::String(s)) => vec![one("prompt", "", cut(s, TEXT))],
         (Some("user"), Value::Array(blocks)) => blocks
             .iter()
-            .filter(|b| b["type"] == "tool_result")
-            .map(|b| {
-                let kind = if b["is_error"] == true {
-                    "error"
-                } else {
-                    "result"
-                };
-                one(kind, "", cut(&flat(&b["content"]), RESULT))
+            .filter_map(|b| match b["type"].as_str() {
+                Some("tool_result") => {
+                    let kind = if b["is_error"] == true {
+                        "error"
+                    } else {
+                        "result"
+                    };
+                    Some(one(kind, "", cut(&flat(&b["content"]), RESULT)))
+                }
+                Some("text") => Some(one("prompt", "", cut(b["text"].as_str()?, TEXT))),
+                _ => None,
             })
             .collect(),
         (Some("assistant"), Value::Array(blocks)) => blocks
             .iter()
             .filter_map(|b| match b["type"].as_str() {
                 Some("text") => Some(one("text", "", cut(b["text"].as_str()?, TEXT))),
-                Some("tool_use") => Some(one(
-                    "tool",
-                    b["name"].as_str().unwrap_or("tool"),
-                    cut(&brief(&b["input"]), TEXT),
-                )),
+                Some("thinking") => Some(one("thinking", "", cut(b["thinking"].as_str()?, TEXT)))
+                    .filter(|l| !l.text.trim().is_empty()),
+                Some("tool_use") => {
+                    let mut l = one(
+                        "tool",
+                        b["name"].as_str().unwrap_or("tool"),
+                        cut(&brief(&b["input"]), TEXT),
+                    );
+                    l.input = shorten(&b["input"]);
+                    Some(l)
+                }
                 _ => None,
             })
             .collect(),
@@ -235,7 +257,7 @@ impl Hub {
         // A file shorter than where the last read ended was replaced: start again.
         let (start, fresh) = match offset {
             Some(o) if o <= len => (o, false),
-            _ => (len.saturating_sub(FIRST), true),
+            _ => (if len <= WHOLE { 0 } else { len - FIRST }, true),
         };
         f.seek(SeekFrom::Start(start))?;
         let mut buf = vec![];
@@ -255,6 +277,7 @@ impl Hub {
             offset: start + (from + used) as u64,
             fresh,
             skipped,
+            len,
         })
     }
 }
@@ -279,6 +302,7 @@ mod tests {
                 .collect();
         let want = [
             ("prompt", "", "count the files"),
+            ("thinking", "", "hm"),
             ("text", "", "Looking."),
             ("tool", "Bash", "ls | wc -l"),
             ("result", "", "42"),
@@ -294,11 +318,11 @@ mod tests {
         // The last line has no newline yet and is cut: it waits.
         let cut_at = all.len() - 5;
         let (lines, used) = read_lines(&all.as_bytes()[..cut_at]);
-        assert_eq!(lines.len(), 3, "prompt, text, tool");
+        assert_eq!(lines.len(), 4, "prompt, thinking, text, tool");
         assert_eq!(used, PROMPT.len() + 1 + CALL.len() + 1);
         // A finished transcript ends without a newline: that line is whole JSON, and counts.
         let (lines, used) = read_lines(all.as_bytes());
-        assert_eq!((lines.len(), used), (4, all.len()));
+        assert_eq!((lines.len(), used), (5, all.len()));
     }
 
     #[test]
@@ -388,8 +412,10 @@ mod tests {
         let first = hub.agent_tail(&t.id, &path, None).unwrap();
         assert_eq!(
             (first.lines.len(), first.fresh, first.skipped),
-            (3, true, false)
+            (4, true, false)
         );
+        assert_eq!(first.len, first.offset, "all of it was read");
+        assert_eq!(first.lines[3].input, json!({"command": "ls | wc -l"}));
         // The agent goes on: only the new lines come, from where the last answer ended.
         let mut more = std::fs::read_to_string(&file).unwrap();
         more.push_str(RESULT_OK);

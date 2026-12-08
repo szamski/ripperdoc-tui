@@ -235,7 +235,9 @@ fn brand_logo(c: &ratatui::buffer::Cell, col: Color) -> bool {
     let inks = th::scoped(th::Theme::Cyberpunk, || {
         [th::BRAND, th::ERROR, th::ACCENT, th::TEXT, th::DIM].map(|r| r.color())
     });
-    c.symbol().chars().all(|g| "█▀▄▌▐ ".contains(g)) && inks.contains(&col)
+    let block =
+        |g: char| "█▀▄▌▐ ▘▝▖▗▚▞▙▛▜▟".contains(g) || ('\u{1FB00}'..='\u{1FB3B}').contains(&g);
+    c.symbol().chars().all(block) && inks.contains(&col)
 }
 
 /// The cells whose colour is an RGB or a palette index: the terminal theme has none.

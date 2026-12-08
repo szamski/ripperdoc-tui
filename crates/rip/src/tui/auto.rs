@@ -543,7 +543,9 @@ fn target_name(h: &Hit) -> Option<String> {
             Hit::Tool(_) => "tool",
             Hit::Fold(_) => "fold",
             Hit::Copy(_) => "copy",
+            Hit::ViewFold(_) => "view-fold",
             Hit::Open(_) => "open",
+            Hit::Thread(_) => "thread",
             Hit::Queued(_) => "queued",
             Hit::Mode => "mode",
             Hit::Input => "input",
@@ -760,7 +762,7 @@ pub fn headless(mut auto: Auto, size: (u16, u16), dir: &Path, limit: Duration) -
             app.net(m);
             app.dirty = true;
         }
-        if app.expire() | app.orch_poll() {
+        if app.expire() | app.orch_poll() | app.panel_poll() {
             app.dirty = true;
         }
         if app.spinning() {

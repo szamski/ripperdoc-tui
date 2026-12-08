@@ -16,7 +16,9 @@ use ratatui::{
     text::Line,
     widgets::Paragraph,
 };
-use rip_proto::{CLAUDE_EFFORTS, CLAUDE_MODELS, Provider, Thread, orch::ProviderChoice};
+use rip_proto::{
+    CLAUDE_EFFORTS, CLAUDE_MODELS, Provider, Thread, claude_model_label, orch::ProviderChoice,
+};
 use std::cell::RefCell;
 
 const DEFAULT: &str = "default";
@@ -119,7 +121,7 @@ impl Pick {
             });
             (v, at)
         };
-        let (models, model) = list(&CLAUDE_MODELS, model);
+        let (models, model) = list(&CLAUDE_MODELS.map(|(id, _)| id), model);
         let (efforts, effort) = list(&CLAUDE_EFFORTS, effort);
         Self {
             thread: t.id.clone(),
@@ -170,7 +172,7 @@ impl Pick {
             });
             (v, at)
         };
-        let (models, model) = list(&CLAUDE_MODELS, model);
+        let (models, model) = list(&CLAUDE_MODELS.map(|(id, _)| id), model);
         let (efforts, effort) = list(&CLAUDE_EFFORTS, effort);
         Self {
             thread: String::new(),
@@ -492,12 +494,10 @@ pub fn draw(
         let label = kind.label();
         let dim = matches!(kind, Kind::Model | Kind::Effort) && !p.claude();
         let (opts, cur) = (p.options(row), p.at(row));
-        let value = opts.get(cur).map_or(String::new(), |o| {
-            if kind == Kind::Dir {
-                short_path(o, 28)
-            } else {
-                o.clone()
-            }
+        let value = opts.get(cur).map_or(String::new(), |o| match kind {
+            Kind::Dir => short_path(o, 28),
+            Kind::Model => claude_model_label(o).to_string(),
+            _ => o.clone(),
         });
         let at = Rect::new(frame.x, y, frame.width, 1);
         f.render_widget(

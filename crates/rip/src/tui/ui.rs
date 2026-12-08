@@ -27,18 +27,39 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 const CARD: u16 = 72;
 /// The recent threads Home lists under the menu.
 const RECENT: usize = 3;
-/// The widest the logo is drawn (64 columns, 6 rows).
-const LOGO_W: u16 = 68;
-/// From this width Home is one box with the logo beside the menu (`App::hero_geo`); the logo is
-/// the same size as in the stacked card, so that is where it fits.
-const HERO_MIN: u16 = 120;
-/// The widest the box gets, the logo's width in it, the gap between logo and menu, the padding
-/// inside the box (columns, and rows above and below).
-const HERO_BOX: u16 = 116;
-const HERO_LOGO: u16 = 64;
-const HERO_GAP: u16 = 4;
-const HERO_PAD: u16 = 3;
-const HERO_VPAD: u16 = 1;
+/// Home: the logo and the tagline centred at the top of the card, the menu and the recent threads
+/// side by side under them from this many columns of content (stacked below). Each column is at
+/// most `COL_MAX` wide, `COL_GAP` apart (spacing after grok-build `welcome/hero_box.rs`, Apache-2.0).
+const COLS_MIN: u16 = 68;
+const COL_MAX: u16 = 44;
+/// The menu's own width: its longest row (`Import from T3 Code (1)`, its key) and the marker.
+const MENU_W: u16 = 34;
+const COL_GAP: u16 = 4;
+/// The widest the logo gets (`logo::pick` makes 116 columns of it from 120).
+const LOGO_W: u16 = 120;
+
+/// The logo of Home: the largest rendition that fits, or none when not even one row does.
+pub(super) enum Mark {
+    None,
+    Art(std::sync::Arc<logo::Art>),
+}
+
+impl Mark {
+    fn pick(w: u16, rows: u16) -> Self {
+        if rows == 0 {
+            Mark::None
+        } else {
+            Mark::Art(logo::pick(w.min(LOGO_W), rows))
+        }
+    }
+
+    fn size(&self) -> (u16, u16) {
+        match self {
+            Mark::None => (0, 0),
+            Mark::Art(a) => (a.w as u16, a.h as u16),
+        }
+    }
+}
 
 /// What the first character of the prompt opens: (key, what), as the home screen's tip.
 pub(super) const TIPS: [(&str, &str); 3] = [("/", "commands"), ("$", "skills"), ("@", "files")];
@@ -104,7 +125,7 @@ pub(super) struct HomeGeo {
     pub chips: Rect,
     pub input: Rect,
     pub foot: Rect,
-    art: std::sync::Arc<logo::Art>,
+    pub mark: Mark,
 }
 
 /// Where `draw_input` puts `caption`: right-aligned in the bottom border of the box `a`.
@@ -367,7 +388,10 @@ impl App {
     // ---- home --------------------------------------------------------------------------
 
     /// Where everything of Home sits in `area`; `menu` has a one-row `Rect` per item, in the order
-    /// of `items()`, for whatever needs to know which row a cell belongs to (mouse clicks).
+    /// of `items()`, for whatever needs to know which row a cell belongs to (mouse clicks). The
+    /// card sits high on the screen: the logo centred at its top, the tagline under it, then the
+    /// menu with the recent threads beside it (under it when the card is narrow). Short screens
+    /// shrink the logo first, then drop it.
     pub(super) fn home_geo(&self, area: Rect) -> HomeGeo {
         let m = margin(area.width);
         let inset = Rect::new(
@@ -382,10 +406,6 @@ impl App {
         // Header, tip, chips, prompt and the footer take their rows; the card gets the rest.
         let fixed = 1 + 1 + u16::from(chips) + input_h + 1;
         let avail = area.height.saturating_sub(fixed);
-        // Wide screens put the logo and the menu side by side in one box (Grok Build's hero box).
-        if let Some(g) = self.hero_geo(area, inset, n, avail, chips, input_h) {
-            return g;
-        }
         // At 44-45 columns the hand-hinted 44-column logo has no room for a frame.
         let flat = (44..=45).contains(&area.width);
         let (edge, pad) = if flat {
@@ -393,30 +413,52 @@ impl App {
         } else {
             (1, if area.width >= CARD { 3 } else { 1 })
         };
-        // The biggest logo that leaves room for the title and the menu (blank rows between them
-        // only when there is room for those too).
-        let mut h = area.height;
-        let (art, gaps) = loop {
-            let art = logo::pick(area.width.min(LOGO_W), h);
-            let need = |g: u16| 2 * edge + art.h as u16 + 1 + n + g;
-            if need(3) <= avail || h <= 1 {
-                break (art, 3);
+        let content_w = if flat {
+            area.width
+        } else {
+            inset.width.saturating_sub(2 * (edge + pad))
+        };
+        let side = !flat && content_w >= COLS_MIN;
+        // The biggest logo that leaves room for the tagline and the menu, with a row of air inside
+        // the frame and between the parts when there is room for that too.
+        let mut h = avail;
+        let (mark, vpad, gap) = loop {
+            let mark = Mark::pick(content_w, h);
+            let lh = mark.size().1;
+            let need =
+                |v: u16, g: u16| 2 * (edge + v) + lh + if lh > 0 { g } else { 0 } + 1 + g + n;
+            if let Some((v, g)) = [(1, 1), (0, 1), (0, 0)]
+                .into_iter()
+                .find(|(v, g)| need(*v, *g) <= avail && (!flat || *v == 0 || *g == 0))
+            {
+                break (mark, v, g);
             }
-            if need(0) <= avail {
-                break (art, 0);
+            if h == 0 {
+                break (mark, 0, 0);
             }
             h -= 1;
         };
-        let base_h = (2 * edge + art.h as u16 + 1 + n + gaps).min(avail);
-        // The recent threads, a blank row and their title under the menu, when the card has the room.
-        let nrec = self.recent_fit(avail.saturating_sub(base_h));
-        let extra = if nrec > 0 { nrec as u16 + 2 } else { 0 };
+        let (lw, lh) = mark.size();
+        let base_h =
+            (2 * (edge + vpad) + lh + if lh > 0 { gap } else { 0 } + 1 + gap + n).min(avail);
+        // Side by side the recent threads share the menu's rows; stacked they go under it, a
+        // blank row and their title between, when the card has the room.
+        let nrec = if side {
+            self.recent().len().min(usize::from(n) - 1)
+        } else {
+            self.recent_fit(avail.saturating_sub(base_h))
+        };
+        let extra = if !side && nrec > 0 {
+            nrec as u16 + 2
+        } else {
+            0
+        };
         let card_h = base_h + extra;
         let [header, _, card, _, tip, chips_a, input, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Fill(1),
             Constraint::Length(card_h),
-            Constraint::Fill(1),
+            Constraint::Fill(4),
             Constraint::Length(1),
             Constraint::Length(u16::from(chips)),
             Constraint::Length(input_h),
@@ -431,20 +473,43 @@ impl App {
         };
         let content = Rect::new(
             card.x + edge + pad,
-            card.y + edge,
+            card.y + edge + vpad,
             card.width.saturating_sub(2 * (edge + pad)),
-            card.height.saturating_sub(2 * edge),
+            card.height.saturating_sub(2 * (edge + vpad)),
         );
-        let gap = gaps / 3;
+        let centred = |w: u16, y: u16, h: u16| {
+            let w = w.min(content.width);
+            Rect::new(content.x + (content.width - w) / 2, y, w, h)
+        };
         let mut y = content.y;
-        let logo = Rect::new(content.x, y, content.width, art.h as u16);
-        y += logo.height + gap;
-        let tagline = Rect::new(content.x, y, content.width, 1);
+        let logo = centred(lw, y, lh);
+        if lh > 0 {
+            y += lh + gap;
+        }
+        let tagline = centred(logo::TAGLINE.width() as u16, y, 1);
         y += 1 + gap;
-        let menu = (0..n)
-            .map(|i| Rect::new(content.x, y + i, content.width, 1))
-            .collect();
-        let (recent_title, recent) = recent_rects(content.x, y + n + 1, content.width, nrec);
+        let (menu, (recent_title, recent)) = if side {
+            let left = ((content.width - COL_GAP) / 2).clamp(MENU_W, COL_MAX);
+            let right = (content.width - COL_GAP - left).min(COL_MAX);
+            // Without threads the menu stands in the middle alone.
+            let block = if nrec > 0 {
+                left + COL_GAP + right
+            } else {
+                left
+            };
+            let x = content.x + (content.width - block) / 2;
+            (
+                (0..n).map(|i| Rect::new(x, y + i, left, 1)).collect(),
+                recent_rects(x + left + COL_GAP, y, right, nrec),
+            )
+        } else {
+            (
+                (0..n)
+                    .map(|i| Rect::new(content.x, y + i, content.width, 1))
+                    .collect(),
+                recent_rects(content.x, y + n + 1, content.width, nrec),
+            )
+        };
         HomeGeo {
             header: Rect::new(inset.x, header.y, inset.width, 1),
             card,
@@ -458,80 +523,8 @@ impl App {
             chips: Rect::new(inset.x, chips_a.y, inset.width, chips_a.height),
             input: Rect::new(inset.x, input.y, inset.width, input.height),
             foot: Rect::new(inset.x, foot.y, inset.width, 1),
-            art,
+            mark,
         }
-    }
-
-    /// Home of a wide screen: the logo on the left of the box, the tagline and the menu on its right,
-    /// the box in the middle of the free rows. `None` when the box does not fit (a stacked card
-    /// then). Ported from grok-build `xai-grok-pager/src/views/welcome/hero_box.rs` (Apache-2.0):
-    /// the box 6 columns narrower than the screen, a row of padding inside it, the logo top-aligned
-    /// in the left column, the menu below the subtitle.
-    fn hero_geo(
-        &self,
-        area: Rect,
-        inset: Rect,
-        n: u16,
-        avail: u16,
-        chips: bool,
-        input_h: u16,
-    ) -> Option<HomeGeo> {
-        if area.width < HERO_MIN {
-            return None;
-        }
-        let art = logo::pick(HERO_LOGO + 4, avail.saturating_sub(4));
-        // The tagline, a blank row and the menu.
-        let inner_h = (art.h as u16).max(2 + n);
-        let box_h = inner_h + 2 + 2 * HERO_VPAD;
-        if box_h > avail || art.w < 20 || art.h < 3 {
-            return None;
-        }
-        // The recent threads go under the menu, a blank row and their title between.
-        let nrec = self.recent_fit(avail - box_h);
-        let extra = if nrec > 0 { nrec as u16 + 2 } else { 0 };
-        let inner_h = (art.h as u16).max(2 + n + extra);
-        let box_h = inner_h + 2 + 2 * HERO_VPAD;
-        // The grid: as wide as the prompt below it (centred when the screen is wider).
-        let box_w = inset.width.min(HERO_BOX);
-        let [header, _, card, _, tip, chips_a, input, foot] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(box_h),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(u16::from(chips)),
-            Constraint::Length(input_h),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-        let card = column(card, box_w);
-        let content = Rect::new(
-            card.x + 1 + HERO_PAD,
-            card.y + 1 + HERO_VPAD,
-            card.width.saturating_sub(2 + 2 * HERO_PAD),
-            inner_h,
-        );
-        let left = art.w as u16;
-        let right_x = content.x + left + HERO_GAP;
-        let right_w = content.right().saturating_sub(right_x);
-        Some(HomeGeo {
-            header: Rect::new(inset.x, header.y, inset.width, 1),
-            card,
-            flat: false,
-            logo: Rect::new(content.x, content.y, left, art.h as u16),
-            // In line with the labels of the menu (its marker and a blank come first).
-            tagline: Rect::new(right_x + 3, content.y, right_w.saturating_sub(3), 1),
-            menu: (0..n)
-                .map(|i| Rect::new(right_x, content.y + 2 + i, right_w, 1))
-                .collect(),
-            recent_title: recent_rects(right_x, content.y + 2 + n + 1, right_w, nrec).0,
-            recent: recent_rects(right_x, content.y + 2 + n + 1, right_w, nrec).1,
-            tip: Rect::new(inset.x, tip.y, inset.width, 1),
-            chips: Rect::new(inset.x, chips_a.y, inset.width, chips_a.height),
-            input: Rect::new(inset.x, input.y, inset.width, input.height),
-            foot: Rect::new(inset.x, foot.y, inset.width, 1),
-            art,
-        })
     }
 
     /// The threads Home lists under the menu, newest first: finished ones too, not the workers of
@@ -648,10 +641,13 @@ impl App {
         }
         // Still while typing: the glitch is for a Home at rest.
         let anim = self.anim && self.input.is_empty();
-        f.render_widget(
-            Paragraph::new(logo::lines(&g.art, g.art.w as u16, self.t, anim)),
-            g.logo,
-        );
+        match &g.mark {
+            Mark::None => {}
+            Mark::Art(art) => f.render_widget(
+                Paragraph::new(logo::lines(art, art.w as u16, self.t, anim)),
+                g.logo,
+            ),
+        }
         f.render_widget(
             Line::styled(
                 clip(logo::tagline(self.t, anim), g.tagline.width as usize),
@@ -1351,6 +1347,15 @@ impl App {
                 self.hit(
                     Rect::new(chat.x + x, at, label.len() as u16, 1),
                     Hit::Open(row),
+                );
+            }
+            if let Some((_, id)) = self.thread_rows.iter().find(|(r, _)| *r == row)
+                && !id.is_empty()
+                && let Some(x) = super::nav::button_x(l, super::cards::OPEN)
+            {
+                self.hit(
+                    Rect::new(chat.x + x, at, super::cards::OPEN.len() as u16, 1),
+                    Hit::Thread(row),
                 );
             }
             if let Some(&(_, _, qi)) = self
@@ -2192,7 +2197,6 @@ fn item_text(it: Item) -> (String, &'static str) {
     }
 }
 
-/// `a` centred in at most `max` columns.
 /// The title row at `y` and `n` rows under it, `w` columns from `x` (nothing for `n` = 0).
 fn recent_rects(x: u16, y: u16, w: u16, n: usize) -> (Rect, Vec<Rect>) {
     if n == 0 {
@@ -2205,11 +2209,6 @@ fn recent_rects(x: u16, y: u16, w: u16, n: usize) -> (Rect, Vec<Rect>) {
             .map(|i| Rect::new(x, y + 1 + i, w, 1))
             .collect(),
     )
-}
-
-fn column(a: Rect, max: u16) -> Rect {
-    let w = a.width.min(max);
-    Rect::new(a.x + (a.width - w) / 2, a.y, w, a.height)
 }
 
 /// The longest option that fits in `w` columns; when none does, the last one clipped.

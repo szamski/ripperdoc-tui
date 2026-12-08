@@ -446,27 +446,52 @@ fn usage_opened_from_the_slash_popup_closes_it_covers_the_transcript_and_shows_r
 }
 
 #[test]
-fn a_wide_home_puts_the_menu_beside_the_logo_and_a_narrow_one_stacks_them() {
+fn home_has_the_logo_and_tagline_centred_on_top_and_two_columns_under_them() {
+    use ratatui::layout::Position;
     let (mut a, _l) = app();
     a.t3 = vec![];
-    let wide = a.home_geo(ratatui::layout::Rect::new(0, 0, 120, 32));
+    for n in 1..=3 {
+        let t = super::tests_look::thread(
+            &format!("c004aa11-{n}"),
+            rip_proto::State::Idle,
+            &format!("work {n}"),
+            1_700_000_000_000 + n,
+        );
+        a.upsert(t);
+    }
+    let centre = |r: ratatui::layout::Rect| 2 * r.x + r.width;
+    let wide = a.home_geo(ratatui::layout::Rect::new(0, 0, 120, 40));
     let (m0, m1) = (wide.menu[0], wide.menu[1]);
-    assert!(m0.x >= wide.logo.right() && m0.y < wide.logo.bottom() + 2);
+    // Logo, tagline, menu: top to bottom, the first two on the card's centre line.
+    assert!(wide.tagline.y >= wide.logo.bottom() && m0.y > wide.tagline.y);
+    assert!(centre(wide.logo).abs_diff(centre(wide.card)) <= 1);
+    assert!(centre(wide.tagline).abs_diff(centre(wide.card)) <= 1);
+    // The recent threads are the right column, from the menu's first row.
     assert_eq!((m1.x, m1.y), (m0.x, m0.y + 1));
-    assert_eq!(wide.tagline.y, wide.logo.y);
-    assert!(
-        wide.card
-            .contains(ratatui::layout::Position::new(m0.right() - 1, m0.y))
-    );
-    let t = render(&mut a, 120, 32);
+    assert_eq!(wide.recent_title.y, m0.y);
+    assert!(wide.recent_title.x >= m0.right() && wide.recent[0].y == m0.y + 1);
+    assert!(wide.card.contains(Position::new(m0.x, m0.y)));
+    // The card is high on the screen: more room under it than over it.
+    assert!(wide.card.y - 1 < 40 - wide.card.bottom() - 6);
+    let t = render(&mut a, 120, 40);
     assert!(t.contains("New thread") && t.contains(logo::TAGLINE), "{t}");
     // A click on a row of the box does what the row does.
     let (x, y) = at(&t, "Quit");
     click(&mut a, x, y);
     assert!(a.quit);
-    // Below 120 columns the card is the stacked one: the menu under the logo.
-    let narrow = a.home_geo(ratatui::layout::Rect::new(0, 0, 100, 32));
-    assert!(narrow.menu[0].y >= narrow.logo.bottom() && narrow.menu[0].x < narrow.logo.right());
+    // Under 68 columns of content the columns stack: the recent threads under the menu.
+    let narrow = a.home_geo(ratatui::layout::Rect::new(0, 0, 70, 40));
+    assert!(narrow.menu[0].y >= narrow.tagline.bottom());
+    assert!(
+        narrow
+            .recent
+            .first()
+            .is_none_or(|r| r.y > narrow.menu[3].y && r.x == narrow.menu[0].x)
+    );
+    // A short screen drops the big logo for the one-row mark, then for nothing at all.
+    let short = a.home_geo(ratatui::layout::Rect::new(0, 0, 120, 16));
+    assert!(short.logo.height <= 1 && short.menu.len() == 4);
+    assert!(short.menu[3].bottom() <= short.tip.y);
 }
 
 /// Writes the screens of this stage to `$RIP_DUMP_DIR` (run with `COLORTERM=truecolor`).

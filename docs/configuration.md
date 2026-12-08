@@ -94,6 +94,7 @@ Themes are built in; there is no loading of terminal theme files.
 | `RIPPERDOC_NO_NOTIFY` | TUI, `rip watch`, ripd | any value other than empty or `0` silences all notifications: system ones and the status for Rex (`rip demo` and tests set it) |
 | `RIPPERDOC_NO_ANIM` | TUI | still logo |
 | `RIPPERDOC_REDUCED_MOTION` | TUI | still logo (`0` does not count) |
+| `RIPPERDOC_SEXTANTS` | TUI | `1` draws the Home logo in sextants (U+1FB00..), `0` in quadrants; unset: sextants in Rex and Ghostty |
 | `NO_COLOR` | TUI | still, bold, uncoloured logo |
 | `TERM=dumb` | TUI | same as `NO_COLOR` for the logo |
 | `COLORTERM` | TUI | `truecolor` / `24bit` enables true colour when `color=auto` |

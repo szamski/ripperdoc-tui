@@ -11,7 +11,7 @@
 //! sentinel span, and the frame calls [`scan`] on the visible lines and [`paint`] over them.
 //! Decoding runs on a worker thread; the size of the block comes from the header of the file.
 
-use image::{DynamicImage, ImageReader, Limits, imageops::FilterType};
+use image::{DynamicImage, ImageReader, Limits};
 use ratatui::{
     buffer::Buffer,
     layout::{Rect, Size},
@@ -19,8 +19,7 @@ use ratatui::{
     widgets::Widget,
 };
 use ratatui_image::{
-    FontSize, Resize,
-    picker::{Picker, ProtocolType},
+    protocol::kitty::Kitty,
     sliced::{SignedPosition, SlicedImage, SlicedProtocol},
 };
 use std::{
@@ -100,10 +99,15 @@ pub(super) fn font() -> (u16, u16) {
     // SAFETY: `ioctl` only fills the struct it is given.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     let ok = unsafe { libc::ioctl(1, libc::TIOCGWINSZ, &mut ws) } == 0;
-    if ok && ws.ws_col > 0 && ws.ws_row > 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
-        (ws.ws_xpixel / ws.ws_col, ws.ws_ypixel / ws.ws_row)
-    } else {
-        (10, 20)
+    cell_px(ok.then_some((ws.ws_col, ws.ws_row, ws.ws_xpixel, ws.ws_ypixel)))
+}
+
+/// A cell in pixels from a size report `(cols, rows, width_px, height_px)`; no report, or one
+/// without pixels (many terminals send zeros), gives 10x20.
+pub(super) fn cell_px(report: Option<(u16, u16, u16, u16)>) -> (u16, u16) {
+    match report {
+        Some((c, r, w, h)) if c > 0 && r > 0 && w >= c && h >= r => (w / c, h / r),
+        _ => (10, 20),
     }
 }
 
@@ -215,7 +219,7 @@ impl Store {
             let Some(Src::Ready(img)) = self.src.get(p) else {
                 return None;
             };
-            let built = build(img, cols, rows, font);
+            let built = build(img, cols, rows);
             let (sliced, apc) = match built {
                 Some(b) => b,
                 None => {
@@ -298,23 +302,15 @@ fn decode(p: &Path) -> Option<DynamicImage> {
 }
 
 /// The protocol for a `cols` x `rows` box and the escape sequence that sends its data (`None`
-/// when the crate gave none, which would draw nothing).
-fn build(
-    img: &DynamicImage,
-    cols: u16,
-    rows: u16,
-    font: (u16, u16),
-) -> Option<(SlicedProtocol, String)> {
-    #[allow(deprecated)] // the other constructor asks the terminal, and waits for the answer
-    let mut picker = Picker::from_fontsize(FontSize::from(font));
-    picker.set_protocol_type(ProtocolType::Kitty);
-    let sliced = SlicedProtocol::new_with_resize(
-        &picker,
-        img.clone(),
-        Size::new(cols, rows),
-        Resize::Fit(Some(FilterType::Triangle)),
-    )
-    .ok()?;
+/// when the crate gave none, which would draw nothing). The source is sent as it is (at most
+/// `MAX_SRC` pixels) and placed with `c=cols,r=rows`: the terminal scales it to the box, so a
+/// zoom is as cheap as a thumbnail (the crate's own resize would build a window-sized bitmap).
+fn build(img: &DynamicImage, cols: u16, rows: u16) -> Option<(SlicedProtocol, String)> {
+    use std::hash::BuildHasher;
+    // A random non-zero id, like the crate's own (`Picker::new_protocol_raw`).
+    let id = (std::collections::hash_map::RandomState::new().hash_one(0u8) as u32).max(1);
+    let kitty = Kitty::new(img.clone(), Size::new(cols, rows), id, false, false, false).ok()?;
+    let sliced = SlicedProtocol::Kitty(kitty);
     // The first render carries the data in its first cell, before the placeholder.
     let size = sliced.size();
     let mut scratch = Buffer::empty(Rect::new(0, 0, size.width.max(1), size.height.max(1)));

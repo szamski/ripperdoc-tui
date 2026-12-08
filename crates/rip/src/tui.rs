@@ -89,6 +89,8 @@ mod tests_r1;
 #[cfg(test)]
 mod tests_r2;
 #[cfg(test)]
+mod tests_reports;
+#[cfg(test)]
 mod tests_select;
 #[cfg(test)]
 mod tests_side;
@@ -96,6 +98,7 @@ mod tests_side;
 mod tests_welcome;
 pub(crate) mod theme;
 mod tools;
+mod toolview;
 pub(crate) mod ui;
 mod usage;
 mod viewer;
@@ -377,8 +380,12 @@ enum Hit {
     Fold(usize),
     /// The `[Copy]` of a code block (the row of its header): copies the code.
     Copy(usize),
+    /// A fold row of the text layer (`toolview`; its row among the layer's): opens or closes it.
+    ViewFold(usize),
     /// The `[open]` / `[close]` of a command card (its row): its terminal in the drawer, or away.
     Open(usize),
+    /// The `[open]` of a finished thread's report (its row): that thread.
+    Thread(usize),
     /// The `[open :PORT]` of a running command card (its row): the address it listens on, in the
     /// browser of the Rex client.
     Url(usize),
@@ -852,6 +859,8 @@ struct App {
     sel: Option<select::Sel>,
     /// The bands of the last frame (tool groups, thoughts): (line, fold key).
     group_rows: Vec<(usize, u64)>,
+    /// The rows of the reports of finished threads, with the thread each `[open]` goes to.
+    thread_rows: Vec<(usize, String)>,
     /// Per thread, the bands the user turned one by one (`ctrl+t` resets them).
     groups_open: HashMap<String, HashSet<u64>>,
     /// The first rows of the blocks of the last frame (messages and bands), in order: `[` and `]`
@@ -1003,6 +1012,7 @@ impl App {
             press: None,
             sel: None,
             group_rows: vec![],
+            thread_rows: vec![],
             groups_open: Default::default(),
             blocks: vec![],
             block_at: None,
@@ -2655,7 +2665,9 @@ impl App {
             Some(Hit::Fold(line)) if self.pick(line) => self.toggle_fold(line),
             Some(Hit::Tool(_) | Hit::Fold(_)) => {}
             Some(Hit::Copy(row)) => self.copy_code(row),
+            Some(Hit::ViewFold(row)) => self.view_fold(row),
             Some(Hit::Open(row)) => self.open_card(row),
+            Some(Hit::Thread(row)) => self.open_report_thread(row),
             Some(Hit::Url(row)) => self.open_url(row),
             Some(Hit::Queued(i)) => self.open_queued(i),
             Some(Hit::Row(i)) => {

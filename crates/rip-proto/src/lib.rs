@@ -44,8 +44,33 @@ pub enum Provider {
 pub const FULL_ACCESS: &str = "full-access";
 /// The mode of a new thread made without one, until the config key `permission_mode` says otherwise.
 pub const DEFAULT_MODE: &str = "auto";
-/// What `--model` offers besides the CLI's own default (any full model name is accepted too).
-pub const CLAUDE_MODELS: [&str; 4] = ["opus", "sonnet", "haiku", "fable"];
+/// What `--model` offers besides the CLI's own default, as `(id, label)` grouped by family: the
+/// alias (`opus` is whatever the CLI says is latest) and the concrete versions the CLI accepts as
+/// full ids (checked in claude 2.1.339). Any other full model name works too.
+pub const CLAUDE_MODELS: [(&str, &str); 14] = [
+    ("opus", "Opus (latest)"),
+    ("claude-opus-5-5", "Opus 5.5"),
+    ("claude-opus-5", "Opus 5"),
+    ("claude-opus-4-8", "Opus 4.8"),
+    ("sonnet", "Sonnet (latest)"),
+    ("claude-sonnet-5-5", "Sonnet 5.5"),
+    ("claude-sonnet-5", "Sonnet 5"),
+    ("claude-sonnet-4-6", "Sonnet 4.6"),
+    ("haiku", "Haiku (latest)"),
+    ("claude-haiku-5-5", "Haiku 5.5"),
+    ("claude-haiku-4-5", "Haiku 4.5"),
+    ("fable", "Fable (latest)"),
+    ("claude-fable-5-2", "Fable 5.2"),
+    ("claude-fable-5-1", "Fable 5.1"),
+];
+
+/// The label of a model id (`claude-opus-5-5` is `Opus 5.5`); an id not in the list stands for itself.
+pub fn claude_model_label(id: &str) -> &str {
+    CLAUDE_MODELS
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map_or(id, |(_, l)| l)
+}
 /// `claude --effort` levels.
 pub const CLAUDE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 

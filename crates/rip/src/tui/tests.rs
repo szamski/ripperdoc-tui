@@ -129,16 +129,21 @@ fn home_renders_at_all_sizes() {
         // input box has to be there.
         assert!(text.contains('╭') && text.contains('╯'), "{w}x{h}\n{text}");
     }
-    // The logo is small (at most 68 columns of it fit the card); the narrowest screens get the
-    // one-row mark.
-    let first = |w: u16| logo::pick(w.min(68), 40).text()[0].trim().to_string();
-    assert!(render(&mut a, 160, 40).contains(&first(160)));
-    assert!(render(&mut a, 80, 24).contains(&first(80)));
-    assert!(render(&mut a, 60, 30).contains(&first(60)));
-    assert_ne!(first(160), first(60));
+    // The logo is the largest rendition the card has room for (no picture without graphics); the
+    // narrowest screens get the one-row mark.
+    let first =
+        |a: &App, w: u16, h: u16| match a.home_geo(ratatui::layout::Rect::new(0, 0, w, h)).mark {
+            super::ui::Mark::Art(art) => art.text()[0].trim().to_string(),
+            _ => panic!("{w}x{h}: no text logo"),
+        };
+    let (wide, mid, small) = (first(&a, 160, 40), first(&a, 80, 24), first(&a, 60, 30));
+    assert!(render(&mut a, 160, 40).contains(&wide));
+    assert!(render(&mut a, 80, 24).contains(&mid));
+    assert!(render(&mut a, 60, 30).contains(&small));
+    assert!(wide != mid && mid != small);
     // The phone's 44-column logo has no frame around it.
-    let phone = render(&mut a, 45, 30);
-    assert!(phone.contains(&first(45)));
+    let phone = first(&a, 45, 30);
+    assert!(render(&mut a, 45, 30).contains(&phone));
     assert!(render(&mut a, 22, 20).contains("RIPPERDOC"));
 }
 
@@ -2598,6 +2603,18 @@ fn the_agent_layer_lists_agents_models_and_efforts_at_any_width() {
             "{text}"
         );
     }
+    // The Model row names versions the way a person does and keeps the id for the CLI.
+    a.key(key(KeyCode::Down));
+    for _ in 0..2 {
+        a.key(key(KeyCode::Right));
+    }
+    let text = render(&mut a, 80, 24);
+    assert!(text.contains("Opus 5.5 ‹ ›"), "{text}");
+    for _ in 0..2 {
+        a.key(key(KeyCode::Left));
+    }
+    assert!(!render(&mut a, 80, 24).contains("Opus"));
+    a.key(key(KeyCode::Up));
     // Each row shows its current value and ←→ steps through the rest, at 40 columns too.
     for k in [KeyCode::Down, KeyCode::Down, KeyCode::Left] {
         a.key(key(k));
@@ -2624,7 +2641,7 @@ fn the_agent_layer_picks_with_keys_and_clicks_and_switches_the_thread() {
         "agents.installed"
     );
 
-    // ↓ to Model, → twice: opus, sonnet; ↓ to Effort, ← once: wraps to max.
+    // ↓ to Model, → twice: the latest Opus, then its newest version; ↓ to Effort, ← once: wraps to max.
     for k in [
         KeyCode::Down,
         KeyCode::Right,
@@ -2636,7 +2653,7 @@ fn the_agent_layer_picks_with_keys_and_clicks_and_switches_the_thread() {
     }
     let text = render(&mut a, 60, 24);
     assert!(
-        text.contains("sonnet ‹ ›") && text.contains("max ‹ ›"),
+        text.contains("Opus 5.5 ‹ ›") && text.contains("max ‹ ›"),
         "{text}"
     );
     a.key(key(KeyCode::Enter));
@@ -2645,7 +2662,7 @@ fn the_agent_layer_picks_with_keys_and_clicks_and_switches_the_thread() {
     assert_eq!(params["thread"], id);
     assert_eq!(
         (&params["provider"], &params["model"], &params["effort"]),
-        (&json!("claude"), &json!("sonnet"), &json!("max"))
+        (&json!("claude"), &json!("claude-opus-5-5"), &json!("max"))
     );
     assert!(a.overlay.is_none());
 
@@ -3345,16 +3362,11 @@ fn home_is_a_small_card_with_the_logo_and_the_menu_rows_it_tells_where_they_are(
                 "{w}x{h}: {row:?}\n{text}"
             );
         }
-        // A wide screen has the box with the logo beside the menu.
+        // The card is as wide as the prompt.
         assert!(
             geo.card.x + geo.card.width <= w && geo.card.width <= if w >= 120 { 116 } else { w }
         );
     }
-    // Wide screens get the same small logo; a narrower one a smaller.
-    let block = logo::pick(68, 40).text()[0].trim().to_string();
-    assert!(render(&mut a, 120, 40).contains(&block));
-    let at60 = logo::pick(60, 40).text()[0].trim().to_string();
-    assert!(render(&mut a, 60, 30).contains(&at60) && !at60.eq(&block));
 }
 
 #[test]

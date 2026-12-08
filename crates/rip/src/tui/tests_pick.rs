@@ -257,3 +257,123 @@ fn the_pill_above_the_prompt_is_small_clickable_and_the_prompt_is_unfocused_whil
     a.input = "draft".into();
     assert!(!a.browsing());
 }
+
+/// The frame of the block at `y` (`n` rows), as (left, right) glyphs of the margins per row.
+fn frame(text: &str, w: usize, y: usize, n: usize) -> Vec<(char, char)> {
+    (y..y + n)
+        .map(|r| (cell(text, 1, r), cell(text, w - 2, r)))
+        .collect()
+}
+
+#[test]
+fn an_opened_band_is_framed_with_the_rows_it_opened() {
+    let (mut a, _l) = app();
+    run(&mut a, "9c1c0004-1", "Bash");
+    let (w, h) = (60, 20);
+    let text = render(&mut a, w, h);
+    let (x, y) = find(&text, "Ran 2 commands");
+    click(&mut a, x, y);
+    click(&mut a, x, y);
+    let text = render(&mut a, w, h);
+    assert!(text.contains("✓ ls"), "{text}");
+    // The band and its two commands are one block: sides on all three rows, a corner on each of the
+    // empty rows around it.
+    let w = w as usize;
+    assert_eq!(frame(&text, w, y, 3), [('│', '│'); 3], "{text}");
+    assert_eq!(frame(&text, w, y - 1, 1), [('┌', '┐')], "{text}");
+    assert_eq!(frame(&text, w, y + 3, 1), [('└', '┘')], "{text}");
+}
+
+#[test]
+fn a_block_with_no_empty_row_beside_it_has_its_corners_on_its_own_rows() {
+    let (mut a, _l) = app();
+    let id = "9c1c0005-1";
+    open(&mut a, id, State::Idle);
+    let call = |seq: u64, call_id: &str, name: &str, parent: Option<&str>| {
+        let mut p =
+            json!({"id": call_id, "name": name, "input": {"command": "ls", "description": "Map"}});
+        if let Some(parent) = parent {
+            p["parent"] = parent.into();
+        }
+        if name == "Agent" {
+            p["subagent"] = json!(true);
+        }
+        ev(id, seq, EventKind::ToolCall, p)
+    };
+    let result = |seq: u64, of: &str| {
+        ev(
+            id,
+            seq,
+            EventKind::ToolResult,
+            json!({"id": of, "content": "ok", "is_error": false}),
+        )
+    };
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            call(2, "b1", "Bash", None),
+            result(3, "b1"),
+            call(4, "ag", "Agent", None),
+            call(5, "c1", "Grep", Some("ag")),
+            call(6, "c2", "Read", Some("ag")),
+            result(7, "ag"),
+            ev(id, 8, EventKind::AgentText, json!({"text": "done"})),
+        ],
+    );
+    a.tools_open = true;
+    let (w, h) = (60, 20);
+    let text = render(&mut a, w, h);
+    // The subagent's line and its two tools sit directly under the band's own rows.
+    let (x, y) = find(&text, "Map");
+    let y = text
+        .lines()
+        .enumerate()
+        .skip(y)
+        .find(|(_, l)| l.contains("Map") && !l.contains("Bash"))
+        .map_or(y, |(r, _)| r);
+    click(&mut a, x + 2, y);
+    let text = render(&mut a, w, h);
+    let w = w as usize;
+    assert_eq!(
+        frame(&text, w, y, 3),
+        [('┌', '┐'), ('│', '│'), ('└', '┘')],
+        "{text}"
+    );
+}
+
+#[test]
+fn a_wrapped_message_is_framed_on_every_row() {
+    let (mut a, _l) = app();
+    let id = "9c1c0006-1";
+    open(&mut a, id, State::Idle);
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            ev(
+                id,
+                2,
+                EventKind::AgentText,
+                json!({"text": "this answer is long enough to wrap over three rows of a narrow terminal, which is what it does when a line is longer than the room it has, and then some more words", "whole": true}),
+            ),
+        ],
+    );
+    let (w, h) = (60, 20);
+    let text = render(&mut a, w, h);
+    let (x, y) = find(&text, "this answer");
+    click(&mut a, x, y);
+    let text = render(&mut a, w, h);
+    let rows = text
+        .lines()
+        .skip(y)
+        .take_while(|l| l.chars().any(char::is_alphabetic))
+        .count();
+    assert!(rows >= 3, "{text}");
+    let w = w as usize;
+    let mut want = vec![('│', '│'); rows];
+    assert_eq!(frame(&text, w, y, rows), want, "{text}");
+    want = vec![('┌', '┐')];
+    assert_eq!(frame(&text, w, y - 1, 1), want, "{text}");
+    assert_eq!(frame(&text, w, y + rows, 1), [('└', '┘')], "{text}");
+}

@@ -17,6 +17,32 @@ think = "Eleven modules to audit. Six deserve their own thread, the rest are qui
 say = "Splitting the audit: a thread per module, and subagents for what they share.\n\n"
 
 [[agents.main.scene.step]]
+tool = "Bash"
+arg = """cd ~/work/compiler && python3 - <<'EOF'
+import json, pathlib
+mods = sorted(p.name for p in pathlib.Path('src').iterdir() if p.is_dir())
+print(json.dumps({"modules": mods}, indent=2))
+EOF"""
+out = """{
+  "modules": [
+    "cli", "codegen", "config", "docs", "errors", "lexer",
+    "linker", "logging", "parser", "resolver", "typeck"
+  ]
+}
+11 modules, 38 files
+src/cli/main.rs
+src/codegen/mod.rs
+src/config/load.rs
+src/docs/mod.rs
+src/errors/mod.rs
+src/lexer/mod.rs
+src/linker/mod.rs
+src/logging/mod.rs
+src/parser/mod.rs
+src/resolver/mod.rs
+src/typeck/mod.rs"""
+
+[[agents.main.scene.step]]
 child = "auditor"
 prompt = "Audit the parser module"
 
@@ -175,6 +201,27 @@ tool = "Grep"
 arg = "TODO"
 out = "src/lib.rs:3: TODO"
 [[agents.main.scene.step.steps]]
+tool = "Bash"
+arg = """cd ~/work/compiler && cargo test --lib 2>&1 | tail -n 40 && cat <<'EOF' > docs/AUDIT.md
+# Audit
+Every module was read; the notes follow.
+EOF"""
+out = """running 41 tests
+test lexer::empty_input ... ok
+test lexer::unicode_idents ... ok
+test parser::precedence ... ok
+test parser::recovery ... ok
+test resolver::shadowing ... ok
+test typeck::unify_basic ... ok
+test typeck::occurs_check ... ok
+test codegen::emit_nop ... ok
+test linker::relocs ... ok
+test cli::flags ... ok
+test config::defaults ... ok
+test logging::levels ... ok
+
+test result: ok. 41 passed; 0 failed"""
+[[agents.main.scene.step.steps]]
 wait = 40000
 [[agents.main.scene.step.steps]]
 tool = "Bash"
@@ -277,6 +324,40 @@ key = "enter"
 wait = 1500
 
 [[person]]
+caption = "The view is the agent's whole work: each tool as a header (the command as a code block, its result folded under it), a click on `⋯ N more lines` opens it"
+when = "running 41 tests"
+click = "view-fold"
+wait = 1200
+
+[[person]]
+caption = "`e` opens or closes every fold; Home goes to the start"
+key = "e"
+wait = 800
+
+[[person]]
+caption = "Home"
+key = "home"
+wait = 600
+
+[[person]]
 caption = "Esc closes the view"
+key = "esc"
+wait = 500
+
+[[person]]
+caption = "`/output` opens the tools of the turn the same way: a header per call, its input laid out, its result folded"
+type = "/output"
+
+[[person]]
+caption = "Enter runs it"
+key = "enter"
+wait = 1200
+
+[[person]]
+caption = "A click on a fold opens it, Esc closes the layer"
+click = "view-fold"
+wait = 1200
+
+[[person]]
 key = "esc"
 wait = 500

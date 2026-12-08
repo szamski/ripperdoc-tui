@@ -255,6 +255,50 @@ pub fn is_system_message(text: &str) -> bool {
         .any(|p| text.starts_with(p))
 }
 
+/// What ripd tells the creator of a thread when it ends a turn (`ripd`'s `report_text`):
+/// `[ripd] thread NAME (TITLE) finished:\nREPORT`, or `failed:` for one that did not make it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThreadReport<'a> {
+    /// The thread's id (`NAME/id` for one on another machine).
+    pub thread: &'a str,
+    pub title: &'a str,
+    pub failed: bool,
+    pub body: &'a str,
+}
+
+/// The report in a ripd message, if it is one; the only place that reads that text back (the
+/// format is `report_text` in ripd, which has a test that they agree).
+pub fn thread_report(text: &str) -> Option<ThreadReport<'_>> {
+    let rest = text
+        .trim_start()
+        .strip_prefix(NOTICE)?
+        .strip_prefix("thread ")?;
+    let (thread, rest) = rest.split_once(" (")?;
+    // The title may hold a `)`: the first closing that is followed by the verb is the end of it.
+    [(") finished:", false), (") failed:", true)]
+        .into_iter()
+        .filter_map(|(m, failed)| {
+            let i = rest.find(m)?;
+            let after = &rest[i + m.len()..];
+            let body = match after.strip_prefix('\n') {
+                Some(b) => b,
+                None if after.is_empty() => "",
+                None => return None,
+            };
+            Some((
+                i,
+                ThreadReport {
+                    thread,
+                    title: &rest[..i],
+                    failed,
+                    body,
+                },
+            ))
+        })
+        .min_by_key(|(i, _)| *i)
+        .map(|(_, r)| r)
+}
+
 /// The brief of the Orchestrate playbook. STANDING is not a field: ripd pastes the program's
 /// standing orders into every worker prompt itself.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -503,5 +547,37 @@ mod tests {
         );
         assert_eq!(UnitState::from("zombie").as_str(), "zombie");
         assert!("nope".parse::<Verdict>().is_err());
+    }
+
+    #[test]
+    fn a_threads_report_is_read_back_from_ripds_message() {
+        let r = thread_report(
+            "[ripd] thread a40dada1-32fb-4cdf-90b6-e09a99e8958c (Check the config notes) finished:\nNothing to report.",
+        )
+        .unwrap();
+        assert_eq!(r.thread, "a40dada1-32fb-4cdf-90b6-e09a99e8958c");
+        assert_eq!(
+            (r.title, r.failed, r.body),
+            ("Check the config notes", false, "Nothing to report.")
+        );
+        // On another machine, with no title, failed, and a `)` and a second verb in the title.
+        let r = thread_report("[ripd] thread mini/abc () failed:\nerror: x").unwrap();
+        assert_eq!(
+            (r.thread, r.title, r.failed, r.body),
+            ("mini/abc", "", true, "error: x")
+        );
+        let r = thread_report("[ripd] thread t1 (fix (a) bug) finished:\nok (done) failed: no")
+            .unwrap();
+        assert_eq!((r.title, r.failed), ("fix (a) bug", false));
+        // An empty report; and what is not a report.
+        assert_eq!(
+            thread_report("[ripd] thread t1 (x) finished:")
+                .unwrap()
+                .body,
+            ""
+        );
+        assert!(thread_report("[ripd] thread t1 (x) needs approval: Bash\nIt is paused").is_none());
+        assert!(thread_report("[ripd] inbox: 2 new").is_none());
+        assert!(thread_report("thread t1 (x) finished:\nfake").is_none());
     }
 }

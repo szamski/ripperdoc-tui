@@ -6,6 +6,9 @@
 //! source row 2 units tall), box-filter onto N cols x 2R half-block sub-pixels, CORE when its mean
 //! coverage is at least 0.50, else SHADE when the body's is at least 0.45. The ladder is 116x10 from
 //! 120 columns, the same algorithm at width-4 from 46, the hand-hinted 44x4 up to 45, then one row.
+//! Every cell is a sub-grid of the sampled mask: 2x3 sextants (U+1FB00..) in the terminals that draw
+//! them themselves (Rex, Ghostty), 2x2 quadrants elsewhere (they are in every font): the same
+//! footprint as half blocks with twice the columns of detail.
 //! `logo-golden*.txt` are the designer's reference rasters; a test compares them cell by cell.
 //!
 //! The animation is a pure function of the clock: a boot once (a scan bar, a decode, the RGB split
@@ -207,11 +210,72 @@ fn half(t: u8, b: u8) -> Cell {
     }
 }
 
+/// The designer's reference rendition (see the golden test): one column, two rows of sub-pixels.
+#[cfg(test)]
 fn halfblock(n: usize, rows: usize) -> Art {
     let g = pixels(n, rows * 2);
     let cells = (0..rows)
         .flat_map(|j| (0..n).map(move |i| (j, i)))
         .map(|(j, i)| half(g[2 * j][i], g[2 * j + 1][i]))
+        .collect();
+    Art {
+        w: n,
+        h: rows,
+        cells,
+    }
+}
+
+/// A cell of `sub` (row-major, `cw` wide): the face as the glyph over the extrusion when both are
+/// in it. The extrusion is the background only where it fills at least as much of the cell as the
+/// air does (an empty cell never gets one); otherwise it is left out.
+fn fine_cell(sub: &[u8], cw: usize) -> Cell {
+    let count = |v: u8| sub.iter().filter(|s| **s == v).count();
+    let (air, shade, core) = (count(0), count(1), count(2));
+    let (v, bg) = match (core > 0, shade > 0) {
+        (true, true) => (2, (shade >= air).then_some(Ink::Shade)),
+        (true, false) => (2, None),
+        (false, true) => (1, None),
+        _ => return BLANK,
+    };
+    let mask = sub
+        .iter()
+        .enumerate()
+        .fold(0usize, |m, (k, s)| if *s == v { m | 1 << k } else { m });
+    let full = (1 << sub.len()) - 1;
+    let ch = if cw == 2 && sub.len() == 4 {
+        [
+            '\u{20}', '▘', '▝', '▀', '▖', '▌', '▞', '▛', '▗', '▚', '▐', '▜', '▄', '▙', '▟', '█',
+        ][mask]
+    } else {
+        // U+1FB00.. are the patterns 1..=62 of six cells in order, less the two halves and the
+        // block, which have their own characters.
+        match mask {
+            21 => '▌',
+            42 => '▐',
+            63 => '█',
+            m => char::from_u32(0x1FB00 + m as u32 - 1 - u32::from(m > 21) - u32::from(m > 42))
+                .unwrap_or('█'),
+        }
+    };
+    Cell {
+        bg: bg.filter(|_| mask != full),
+        ..cell(ch, ink(v))
+    }
+}
+
+/// `n` x `rows` cells of 2x3 sextants or 2x2 quadrants.
+fn fine(n: usize, rows: usize, sextants: bool) -> Art {
+    let ch = if sextants { 3 } else { 2 };
+    let g = pixels(n * 2, rows * ch);
+    let cells = (0..rows)
+        .flat_map(|j| (0..n).map(move |i| (j, i)))
+        .map(|(j, i)| {
+            let sub: Vec<u8> = (0..ch)
+                .flat_map(|y| (0..2).map(move |x| (y, x)))
+                .map(|(y, x)| g[j * ch + y][i * 2 + x])
+                .collect();
+            fine_cell(&sub, 2)
+        })
         .collect();
     Art {
         w: n,
@@ -341,6 +405,21 @@ pub struct Env {
     pub no_color: bool,
     pub dumb: bool,
     pub ascii: bool,
+    /// The terminal draws sextants (U+1FB00..) itself: Rex, Ghostty; `RIPPERDOC_SEXTANTS=0|1`
+    /// decides when the guess is wrong.
+    pub sextants: bool,
+}
+
+/// Whether this terminal is known to draw sextants, from its environment.
+pub fn sextants(get: impl Fn(&str) -> Option<String>) -> bool {
+    match get("RIPPERDOC_SEXTANTS").as_deref() {
+        Some("0") => false,
+        Some("1") => true,
+        _ => {
+            matches!(get("TERM_PROGRAM").as_deref(), Some("rex" | "ghostty"))
+                || get("TERM").is_some_and(|t| t.contains("ghostty"))
+        }
+    }
 }
 
 impl Env {
@@ -349,6 +428,7 @@ impl Env {
             no_color: std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty()),
             dumb: std::env::var("TERM").is_ok_and(|v| v == "dumb"),
             ascii: super::icons::set() == super::icons::Set::Ascii,
+            sextants: sextants(|k| std::env::var(k).ok()),
         }
     }
 }
@@ -383,7 +463,7 @@ pub fn pick_with(w: u16, h: u16, env: Env) -> Arc<Art> {
     if let Some(n) = n {
         let r = scaled_rows(n);
         if r <= h {
-            return cached((0, n), || halfblock(n, r));
+            return cached((5 + u8::from(env.sextants), n), || fine(n, r, env.sextants));
         }
     }
     cached((1, 0), phone)
@@ -782,6 +862,77 @@ mod tests {
     }
 
     #[test]
+    fn cells_are_sextants_or_quadrants_with_the_face_over_the_extrusion() {
+        let g = |sub: &[u8]| fine_cell(sub, 2).ch;
+        // The six single sextants, the two halves and the block have the codepoints Unicode gives.
+        for (k, want) in [
+            (0, '\u{1FB00}'),
+            (1, '\u{1FB01}'),
+            (2, '\u{1FB03}'),
+            (3, '\u{1FB07}'),
+            (4, '\u{1FB0F}'),
+            (5, '\u{1FB1E}'),
+        ] {
+            let mut sub = [0u8; 6];
+            sub[k] = 2;
+            assert_eq!(g(&sub), want, "cell {k}");
+        }
+        assert_eq!(g(&[2, 0, 2, 0, 2, 0]), '▌');
+        assert_eq!(g(&[0, 2, 0, 2, 0, 2]), '▐');
+        assert_eq!(g(&[2; 6]), '█');
+        assert_eq!(g(&[0; 6]), ' ');
+        assert_eq!(g(&[2, 0, 0, 2]), '▚');
+        assert_eq!(g(&[0, 0, 2, 2]), '▄');
+        // The face is the glyph; the extrusion is the background when it fills the rest.
+        let c = fine_cell(&[2, 2, 1, 1], 2);
+        assert_eq!((c.ch, c.fg, c.bg), ('▀', Some(Ink::Core), Some(Ink::Shade)));
+        // Mostly air: no background, the extrusion left out.
+        let c = fine_cell(&[2, 0, 0, 1, 0, 0], 2);
+        assert_eq!((c.ch, c.bg), ('\u{1FB00}', None));
+        // Only the extrusion: it is the glyph, in its own ink.
+        assert_eq!(fine_cell(&[1, 1, 0, 0], 2).fg, Some(Ink::Shade));
+    }
+
+    #[test]
+    fn sextants_where_the_terminal_draws_them_and_quadrants_elsewhere() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert!(sextants(env(&[("TERM_PROGRAM", "rex")])));
+        assert!(sextants(env(&[("TERM_PROGRAM", "ghostty")])));
+        assert!(!sextants(env(&[("TERM_PROGRAM", "Apple_Terminal")])));
+        assert!(!sextants(env(&[
+            ("TERM_PROGRAM", "rex"),
+            ("RIPPERDOC_SEXTANTS", "0")
+        ])));
+        assert!(sextants(env(&[("RIPPERDOC_SEXTANTS", "1")])));
+        // The same footprint either way; only the sextants use the legacy-computing block.
+        let (q, s) = (
+            pick_with(120, 40, Env::default()),
+            pick_with(
+                120,
+                40,
+                Env {
+                    sextants: true,
+                    ..Env::default()
+                },
+            ),
+        );
+        assert_eq!((q.w, q.h), (s.w, s.h));
+        let legacy = |a: &Art| {
+            a.cells
+                .iter()
+                .any(|c| ('\u{1FB00}'..='\u{1FB3B}').contains(&c.ch))
+        };
+        assert!(legacy(&s) && !legacy(&q));
+    }
+
+    #[test]
     fn the_hand_hinted_phone_logo_is_the_designers() {
         let want: Vec<&str> = include_str!("logo-golden-phone.txt").lines().collect();
         assert_eq!(phone().text(), want);
@@ -840,7 +991,7 @@ mod tests {
         assert!(
             a.cells
                 .iter()
-                .any(|c| c.bg == Some(Ink::Shade) && c.ch == '▀')
+                .any(|c| c.bg == Some(Ink::Shade) && c.ch != ' ')
         );
         // An RGB theme draws it in RGB; `terminal` in the terminal's own colours.
         let l = th::scoped(th::Theme::Cyberpunk, || lines(&a, 120, 5.0, false));
