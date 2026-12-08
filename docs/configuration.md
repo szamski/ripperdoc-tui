@@ -100,7 +100,7 @@ Themes are built in; there is no loading of terminal theme files.
 | `TERM=dumb` | TUI | same as `NO_COLOR` for the logo |
 | `COLORTERM` | TUI | `truecolor` / `24bit` enables true colour when `color=auto` |
 | `RIP_ICONS` | TUI | `unicode`, `nerd` or `ascii`; overrides the `icons` setting |
-| `VISUAL`, `EDITOR` | TUI | editor for `Alt+e` / `/edit` |
+| `VISUAL`, `EDITOR` | TUI | editor for `Ctrl+Shift+e` / `/edit` |
 | `RIP_BIN` | `ripperdoc.lua`, `rip.lua` | the `rip` the Rex key mode and actions run (default `~/.local/bin/rip`) |
 | `RX_SESSION`, `RX_WINDOW`, `RX_APP`, `RX_OWNER` | `rx` | see [rex.md](rex.md#the-rx-wrapper) |
 

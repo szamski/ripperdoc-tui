@@ -13,7 +13,7 @@ rip --host mini             # only the host "mini" (see hosts.md)
 - **Home**: the logo, a menu (arrows + Enter), the last three threads (finished ones too; a click opens one) and a prompt. The card sits high on the screen: the logo and the tagline centred at its top, under them the menu on the left and the recent threads on the right (stacked under the menu below about 76 columns). A short screen shrinks the logo first, then drops it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
 - **Thread view**: the transcript, a status row (`⠋ Waiting for approval · 14s` and, at the right, `↓ 3.2k tok   [esc] stop`) and the prompt; there is no row of key hints (`?` lists the keys, and a list or a message that needs it says its keys under the prompt). The first row of the prompt box is `❯ ` and the cursor, and at its right end `model · mode` (`claude-opus-5-5 · auto`, the effort when one was chosen). Click the mode to pick one from a list (`Shift+Tab` still steps to the next), or click the model to change the agent and model.
 - **Thread sidebar** (`Ctrl+b`): a column of about 30 columns on the left of Home and the thread, like the thread list of a GUI app. See [The thread sidebar](#the-thread-sidebar).
-- **Thread card** (`Alt+a`): on a terminal with 110 columns or more, a card floats at the right of the transcript, like the one in T3 Code's thread view; `×` on it, `Alt+a` or Settings (`Agent card`) hides it and the transcript gets its width back. See [The thread card](#the-thread-card).
+- **Thread card** (`Ctrl+Shift+a`): on a terminal with 110 columns or more, a card floats at the right of the transcript, like the one in T3 Code's thread view; `×` on it, `Ctrl+Shift+a` or Settings (`Agent card`) hides it and the transcript gets its width back. See [The thread card](#the-thread-card).
 - **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, tool output, `/queue`, `/search` and the T3 import.
 - **Cards**: `/help`, `/usage`, the mode list and the agent layer are cards over the screen they were opened from. `/help` lists keys and commands by group; typing filters them, the picked row opens its whole text, `Esc` clears the filter and then closes. `/usage` shows this thread (context, tokens, cost, the energy estimate) and each limit window as bars of its use (`used`) and of the time gone by (`elapsed`), named as Claude Code names them: `Session (5h)`, `Weekly · all models`, `Weekly · Opus`, `Weekly · Sonnet`, `Weekly · Fable`, `Usage credit`; a window also has a `trend` line of its use over the period (from the samples ripd keeps); a window says something only when it is close to its limit, reached, or running on usage credit. Under `History` come a bar for each of the last 14 days (input plus output tokens, the cache read and written under them), a sparkline of the last 24 hours and a bar for each model; the history is asked from ripd when the card opens (`loading…` until it answers, `history starts today` while nothing is recorded). `↑↓` scroll, `y` copies it. Clicking the context or limit chips of the header opens it too.
 
@@ -29,11 +29,13 @@ An `Edit`, `MultiEdit` or `Write` that went through shows its diff under the ban
 
 Each shell command of the agent is a card inside that band: a status mark (a spinner while it runs, `✓`, `✕`), the command, how long it took, and for a failure the exit code. While it runs, the last rows of its screen sit under it and update twice a second (only while the card is in view). A success is one line; a failure stays open with its last output. Click a card, or jump to it with `[` / `]` and press `Enter`, to open or close its output; `Ctrl+t` opens all of them.
 
-In Rex, `[open]` on a card (or `Alt+t`, which takes the card you jumped to, else the newest command of the thread) puts the command in the **drawer**: one split under the TUI, about a third of the window, with its output file, or a live view of its window while a long command runs. There is only ever one: opening another replaces it, `[close]` or `Alt+t` puts it away. Pop-outs use the same drawer. A command that listens on a port also has `[open :PORT]`, which opens that address in the browser of the Rex client. Outside Rex the commands run plainly and a card shows the tool result when it arrives, with no button. How `rx` runs the jobs: [rex.md](rex.md#the-rx-wrapper).
+In Rex, `[open]` on a card (or `Ctrl+Shift+t`, which takes the card you jumped to, else the newest command of the thread) puts the command in the **drawer**: one split under the TUI, about a third of the window, with its output file, or a live view of its window while a long command runs. There is only ever one: opening another replaces it, `[close]` or `Ctrl+Shift+t` puts it away. Pop-outs use the same drawer. A command that listens on a port also has `[open :PORT]`, which opens that address in the browser of the Rex client. Outside Rex the commands run plainly and a card shows the tool result when it arrives, with no button. How `rx` runs the jobs: [rex.md](rex.md#the-rx-wrapper).
 
 ## Keys
 
 These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply; `/help` groups the same list by what the keys do (Conversation, Navigation, Threads, Panes, Settings). `/help`, the hints of the pickers and menus and this page all come from that list.
+
+The letter shortcuts are `Ctrl+Shift+letter`, not `Alt+letter`: with Option (Alt) a Mac types the Polish letters, so a terminal never passes them on. They need a terminal that reports the key (the kitty keyboard protocol: Rex, Ghostty, kitty, WezTerm); `Alt` stays on the arrows, `Enter` and `Backspace`.
 
 ### Prompt
 
@@ -43,13 +45,13 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Shift+Enter` | new line (also `Alt+Enter`, `Ctrl+j`) |
 | `Ctrl+c` | clear the prompt (`Ctrl+z` brings it back); empty: stop a turn, twice quit |
 | `Ctrl+z` | undo the last edit of the prompt |
-| `Ctrl+y` | paste what `Ctrl+w`, `Ctrl+u`, `Ctrl+k` or `Alt+d` cut last |
-| `Alt+h` | find one of your earlier messages and put it in the prompt (`/history`): typing filters, `↑↓` pick, `Enter` uses it, `Esc` closes |
+| `Ctrl+y` | paste what `Ctrl+w`, `Ctrl+u` or `Ctrl+k` cut last |
+| `Ctrl+Shift+h` | find one of your earlier messages and put it in the prompt (`/history`): typing filters, `↑↓` pick, `Enter` uses it, `Esc` closes |
 | `Alt+←` `→` | a word at a time; `Ctrl+a` / `Ctrl+e`: line start / end |
 | `Ctrl+w` `u` `k` | cut a word, to the line start, to the line end |
 | `Ctrl+v` | an image or the text from the clipboard |
 | `Ctrl+x` | remove the last chip, or take the last queued message back |
-| `Alt+e` | write the prompt in `$VISUAL` / `$EDITOR` (`/edit`) |
+| `Ctrl+Shift+e` | write the prompt in `$VISUAL` / `$EDITOR` (`/edit`) |
 | `?` | this list (on an empty prompt) |
 | `Tab` | complete the word: `/` commands, `$` skills, `@` files |
 | `↑↓` | move in the list |
@@ -69,8 +71,8 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Enter` | open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same) |
 | `Ctrl+t` | expand or fold all tool calls and subagents |
 | `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
-| `Alt+o` `Alt+v` `Alt+p` `Alt+l` | pop out into the drawer: the diff, the file of the last tool call, this thread, its log (`/pop`) |
-| `Alt+t` | the terminal of a command card in the drawer, or put it away |
+| `Ctrl+Shift+o` `Ctrl+Shift+v` `Ctrl+Shift+p` `Ctrl+Shift+l` | pop out into the drawer: the diff, the file of the last tool call, this thread, its log (`/pop`) |
+| `Ctrl+Shift+t` | the terminal of a command card in the drawer, or put it away |
 | click | a tool line opens the full output of its turn (`/output`); `[Copy]` copies a code block; `[esc] stop` stops the turn |
 | `Shift+Tab` | the next permission mode; a click on it, or /mode, lists them all |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
@@ -78,9 +80,9 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Ctrl+p` | agent, model and effort |
 | `Ctrl+r` | pick a thread |
 | `Ctrl+b` | the thread sidebar: show it (`↑↓` `Enter` open a thread, `Esc` back to the prompt) or hide it |
-| `Alt+a` | the thread card at the right (wide terminals): `Alt+a` again gives it the arrows (`↑↓` choose an agent, `Enter` opens it, `Esc` back), once more hides it |
+| `Ctrl+Shift+a` | the thread card at the right (wide terminals): `Ctrl+Shift+a` again gives it the arrows (`↑↓` choose an agent, `Enter` opens it, `Esc` back), once more hides it |
 | `Ctrl+n` | a new thread |
-| `Alt+n` | the next thread that needs you (`/next`) |
+| `Ctrl+Shift+n` | the next thread that needs you (`/next`) |
 | `Ctrl+g` | wheel and touch scrolling on or off |
 | `Ctrl+q` | leave at once (`Ctrl+c` twice does too) |
 
@@ -114,7 +116,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Ctrl+p` | agent, model, folder (and host) of the next thread |
 | `Ctrl+o` | Orchestrate: start a program or watch one (`/orchestrate`) |
 | `Ctrl+b` | the thread sidebar (it lists the threads at work) |
-| `Alt+i` | import T3 Code threads (`/import`; `Ctrl+t` is the tools key of a thread only) |
+| `Ctrl+Shift+i` | import T3 Code threads (`/import`; `Ctrl+t` is the tools key of a thread only) |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
 
 ### Thread picker
@@ -132,7 +134,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 
 ### T3 import
 
-`Alt+i` on Home (or `/import`) opens the list.
+`Ctrl+Shift+i` on Home (or `/import`) opens the list.
 
 | Key | What it does |
 | --- | --- |
@@ -158,7 +160,7 @@ It replaces the Lineage pane that `rx` used to open in Rex. `Ctrl+b` is no longe
 
 ## The thread card
 
-On a terminal of 110 columns or more (what the sidebar leaves of it) the thread has a card at the right of the transcript, on the raised surface with a rounded border in the subtle line colour. The transcript is narrowed to end before it; the header and the prompt keep the width. `Alt+a` shows it, gives it the keys (`↑↓` choose an agent, `Enter` opens it, `Esc` gives the keys back) and hides it. The `×` in its top row hides it too, and the card then gives its width back to the transcript. The choice is kept: Settings has it as `Agent card` (`shown` / `hidden`, the config key `agent_card`), and `Alt+a` brings it back (the key is in `/help`).
+On a terminal of 110 columns or more (what the sidebar leaves of it) the thread has a card at the right of the transcript, on the raised surface with a rounded border in the subtle line colour. The transcript is narrowed to end before it; the header and the prompt keep the width. `Ctrl+Shift+a` shows it, gives it the keys (`↑↓` choose an agent, `Enter` opens it, `Esc` gives the keys back) and hides it. The `×` in its top row hides it too, and the card then gives its width back to the transcript. The choice is kept: Settings has it as `Agent card` (`shown` / `hidden`, the config key `agent_card`), and `Ctrl+Shift+a` brings it back (the key is in `/help`).
 
 - **Machine**: the name of the machine the thread runs on (this one, the `--host` / `--remote` name, or the saved host) and, for a thread on this machine, `Open in editor`: the thread's directory in `$VISUAL` (unless it is a terminal editor such as `vim`), else `code`, else the system opener. These rows are quiet: aligned in one column, the glyph and the words muted.
 - **Git**: the branch of the thread's directory and `Changes +N −M`, the lines added and removed since `HEAD` (staged, unstaged and new files). A click on it opens the diff view (`/diff`). ripd answers (`thread.git`), so it is right for threads on other hosts too. It is asked when a thread opens, when a turn ends and when an `Edit`, `Write` or `Bash` call returns; never on a timer.
@@ -177,22 +179,22 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/new` | | a new thread (`Ctrl+n`) |
 | `/resume` | | pick a thread (`Ctrl+r`) |
 | `/home` | yes | back to Home (`Esc`) |
-| `/next` | | the next thread that needs you (`Alt+n`) |
+| `/next` | | the next thread that needs you (`Ctrl+Shift+n`) |
 | `/model` | | agent, model and effort (`Ctrl+p`) |
 | `/mode` | | pick the permission mode (`Shift+Tab`: the next one) |
 | `/tools` | yes | expand or fold the tool calls (`Ctrl+t`) |
-| `/history` | | find an earlier message and reuse it (`Alt+h`) |
+| `/history` | | find an earlier message and reuse it (`Ctrl+Shift+h`) |
 | `/output` | yes | the tools of the last turn in a text layer (also a click on a tool line): each call is a header (the tool and its description, command or path), its input under it (a command as a code block with its real lines, a JSON input as `key: value` with strings unescaped), its result in muted rows; what is long is cut with `⋯ N more lines`, a click on that row opens it, `e` opens or closes every fold, `y` copies the plain text |
 | `/steer TEXT` | yes | send TEXT into the running turn (`Ctrl+s`) |
 | `/queue [clear]` | yes | the queued messages; `clear` drops them |
 | `/diff` | yes | what the thread changed, per turn (`F3`) |
 | `/undo` | yes | the diff view on the last turn; `u` puts it back |
-| `/pop [diff \| file PATH \| thread \| log]` | yes | show it in the drawer under the TUI (`Alt+o` `v` `p` `l`) |
+| `/pop [diff \| file PATH \| thread \| log]` | yes | show it in the drawer under the TUI (`Ctrl+Shift+o` `v` `p` `l`) |
 | `/fork [TURN]` | yes | a new thread from this conversation |
 | `/search TEXT` | | find a message in all threads |
 | `/copy` | yes | copy the last reply to the clipboard |
 | `/usage` | | what this thread used, and the limits |
-| `/edit` | | write a prompt in `$VISUAL` / `$EDITOR` (`Alt+e`) |
+| `/edit` | | write a prompt in `$VISUAL` / `$EDITOR` (`Ctrl+Shift+e`) |
 | `/orchestrate` | | start or watch a program (`Ctrl+o`) |
 | `/import` | | import T3 Code threads |
 | `/mouse` | | wheel and touch scrolling on or off (`Ctrl+g`) |
@@ -297,7 +299,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 ## Drafts and history
 
 - Home and every thread keep their own unsent draft.
-- `Alt+h` (or `/history`) opens a finder over earlier messages: this thread's first, then those from all threads (the last 100). Typing filters them as you go, `Enter` puts the picked one in the prompt, where you can edit it. `↑↓` are the conversation's, not the history's.
+- `Ctrl+Shift+h` (or `/history`) opens a finder over earlier messages: this thread's first, then those from all threads (the last 100). Typing filters them as you go, `Enter` puts the picked one in the prompt, where you can edit it. `↑↓` are the conversation's, not the history's.
 - `Ctrl+z` undoes prompt edits. `Ctrl+y` yanks the last cut.
 
 ## Working with a running agent
@@ -310,7 +312,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 
 - **Diff** (`F3`, `/diff`): shows what the thread changed, all turns first. Each file is a header strip (status, path, `+N -M`) over its lines: the line number (the new file's; the old one on a removed line), the sign, the text, a changed line tinted from the sign to the edge (in the `terminal` theme, which keeps your background, in the colour of its sign instead), and `⋯ N unchanged lines` where the diff skips some (with the function git names). The pop-out (`rip view diff`) draws the same rows. `←` `→` (or `[` `]`) walk the turns. `Tab`/`n` and `Shift+Tab`/`p` move between files, and `Enter`/`Space` folds a file. `u` restores the files to before the turn shown, which also undoes every later turn. It asks `y/N` first and warns about files edited outside the agent. `Esc`/`q` closes the view.
 - **Undo** (`/undo`): the diff view on the newest turn.
-- **Pop out** (`/pop`, `Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log): the same thing in the drawer under the TUI (see [rex.md](rex.md#the-drawer)). The diff and the file (`/pop file PATH[:LINE]`, default: the file of the last tool call) update live; `q` closes the pane. Outside Rex, on a phone-sized terminal, with an ad-hoc `--remote` or for a file of another host, nothing opens: the TUI shows the diff, the file (a text layer) or the output of the last turn itself, and says why in one line.
+- **Pop out** (`/pop`, `Ctrl+Shift+o` diff, `Ctrl+Shift+v` file, `Ctrl+Shift+p` thread, `Ctrl+Shift+l` log): the same thing in the drawer under the TUI (see [rex.md](rex.md#the-drawer)). The diff and the file (`/pop file PATH[:LINE]`, default: the file of the last tool call) update live; `q` closes the pane. Outside Rex, on a phone-sized terminal, with an ad-hoc `--remote` or for a file of another host, nothing opens: the TUI shows the diff, the file (a text layer) or the output of the last turn itself, and says why in one line.
 - **Fork** (`/fork [TURN]`): a new thread with the conversation up to that turn.
 - **Search** (`/search TEXT`): every word must match, and the last word matches as a prefix.
 - **Copy** (`/copy`, or `y` in a text layer): copies through OSC 52, which works over ssh if the terminal allows it (up to about 70 kB), and, when not in an ssh session, also through `pbcopy`, `wl-copy` or `xclip` (set `RIPPERDOC_NO_CLIPBOARD=1` to skip the tool). **Drag** over the transcript selects text and copies it on release (`copied N lines`); the gutter and rails are left out, and `Esc`, a click or any key lets go.
@@ -349,7 +351,7 @@ The TUI is built and tested at 45 columns. Some tips:
 
 - Keep the theme at `terminal`: it uses your terminal's own colours, so light and dark mobile themes both stay readable. Paddings shrink from 2 to 1 column below 60 columns.
 - Tap instead of typing: approval options, question options, picker rows, the model and the mode are all tappable.
-- `Alt+n` (or `/next`) jumps to the next thread that needs you.
+- `Ctrl+Shift+n` (or `/next`) jumps to the next thread that needs you.
 - A finger drag scrolls where the terminal turns it into wheel events.
 - At narrow widths the header drops whole items (it never cuts one in half), and there is no row of key hints in a thread. `?` lists the keys.
 - The logo (up to 116 columns, 2×3 sextants in Rex and Ghostty, 2×2 quadrants elsewhere) switches to a 44×4 version at 45 columns or less, and to a single line below that.

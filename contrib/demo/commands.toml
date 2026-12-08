@@ -124,6 +124,6 @@ within = 120
 
 [[person]]
 caption = "A pop-out: the diff opens in the drawer under the TUI"
-key = "alt+o"
+key = "ctrl+shift+o"
 wait = 4000
 rex = true

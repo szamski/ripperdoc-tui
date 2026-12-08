@@ -309,7 +309,7 @@ fn every_chord_is_one_action() {
     }
     // The one that was two: Ctrl+t folds the tools; import has a key of its own.
     assert_eq!(words["Ctrl+t"], ["tools"]);
-    assert_eq!(words["Alt+i"], ["import"]);
+    assert_eq!(words["Ctrl+Shift+i"], ["import"]);
 }
 
 #[test]

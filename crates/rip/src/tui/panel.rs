@@ -14,7 +14,7 @@
 //!
 //! The card is drawn on the raised surface over the empty margin of a wide terminal: the
 //! conversation column is narrowed to make room (`panel_split`), and below `MIN` columns there is
-//! no card. `Alt+a` shows it, gives it the keys (↑↓ choose an agent, Enter opens it, Esc gives the
+//! no card. `Ctrl+Shift+a` shows it, gives it the keys (↑↓ choose an agent, Enter opens it, Esc gives the
 //! keys back) and hides it; the `×` on its border hides it too, and the choice is kept (the
 //! `agent_card` setting, which Settings shows as `Agent card`).
 //!
@@ -91,7 +91,7 @@ const STEP: usize = 3;
 pub(super) enum Act {
     Editor,
     Changes,
-    /// The `×` on the card's border: hide it (`Alt+a` or Settings brings it back).
+    /// The `×` on the card's border: hide it (`Ctrl+Shift+a` or Settings brings it back).
     Hide,
     /// The row `n` of what the keys reach in the list of agents (see `Nav`).
     Row(usize),
@@ -150,7 +150,7 @@ struct View {
 
 #[derive(Default)]
 pub(super) struct Panel {
-    /// Hidden by hand (`Alt+a`, the `×`, Settings); kept in the config.
+    /// Hidden by hand (`Ctrl+Shift+a`, the `×`, Settings); kept in the config.
     pub(super) hidden: bool,
     /// The keys of the card: ↑↓ Enter Esc.
     pub(super) focus: bool,
@@ -887,7 +887,7 @@ impl App {
             let keys = if self.panel.focus {
                 "↑↓ move · Enter open · Esc back"
             } else {
-                "Alt+a keys · Enter open"
+                "Ctrl+Shift+a keys · Enter open"
             };
             body.push((
                 vec![row(
@@ -937,7 +937,7 @@ impl App {
 
     // ---- keys and clicks ---------------------------------------------------------------------
 
-    /// `Alt+a`: show the card, give it the keys when it has agents, hide it.
+    /// `Ctrl+Shift+a`: show the card, give it the keys when it has agents, hide it.
     pub(super) fn panel_toggle(&mut self) {
         if self.panel.rect.width == 0 {
             if self.panel.room < MIN {
@@ -961,7 +961,7 @@ impl App {
             self.status = format!("cannot save the choice: {e}");
         } else if hide {
             // The way back, said once where the hidden card was.
-            self.toast("agent card hidden · Alt+a brings it back".into());
+            self.toast("agent card hidden · Ctrl+Shift+a brings it back".into());
         }
     }
 
@@ -971,10 +971,7 @@ impl App {
             return false;
         }
         let m = k.modifiers;
-        if m.contains(KeyModifiers::ALT)
-            && !m.contains(KeyModifiers::CONTROL)
-            && k.code == KeyCode::Char('a')
-        {
+        if super::keys::ctrl_shift(k) == Some('a') {
             self.panel_toggle();
             return true;
         }
@@ -1497,8 +1494,11 @@ mod tests {
         text(&th::scoped(th::Theme::Terminal, || draw(a, w, h)))
     }
 
-    fn alt_a(a: &mut App) {
-        a.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+    fn ctrl_shift_a(a: &mut App) {
+        a.key(KeyEvent::new(
+            KeyCode::Char('a'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ));
     }
 
     fn press(a: &mut App, code: KeyCode) {
@@ -1650,7 +1650,7 @@ mod tests {
             "AGENTS",
             "1 running · 3 done",
             "[hide]",
-            "Alt+a keys · Enter open",
+            "Ctrl+Shift+a keys · Enter open",
         ] {
             assert!(shown.contains(want), "05 {want}\n{shown}");
         }
@@ -1785,25 +1785,79 @@ mod tests {
     }
 
     #[test]
-    fn there_is_no_card_on_a_narrow_terminal_and_alt_a_shows_gives_the_keys_and_hides_it() {
+    fn there_is_no_card_on_a_narrow_terminal_and_ctrl_shift_a_shows_gives_the_keys_and_hides_it() {
         let (mut a, _l) = thread_with_agents();
         assert!(!render(&mut a, 100, 40).contains("Open in editor"));
         assert_eq!(a.panel.rect.width, 0);
         // Hidden by hand on a narrow terminal: the key says why it does nothing.
         a.panel.hidden = true;
-        alt_a(&mut a);
+        ctrl_shift_a(&mut a);
         assert!(a.status.contains("110 columns"), "{}", a.status);
         a.panel.hidden = false;
-        // Wide: Alt+a gives the keys to the card, and once more hides it.
+        // Wide: Ctrl+Shift+a gives the keys to the card, and once more hides it.
         assert!(render(&mut a, 120, 40).contains("Open in editor"));
-        alt_a(&mut a);
+        ctrl_shift_a(&mut a);
         assert!(a.panel.focus);
         assert!(render(&mut a, 120, 40).contains("Enter open · Esc back"));
-        alt_a(&mut a);
+        ctrl_shift_a(&mut a);
         assert!(!render(&mut a, 120, 40).contains("Open in editor"));
-        alt_a(&mut a);
+        ctrl_shift_a(&mut a);
         assert!(render(&mut a, 120, 40).contains("Open in editor"));
         assert!(!a.panel.focus);
+    }
+
+    /// Ctrl+Shift+letter is the shortcut (Alt+letter types the Polish letters on a Mac), in both
+    /// forms a terminal may report it, and the plain Ctrl handler of the same letter stays out.
+    #[test]
+    fn ctrl_shift_letters_are_shortcuts_in_both_case_forms_and_not_the_plain_ctrl_ones() {
+        let cs = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        let (mut a, l) = thread_with_agents();
+        let rx = super::super::tests_feel::serving(l, |_, _| json!({}));
+        render(&mut a, 120, 40);
+        for c in ['a', 'A'] {
+            let hidden = a.panel.hidden;
+            a.key(KeyEvent::new(KeyCode::Char(c), cs));
+            assert!(a.panel.focus || a.panel.hidden != hidden, "{c}");
+            a.key(KeyEvent::new(KeyCode::Char(c), cs));
+            render(&mut a, 120, 40);
+        }
+        assert_eq!(
+            super::super::keys::ctrl_shift(KeyEvent::new(
+                KeyCode::Char('H'),
+                KeyModifiers::CONTROL
+            )),
+            Some('h')
+        );
+        assert_eq!(
+            super::super::keys::ctrl_shift(KeyEvent::new(
+                KeyCode::Char('h'),
+                KeyModifiers::CONTROL
+            )),
+            None
+        );
+        assert_eq!(
+            super::super::keys::ctrl_shift(KeyEvent::new(
+                KeyCode::Char('h'),
+                cs | KeyModifiers::ALT
+            )),
+            None
+        );
+        a.remember("an earlier message");
+        for c in ['h', 'H'] {
+            a.key(KeyEvent::new(KeyCode::Char(c), cs));
+            assert!(matches!(a.overlay, Some(Overlay::Rows(_))), "{c}");
+            a.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+            assert!(a.overlay.is_none());
+        }
+        for c in ['n', 'N', 'p', 'P'] {
+            a.key(KeyEvent::new(KeyCode::Char(c), cs));
+            // Not a new thread (Ctrl+n), not the model picker (Ctrl+p).
+            assert!(a.overlay.is_none(), "{c}");
+            assert_eq!(a.current.as_deref(), Some(T), "{c}");
+        }
+        while let Ok((method, _)) = rx.try_recv() {
+            assert_ne!(method, "thread.create");
+        }
     }
 
     #[test]
@@ -1827,9 +1881,9 @@ mod tests {
         let hidden = render(&mut a, 140, 40);
         assert!(!hidden.contains("Open in editor"));
         // The way back is said where the card was.
-        assert!(hidden.contains("Alt+a brings it back"), "{hidden}");
+        assert!(hidden.contains("Ctrl+Shift+a brings it back"), "{hidden}");
         assert!(chat_w(&a) > narrow, "{} > {narrow} ({r:?})", chat_w(&a));
-        // Kept: the setting says hidden, a fresh start reads it, Alt+a brings it back (and says so).
+        // Kept: the setting says hidden, a fresh start reads it, Ctrl+Shift+a brings it back (and says so).
         assert_eq!(
             rip_proto::config_value(&a.home, "agent_card").as_deref(),
             Some("hidden")
@@ -1842,7 +1896,7 @@ mod tests {
         a.panel.hidden = false;
         a.load_settings();
         assert!(a.panel.hidden);
-        alt_a(&mut a);
+        ctrl_shift_a(&mut a);
         assert!(render(&mut a, 140, 40).contains("Open in editor"));
         assert_eq!(
             rip_proto::config_value(&a.home, "agent_card").as_deref(),
@@ -1863,7 +1917,7 @@ mod tests {
             a.panel.rows,
             [agent("ag1"), agent("ag3"), Nav::Head, agent("ag2")]
         );
-        alt_a(&mut a);
+        ctrl_shift_a(&mut a);
         press(&mut a, KeyCode::Down);
         press(&mut a, KeyCode::Up);
         press(&mut a, KeyCode::Enter);
@@ -2069,7 +2123,7 @@ mod tests {
             "elsewhere it is not the card's"
         );
         // The cursor at the last row brings the end into view.
-        alt_a(&mut a);
+        ctrl_shift_a(&mut a);
         press(&mut a, KeyCode::End);
         let screen = card(&mut a, 120, 30);
         assert!(

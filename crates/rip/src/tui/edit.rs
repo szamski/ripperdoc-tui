@@ -148,7 +148,7 @@ pub fn apply(s: &mut String, at: &mut usize, k: KeyEvent) -> bool {
 
 /// Applies an editing key. `false` when the key is not one (the caller handles it); a plain
 /// character is inserted. Alt chords that are not editing are never text. `kill` gets what
-/// ctrl+w / ctrl+u / ctrl+k / alt+d cut.
+/// ctrl+w / ctrl+u / ctrl+k cut.
 pub fn apply_kill(s: &mut String, at: &mut usize, k: KeyEvent, kill: &mut String) -> bool {
     let m = k.modifiers;
     let (ctrl, alt) = (
@@ -160,8 +160,8 @@ pub fn apply_kill(s: &mut String, at: &mut usize, k: KeyEvent, kill: &mut String
         // (Ctrl+b is the sidebar's, not "back".)
         (KeyCode::Left, false, false) => prev(s, i),
         (KeyCode::Right, false, false) | (KeyCode::Char('f'), true, false) => next(s, i),
-        (KeyCode::Left, ..) | (KeyCode::Char('b'), false, true) => word_back(s, i),
-        (KeyCode::Right, ..) | (KeyCode::Char('f'), false, true) => word_fwd(s, i),
+        (KeyCode::Left, ..) => word_back(s, i),
+        (KeyCode::Right, ..) => word_fwd(s, i),
         (KeyCode::Home, ..) | (KeyCode::Char('a'), true, false) => line_span(s, i).0,
         (KeyCode::End, ..) | (KeyCode::Char('e'), true, false) => line_span(s, i).1,
         (KeyCode::Up, false, false) => vertical(s, i, true),
@@ -171,7 +171,6 @@ pub fn apply_kill(s: &mut String, at: &mut usize, k: KeyEvent, kill: &mut String
             cut(word_back(s, i), i, s, Some(kill))
         }
         (KeyCode::Delete, false, false) => cut(i, next(s, i), s, None),
-        (KeyCode::Char('d'), false, true) => cut(i, word_fwd(s, i), s, Some(kill)),
         (KeyCode::Char('u'), true, false) => cut(line_span(s, i).0, i, s, Some(kill)),
         (KeyCode::Char('k'), true, false) => {
             let end = line_span(s, i).1;
@@ -253,9 +252,6 @@ mod tests {
         assert_eq!(run(t, t.len(), &[a(KeyCode::Left); 2]).1, 4);
         assert_eq!(run(t, 0, &[a(KeyCode::Right)]).1, 3);
         assert_eq!(run(t, 0, &[a(KeyCode::Right); 3]).1, t.len());
-        // The option key of many terminals arrives as alt+b / alt+f.
-        assert_eq!(run(t, t.len(), &[a(KeyCode::Char('b'))]).1, 9);
-        assert_eq!(run(t, 4, &[a(KeyCode::Char('f'))]).1, 7);
         assert_eq!(run(t, 6, &[k(KeyCode::Home)]).1, 0);
         assert_eq!(run(t, 6, &[k(KeyCode::End)]).1, t.len());
         assert_eq!(run(t, 6, &[c('a')]).1, 0);
@@ -266,8 +262,6 @@ mod tests {
         assert_eq!((s.as_str(), i), ("  three", 0));
         let (s, i) = run(t, 3, &[c('k')]);
         assert_eq!((s.as_str(), i), ("one", 3));
-        let (s, i) = run(t, 4, &[a(KeyCode::Char('d'))]);
-        assert_eq!((s.as_str(), i), ("one   three", 4));
         let (s, _) = run("ab\ncd", 2, &[c('k')]);
         assert_eq!(s, "abcd");
     }

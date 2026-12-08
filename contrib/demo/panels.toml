@@ -282,8 +282,8 @@ when = "Finished 8"
 wait = 1500
 
 [[person]]
-caption = "Alt+a gives the card the keys, Down goes to the header of the finished agents and Enter opens the group: four, and `+N more`"
-key = "alt+a"
+caption = "Ctrl+Shift+a gives the card the keys, Down goes to the header of the finished agents and Enter opens the group: four, and `+N more`"
+key = "ctrl+shift+a"
 wait = 600
 
 [[person]]

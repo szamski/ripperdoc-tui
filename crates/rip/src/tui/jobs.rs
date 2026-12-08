@@ -4,7 +4,7 @@
 //! (a dev server, a watcher) in a Rex window of its own, and each leaves its output in
 //! `~/.cache/rx/out/<job>.log`. The TUI reads the state file to give a command card in the
 //! conversation its job: a running one gets the tail of its output (the log, or `rex capture` of
-//! its window, only while the card is in view), `[open]` / Alt+t put its output in the drawer: the
+//! its window, only while the card is in view), `[open]` / Ctrl+Shift+t put its output in the drawer: the
 //! file for a command that ended, a live view of its window while it runs (`open_job`).
 //!
 //! The state file is looked at on every turn of the main loop (a `stat`): a command run in `rx`
@@ -738,7 +738,7 @@ impl App {
         self.jobs.opening = None;
     }
 
-    /// Alt+t: the drawer closes when it is open; else it shows the output of the card the last jump
+    /// Ctrl+Shift+t: the drawer closes when it is open; else it shows the output of the card the last jump
     /// went to, or of the newest command of this thread that has any.
     pub(super) fn toggle_drawer(&mut self) {
         if self.jobs.shown.is_some() {

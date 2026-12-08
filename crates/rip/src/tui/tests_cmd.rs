@@ -1,5 +1,5 @@
 //! Command cards and the drawer: the job state `rx` writes, which tool call belongs to which job,
-//! what a card shows in each state, how it turns, and what `[open]` / Alt+t ask of Rex (a recording
+//! what a card shows in each state, how it turns, and what `[open]` / Ctrl+Shift+t ask of Rex (a recording
 //! stand-in, never the real `rex`).
 
 use super::cards::{self, Card, Run};
@@ -628,11 +628,17 @@ fn alt_t_opens_the_drawer_on_the_newest_command_and_closes_it() {
     let file = state_file("alt", &thread_state());
     let f = thread_with_jobs(&mut a, &file);
     shown(&mut a);
-    a.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
+    a.key(KeyEvent::new(
+        KeyCode::Char('t'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     settle(&mut a);
     // The newest job of this thread that has anything to show.
     assert_eq!(a.jobs.shown.as_deref(), Some("block:j2"));
-    a.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
+    a.key(KeyEvent::new(
+        KeyCode::Char('t'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     settle(&mut a);
     assert_eq!(a.jobs.shown, None);
     assert_eq!(f.blocks("main"), ["block:abc-1"]);
@@ -646,7 +652,10 @@ fn alt_t_opens_the_drawer_on_the_newest_command_and_closes_it() {
     open(&mut b, ID, State::Idle);
     let f = rex(&mut b, &other);
     assert!(b.jobs.reload());
-    b.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
+    b.key(KeyEvent::new(
+        KeyCode::Char('t'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     assert!(b.status.contains("no command"), "{}", b.status);
     assert!(f.calls().is_empty());
 }
@@ -668,7 +677,10 @@ fn outside_rex_there_is_no_drawer_and_a_card_waits_for_its_result() {
         screen.contains("sleep 5") && !screen.contains("[open]"),
         "{screen}"
     );
-    a.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::ALT));
+    a.key(KeyEvent::new(
+        KeyCode::Char('t'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     assert!(a.status.contains("no command"), "{}", a.status);
     // The result arrives: the card is done and shows it.
     a.events

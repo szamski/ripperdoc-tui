@@ -96,7 +96,7 @@ pub const ROWS: [Row; 25] = [
         name: "Agent card",
         kind: Kind::Choice(&["shown", "hidden"]),
         default: "shown",
-        tip: "Card with the agents at the right of a thread. Alt+a, or × on it.",
+        tip: "Card with the agents at the right of a thread. Ctrl+Shift+a, or × on it.",
     },
     Row {
         section: "Mouse",

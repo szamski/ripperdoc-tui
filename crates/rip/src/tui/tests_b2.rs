@@ -108,7 +108,7 @@ fn help_filters_by_typing_scrolls_and_closes() {
     );
     let t = render(&mut a, 100, 30);
     assert!(
-        t.contains("Alt+o") && t.contains("/pop") && !t.contains("Shift+Enter"),
+        t.contains("Ctrl+Shift+o") && t.contains("/pop") && !t.contains("Shift+Enter"),
         "{t}"
     );
     assert!(t.contains("drawer") && t.contains("Esc:clear"), "{t}");

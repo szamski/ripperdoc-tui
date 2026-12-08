@@ -117,8 +117,8 @@ wait = 1500
 live = true
 
 [[person]]
-caption = "Alt+a gives the keys to the card; Enter opens what the agent is doing, live and read-only"
-key = "alt+a"
+caption = "Ctrl+Shift+a gives the keys to the card; Enter opens what the agent is doing, live and read-only"
+key = "ctrl+shift+a"
 wait = 700
 live = true
 

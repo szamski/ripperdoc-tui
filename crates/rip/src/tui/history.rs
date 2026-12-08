@@ -1,5 +1,5 @@
 //! What belongs to the prompt besides its text: a draft per thread, the undo stack and the kill
-//! ring of the line editor, and the history of sent messages that Alt+h searches (`lists`).
+//! ring of the line editor, and the history of sent messages that Ctrl+Shift+h searches (`lists`).
 
 use super::{App, Screen, edit, forget_clips};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -21,7 +21,7 @@ pub(super) struct Draft {
 pub(super) struct Editor {
     /// (text, cursor) before each edit, newest last.
     pub undo: Vec<(String, usize)>,
-    /// What the last ctrl+w / ctrl+u / ctrl+k / alt+d cut.
+    /// What the last ctrl+w / ctrl+u / ctrl+k cut.
     pub kill: String,
     /// The last edit was a letter typed: the next letter joins it in one undo step.
     typing: bool,

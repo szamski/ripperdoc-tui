@@ -1,5 +1,5 @@
 //! The layers that list things to act on: the queue of the open thread (`/queue`), the hits of
-//! `/search` and the earlier messages of Alt+h (`/history`, filtered as you type with the matcher
+//! `/search` and the earlier messages of Ctrl+Shift+h (`/history`, filtered as you type with the matcher
 //! of the completion popup). Each is a column of one-line rows; what a key does depends on `Kind`. (`/undo` is the
 //! diff view, which puts a turn back.)
 
@@ -161,7 +161,7 @@ impl App {
         )));
     }
 
-    /// Alt+h (`/history`): a finder over the messages you sent before (this thread's first, then
+    /// Ctrl+Shift+h (`/history`): a finder over the messages you sent before (this thread's first, then
     /// the rest). Typing filters, Enter puts the picked one in the prompt.
     pub(super) fn open_history(&mut self) {
         let pool = self.history_list();

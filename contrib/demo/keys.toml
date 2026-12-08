@@ -1,5 +1,5 @@
-title = "Up and Down walk the conversation, Alt+h finds an old message, a pill takes you back down"
-about = "The prompt and the conversation take turns having the keys: with an empty prompt Up selects the last block, Up and Down walk the blocks, typing is back in the prompt, and Esc from the prompt does the same as Up, then Esc goes Home. Alt+h is a finder over what you sent before. Off the end of the thread a small pill says so, and a click on it goes back down."
+title = "Up and Down walk the conversation, Ctrl+Shift+h finds an old message, a pill takes you back down"
+about = "The prompt and the conversation take turns having the keys: with an empty prompt Up selects the last block, Up and Down walk the blocks, typing is back in the prompt, and Esc from the prompt does the same as Up, then Esc goes Home. Ctrl+Shift+h is a finder over what you sent before. Off the end of the thread a small pill says so, and a click on it goes back down."
 agent = "main"
 
 [agents.main]
@@ -100,8 +100,8 @@ key = "ctrl+c"
 wait = 400
 
 [[person]]
-caption = "Alt+h opens the history: what you sent before, this thread's first. Typing filters"
-key = "alt+h"
+caption = "Ctrl+Shift+h opens the history: what you sent before, this thread's first. Typing filters"
+key = "ctrl+shift+h"
 wait = 800
 
 [[person]]

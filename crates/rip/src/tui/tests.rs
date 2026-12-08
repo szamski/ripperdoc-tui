@@ -116,8 +116,13 @@ fn home_renders_at_all_sizes() {
             "Ctrl+n",
             "Resume",
             "Ctrl+r",
-            "Import from T3 Code (1)",
-            "Alt+i",
+            // 40 columns have no room for the whole label next to `Ctrl+Shift+i`.
+            if w < 44 {
+                "Import from T3"
+            } else {
+                "Import from T3 Code (1)"
+            },
+            "Ctrl+Shift+i",
             "Quit",
             "Ask anything",
         ] {
@@ -1989,7 +1994,10 @@ fn alt_i_imports_on_home_ctrl_t_only_folds_and_an_approval_is_never_folded() {
     // Ctrl+t is the tools key of a thread; on Home it does nothing, and import has its own key.
     a.key(ctrl('t'));
     assert!(calls.try_recv().is_err(), "Ctrl+t no longer imports");
-    a.key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::ALT));
+    a.key(KeyEvent::new(
+        KeyCode::Char('i'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     assert_eq!(calls.try_recv().unwrap().0, "t3.list");
     assert!(a.status.contains("no T3 Code threads"), "{}", a.status);
     let id = "7002aa11-1";
@@ -3307,7 +3315,7 @@ fn home_is_the_header_the_logo_and_menu_rows_with_the_key_first() {
             ("New thread", "Ctrl+n"),
             ("Resume", "Ctrl+r"),
             ("Orchestrate", "Ctrl+o"),
-            ("Import from T3 Code (1)", "Alt+i"),
+            ("Import from T3 Code (1)", "Ctrl+Shift+i"),
             ("Quit", "Ctrl+q"),
         ]) {
             let row: String = rows[r.y as usize]

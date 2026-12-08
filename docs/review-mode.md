@@ -64,7 +64,7 @@ The built-in ones are in `contrib/demo/*.toml` (embedded in the binary):
 | `tour` | Home, a typed prompt, the thinking band, grouped tool calls, a code block with `[Copy]`, the answer, the per-turn summary |
 | `commands` | four commands through `rx` (command cards, one fails and stays open), two child threads in the thread sidebar, a pop-out in the drawer |
 | `steer` | a long turn steered mid-way, a queued message, an approval allowed once and denied once |
-| `keys` | Up and Down through the conversation, the prompt's focus states, the Alt+h history finder, the pill that goes back to the bottom |
+| `keys` | Up and Down through the conversation, the prompt's focus states, the Ctrl+Shift+h history finder, the pill that goes back to the bottom |
 | `orchestrate` | the `/orchestrate` form, a program with workers, inbox and gate |
 | `media` | an image, a mermaid diagram, the diff of each edit under it (a long one cut, a click opens it), `/usage`, `/diff`, `/image` (the zoom; headless frames show its place and hint, not the picture) |
 | `ratelimit`, `billing`, `review` | the older recordings: a long edit turn, an approval, a finished thread to open |
@@ -133,7 +133,7 @@ this text), then `wait` (hold, ms). `within` is the seconds `when` and `until` m
 `live` and `rex` as described above and below.
 
 - `key`: `enter`, `esc`, `tab`, `shift+tab`, `space`, `backspace`, arrows, `pgup`, `f2`, a
-  character, with `ctrl+`, `alt+` or `shift+` (`ctrl+s`, `alt+o`).
+  character, with `ctrl+`, `alt+` or `shift+` (`ctrl+s`, `ctrl+shift+o`).
 - `click`: a named target of the screen. `allow`, `deny`, `stop`, `copy`, `fold`, `menu`, `tool`,
   `queued`, `row`, `orch`, `side`, `side-section` (the `+ N more` row of the sidebar), `panel`, `key:ID` ... (see `target_name` in `crates/rip/src/tui/auto.rs`).
   `fold:1` is the second one from the top. The click is a real mouse event at a cell the hit

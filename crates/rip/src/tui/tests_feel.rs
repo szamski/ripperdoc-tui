@@ -146,8 +146,11 @@ pub(super) fn ctrl(a: &mut App, c: char) {
     a.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
 }
 
-fn alt(a: &mut App, code: KeyCode) {
-    a.key(KeyEvent::new(code, KeyModifiers::ALT));
+fn ctrl_shift(a: &mut App, code: KeyCode) {
+    a.key(KeyEvent::new(
+        code,
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
 }
 
 pub(super) fn typed(a: &mut App, s: &str) {
@@ -495,8 +498,11 @@ fn the_arrows_walk_the_conversation_and_alt_h_finds_an_earlier_message() {
     assert!(!a.browsing());
     assert_eq!(a.input, "x");
     a.input.clear();
-    // Alt+h: this thread's messages first, then the rest; typing filters; Enter uses the one.
-    a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    // Ctrl+Shift+h: this thread's messages first, then the rest; typing filters; Enter uses the one.
+    a.key(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     let Some(Overlay::Rows(r)) = &a.overlay else {
         panic!("no finder")
     };
@@ -515,7 +521,10 @@ fn the_arrows_walk_the_conversation_and_alt_h_finds_an_earlier_message() {
     assert_eq!(a.input, "global one");
     // Esc leaves the finder without touching the prompt.
     a.input.clear();
-    a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    a.key(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     press(&mut a, KeyCode::Esc);
     assert!(a.overlay.is_none() && a.input.is_empty());
     // With text on several rows the arrows move in it; ↑ on the first row stays in the prompt.
@@ -526,7 +535,10 @@ fn the_arrows_walk_the_conversation_and_alt_h_finds_an_earlier_message() {
     // A thread without messages has no history.
     let (mut b, _l) = app();
     open(&mut b, id, State::Idle);
-    b.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    b.key(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    ));
     assert!(b.overlay.is_none() && b.status.contains("no earlier"));
 }
 
@@ -798,7 +810,7 @@ fn next_opens_the_thread_that_needs_you() {
     open(&mut a, "f800aa11-1", State::Idle);
     open(&mut a, "f800aa11-2", State::AwaitingApproval);
     a.open_thread("f800aa11-1".into());
-    alt(&mut a, KeyCode::Char('n'));
+    ctrl_shift(&mut a, KeyCode::Char('n'));
     assert_eq!(a.current.as_deref(), Some("f800aa11-2"));
     a.input = "/next".into();
     press(&mut a, KeyCode::Enter);
@@ -1071,7 +1083,7 @@ fn edit_runs_the_editor_on_a_private_file() {
     assert!(a.edit_req && a.input.is_empty());
     a.edit_req = false;
     typed(&mut a, "text");
-    alt(&mut a, KeyCode::Char('e'));
+    ctrl_shift(&mut a, KeyCode::Char('e'));
     assert!(a.edit_req && a.input == "text");
 }
 

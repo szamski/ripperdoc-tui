@@ -583,7 +583,7 @@ fn target_name(h: &Hit) -> Option<String> {
 
 // ---- keys ---------------------------------------------------------------------------------------
 
-/// `enter`, `esc`, `tab`, `ctrl+s`, `alt+o`, `shift+tab`, `pgup`, `f2`, `a` ...
+/// `enter`, `esc`, `tab`, `ctrl+s`, `ctrl+shift+o`, `shift+tab`, `pgup`, `f2`, `a` ...
 pub fn parse_key(s: &str) -> Result<KeyEvent, String> {
     let mut mods = KeyModifiers::NONE;
     let mut rest = s;

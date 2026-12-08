@@ -28,8 +28,8 @@ const RECENT: usize = 3;
 /// most `COL_MAX` wide, `COL_GAP` apart (spacing after grok-build `welcome/hero_box.rs`, Apache-2.0).
 const COLS_MIN: u16 = 68;
 const COL_MAX: u16 = 44;
-/// The menu's own width: its longest row (`❯ Alt+i  Import from T3 Code (1)`).
-const MENU_W: u16 = 34;
+/// The menu's own width: its longest row (`❯ Ctrl+Shift+i  Import from T3 Code (1)`).
+const MENU_W: u16 = 40;
 /// Rows the screen above the prompt needs for the recent threads to take two rows each (the title
 /// and `agent · state time`, as in the design); below it they are one row each.
 const TWO_ROW_MIN: u16 = 22;

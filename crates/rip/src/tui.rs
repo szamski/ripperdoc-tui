@@ -1995,22 +1995,22 @@ impl App {
         if k.code == KeyCode::F(4) {
             return self.open_image();
         }
-        if k.modifiers.contains(KeyModifiers::ALT) {
-            match k.code {
-                KeyCode::Char('n') => return self.open_next(),
-                KeyCode::Char('i') if self.screen == Screen::Home => return self.open_import(),
-                KeyCode::Char('o') => return self.pop_out(popout::Pop::Diff),
-                KeyCode::Char('v') => return self.pop_out(popout::Pop::File(None)),
-                KeyCode::Char('p') => return self.pop_out(popout::Pop::Thread),
-                KeyCode::Char('l') => return self.pop_out(popout::Pop::Tail),
-                KeyCode::Char('t') => return self.toggle_drawer(),
-                KeyCode::Char('h') => return self.open_history(),
-                KeyCode::Char('e') => {
-                    self.edit_req = true;
-                    return;
-                }
-                _ => {}
+        // The letter shortcuts are Ctrl+Shift (Alt+letter types the Polish letters on a Mac);
+        // before the plain Ctrl handlers below, which would take Ctrl+Shift+n for Ctrl+n.
+        match keys::ctrl_shift(k) {
+            Some('n') => return self.open_next(),
+            Some('i') if self.screen == Screen::Home => return self.open_import(),
+            Some('o') => return self.pop_out(popout::Pop::Diff),
+            Some('v') => return self.pop_out(popout::Pop::File(None)),
+            Some('p') => return self.pop_out(popout::Pop::Thread),
+            Some('l') => return self.pop_out(popout::Pop::Tail),
+            Some('t') => return self.toggle_drawer(),
+            Some('h') => return self.open_history(),
+            Some('e') => {
+                self.edit_req = true;
+                return;
             }
+            _ => {}
         }
         // A question owns the keyboard (what is typed is its "Other"); ctrl and alt keys still work.
         if self.screen == Screen::Thread
@@ -2943,7 +2943,7 @@ impl App {
             KeyCode::Down if alt => self.scroll_by(false),
             // The arrows walk the conversation block by block (like Grok's scrollback) while the
             // prompt is empty or a block is selected; else they move in the text of the prompt
-            // (`edit`). The earlier messages are Alt+h.
+            // (`edit`). The earlier messages are Ctrl+Shift+h.
             KeyCode::Up | KeyCode::Down if self.input.is_empty() || self.block_at.is_some() => {
                 self.browse(k.code == KeyCode::Up)
             }
@@ -3012,7 +3012,7 @@ impl App {
         }
     }
 
-    /// `/next` (alt+n): the open thread is left for the next one that needs an answer.
+    /// `/next` (ctrl+shift+n): the open thread is left for the next one that needs an answer.
     fn open_next(&mut self) {
         let need: Vec<String> = self.needing().iter().map(|t| t.id.clone()).collect();
         match need.first() {

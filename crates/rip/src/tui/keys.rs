@@ -2,6 +2,8 @@
 //! tables, so what is shown is what the key handler does. `Bind` is a key (the long sentence is
 //! for `/help`, the short one for the footer), `CMDS` the commands the TUI handles itself.
 
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
 /// Where the prompt is, as far as the keys go; the footer shows the keys of one of these.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Ctx {
@@ -102,11 +104,11 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "yank",
                 "Ctrl+y",
                 "yank",
-                "paste what Ctrl+w, Ctrl+u, Ctrl+k or Alt+d cut last",
+                "paste what Ctrl+w, Ctrl+u or Ctrl+k cut last",
             ),
             Bind(
                 "history",
-                "Alt+h",
+                "Ctrl+Shift+h",
                 "history",
                 "find one of your earlier messages and put it in the prompt (/history)",
             ),
@@ -136,7 +138,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "edit",
-                "Alt+e",
+                "Ctrl+Shift+e",
                 "edit",
                 "write the prompt in $VISUAL / $EDITOR (/edit)",
             ),
@@ -234,7 +236,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             Bind("new", "Ctrl+n", "new", "a new thread"),
             Bind(
                 "next",
-                "Alt+n",
+                "Ctrl+Shift+n",
                 "next",
                 "the next thread that needs you (/next)",
             ),
@@ -252,9 +254,9 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "panel",
-                "Alt+a",
+                "Ctrl+Shift+a",
                 "agents",
-                "the card at the right of a thread (wide terminals): host, branch, changes, agents; Alt+a again moves the keys to it (↑↓ Enter opens an agent live, Esc back), once more hides it (× on the card too; Settings has it as Agent card)",
+                "the card at the right of a thread (wide terminals): host, branch, changes, agents; Ctrl+Shift+a again moves the keys to it (↑↓ Enter opens an agent live, Esc back), once more hides it (× on the card too; Settings has it as Agent card)",
             ),
         ],
     ),
@@ -269,31 +271,31 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "pop_diff",
-                "Alt+o",
+                "Ctrl+Shift+o",
                 "pop out",
                 "the diff, live, in the drawer under this TUI (/pop diff)",
             ),
             Bind(
                 "pop_file",
-                "Alt+v",
+                "Ctrl+Shift+v",
                 "view file",
                 "the file of the last tool call, live, in the drawer (/pop file PATH[:LINE])",
             ),
             Bind(
                 "pop_thread",
-                "Alt+p",
+                "Ctrl+Shift+p",
                 "pop thread",
                 "this thread in the drawer (/pop thread)",
             ),
             Bind(
                 "pop_log",
-                "Alt+l",
+                "Ctrl+Shift+l",
                 "pop log",
                 "rip tail of this thread in the drawer (/pop log)",
             ),
             Bind(
                 "drawer",
-                "Alt+t",
+                "Ctrl+Shift+t",
                 "drawer",
                 "the terminal of a command card in the drawer, or put it away (the card's [open]); a card of a server also has [open :PORT]: its address in the browser",
             ),
@@ -416,7 +418,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "home_import",
-                "Alt+i",
+                "Ctrl+Shift+i",
                 "import",
                 "import T3 Code threads (/import)",
             ),
@@ -479,6 +481,23 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
         ],
     ),
 ];
+
+/// The letter of a Ctrl+Shift+letter key, lowercase. Alt+letter is the Polish letters on a Mac
+/// (Option), so the letter shortcuts are Ctrl+Shift. With the kitty flag rip pushes the terminal
+/// sends `CSI 104;6u` and crossterm gives `Char('h')` + CONTROL|SHIFT; the other forms (an
+/// uppercase char, the shift bit already folded into it) are taken too. The plain Ctrl handlers
+/// (`Ctrl+n`, `Ctrl+p` ...) must not see this key, so it is looked at before them.
+pub(super) fn ctrl_shift(k: KeyEvent) -> Option<char> {
+    let KeyCode::Char(c) = k.code else {
+        return None;
+    };
+    let m = k.modifiers;
+    (c.is_ascii_alphabetic()
+        && m.contains(KeyModifiers::CONTROL)
+        && !m.contains(KeyModifiers::ALT)
+        && (m.contains(KeyModifiers::SHIFT) || c.is_ascii_uppercase()))
+    .then(|| c.to_ascii_lowercase())
+}
 
 /// The key of `id`, as the footer, `/help` and the menus write it.
 pub(super) fn key(id: &str) -> &'static str {
@@ -616,7 +635,12 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd("new", "", "a new thread (Ctrl+n)", false),
     Cmd("resume", "", "pick a thread (Ctrl+r)", false),
     Cmd("home", "", "back to Home (Esc)", true),
-    Cmd("next", "", "the next thread that needs you (Alt+n)", false),
+    Cmd(
+        "next",
+        "",
+        "the next thread that needs you (Ctrl+Shift+n)",
+        false,
+    ),
     Cmd("model", "", "agent, model and effort (Ctrl+p)", false),
     Cmd(
         "mode",
@@ -628,7 +652,7 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd(
         "history",
         "",
-        "find an earlier message and reuse it (Alt+h)",
+        "find an earlier message and reuse it (Ctrl+Shift+h)",
         false,
     ),
     Cmd(
@@ -665,7 +689,7 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd(
         "pop",
         "diff | file PATH | thread | log",
-        "show it in the drawer under the TUI (Alt+o v p l)",
+        "show it in the drawer under the TUI (Ctrl+Shift+o v p l)",
         true,
     ),
     Cmd("fork", "TURN", "a new thread from this conversation", true),
@@ -675,7 +699,7 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd(
         "edit",
         "",
-        "write a prompt in $VISUAL / $EDITOR (Alt+e)",
+        "write a prompt in $VISUAL / $EDITOR (Ctrl+Shift+e)",
         false,
     ),
     Cmd(

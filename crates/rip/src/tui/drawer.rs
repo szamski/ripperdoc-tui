@@ -1,5 +1,5 @@
 //! The drawer: at most one split under the TUI, in the Rex window the TUI runs in, about a third of
-//! its height: a pane of its own. It shows what `[open]` / Alt+t chose for a command (its output
+//! its height: a pane of its own. It shows what `[open]` / Ctrl+Shift+t chose for a command (its output
 //! file, or a live view of its Rex window while it runs: a job's window is in the session
 //! `rip-jobs`, and a Rex block can only move inside its session) or a pop-out (the diff, a file, a
 //! thread, a log). Opening something else replaces what is there.

@@ -11,7 +11,15 @@ fn key_specs_are_the_keys_a_person_presses() {
     let k = |s| parse_key(s).unwrap();
     assert_eq!(k("enter").code, KeyCode::Enter);
     assert_eq!(k("shift+tab").code, KeyCode::BackTab);
-    assert_eq!(k("alt+o").modifiers, KeyModifiers::ALT);
+    assert_eq!(k("alt+left").modifiers, KeyModifiers::ALT);
+    let h = k("ctrl+shift+h");
+    assert_eq!(
+        (h.code, h.modifiers),
+        (
+            KeyCode::Char('H'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        )
+    );
     let s = k("ctrl+s");
     assert_eq!(
         (s.code, s.modifiers),
