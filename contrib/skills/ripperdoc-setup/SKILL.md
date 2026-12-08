@@ -63,8 +63,8 @@ Ask, in this order (skip any the user has no opinion on; the defaults are sensib
      `--always-approve`). The agent can run any command and change any file as you. Only for
      repositories and machines where that is acceptable; say so plainly and do not recommend it
      as a default. `shift+tab` changes the mode per thread anyway.
-2. **Theme**, `theme`: `terminal` (default: only your terminal's own colours, readable in any
-   emulator theme) or a fixed palette (`groknight`, `tokyo-night`, `gruvbox-dark`,
+2. **Theme**, `theme`: `ripperdoc` (default: the palette of the design, true colour) or `terminal` (only your terminal's
+   own colours, readable in any emulator theme) or a fixed palette (`groknight`, `tokyo-night`, `gruvbox-dark`,
    `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`,
    `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk`; they look best on a
    truecolor terminal, `doctor` says whether yours is). Related: `icons` (`unicode`, `nerd`,

@@ -79,8 +79,8 @@ pub const ROWS: [Row; 24] = [
         key: "theme",
         name: "Theme",
         kind: Kind::Choice(th::NAMES),
-        default: "terminal",
-        tip: "terminal: your terminal's colours. Others: fixed palettes.",
+        default: "ripperdoc",
+        tip: "Default ripperdoc; terminal uses your terminal's colours.",
     },
     Row {
         section: "Appearance",

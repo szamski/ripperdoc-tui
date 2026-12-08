@@ -136,7 +136,7 @@ pub fn selectable(
 }
 
 /// A row as Grok's dashboard draws it (`xai-grok-pager/src/views/dashboard/render.rs`, Apache-2.0):
-/// `pad` blank, a bar (`┃`, the accent) when the row is selected, else a blank, `left`, the gap,
+/// `pad` blank, a bar (`┃`, the marker colour) when the row is selected, else a blank, `left`, the gap,
 /// `right` flush against the end, `pad` blank. A row of two lines is barred on both, so the lift is
 /// one block with a rule down its side.
 pub fn barred(
@@ -147,7 +147,7 @@ pub fn barred(
     state: RowState,
 ) -> Line<'static> {
     let bar = if state == RowState::Selected {
-        Span::styled(icon(Icon::Rail), th::ACCENT.fg().bold())
+        Span::styled(icon(Icon::Rail), th::MARK.fg().bold())
     } else {
         blanks(1)
     };

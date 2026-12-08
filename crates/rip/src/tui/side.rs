@@ -1,10 +1,12 @@
 //! The thread sidebar: a column on the left of Home and the thread, the threads of this client the
-//! way a GUI app lists them. `Ctrl+b` opens it (and gives it the keys), `Ctrl+b` again hides it.
+//! way a GUI app lists them (laid out after the user's Figma design: a `THREADS` label, each thread
+//! a glyph, its title and `agent · state time` under it, a thread that needs you as a card).
+//! `Ctrl+b` opens it (and gives it the keys), `Ctrl+b` again hides it.
 //!
 //! What it lists: the family of the open thread (its parent, siblings and children, each child
 //! under its parent) and the other threads that are working or wait for the user. A thread shows its
-//! state (the spinner while it works), title, what it is doing now, and the time it has been at it
-//! (or since it last did anything). A click or Enter opens the thread; the header row of an
+//! state (the spinner while it works), title, the agent and the time it has been at it (or since it
+//! last did anything). A click or Enter opens the thread; the header row of an
 //! orchestrate program opens its program view (`orch`). The wheel scrolls it.
 //!
 //! The data is the thread list the TUI already follows (`threads.subscribe`) and the activity ripd
@@ -29,10 +31,10 @@
 use super::{
     App, Hit,
     chat::duration,
-    icons::{Icon, icon},
+    icons::{self, Icon, icon},
     layout::{self, RowState},
     theme as th,
-    ui::hints,
+    ui::{clip, hints, provider_name},
 };
 use ratatui::{
     Frame,
@@ -57,6 +59,9 @@ const STEP: usize = 3;
 /// folded row costs the line of the row that folds it).
 const CAP: usize = 8;
 const MIN_FOLD: usize = 2;
+/// A thread idle for less than this since its last event has just finished its turn: `done`.
+// ponytail: ripd has no "finished" flag, only the state and `updated_at`; a flag per thread when it has one.
+const DONE_MS: i64 = 10 * 60_000;
 
 /// What a row of the sidebar opens (or folds).
 #[derive(Clone, Debug, PartialEq)]
@@ -146,6 +151,81 @@ fn age(ms: i64) -> String {
         s @ 3600..86400 => format!("{}h", s / 3600),
         s => format!("{}d", s / 86400),
     }
+}
+
+/// `⇄`: a thread on another machine, quiet.
+fn remote() -> &'static str {
+    match icons::set() {
+        icons::Set::Ascii => "=",
+        _ => "⇄",
+    }
+}
+
+/// `○`: a thread that has been idle a while.
+fn hollow() -> &'static str {
+    match icons::set() {
+        icons::Set::Ascii => "o",
+        _ => "○",
+    }
+}
+
+/// A thread that waits for the user, drawn as a card: a box in the attention colour on its tint
+/// (`TINT`, no fill in the terminal theme), the glyph and the title in it, and under it `sub` in the
+/// colour of the box. The cursor makes the box heavy (`┏━┓`), the pointer lifts the tint
+/// (`TINT_HILITE`).
+fn card(
+    depth: usize,
+    w: usize,
+    state: RowState,
+    glyph: Span<'static>,
+    title: Span<'static>,
+    sub: String,
+) -> Vec<Line<'static>> {
+    let color = th::ATTENTION;
+    // `TINT` is a tint of the colour (the band in the themes with none, no fill in `terminal`);
+    // the pointer lifts it.
+    let tint = if state == RowState::Rest {
+        th::TINT.bg_style()
+    } else {
+        th::TINT_HILITE.bg_style()
+    };
+    let (tl, h, tr, v, bl, br) = if state == RowState::Selected {
+        ('┏', '━', '┓', '┃', '┗', '┛')
+    } else {
+        ('╭', '─', '╮', '│', '╰', '╯')
+    };
+    let inner = w.saturating_sub(2 + depth * 2).max(6) - 2;
+    let edge = color.fg().patch(tint);
+    let lead = || Span::raw(" ".repeat(1 + depth * 2));
+    let rule = |l: char, r: char| {
+        Line::from(vec![
+            lead(),
+            Span::styled(format!("{l}{}{r}", h.to_string().repeat(inner)), edge),
+        ])
+    };
+    let row = |body: Vec<Span<'static>>| {
+        let used: usize = body.iter().map(Span::width).sum();
+        let mut spans = vec![lead(), Span::styled(v.to_string(), edge)];
+        spans.extend(body.into_iter().map(|mut s| {
+            s.style = s.style.patch(tint);
+            s
+        }));
+        spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), tint));
+        spans.push(Span::styled(v.to_string(), edge));
+        Line::from(spans)
+    };
+    // The glyph and its gap come first; one column stays free before the right edge.
+    let room = inner.saturating_sub(3);
+    let title = Span::styled(clip(&title.content, room), title.style);
+    vec![
+        rule(tl, tr),
+        row(vec![glyph, Span::raw(" "), title]),
+        row(vec![
+            Span::raw("  "),
+            Span::styled(clip(&sub, room), color.fg()),
+        ]),
+        rule(bl, br),
+    ]
 }
 
 impl App {
@@ -510,8 +590,10 @@ impl App {
 
     // ---- drawing ---------------------------------------------------------------------------------
 
-    /// The lines of a thread row: the title and its age, and under it what it is doing when it is
-    /// doing something. A selected row has its bar on both.
+    /// The lines of a thread row, after the Figma design: a state glyph, the title, and under it
+    /// `agent · state time` (`claude · running 1m12s`, `grok · needs you`, `claude · done`,
+    /// `claude · idle 2h`, `claude · on mikrus`). A thread that waits for the user is a card (see
+    /// `card`), the rest are two lines; a selected row has its bar on both.
     fn thread_lines(
         &self,
         t: &Thread,
@@ -520,50 +602,65 @@ impl App {
         state: RowState,
     ) -> Vec<Line<'static>> {
         let here = self.current.as_deref() == Some(&t.id);
-        let indent = || Span::raw(format!(" {}", "  ".repeat(depth)));
-        let title = match (here, working(t)) {
-            (true, _) => th::TEXT.fg().bold(),
-            (_, true) => th::TEXT.fg(),
-            _ => th::SECONDARY.fg(),
+        let host = self.host_of(&t.id).map(|i| self.peers[i].name.as_str());
+        let since = self.ripd_now() - t.updated_at;
+        let idle_for = if t.updated_at > 0 {
+            format!("idle {}", age(since))
+        } else {
+            "idle".into()
         };
-        let when = match t.state {
-            State::Running | State::AwaitingApproval => self
-                .act
-                .get(&t.id)
-                .map(|a| duration(a.start.elapsed()))
-                .unwrap_or_default(),
-            _ if t.updated_at > 0 => age(self.ripd_now() - t.updated_at),
+        let (glyph, what) = match t.state {
+            State::Running => {
+                let time = self.act.get(&t.id).map(|a| duration(a.start.elapsed()));
+                (
+                    self.dot(t.state),
+                    format!("running {}", time.unwrap_or_default()),
+                )
+            }
+            State::AwaitingApproval => (self.dot(t.state), "needs you".to_string()),
+            State::Failed => (self.dot(t.state), "failed".to_string()),
+            State::Idle => match host {
+                Some(h) => (Span::styled(remote(), th::ACCENT.fg()), format!("on {h}")),
+                None if t.updated_at > 0 && since < DONE_MS => {
+                    (Span::styled(icon(Icon::Check), th::OK.fg()), "done".into())
+                }
+                None => (Span::styled(hollow(), th::MUTED.fg()), idle_for),
+            },
+        };
+        // A remote thread that is not quiet names its machine after the agent.
+        let at = match host {
+            Some(h) if t.state != State::Idle => format!("@{h}"),
             _ => String::new(),
         };
-        let mut out = vec![layout::barred(
-            vec![
-                indent(),
-                self.dot(t.state),
-                Span::raw(" "),
-                Span::styled(self.label(t), title),
-            ],
-            vec![Span::styled(when, th::MUTED.fg())],
-            w,
-            1,
-            state,
-        )];
-        let doing = match t.state {
-            State::Running => Some((self.doing_now(&t.id), th::MUTED)),
-            State::AwaitingApproval => Some(("needs you".to_string(), th::WARNING)),
-            State::Failed => Some(("failed".to_string(), th::ERROR)),
-            State::Idle => None,
-        };
-        if let Some((text, role)) = doing {
-            // Under the title: the width of the glyph and its gap in.
-            out.push(layout::barred(
-                vec![indent(), Span::raw("  "), Span::styled(text, role.fg())],
+        let sub = format!("{}{at} · {}", provider_name(&t.provider), what.trim_end());
+        let title = Span::styled(
+            self.label(t),
+            if here {
+                th::TEXT.fg().bold()
+            } else {
+                th::TEXT.fg()
+            },
+        );
+        if t.state == State::AwaitingApproval {
+            return card(depth, w, state, glyph, title, sub);
+        }
+        let indent = || Span::raw("  ".repeat(depth));
+        vec![
+            layout::barred(
+                vec![indent(), glyph, Span::raw(" "), title],
                 vec![],
                 w,
                 1,
                 state,
-            ));
-        }
-        out
+            ),
+            layout::barred(
+                vec![indent(), Span::raw("  "), Span::styled(sub, th::MUTED.fg())],
+                vec![],
+                w,
+                1,
+                state,
+            ),
+        ]
     }
 
     /// The row's look: the cursor while the sidebar has the keys, else the open thread; the
@@ -628,15 +725,16 @@ impl App {
         for (i, row) in rows.iter().enumerate() {
             match row {
                 Row::Head(n) => {
+                    // The label of the Figma design: capitals, muted; the count stays quiet.
                     let right = n.to_string();
-                    let gap = w.saturating_sub(2 + "Threads".len() + right.len() + 1);
+                    let gap = w.saturating_sub(1 + "THREADS".len() + right.len() + 1);
                     lines.push((
                         i,
                         Line::from(vec![
                             Span::raw(" "),
-                            Span::styled("Threads", th::TEXT.fg().bold()),
-                            Span::raw(" ".repeat(gap + 1)),
-                            Span::styled(right, th::MUTED.fg()),
+                            Span::styled("THREADS", th::MUTED.fg()),
+                            Span::raw(" ".repeat(gap)),
+                            Span::styled(right, th::FAINT.fg()),
                             Span::raw(" "),
                         ]),
                     ));
@@ -644,7 +742,7 @@ impl App {
                     drawn.push(None);
                 }
                 Row::Section { key, label, count } => {
-                    if i > 1 {
+                    if lines.last().is_some_and(|(r, _)| *r != FILL) {
                         lines.push((FILL, Line::default()));
                     }
                     lines.push((i, self.section_head(i, key, label, *count, w)));
@@ -700,6 +798,8 @@ impl App {
                     for l in self.thread_lines(t, *depth, w, state) {
                         lines.push((i, l));
                     }
+                    // One blank line between rows.
+                    lines.push((FILL, Line::default()));
                     drawn.push(Some(Target::Thread(id.clone())));
                 }
             }

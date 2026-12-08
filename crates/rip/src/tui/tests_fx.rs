@@ -348,7 +348,10 @@ fn the_header_always_shows_the_limits_the_estimate_and_the_context() {
     let head = |a: &mut App, w| render(a, w, 24).lines().next().unwrap().to_string();
     // No window yet: the context, and the estimate where there is room.
     let h = head(&mut a, 120);
-    assert!(h.contains("226K / 1.0M") && h.contains("↯ 414 Wh"), "{h}");
+    assert!(
+        h.contains("ctx ▰▰▱▱▱▱▱▱▱▱ 23%") && h.contains("eco 414 Wh"),
+        "{h}"
+    );
     assert!(!head(&mut a, 80).contains("Wh"));
     // A quiet account still shows its windows (it used to wait for 70%).
     let now = unix_secs();
@@ -366,21 +369,18 @@ fn the_header_always_shows_the_limits_the_estimate_and_the_context() {
     ]));
     let h = head(&mut a, 120);
     assert!(
-        h.contains("5h ░░░░ 12%") && h.contains("week 3%") && h.contains("↯ 414 Wh"),
+        h.contains("5h 12%") && h.contains("week 3%") && h.contains("eco 414 Wh"),
         "{h}"
     );
     let h = head(&mut a, 80);
     assert!(
-        h.contains("5h 12% ↻") && h.contains("week 3%") && h.contains("226K / 1.0M"),
+        h.contains("5h 12% ↻") && h.contains("week 3%") && h.contains("ctx ▰▱▱▱▱ 23%"),
         "{h}"
     );
     // At a phone's width the context and the 5-hour percentage still fit.
     for w in [40, 45] {
         let h = head(&mut a, w);
-        assert!(
-            h.contains("226K / 1.0M") && h.contains("5h 12%"),
-            "{w}: {h}"
-        );
+        assert!(h.contains("ctx 23%") && h.contains("5h 12%"), "{w}: {h}");
     }
     a.eco = false;
     assert!(!head(&mut a, 120).contains("Wh"));

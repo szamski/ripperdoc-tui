@@ -290,7 +290,7 @@ fn the_header_chips_open_usage() {
     let (mut a, _l) = scene("thread");
     a.net(usage_msg("5c0de000-1", 46_000));
     a.limits = vec![super::tests_look::limit("five_hour", 42.0, "allowed")];
-    for chip in ["46K / 256K", "5h ▓▓░░"] {
+    for chip in ["ctx ▰▰▱▱▱▱▱▱▱▱ 18%", "5h 42%"] {
         let t = render(&mut a, 120, 30);
         let (x, y) = at(&t, chip);
         assert_eq!(y, 0, "{t}");

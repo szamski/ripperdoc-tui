@@ -31,7 +31,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `tools` | `collapsed`, `open` | `collapsed` | TUI | tool calls and subagents as one line each, or in full (`Ctrl+t`) |
 | `anim` | `on`, `off` | `on` | TUI | the Home logo animation |
 | `color` | `auto`, `truecolor`, `256`, `16` | `auto` | TUI | colour depth for the fixed themes (every theme but `terminal`); `auto` reads `COLORTERM` |
-| `theme` | `terminal`, `groknight`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`, `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk` | `terminal` | TUI | see [Themes](#themes) |
+| `theme` | `ripperdoc`, `terminal`, `groknight`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`, `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk` | `ripperdoc` | TUI | see [Themes](#themes) |
 | `icons` | `unicode`, `nerd`, `ascii` | `unicode` | TUI | `nerd` needs a Nerd Font; `RIP_ICONS` overrides |
 | `mouse` | `on`, `off` | `on` | TUI | mouse capture (`Ctrl+g`) |
 | `scroll_lines` | `1`-`10` | `3` | TUI | lines per wheel notch and per arrow press |
@@ -58,11 +58,12 @@ Keys read by ripd (`auto_title`, `auto_resume`, `snapshots`, `auto_archive_days`
 
 ## Themes
 
-`terminal` (the default) draws with your terminal's own colours: the default foreground, the ANSI palette, dim and bold. Never RGB, no fills, so every emulator theme, light or dark, stays readable, and Rex matches itself. The others are fixed palettes (RGB, reduced to 256 or 16 colours if the terminal can't show true colour, see `color`); change the `theme` setting in `/settings` (`F2`) and the screen follows at once. Home and the logo follow the theme too.
+`ripperdoc` (the default) is the palette of the design of the TUI window: a near-black violet ground, raised blocks, yellow for your own words, running work and the keys of an option, cyan for the prompt and context, green for "ok" and the energy estimate, magenta for what needs you (an approval, a thread that waits; its error colour too). `terminal` draws with your terminal's own colours: the default foreground, the ANSI palette, dim and bold. Never RGB, no fills, so every emulator theme, light or dark, stays readable, and Rex matches itself. The others are fixed palettes (RGB, reduced to 256 or 16 colours if the terminal can't show true colour, see `color`); change the `theme` setting in `/settings` (`F2`) and the screen follows at once. Home and the logo follow the theme too.
 
 | Theme | Source of the colours |
 | --- | --- |
-| `terminal` (default) | your terminal's ANSI palette |
+| `ripperdoc` (default) | the Figma design of the TUI window (Landing & Docs) |
+| `terminal` | your terminal's ANSI palette |
 | `groknight` | Grok Build `groknight.rs` (neutral grey, TokyoNight accents) |
 | `tokyo-night` | folke/tokyonight.nvim, night |
 | `gruvbox-dark` | morhetz/gruvbox, dark, medium |

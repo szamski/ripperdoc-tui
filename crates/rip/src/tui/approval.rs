@@ -5,6 +5,7 @@
 use super::{
     Choice, Hit,
     card::{self, View},
+    icons::{Icon, icon},
     theme as th,
     ui::{clip, fit, fold},
 };
@@ -70,7 +71,7 @@ fn key(r: &Req, i: usize) -> String {
 /// `roomy`: a blank row between them.
 pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
     let cw = card::room(w);
-    let color = th::WARNING;
+    let color = th::ATTENTION;
     let mut lines = vec![card::pad(color)];
     let mut hits = vec![];
     let n = r.pend.len();
@@ -91,6 +92,7 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
         (None, 0 | 1) => "Approval needed".to_string(),
         (None, n) => format!("Approval needed {}/{n}", sel + 1),
     };
+    let title = format!("{} {title}", icon(Icon::Approval));
     let pick = if n > 1 && r.choice.is_none() {
         fit(
             &["[ ] pick", "[ ]", ""],
@@ -100,14 +102,52 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
         String::new()
     };
     let gap = cw.saturating_sub(title.width() + pick.width());
-    lines.push(card::row(
-        color,
-        vec![
-            Span::styled(title, th::WARNING.fg().bold()),
-            Span::raw(" ".repeat(gap)),
-            Span::styled(pick, th::MUTED.fg()),
-        ],
-    ));
+    // One request, as the design has it: `◆ Bash wants to run  cargo test`, the request on the
+    // title's own row (wrapped under it when long). Else the title row, then the requests.
+    let one = r
+        .pend
+        .first()
+        .filter(|_| r.choice.is_none() && n == 1)
+        .and_then(|what| what.split_once(' '));
+    if let Some((tool, cmd)) = one {
+        let lead = format!("{} ", icon(Icon::Approval));
+        let said = format!("{tool} wants to run  ");
+        let mut rows = fold(
+            &format!("{said}{cmd}"),
+            cw.saturating_sub(lead.width()).max(1),
+        );
+        if rows.len() > tall {
+            rows.truncate(tall);
+            rows[tall - 1].push('…');
+        }
+        for (k, t) in rows.into_iter().enumerate() {
+            let mut spans = vec![Span::styled(
+                if k == 0 {
+                    lead.clone()
+                } else {
+                    " ".repeat(lead.width())
+                },
+                th::ATTENTION.fg().bold(),
+            )];
+            match t.strip_prefix(&said).filter(|_| k == 0) {
+                Some(rest) => {
+                    spans.push(Span::styled(said.clone(), th::SECONDARY.fg()));
+                    spans.push(Span::styled(rest.to_string(), th::TEXT.fg().bold()));
+                }
+                None => spans.push(Span::styled(t, th::TEXT.fg().bold())),
+            }
+            lines.push(card::row(color, spans));
+        }
+    } else {
+        lines.push(card::row(
+            color,
+            vec![
+                Span::styled(title, th::ATTENTION.fg().bold()),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(pick, th::MUTED.fg()),
+            ],
+        ));
+    }
 
     // What is asked, or what is about to be saved.
     match r.choice {
@@ -140,6 +180,7 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
                 )],
             ));
         }
+        None if one.is_some() => {}
         None => {
             // The window of requests that keeps the one in front in view; it wraps, the others
             // are one row each.
@@ -175,7 +216,7 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
             }
         }
     }
-    if roomy {
+    if roomy && one.is_none() {
         lines.push(card::row(color, vec![]));
     }
 
@@ -184,11 +225,12 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
     let picked = r.opt.min(opts.len() - 1);
     for (i, (label, hit)) in opts.iter().enumerate() {
         let label = clip(label, cw.saturating_sub(2));
-        let parts = [(label, th::TEXT)];
+        let parts = [(label, if i == picked { th::TEXT } else { th::SECONDARY })];
         hits.push((0, lines.len() as u16, w as u16, *hit));
         lines.push(card::option(color, i == picked, &key(r, i), &parts, w));
     }
-    // The card closes as it opened: a blank row of its own, so the prompt never touches an option.
-    lines.push(card::pad(color));
-    View { lines, hits }
+    View {
+        lines: card::frame(lines, w, color),
+        hits,
+    }
 }

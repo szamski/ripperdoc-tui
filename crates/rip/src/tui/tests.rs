@@ -199,8 +199,7 @@ fn thread_view_renders_at_all_sizes() {
             "reply text",
             "⏺ Bash  ls -la",
             "↳ total 0",
-            "Approval needed",
-            "Bash rm x",
+            "Bash wants to run  rm x",
             "1 Allow once",
             "1-4:answer",
         ] {
@@ -1005,11 +1004,11 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
     ]));
     let wide = render(&mut a, 120, 40);
     let head = wide.lines().next().unwrap();
-    for want in ["58K / 256K", "5h ▓▓▓░ 75% ↻1h12m · week 18%"] {
+    for want in ["ctx ▰▰▱▱▱▱▱▱▱▱ 23%", "5h 75% ↻1h12m  week 18%"] {
         assert!(head.contains(want), "{want}\n{wide}");
     }
     // The cost is not a header chip; the energy estimate is, at 100 columns and more.
-    assert!(!head.contains('$') && head.contains("↯ 3.0 Wh"), "{wide}");
+    assert!(!head.contains('$') && head.contains("eco 3.0 Wh"), "{wide}");
     assert!(!wide.contains("opus") && !wide.contains("limit"), "{wide}");
     // The tokens the turn has added to the context.
     assert!(
@@ -1028,7 +1027,7 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
         mid.lines()
             .next()
             .unwrap()
-            .contains("5h 75% ↻1h12m · week 18%"),
+            .contains("5h 75% ↻1h12m  week 18%"),
         "{mid}"
     );
     let narrow = render(&mut a, 45, 30);
@@ -2028,10 +2027,7 @@ fn alt_i_imports_on_home_ctrl_t_only_folds_and_an_approval_is_never_folded() {
     let text = render(&mut a, 45, 24);
     // The last call has no result: the group is in the present tense while the approval waits.
     assert!(text.contains("› ⠋ Running 3 commands"), "{text}");
-    assert!(
-        text.contains("Approval needed") && text.contains("Bash rm x"),
-        "{text}"
-    );
+    assert!(text.contains("Bash wants to run  rm x"), "{text}");
     assert!(!text.contains("APPROVAL NEEDED"), "{text}");
 }
 
@@ -3296,14 +3292,14 @@ fn the_header_names_the_branch_and_the_folder() {
     let text = render(&mut a, 80, 24);
     let head = rows_of(&text)[0];
     assert!(
-        head.starts_with("  ⎇ main /usr/local/src/ripperdoc-tui"),
+        head.starts_with("  ▍rip │ ⎇ main /usr/local/src/ripperdoc-tui"),
         "{head:?}"
     );
     assert!(head.contains("Fix the tests"), "{head:?}");
     // The folder shrinks to fit a phone, its middle goes, the branch stays.
-    let text = render(&mut a, 45, 24);
+    let text = render(&mut a, 36, 24);
     assert!(
-        rows_of(&text)[0].starts_with(" ⎇ main /…/ripperdoc-tui"),
+        rows_of(&text)[0].starts_with(" ▍rip │ ⎇ main /…/ripperdoc-tui"),
         "{text}"
     );
     // A thread named after its first prompt does not say it twice.
@@ -3434,12 +3430,12 @@ fn a_pending_approval_is_asked_once_by_the_card_right_under_the_turn() {
         // (folded: only a count).
         let card = rows
             .iter()
-            .position(|r| r.contains("Approval needed"))
+            .position(|r| r.contains("Bash wants to run"))
             .unwrap();
         assert_eq!(
             rows[card..]
                 .iter()
-                .filter(|r| r.contains("Bash rm -rf target"))
+                .filter(|r| r.contains("Bash wants to run  rm -rf target"))
                 .count(),
             1,
             "{text}"
@@ -3454,13 +3450,10 @@ fn a_pending_approval_is_asked_once_by_the_card_right_under_the_turn() {
             card - last <= 3,
             "card at {card}, transcript ends at {last}\n{text}"
         );
-        let prompt = rows.iter().position(|r| r.contains('╭')).unwrap();
+        let prompt = rows.iter().rposition(|r| r.contains('╭')).unwrap();
         assert!(prompt - card > 8, "the card is still at the prompt\n{text}");
-        // A row never touches the prompt.
-        assert!(
-            rows[prompt - 1].trim_matches(['┃', ' ']).is_empty(),
-            "{text}"
-        );
+        // The card never touches the prompt: the row that says it waits is between them.
+        assert!(rows[prompt - 1].contains("Waiting for approval"), "{text}");
     }
 }
 
@@ -3475,14 +3468,14 @@ fn a_long_approval_wraps_on_a_narrow_screen_and_is_never_cut() {
     let rows = rows_of(&text);
     let at = rows
         .iter()
-        .position(|r| r.contains("Bash rm -rf target"))
+        .position(|r| r.contains("Bash wants to run"))
         .unwrap_or_else(|| panic!("{text}"));
     assert_eq!(
         rows[at..at + 3],
         [
-            " ┃  Bash rm -rf target && cargo clean",
-            " ┃  --manifest-path crates/rip/Cargo.toml",
-            " ┃  && echo finished",
+            " │  ◆ Bash wants to run  rm -rf target &&  │",
+            " │    cargo clean --manifest-path          │",
+            " │    crates/rip/Cargo.toml && echo        │",
         ],
         "{text}"
     );

@@ -699,8 +699,8 @@ fn group_band(
         spans.push(Span::raw(" "));
     }
     spans.extend([
-        Span::styled(verb.to_string(), th::SECONDARY.fg().bold()),
-        Span::styled(format!(" {rest}"), th::MUTED.fg()),
+        Span::styled(verb.to_string(), th::SECONDARY.fg()),
+        Span::styled(format!(" {rest}"), th::SECONDARY.fg()),
         Span::styled(failure, th::ERROR.fg()),
     ]);
     // The group still being written says what the agent does this moment.

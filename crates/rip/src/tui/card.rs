@@ -1,13 +1,11 @@
-//! What the approval card and the question card share: a rail in the colour of the card, two
-//! blank columns, then the content (so it starts at column 3), and rows that are tapped whole.
-//! The surface is a band in the themes with surfaces; the terminal theme has none, and its picked row
-//! is bold (its marker and the key tell the rest).
+//! What the approval card and the question card share: a rounded frame in the colour of the card,
+//! two blank columns, then the content (so it starts at column 3), and rows that are tapped whole.
+//! The surface is a band in the themes with surfaces (the approval's, `TINT`, is a tint of its
+//! colour where a theme has one); the terminal theme has none, and its picked row is bold (its
+//! marker and the key tell the rest). A card is built with `pad` on top, `row`s and `option`s, and
+//! closed by `frame`.
 
-use super::{
-    Hit,
-    icons::{Icon, icon},
-    theme as th,
-};
+use super::{Hit, theme as th};
 use ratatui::text::{Line, Span};
 
 /// Columns before the content: the rail and two blanks.
@@ -25,13 +23,31 @@ pub fn room(w: usize) -> usize {
     w.saturating_sub(LEAD + 1)
 }
 
-fn rail(color: th::Role) -> Span<'static> {
-    Span::styled(icon(Icon::Rail), color.on(th::BAND))
+/// The surface of a card of `color`: what needs the person is on its tint, the rest on the band.
+fn ground(color: th::Role) -> th::Role {
+    if color == th::ATTENTION {
+        th::TINT
+    } else {
+        th::BAND
+    }
 }
 
-/// The empty row on top of a card.
+/// The picked row of a card of `color`.
+fn lifted(color: th::Role) -> th::Role {
+    if color == th::ATTENTION {
+        th::TINT_HILITE
+    } else {
+        th::HILITE
+    }
+}
+
+fn rail(color: th::Role) -> Span<'static> {
+    Span::styled("│", color.on(ground(color)))
+}
+
+/// The empty row on top of a card (`frame` makes it the top edge).
 pub fn pad(color: th::Role) -> Line<'static> {
-    Line::from(rail(color)).style(th::TEXT.on(th::BAND))
+    Line::from(rail(color)).style(th::TEXT.on(ground(color)))
 }
 
 /// A row of content behind the rail.
@@ -43,11 +59,12 @@ pub fn row(color: th::Role, spans: Vec<Span<'static>>) -> Line<'static> {
             .chain(spans)
             .collect::<Vec<_>>(),
     )
-    .style(th::TEXT.on(th::BAND))
+    .style(th::TEXT.on(ground(color)))
 }
 
-/// A row of a card to pick from: `key` in the accent, then `parts` (text and its role). The picked
-/// row is lifted off the card across its whole width, rail excepted; that row is what a tap lands on.
+/// A row of a card to pick from: `key` in the marker colour, then `parts` (text and its role). The
+/// picked row is lifted off the card across its whole width, edges excepted; that row is what a tap
+/// lands on.
 pub fn option(
     color: th::Role,
     picked: bool,
@@ -55,11 +72,11 @@ pub fn option(
     parts: &[(String, th::Role)],
     w: usize,
 ) -> Line<'static> {
-    let surface = if picked { th::HILITE } else { th::BAND };
+    let surface = if picked { lifted(color) } else { ground(color) };
     let mut spans = vec![
         rail(color),
         Span::styled(" ".repeat(LEAD - 1), th::TEXT.on(surface)),
-        Span::styled(key.to_string(), th::ACCENT.on(surface).bold()),
+        Span::styled(key.to_string(), th::MARK.on(surface).bold()),
         Span::styled(" ", th::TEXT.on(surface)),
     ];
     for (text, role) in parts {
@@ -71,8 +88,31 @@ pub fn option(
     }
     let used: usize = spans.iter().map(Span::width).sum();
     spans.push(Span::styled(
-        " ".repeat(w.saturating_sub(used)),
+        " ".repeat(w.saturating_sub(used + 1)),
         th::TEXT.on(surface),
     ));
     Line::from(spans)
+}
+
+/// Closes the card in `w` columns: the first line (`pad`) becomes the top edge, every row gets its
+/// right edge, and a bottom edge ends it.
+pub fn frame(lines: Vec<Line<'static>>, w: usize, color: th::Role) -> Vec<Line<'static>> {
+    let (ground, w) = (ground(color), w.max(2));
+    let edge = |l: &str, m: &str, r: &str| {
+        Line::from(Span::styled(
+            format!("{l}{}{r}", m.repeat(w - 2)),
+            color.on(ground),
+        ))
+        .style(th::TEXT.on(ground))
+    };
+    let mut out = vec![edge("╭", "─", "╮")];
+    for mut l in lines.into_iter().skip(1) {
+        let gap = (w - 1).saturating_sub(l.width());
+        l.spans
+            .push(Span::styled(" ".repeat(gap), th::TEXT.on(ground)));
+        l.spans.push(rail(color));
+        out.push(l);
+    }
+    out.push(edge("╰", "─", "╯"));
+    out
 }

@@ -10,7 +10,7 @@ Keys marked *ripd* are read by the daemon (`config.get` / `config.set`); the oth
 | `tools` | collapsed, open | `collapsed` | TUI | Tool call density: Tool calls and subagents: one line each, or in full. Also Ctrl+t in a thread. |
 | `anim` | on, off | `on` | TUI | Animated logo: The glitch of the Home logo. RIPPERDOC_NO_ANIM=1 overrides. |
 | `color` | auto, truecolor, 256, 16 | `auto` | TUI | Color mode: Fixed themes: auto reads COLORTERM; 256 or 16 if colours are off. |
-| `theme` | terminal, groknight, tokyo-night, gruvbox-dark, catppuccin-mocha, catppuccin-latte, nord, dracula, rose-pine, solarized-dark, solarized-light, one-dark, kanagawa, everforest, cyberpunk | `terminal` | TUI | Theme: terminal: your terminal's colours. Others: fixed palettes. |
+| `theme` | ripperdoc, terminal, groknight, tokyo-night, gruvbox-dark, catppuccin-mocha, catppuccin-latte, nord, dracula, rose-pine, solarized-dark, solarized-light, one-dark, kanagawa, everforest, cyberpunk | `ripperdoc` | TUI | Theme: Default ripperdoc; terminal uses your terminal's colours. |
 | `icons` | unicode, nerd, ascii | `unicode` | TUI | Icons: nerd needs a Nerd Font; ascii for plain terminals. RIP_ICONS overrides. |
 | `mouse` | on, off | `on` | TUI | Capture mouse: Wheel scrolls the transcript. Off lets you select text freely. Also Ctrl+g. |
 | `scroll_lines` | 1-10 | `3` | TUI | Scroll lines: Lines per wheel notch and per arrow press in a thread. |

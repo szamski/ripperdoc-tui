@@ -221,11 +221,15 @@ fn slash_filters_rows_by_section_and_name() {
 }
 
 #[test]
-fn the_theme_row_starts_on_terminal_and_steps_through_every_theme_and_back() {
+fn the_theme_row_starts_on_ripperdoc_and_steps_through_every_theme_and_back() {
     let mut s = model();
     let t = index("theme");
-    assert_eq!(s.values[t], "terminal");
-    for name in theme::NAMES.iter().skip(1).chain(theme::NAMES.first()) {
+    assert_eq!(s.values[t], "ripperdoc");
+    for name in theme::NAMES
+        .iter()
+        .skip(2)
+        .chain(theme::NAMES.iter().take(2))
+    {
         assert!(
             matches!(s.step(t, 1), Outcome::Set("theme", v) if v == *name),
             "{name}"
@@ -428,7 +432,7 @@ fn layer_over_a_thread_at_100x32() {
     goto(&mut a, "mouse");
     let out = render(&mut a, 100, 42);
     // The thread stays visible above and below the layer, which is centred and 76 wide.
-    assert!(out[0].starts_with("  /p/proj"), "{out:#?}");
+    assert!(out[0].starts_with("  ▍rip"), "{out:#?}");
     assert!(out.iter().any(|r| r.contains("│ ❯")), "{out:#?}");
     let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let pad = " ".repeat(12);
@@ -441,7 +445,7 @@ fn layer_over_a_thread_at_100x32() {
         "│    Tool call density                                        collapsed ›  │",
         "│    Animated logo                                                   on ›  │",
         "│    Color mode                                                    auto ›  │",
-        "│    Theme                                                     terminal ›  │",
+        "│    Theme                                                    ripperdoc ›  │",
         "│    Icons                                                      unicode ›  │",
         "│                                                                          │",
         "│  Mouse ────────────────────────────────────────────────────────────────  │",
@@ -499,7 +503,7 @@ fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
         "│   Tool call density           collapsed › │",
         "│   Animated logo                      on › │",
         "│   Color mode                       auto › │",
-        "│   Theme                        terminal › │",
+        "│   Theme                       ripperdoc › │",
         "│   Icons                         unicode › │",
         "│                                           │",
         "│ Mouse ─────────────────────────────────── │",

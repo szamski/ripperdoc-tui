@@ -515,7 +515,7 @@ fn glyph_and_colour_say_the_same_thing_in_every_section() {
         assert_eq!(fg("coordinator", 2), ("●".into(), color(th::MUTED)));
         assert_eq!(fg("u1 ", 2), ("✓".into(), color(th::OK)));
         assert_eq!(fg("u3 ", 2), ("●".into(), color(th::MUTED)));
-        assert_eq!(fg("ship  Ship", 2), ("◆".into(), color(th::WARNING)));
+        assert_eq!(fg("ship  Ship", 2), ("◆".into(), color(th::ATTENTION)));
     });
 }
 

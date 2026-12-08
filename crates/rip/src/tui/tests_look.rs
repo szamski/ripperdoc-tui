@@ -339,8 +339,7 @@ fn the_approval_card_at_45_and_120_columns_has_whole_row_options_and_one_picked_
         let t = text(&buf);
         assert!(t.lines().all(|l| l.chars().count() <= w as usize), "{t}");
         for want in [
-            "Approval needed",
-            "Bash rm -rf target",
+            "Bash wants to run  rm -rf target",
             "1 Allow once",
             "2 Always allow rm -rf target",
             "3 Deny",
@@ -348,8 +347,8 @@ fn the_approval_card_at_45_and_120_columns_has_whole_row_options_and_one_picked_
         ] {
             assert!(t.contains(want), "{w}: lacks {want:?}\n{t}");
         }
-        // The card is under a warning rail, one column of ┃ down its rows.
-        assert!(t.lines().filter(|l| l.contains('┃')).count() >= 8, "{t}");
+        // The card is in a frame of the attention colour, a column of │ down its rows.
+        assert!(t.lines().filter(|l| l.contains('│')).count() >= 8, "{t}");
         // The first option is the picked one: bold (no fill in this theme, and never reversed),
         // and the others are not.
         let bold = |s: &str| cell_of(&buf, s).modifier.contains(Modifier::BOLD);
@@ -486,7 +485,7 @@ fn the_header_drops_whole_chips_as_the_screen_narrows() {
         assert!(head.chars().count() <= w as usize, "{w}: {head:?}");
         // A chip is there whole or not at all.
         for (part, whole) in [
-            ("/ 256K", "58K / 256K"),
+            ("ctx", "23%"),
             ("week", "week 18%"),
             ("5h", "5h"),
             ("↻", "↻1h12m"),
@@ -514,7 +513,7 @@ fn the_header_drops_whole_chips_as_the_screen_narrows() {
     let wide = text(&th::scoped(th::Theme::Terminal, || draw(&mut a, 140, 24)));
     let head = wide.lines().next().unwrap();
     assert!(
-        head.contains("58K / 256K") && head.contains("week 18%"),
+        head.contains("ctx ▰▰▱▱▱▱▱▱▱▱ 23%") && head.contains("week 18%"),
         "{head:?}"
     );
     assert!(widest >= 1);
@@ -531,10 +530,135 @@ fn settings_over_a_thread_name_the_theme_and_fit_both_widths() {
             "[x]",
             "Appearance",
             "Theme",
-            "terminal ›",
+            "ripperdoc ›",
             "/ to search",
         ] {
             assert!(t.contains(want), "{w}: lacks {want:?}\n{t}");
         }
     }
+}
+
+/// The design's colours land where it puts them: the yellow bar and the magenta count in the
+/// header (on the raised row), the magenta frame and tint of the approval card with yellow keys,
+/// the cyan `❯`, the yellow bar of the person's message.
+#[test]
+fn the_ripperdoc_theme_paints_the_header_the_approval_card_and_the_prompt_like_the_design() {
+    let (mut a, _l) = scene("approval");
+    let (buf, [mark, attn, accent, tint, raised, secondary]) =
+        th::scoped(th::Theme::Ripperdoc, || {
+            (
+                draw(&mut a, 120, 40),
+                [
+                    th::MARK.color(),
+                    th::ATTENTION.color(),
+                    th::ACCENT.color(),
+                    th::TINT.bg_color(),
+                    th::RAISED.bg_color(),
+                    th::SECONDARY.color(),
+                ],
+            )
+        });
+    let t = text(&buf);
+    let cell = |s: &str| cell_of(&buf, s);
+    // Header: `▍rip · 1 thread · 1 needs you`, on the raised row.
+    assert!(
+        t.lines()
+            .next()
+            .unwrap()
+            .contains("▍rip · 1 thread · 1 needs you"),
+        "{t}"
+    );
+    assert_eq!((cell("▍rip").fg, cell("▍rip").bg), (mark, raised));
+    assert_eq!(cell("1 needs you").fg, attn);
+    // The card: a frame of the attention colour on its tint, `◆` and the yellow keys.
+    let top = t.lines().position(|l| l.contains('╭')).unwrap();
+    let (x, _) = t
+        .lines()
+        .nth(top)
+        .unwrap()
+        .char_indices()
+        .find(|(_, c)| *c == '╭')
+        .unwrap();
+    let corner = &buf[(x as u16, top as u16)];
+    assert_eq!((corner.fg, corner.bg), (attn, tint), "{t}");
+    assert_eq!(cell("◆ Bash").fg, attn);
+    assert_eq!(cell("wants to run").fg, secondary);
+    let key = cell("1 Allow once");
+    assert_eq!(
+        (key.fg, key.modifier.contains(Modifier::BOLD)),
+        (mark, true)
+    );
+    // The prompt's `❯` is the accent; the person's message has the yellow bar.
+    assert_eq!(cell("❯").fg, accent);
+    assert_eq!(cell("┃").fg, mark);
+}
+
+/// A theme that has no tint, no marker colour of its own or no attention colour gets the
+/// look it had: the band, the accent and the warning.
+#[test]
+fn the_other_themes_keep_the_band_the_accent_and_the_warning_for_the_new_roles() {
+    for n in ["groknight", "tokyo-night", "cyberpunk", "nord"] {
+        let t = th::Theme::by_name(n).unwrap();
+        th::scoped(t, || {
+            assert_eq!(th::TINT.bg_color(), th::BAND.bg_color(), "{n}");
+            assert_eq!(th::TINT_HILITE.bg_color(), th::HILITE.bg_color(), "{n}");
+            assert_eq!(th::MARK.color(), th::ACCENT.color(), "{n}");
+            assert_eq!(th::ATTENTION.color(), th::WARNING.color(), "{n}");
+        });
+    }
+    // `terminal` keeps its own ground: no fill for the tint.
+    th::scoped(th::Theme::Terminal, || {
+        assert_eq!(th::TINT.bg_color(), Color::Reset);
+        assert_eq!(th::TINT_HILITE.bg_color(), Color::Reset);
+    });
+}
+
+/// The right of the header as the design has it: `ctx` muted, its bar and percentage in the accent
+/// (the empty cells in the bar's own grey), `5h` muted with its percentage secondary, `eco` muted
+/// and its figure green.
+#[test]
+fn the_ripperdoc_header_colours_the_context_the_window_and_the_estimate() {
+    let (mut a, _l) = app();
+    let id = "5c0de002-1";
+    open(&mut a, id, State::Idle);
+    a.eco = true;
+    a.net(Msg::Usage(
+        id.into(),
+        Box::new(rip_proto::Usage {
+            provider: "claude".into(),
+            context_used: 105_000,
+            context_window: Some(256_000),
+            eco: Some(rip_proto::Eco {
+                wh_min: 0.2,
+                wh_max: 0.4,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    ));
+    a.net(Msg::Limits(vec![limit("five_hour", 18.0, "allowed")]));
+    let (buf, [muted, accent, bar, secondary, ok]) = th::scoped(th::Theme::Ripperdoc, || {
+        (
+            draw(&mut a, 120, 24),
+            [
+                th::MUTED.color(),
+                th::ACCENT.color(),
+                th::BAR.color(),
+                th::SECONDARY.color(),
+                th::OK.color(),
+            ],
+        )
+    });
+    let t = text(&buf);
+    let head = t.lines().next().unwrap();
+    assert!(
+        head.contains("ctx ▰▰▰▰▱▱▱▱▱▱ 41%  5h 18% ↻") && head.contains("eco 0.30 Wh"),
+        "{head}"
+    );
+    let cell = |s: &str| cell_of(&buf, s);
+    assert_eq!(cell("ctx").fg, muted);
+    assert_eq!((cell("▰").fg, cell("▱").fg), (accent, bar));
+    assert_eq!(cell("41%").fg, accent);
+    assert_eq!((cell("5h").fg, cell("18%").fg), (muted, secondary));
+    assert_eq!((cell("eco").fg, cell("0.30 Wh").fg), (muted, ok));
 }

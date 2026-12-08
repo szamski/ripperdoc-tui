@@ -61,7 +61,7 @@ tail -n 100 ~/.local/share/ripperdoc/ripd.log
 ## Glyphs and colours
 
 - **Boxes or question marks instead of icons**: you set `icons=nerd` without a Nerd Font. Switch back to `unicode` (the default) in Settings, or use `ascii` for minimal terminals. `RIP_ICONS` overrides the setting.
-- **Colours look wrong or unreadable**: use `theme=terminal` (the default). It uses only your terminal's palette. The `cyberpunk` theme is RGB, and on terminals without true colour you may need `color=256` or `color=16`.
+- **Colours look wrong or unreadable**: use `theme=terminal`. It uses only your terminal's palette. The default `ripperdoc` and the other themes are RGB, and on terminals without true colour you may need `color=256` or `color=16`.
 - **Logo is plain text**: expected with `NO_COLOR`, `TERM=dumb` or `icons=ascii`.
 - **Logo animation is distracting**: `anim=off`, or `RIPPERDOC_REDUCED_MOTION=1`.
 

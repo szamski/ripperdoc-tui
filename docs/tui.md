@@ -17,7 +17,7 @@ rip --host mini             # only the host "mini" (see hosts.md)
 - **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, tool output, `/queue`, `/search` and the T3 import.
 - **Cards**: `/help`, `/usage`, the mode list and the agent layer are cards over the screen they were opened from. `/help` lists keys and commands by group; typing filters them, the picked row opens its whole text, `Esc` clears the filter and then closes. `/usage` shows this thread (context, tokens, cost, the energy estimate) and each limit window as bars of its use (`used`) and of the time gone by (`elapsed`), named as Claude Code names them: `Session (5h)`, `Weekly · all models`, `Weekly · Opus`, `Weekly · Sonnet`, `Weekly · Fable`, `Usage credit`; a window also has a `trend` line of its use over the period (from the samples ripd keeps); a window says something only when it is close to its limit, reached, or running on usage credit. Under `History` come a bar for each of the last 14 days (input plus output tokens, the cache read and written under them), a sparkline of the last 24 hours and a bar for each model; the history is asked from ripd when the card opens (`loading…` until it answers, `history starts today` while nothing is recorded). `↑↓` scroll, `y` copies it. Clicking the context or limit chips of the header opens it too.
 
-The header of a thread always shows the context size, the account's rate-limit windows (`5h` the session, `week`, a model's weekly limit as `Opus`, `Sonnet` or `Fable`, `credit` the usage credit; warm from 80%) and, from 100 columns, the energy estimate of the thread as `↯ 3 Wh` (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` (or a click on those chips) shows the full picture, including the cost.
+The header of a thread is `▍rip · 4 threads · 1 needs you` on the left (the count of threads from 80 columns; `needs you` counts the threads that wait, the open one too, and a click on it lists the others), then the folder, branch and title when there is room; on the right `ctx ▰▰▰▱▱▱▱▱▱▱ 41%` (the context window: a 10-cell bar from 100 columns, 5 from 70, the percentage alone below that; warm from 75%), the account's rate-limit windows (`5h 18% ↻1h12m  week 3%`, a model's weekly limit as `Opus`, `Sonnet` or `Fable`, `credit` the usage credit; warm from 80%) and, from 100 columns, the energy estimate of the thread as `eco 0.3 Wh` (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the 5-hour percentage. `/usage` (or a click on those chips) shows the full picture, including the token counts and the cost.
 
 Tool calls between two agent messages collapse into one line (`◈ Ran 3 commands, edited 2 files`). Click it, or press `Ctrl+t` (the footer says `expand tools` or `fold tools`, and Settings has it as Tool call density), to unfold. Subagents get one line each (`⧉`).
 
@@ -143,7 +143,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 
 ## The thread sidebar
 
-`Ctrl+b` shows a column on the left, `Ctrl+b` again hides it (`Home`, thread and the footer hint do the same; a click on the hint too). It has a header (`Threads`, with how many it lists) and two sections, as in Grok Build's dashboard: `Current`, the family of the open thread (its parent, siblings and children, each child under its parent), and `Active`, the other threads that work or wait for you (`▾ Active 3 ────`). A click or `Enter` on a section's header folds it. A row has the state (the spinner while it works, `●` idle, `?` waiting, `✕` failed), the title, the muted time it has been at it (or since it last did anything), and under the title what it is doing now (`Running cargo test`, `needs you`, `failed`). The open thread (and the row of the cursor) is lifted across the width with a `┃` down its side; the row under the pointer is lifted less. With nothing to list it says what goes there.
+`Ctrl+b` shows a column on the left, `Ctrl+b` again hides it (`Home`, thread and the footer hint do the same; a click on the hint too). It has a `THREADS` label (with how many it lists, quietly, at the right) and two sections, as in Grok Build's dashboard: `Current`, the family of the open thread (its parent, siblings and children, each child under its parent), and `Active`, the other threads that work or wait for you (`▾ Active 3 ────`). A click or `Enter` on a section's header folds it. A thread is two lines and a blank one after it: a state glyph and the title, and under it `agent · state time` in muted text: `claude · running 1m12s` (the spinner), `grok · needs you`, `claude · done` (a turn that finished in the last ten minutes, `✓`), `claude · idle 2h` (`○`), `claude · on mikrus` (a quiet thread of another host, `⇄`), `claude · failed` (`✕`). A thread that waits for you is a card: a box in the attention colour (magenta in `ripperdoc`) on its tint, the second line in that colour. The open thread (and the row of the cursor) is lifted across the width with a `┃` in the marker colour (yellow in `ripperdoc`) down its side (the card turns heavy, `┏━┓`); the row under the pointer is lifted less. With nothing to list it says what goes there.
 
 A section lists eight threads; the quiet ones after them fold under `+ N more` (a click or `Enter` lists them, `- show fewer` folds them again). What works, waits for you or is on the way to the open thread is never folded, and one quiet row is not worth a `more` row of its own.
 
@@ -268,7 +268,7 @@ The last word of the prompt opens a popup (at most 8 rows, fuzzy match):
 
 ## Approvals
 
-When an agent wants to run a tool, a card replaces the status line:
+When an agent wants to run a tool, a framed card appears above the prompt (the attention colour, on its tint in `ripperdoc`): `◆ Bash wants to run  cargo test` and the options, with the number of each in the marker colour. The status row under it says `Waiting for approval · 14s` (or `Waiting for your answer` for a question) and for how long the oldest request has waited.
 
 | Key | Option |
 | --- | --- |
@@ -376,10 +376,13 @@ Every colour is a `Role` (`use super::theme as th`); a theme is a palette of the
 | `BORDER`, `BORDER_FOCUS`, `BAR` | frames, and the `┃` of a block (decoration, never text) |
 | `CODE`, `PATH` | inline code, paths |
 | `BRAND` | the logo and nothing else |
+| `ATTENTION`, `TINT` | what needs you: the border and title of an approval, the thread that waits (`ATTENTION`; magenta in `ripperdoc`, the warning colour elsewhere), and the ground of its card (`TINT`: a tint of it in `ripperdoc`, the band elsewhere, none in `terminal`; `TINT.recede(t)` is a quieter one) |
+| `MARK` | the bar of your message, the keys of an option, the permission mode in the caption (yellow in `ripperdoc`, the accent elsewhere) |
+| `RUNNING`, `OK` | work in progress (yellow in `ripperdoc`), done and the energy estimate (green) |
 
 `role.fg()` is a foreground style, `role.on(surface)` a foreground on a surface, `role.bg_style()` a fill, `role.recede(t)` / `role.blend(other, t)` a mix. `th::lift(line)` makes a line the selected row, `th::hover(line)` the hovered one: spans keep their own colours (a green dot stays green on the highlight, never inverted). Selected text of the transcript is `th::select_cells`.
 
-The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` and `HOVER` are the terminal's own ground, so a fill shows nothing there. The primitives below make up for it (a `┃` in front of a raised block, bold and a `❯` on the selected row, the accent under the pointer); build with them and a screen needs no per-theme code. A test draws every main screen in every theme and requires the same text.
+The default theme is `ripperdoc` (the design of the TUI window: header on a raised row, a card for what needs you). The theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` and `HOVER` are the terminal's own ground, so a fill shows nothing there. The primitives below make up for it (a `┃` in front of a raised block, bold and a `❯` on the selected row, the accent under the pointer); build with them and a screen needs no per-theme code. A test draws every main screen in every theme and requires the same text.
 
 ### Spacing: `tui/layout.rs`
 
@@ -388,7 +391,7 @@ The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` a
 | Primitive | What it is |
 | --- | --- |
 | `selectable(left, right, w, pad, state)` | one row of a list or menu, full width: padding, `❯` when selected, the left spans, the right ones flush right (a key hint, a value, an age). `RowState::{Rest, Hover, Selected}` |
-| `barred(left, right, w, pad, state)` | the same row as Grok's dashboard draws it: a `┃` bar in the accent instead of the `❯` (and on every line of a two-line row), the sidebar's rows |
+| `barred(left, right, w, pad, state)` | the same row as Grok's dashboard draws it: a `┃` bar in the brand colour instead of the `❯` (and on every line of a two-line row), the sidebar's rows |
 | `section_title(title, w)` | `Title ────` |
 | `raised_block(lines, w, pad, meta)` | a message: full-width raised surface, a blank row above and below, padding, `meta` (a time) flush right on the first row |
 | `left_bar_block(lines, bar, w)` | a dim `┃`, a blank, the content: live thinking, quotes |
@@ -400,6 +403,6 @@ The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` a
 
 **Key hints** read one way everywhere: the bold key (`Ctrl+a`, `Shift+Tab`, `↑↓`, `Esc`), a colon, the lowercase action, ` │ ` between pairs: `Enter:open │ Esc:close │ ↑↓:select`. The footer, the pickers, the menus and the cards all go through `ui::hints` / `ui::foot_hints`; the keys of the footers and pickers are in `keys.rs`, and a chord (`Ctrl+`, `Alt+`, `Shift+`, F-key) means one action on every screen.
 
-**Under the pointer** the look depends on what the target is, not one block everywhere (Grok Build does the same): a row of a list is lifted across its width (`th::hover(line)`, `th::hover_row`); a text button or a link (`[Copy]`, `[open]`, the footer hints, the mode and model captions, `[×]`) is underlined and its quiet grey turns to the text colour (`th::hover_text`); a chip of the header (the context and limit chips, `N need you`) gets a pill, the `HOVER` surface a space wider than the chip on each side (`th::hover_pill`; the header keeps a space at its right edge for it); `[stop]` turns red by itself. Which a hit area gets is one table, `feel::hover_look`; a new `Hit` must be put in it. Without surfaces (`terminal`) the row and the pill fall back to the accent and an underline.
+**Under the pointer** the look depends on what the target is, not one block everywhere (Grok Build does the same): a row of a list is lifted across its width (`th::hover(line)`, `th::hover_row`); a text button or a link (`[Copy]`, `[open]`, the footer hints, the mode and model captions, `[×]`) is underlined and its quiet grey turns to the text colour (`th::hover_text`); a chip of the header (the context and limit chips, `N needs you`) gets a pill, the `HOVER` surface a space wider than the chip on each side (`th::hover_pill`; the header keeps a space at its right edge for it); `[stop]` turns red by itself. Which a hit area gets is one table, `feel::hover_look`; a new `Hit` must be put in it. Without surfaces (`terminal`) the row and the pill fall back to the accent and an underline.
 
 A row, a block and a card are lines of an exact width, so a selection fills edge to edge and a hit rect can be the whole row. Lists inside a card draw their rows over the card's frame, not its padded inside.

@@ -262,7 +262,7 @@ pub(super) fn user_block(
     let bar = if delivery == Delivery::Queued {
         th::BAR
     } else {
-        th::ACCENT
+        th::MARK
     };
     colour_bar(&mut lines, pad, bar);
     lines
@@ -303,8 +303,8 @@ fn thinking_body(text: &str, w: usize, last: usize) -> Vec<Line<'static>> {
 pub(super) fn thought(t: &Thought, open: bool, w: usize) -> Vec<Line<'static>> {
     let mut out = vec![band_line(
         vec![
-            Span::styled("Thought", th::MUTED.fg().bold()),
-            Span::styled(format!(" for {}", thought_time(t.dur)), th::MUTED.fg()),
+            Span::styled("Thought", th::SECONDARY.fg()),
+            Span::styled(format!(" for {}", thought_time(t.dur)), th::SECONDARY.fg()),
         ],
         w,
         0,

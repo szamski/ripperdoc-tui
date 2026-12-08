@@ -8,7 +8,8 @@
 //! (Apache-2.0); the slot values of `groknight` and `tokyo-night` are the ones of its
 //! `groknight.rs` / `tokyonight.rs`.
 //!
-//! Themes (`theme` setting): `terminal` (the default: the terminal's own foreground and ANSI
+//! Themes (`theme` setting): `ripperdoc` (the default: the palette of the Figma design of the
+//! TUI window), `terminal` (the terminal's own foreground and ANSI
 //! colours, DIM and BOLD; no RGB of its own, so every emulator palette, light or dark, stays
 //! readable and Rex matches itself), then the RGB palettes below. The one RGB `terminal` may draw
 //! is derived from the terminal itself: at startup the background is asked for (OSC 11, see
@@ -76,9 +77,18 @@ pub enum Slot {
     Running,
     Code,
     Path,
+    /// What needs the person: approvals, the thread that waits.
+    Attention,
+    /// The ground of what needs the person (a card): a tint of `Attention` in the themes that
+    /// have one, else the band.
+    Tint,
+    /// The picked row on `Tint`: the tint lifted toward `Attention`; the selection elsewhere.
+    TintHilite,
+    /// The marker of the person's own words and of the keys: the accent unless a theme says other.
+    Mark,
 }
 
-const SLOTS: usize = 21;
+const SLOTS: usize = 25;
 
 #[allow(dead_code)] // `label` and `source` are for Settings and the docs
 /// A theme: a name, where its colours come from, and one colour per slot (not used by `terminal`).
@@ -146,6 +156,56 @@ const fn pal(
             hex(accent),
             hex(code),
             hex(path),
+            hex(warning),
+            band,
+            hilite,
+            hex(accent),
+        ],
+    }
+}
+
+/// The theme of the Figma design of the landing page ("Ripperdoc - Landing & Docs", the TUI
+/// window): the ground, raised, line and text variables are its own, the neons are the yellow
+/// (brand, marker, running), cyan (accent, prompt), green (ok, eco) and magenta (needs you) of it.
+/// The design has no red: an error is the magenta too.
+const fn ripperdoc() -> Palette {
+    let (bg, raised) = (hex(0x0d0b14), hex(0x15121f));
+    let (subtle, strong) = (hex(0x2a2438), hex(0x3d3452));
+    let (text, secondary, muted) = (hex(0xf2eef8), hex(0xa9a2bd), hex(0x6e6785));
+    let (yellow, magenta, cyan, green) =
+        (hex(0xfce80a), hex(0xff2e88), hex(0x19f0ff), hex(0x3dffa2));
+    let dim = mix(bg, muted, 60);
+    Palette {
+        id: "ripperdoc",
+        label: "Ripperdoc",
+        dark: true,
+        source: "ripperdoc: the Figma design of the TUI window (Landing & Docs)",
+        c: [
+            bg,
+            raised,
+            mix(raised, subtle, 30),
+            subtle,
+            mix(bg, subtle, 75),
+            subtle,
+            strong,
+            strong,
+            text,
+            secondary,
+            muted,
+            dim,
+            dim,
+            cyan,
+            yellow,
+            green,
+            yellow,
+            magenta,
+            yellow,
+            cyan,
+            cyan,
+            magenta,
+            mix(bg, magenta, 27),
+            mix(mix(bg, magenta, 27), magenta, 18),
+            yellow,
         ],
     }
 }
@@ -159,8 +219,9 @@ const NONE: Palette = Palette {
 };
 
 /// The themes, in the order Settings steps through them. Index 0 is `terminal`.
-static PALETTES: [Palette; 15] = [
+static PALETTES: [Palette; 16] = [
     NONE,
+    ripperdoc(),
     // Grok Build `groknight.rs`: neutral grey ground, TokyoNight accents.
     pal(
         "groknight",
@@ -306,6 +367,7 @@ static PALETTES: [Palette; 15] = [
 /// The names of the themes, in the order of `PALETTES` (the choices of the `theme` setting).
 pub const NAMES: &[&str] = &[
     "terminal",
+    "ripperdoc",
     "groknight",
     "tokyo-night",
     "gruvbox-dark",
@@ -330,7 +392,11 @@ pub struct Theme(u8);
 impl Theme {
     /// The colours of the terminal emulator.
     pub const Terminal: Theme = Theme(0);
-    pub const Cyberpunk: Theme = Theme(14);
+    /// The theme of the design; the default.
+    pub const Ripperdoc: Theme = Theme(1);
+    pub const Cyberpunk: Theme = Theme(15);
+    /// What the `theme` setting is until it says otherwise.
+    pub const DEFAULT: Theme = Theme::Ripperdoc;
 
     /// The position in `NAMES`.
     pub fn index(self) -> u8 {
@@ -355,7 +421,9 @@ impl Theme {
     }
 }
 
-static THEME: AtomicU8 = AtomicU8::new(0);
+/// The unit tests that draw a screen were written for `terminal` and stay on it unless they scope
+/// a theme; `the_default_theme_is_ripperdoc` checks what the setting falls back to.
+static THEME: AtomicU8 = AtomicU8::new(if cfg!(test) { 0 } else { Theme::DEFAULT.0 });
 
 thread_local! {
     /// A theme forced for the code running in `scoped` (tests, the `rx` pane).
@@ -368,10 +436,15 @@ pub fn theme() -> Theme {
         .unwrap_or_else(|| Theme(THEME.load(Ordering::Relaxed).min(NAMES.len() as u8 - 1)))
 }
 
-/// The setting `theme`: one of `NAMES` (anything else is the default, `terminal`).
+/// The setting `theme`: one of `NAMES` (anything else is the default, `ripperdoc`).
 pub fn set_theme(setting: &str) {
+    // The tests run in parallel and every App they make loads its settings: a global the setting
+    // writes would flip the theme under the ones that draw. They pick one with `scoped`.
+    if cfg!(test) {
+        return;
+    }
     THEME.store(
-        Theme::by_name(setting).map_or(0, |t| t.0),
+        Theme::by_name(setting).unwrap_or(Theme::DEFAULT).0,
         Ordering::Relaxed,
     );
 }
@@ -512,7 +585,9 @@ const fn term(s: Slot) -> (Kind, bool) {
         BorderFocus | Text | Secondary => (Kind::Fg(Color::Reset), false),
         Muted | Faint => (Kind::Fg(Color::Reset), true),
         Accent | Running | Code => (Kind::Fg(Color::Cyan), false),
-        Brand | Warning => (Kind::Fg(Color::Yellow), false),
+        Brand | Warning | Attention => (Kind::Fg(Color::Yellow), false),
+        Tint | TintHilite => (Kind::Ground, false),
+        Mark => (Kind::Fg(Color::Cyan), false),
         Ok => (Kind::Fg(Color::Green), false),
         Error => (Kind::Fg(Color::Red), false),
         Path => (Kind::Fg(Color::Cyan), false),
@@ -584,6 +659,17 @@ pub const RUNNING: Role = Role::pure(Slot::Running);
 /// Inline code and what is code-like.
 pub const CODE: Role = Role::pure(Slot::Code);
 pub const PATH: Role = Role::pure(Slot::Path);
+/// What needs the person: the thread that waits, an approval (its border and title).
+pub const ATTENTION: Role = Role::pure(Slot::Attention);
+/// The ground of a card that needs the person: a tint of `ATTENTION` (the band where a theme has
+/// no tint, no fill in `terminal`). Fade it into `BG` for a quieter one.
+pub const TINT: Role = Role::pure(Slot::Tint);
+/// The picked row of a card on `TINT`: the tint lifted toward `ATTENTION` (the selection in the
+/// themes that have no tint, no fill in `terminal`).
+pub const TINT_HILITE: Role = Role::pure(Slot::TintHilite);
+/// The marker of the person's own words (the bar of their message), of the keys of an option and of
+/// the permission mode: the accent, yellow in `ripperdoc`.
+pub const MARK: Role = Role::pure(Slot::Mark);
 
 /// The ground of an added (`add`) or removed line of a diff: its state colour faded into the
 /// ground, so text stays readable on it in every theme (Grok Build's `diff_insert_bg` /
@@ -1077,6 +1163,37 @@ mod tests {
         assert_eq!(Theme::Terminal.palette().id, "terminal");
         assert_eq!(Theme::Cyberpunk.palette().id, "cyberpunk");
         assert!(Theme::by_name("neon").is_none());
+    }
+
+    #[test]
+    fn ripperdoc_is_the_default_and_the_setting_falls_back_to_it() {
+        assert_eq!(Theme::DEFAULT, Theme::Ripperdoc);
+        assert_eq!(Theme::DEFAULT.palette().id, "ripperdoc");
+        assert_eq!(
+            Theme::by_name("neon").unwrap_or(Theme::DEFAULT),
+            Theme::Ripperdoc
+        );
+        // The row of Settings starts on it.
+        let row = crate::tui::settings::ROWS
+            .iter()
+            .find(|r| r.key == "theme")
+            .unwrap();
+        assert_eq!(row.default, Theme::DEFAULT.palette().id);
+        // The design's own values.
+        let p = Theme::Ripperdoc.palette();
+        for (slot, v) in [
+            (Slot::Bg, hex(0x0d0b14)),
+            (Slot::Raised, hex(0x15121f)),
+            (Slot::Text, hex(0xf2eef8)),
+            (Slot::Secondary, hex(0xa9a2bd)),
+            (Slot::Muted, hex(0x6e6785)),
+            (Slot::Mark, hex(0xfce80a)),
+            (Slot::Attention, hex(0xff2e88)),
+            (Slot::Accent, hex(0x19f0ff)),
+            (Slot::Ok, hex(0x3dffa2)),
+        ] {
+            assert_eq!(p.c[slot as usize], v, "{slot:?}");
+        }
     }
 
     #[test]

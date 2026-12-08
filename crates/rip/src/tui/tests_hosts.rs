@@ -179,7 +179,7 @@ fn a_host_that_goes_away_is_dimmed_and_comes_back_without_a_popup() {
     assert_eq!(a.needing().len(), 1);
     let home = render(&mut a, 120, 24);
     assert!(
-        home.contains("○ mini offline") && home.contains("1 need you"),
+        home.contains("○ mini offline") && home.contains("1 needs you"),
         "{home}"
     );
     // The chip also fits the flat card of a phone (45 columns) and the 44-column one.

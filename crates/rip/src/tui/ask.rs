@@ -410,6 +410,9 @@ impl Card {
             v
         };
         lines.push(card::row(color, row));
-        View { lines, hits }
+        View {
+            lines: card::frame(lines, w, color),
+            hits,
+        }
     }
 }

@@ -131,7 +131,10 @@ pub(super) struct HomeGeo {
 /// Where `draw_input` puts `caption`: right-aligned in the bottom border of the box `a`.
 /// A chip of a header line: its rank (0 goes last when the line is short), the text, and what a
 /// click on it does.
-type Chip = (u8, Span<'static>, Option<Hit>);
+/// Between two chips of a header line.
+const CHIP_GAP: &str = "  ";
+
+type Chip = (u8, Vec<Span<'static>>, Option<Hit>);
 
 fn caption_rect(a: Rect, caption: &str) -> Rect {
     let w = (clip(caption, (a.width as usize).saturating_sub(5)).width() + 2) as u16;
@@ -243,10 +246,11 @@ fn caption_spans(caption: &str, focus: bool) -> Vec<Span<'static>> {
         if i > 0 {
             spans.push(Span::styled(" · ", th::DIM.recede(fade / 2.0).fg()));
         }
-        let c = if i + 1 == parts.len() && parts.len() > 1 {
-            mode_color(p)
+        let (c, fade) = if i + 1 == parts.len() && parts.len() > 1 {
+            // The mode is the one thing here to act on: it stays at full strength with the keys.
+            (mode_color(p), if focus { 0.0 } else { fade * 0.7 })
         } else {
-            th::MUTED
+            (th::MUTED, fade)
         };
         spans.push(Span::styled(p.to_string(), c.recede(fade).fg()));
     }
@@ -587,26 +591,29 @@ impl App {
             .count();
         let mut busy: Vec<Chip> = vec![];
         if let Some(c) = self.need_chip() {
-            busy.push((0, c, Some(Hit::Need)));
+            busy.push((0, vec![c], Some(Hit::Need)));
         }
         if running > 0 {
             busy.push((
                 1,
-                Span::styled(
+                vec![Span::styled(
                     format!("{} {running} running", self.spinner()),
-                    th::WARNING.fg(),
-                ),
+                    th::RUNNING.fg(),
+                )],
                 None,
             ));
         }
         // Hosts that do not answer, and the one new threads go to when it is not this machine.
         if let Some(c) = self.hosts_chip() {
-            busy.push((1, c, None));
+            busy.push((1, vec![c], None));
         }
         if let Some((i, _)) = &self.new_at {
             busy.push((
                 3,
-                Span::styled(format!("@{}", self.peers[*i].name), th::ACCENT.fg()),
+                vec![Span::styled(
+                    format!("@{}", self.peers[*i].name),
+                    th::ACCENT.fg(),
+                )],
                 None,
             ));
         }
@@ -614,7 +621,10 @@ impl App {
         if area.width >= 60 {
             busy.push((
                 2,
-                Span::styled(concat!("v", env!("CARGO_PKG_VERSION")), th::MUTED.fg()),
+                vec![Span::styled(
+                    concat!("v", env!("CARGO_PKG_VERSION")),
+                    th::MUTED.fg(),
+                )],
                 None,
             ));
         }
@@ -622,6 +632,7 @@ impl App {
         f.render_widget(
             self.where_line(
                 g.header.width as usize,
+                vec![],
                 &at_cwd,
                 self.branch.as_deref().filter(|_| at_peer.is_none()),
                 "",
@@ -811,9 +822,11 @@ impl App {
 
     /// `⎇ main ~/.t/projects/ripperdoc-tui  Fix the tests` left, `chips` flush against the right
     /// edge, set apart by ` │ `.
+    #[allow(clippy::too_many_arguments)]
     fn where_line(
         &self,
         w: usize,
+        lead: Vec<Span<'static>>,
         cwd: &str,
         branch: Option<&str>,
         title: &str,
@@ -824,11 +837,15 @@ impl App {
         // chips leave them; a folder that would shrink to nothing gives way to the chips, and
         // those to it.
         let branch = branch.map_or(String::new(), |b| format!("{} ", clip(b, w / 2)));
-        let head = if branch.is_empty() {
-            0
-        } else {
-            2 + branch.width()
-        };
+        // What leads the line (the brand, the counts) always stays, and a ` │ ` apart from the rest.
+        let lead_w: usize = lead.iter().map(Span::width).sum();
+        let head = lead_w
+            + if lead_w > 0 { 3 } else { 0 }
+            + if branch.is_empty() {
+                0
+            } else {
+                2 + branch.width()
+            };
         // `chips` come left to right, each with a rank (0 is the most important): while the rest
         // of the line would get less than 10 columns the least important chip goes, last first.
         let mut chips = chips;
@@ -837,9 +854,9 @@ impl App {
             let mut right: Vec<Span<'static>> = vec![];
             for (_, c, _) in chips {
                 if !right.is_empty() {
-                    right.push(Span::styled(" │ ", th::DIM.recede(0.3).fg()));
+                    right.push(Span::raw(CHIP_GAP));
                 }
-                right.push(c.clone());
+                right.extend(c.iter().cloned());
             }
             // A space after the last chip: the pill of the pointer (`theme::hover_pill`) has room.
             if !right.is_empty() {
@@ -865,11 +882,11 @@ impl App {
         // Where each chip that can be clicked ended up (the chips are flush right).
         let mut x = w.saturating_sub(used(&right));
         for (_, c, hit) in &chips {
-            let cw = c.width();
+            let cw = used(c);
             if let Some(h) = hit {
                 self.hit(Rect::new(at.x + x as u16, at.y, cw as u16, 1), *h);
             }
-            x += cw + 3;
+            x += cw + CHIP_GAP.len();
         }
         // The title takes up to half of what is left, when there is plenty.
         let title = if title.is_empty() || room < 30 {
@@ -887,7 +904,10 @@ impl App {
         } else {
             short_path(cwd, path_room)
         };
-        let mut left = vec![];
+        let mut left = lead;
+        if lead_w > 0 && (!branch.is_empty() || !path.is_empty() || !title.is_empty()) {
+            left.push(Span::styled(" │ ", th::DIM.fg()));
+        }
         if !branch.is_empty() {
             left.push(Span::styled(
                 format!("{} ", icon(Icon::Branch)),
@@ -915,14 +935,33 @@ impl App {
         Some((u.context_used, u.context_window?)).filter(|(used, _)| *used > 0)
     }
 
-    /// `46K / 256K`, coloured by how full the window is.
-    fn context_chip(&self) -> Option<Span<'static>> {
+    /// `ctx ▰▰▰▱▱▱▱▱▱▱ 41%`: how full the window is, in the accent, the warning from three
+    /// quarters, the error from 95%. The bar is 10 cells from 100 columns, else 5; below 70
+    /// columns just `ctx 41%`.
+    fn context_chip(&self, w: usize) -> Option<Vec<Span<'static>>> {
         let (used, max) = self.context_usage().filter(|(_, m)| *m > 0)?;
         let pct = used as f32 * 100.0 / max as f32;
-        Some(Span::styled(
-            format!("{} / {}", fmt_tokens(used), fmt_tokens(max)),
-            th::context(pct).fg(),
-        ))
+        let color = if pct >= 95.0 {
+            th::ERROR
+        } else if pct >= 75.0 {
+            th::WARNING
+        } else {
+            th::ACCENT
+        };
+        let mut v = vec![Span::styled("ctx ", th::MUTED.fg())];
+        let cells = match w {
+            100.. => 10,
+            70.. => 5,
+            _ => 0,
+        };
+        if cells > 0 {
+            let on = ((pct / 100.0 * cells as f32).round() as usize).min(cells);
+            v.push(Span::styled("▰".repeat(on), color.fg()));
+            v.push(Span::styled("▱".repeat(cells - on), th::BAR.fg()));
+            v.push(Span::raw(" "));
+        }
+        v.push(Span::styled(format!("{:.0}%", pct), color.fg()));
+        Some(v)
     }
 
     /// The rate-limit windows that still run, of the provider of this thread: the 5-hour one
@@ -946,16 +985,12 @@ impl App {
         v
     }
 
-    /// `5h ▓▓▓░ 75% ↻1h12m · week 18% · $0.42 · ↯ 3 Wh`, as much of it as `w` columns allow (at
-    /// 45 only the 5-hour percentage); warm from 80% used. The cost (`full` only, for the `/usage`
-    /// view) and the estimate (when `eco` is on, from 100 columns) are of this thread, the windows
-    /// of the account. The header always shows the windows that run.
-    fn usage_chip(&self, w: usize, full: bool) -> Option<Span<'static>> {
+    /// `5h 75% ↻1h12m  week 18%`, as much of it as `w` columns allow (at 45 only the 5-hour
+    /// percentage); warm from 80% used. The windows are of the account, the cost (`full` only, for
+    /// the `/usage` view) of this thread. The header always shows the windows that run.
+    fn usage_chip(&self, w: usize, full: bool) -> Option<Vec<Span<'static>>> {
         let limits = self.live_limits();
-        let worst = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
         let u = self.usage.get(self.current.as_ref()?);
-        let pct = |l: &Limit| l.used_pct.round() as u32;
-        let mut parts: Vec<String> = vec![];
         let tier = if w >= 100 {
             2
         } else if w >= 70 {
@@ -964,58 +999,72 @@ impl App {
             0
         };
         let take = if tier == 0 { 1 } else { limits.len() };
-        for (i, l) in limits.iter().take(take).enumerate() {
-            let name = super::chart::tag(&l.window);
-            parts.push(if i == 0 && tier == 2 {
-                let on = (l.used_pct / 25.0).round().clamp(0.0, 4.0) as usize;
-                format!(
-                    "{name} {}{} {}% ↻{}",
-                    "▓".repeat(on),
-                    "░".repeat(4 - on),
-                    pct(l),
-                    reset_in(l.resets_at - unix_secs())
-                )
-            } else if i == 0 && tier == 1 {
-                format!(
-                    "{name} {}% ↻{}",
-                    pct(l),
-                    reset_in(l.resets_at - unix_secs())
-                )
-            } else {
-                format!("{name} {}%", pct(l))
-            });
-        }
-        if let Some(u) = u {
-            if full && (tier > 0 || limits.is_empty()) && u.cost_usd > 0.0 {
-                parts.push(if u.cost_usd < 0.01 {
-                    "<$0.01".into()
-                } else {
-                    format!("${:.2}", u.cost_usd)
-                });
+        let mut v: Vec<Span<'static>> = vec![];
+        let gap = |v: &mut Vec<Span<'static>>| {
+            if !v.is_empty() {
+                v.push(Span::raw(CHIP_GAP));
             }
-            if let Some(e) = u.eco.filter(|_| self.eco && tier == 2) {
-                parts.push(format!(
-                    "{} {} Wh",
-                    icon(Icon::Energy),
-                    fmt_wh((e.wh_min + e.wh_max) / 2.0)
+        };
+        for (i, l) in limits.iter().take(take).enumerate() {
+            gap(&mut v);
+            let color = if l.used_pct >= 95.0 {
+                th::ERROR
+            } else if l.used_pct >= 80.0 {
+                th::WARNING
+            } else {
+                th::SECONDARY
+            };
+            v.push(Span::styled(
+                format!("{} ", super::chart::tag(&l.window)),
+                th::MUTED.fg(),
+            ));
+            v.push(Span::styled(
+                format!("{}%", l.used_pct.round() as u32),
+                color.fg(),
+            ));
+            if i == 0 && tier > 0 {
+                v.push(Span::styled(
+                    format!(" ↻{}", reset_in(l.resets_at - unix_secs())),
+                    th::MUTED.fg(),
                 ));
             }
         }
-        if parts.is_empty() {
-            return None;
+        if let Some(u) = u
+            && full
+            && (tier > 0 || limits.is_empty())
+            && u.cost_usd > 0.0
+        {
+            gap(&mut v);
+            v.push(Span::styled(
+                if u.cost_usd < 0.01 {
+                    "<$0.01".into()
+                } else {
+                    format!("${:.2}", u.cost_usd)
+                },
+                th::MUTED.fg(),
+            ));
         }
-        let color = if worst >= 95.0 {
-            th::ERROR
-        } else if worst >= 80.0 {
-            th::WARNING
-        } else {
-            th::MUTED
-        };
-        Some(Span::styled(parts.join(" · "), color.fg()))
+        (!v.is_empty()).then_some(v)
+    }
+
+    /// `eco 0.3 Wh`: the estimate of this thread, when `eco` is on and from 100 columns.
+    fn eco_chip(&self, w: usize) -> Option<Vec<Span<'static>>> {
+        let e = self
+            .usage
+            .get(self.current.as_ref()?)?
+            .eco
+            .filter(|_| self.eco && w >= 100)?;
+        Some(vec![
+            Span::styled("eco ", th::MUTED.fg()),
+            Span::styled(
+                format!("{} Wh", fmt_wh((e.wh_min + e.wh_max) / 2.0)),
+                th::OK.fg(),
+            ),
+        ])
     }
 
     /// `limit reached`: a window the provider no longer allows, or extra usage (overage).
-    fn warning_chip(&self) -> Option<Span<'static>> {
+    fn warning_chip(&self) -> Option<Vec<Span<'static>>> {
         let limits = self.live_limits();
         let (text, color) = if limits.iter().any(|l| l.status == "rejected") {
             ("limit reached", th::ERROR)
@@ -1026,10 +1075,10 @@ impl App {
         } else {
             return None;
         };
-        Some(Span::styled(
+        Some(vec![Span::styled(
             format!("{} {text}", icon(Icon::Approval)),
             color.fg().bold(),
-        ))
+        )])
     }
 
     /// Rows of the prompt text at a box `box_w` wide (border and `❯ ` taken off), newlines kept,
@@ -1300,6 +1349,9 @@ impl App {
         .areas(area);
         let chat = self.panel_chat(chat);
 
+        if th::theme().has_surfaces() {
+            f.buffer_mut().set_style(head, th::RAISED.bg_style());
+        }
         f.render_widget(self.header(head), head);
 
         let lines = self.chat_lines(chat.width as usize, chat.height as usize);
@@ -1433,7 +1485,6 @@ impl App {
                 (chat.y + used + u16::from(used > 0)).min(waiting.y)
             };
             let at = Rect::new(waiting.x, top, waiting.width, (n - skip) as u16);
-            f.buffer_mut().set_style(at, th::TEXT.on(th::BAND));
             for (x, row, w, hit) in &v.hits {
                 let Some(row) = usize::from(*row).checked_sub(skip) else {
                     continue;
@@ -1606,22 +1657,60 @@ impl App {
             format!("↳ from {} · ", clip(&self.parent_label(p), 24))
         });
         let title = format!("{from}{role}{label}");
+        let (lead, need_at) = self.header_lead(w);
+        if let Some((x, n)) = need_at {
+            self.hit(Rect::new(head.x + x, head.y, n, 1), Hit::Need);
+        }
         self.where_line(
             w,
+            lead,
             &t.cwd,
             branch.as_deref(),
             title.trim_end_matches([' ', '·']),
-            self.context_chip()
+            self.context_chip(w)
                 .map(|c| (2, c, Some(Hit::Usage)))
                 .into_iter()
                 .chain(self.usage_chip(w, false).map(|c| (3, c, Some(Hit::Usage))))
+                .chain(self.eco_chip(w).map(|c| (4, c, Some(Hit::Usage))))
                 .chain(self.warning_chip().map(|c| (0, c, None)))
-                .chain(self.need_chip().map(|c| (1, c, Some(Hit::Need))))
                 .chain(self.host_chip(&t.id))
                 .chain(self.link_chip())
                 .collect(),
             head,
         )
+    }
+
+    /// `▍rip · 4 threads · 1 needs you`: the brand and the counts, the line's lead (the threads
+    /// from 80 columns), and where the click target of `needs you` is (column, width) when the
+    /// picker has threads to list.
+    fn header_lead(&self, w: usize) -> (Vec<Span<'static>>, Option<(u16, u16)>) {
+        let mut lead = vec![
+            Span::styled("▍", th::MARK.fg()),
+            Span::styled("rip", th::TEXT.fg().bold()),
+        ];
+        let threads = self
+            .threads
+            .iter()
+            .filter(|t| !matches!(t.role, Role::Worker { .. }))
+            .count();
+        if w >= 80 && threads > 0 {
+            let s = if threads == 1 { "" } else { "s" };
+            lead.push(Span::styled(
+                format!(" · {threads} thread{s}"),
+                th::MUTED.fg(),
+            ));
+        }
+        let waiting = self.threads.iter().filter(|t| self.waits(t)).count();
+        let mut at = None;
+        // The link chip needs the room more than the count of what waits does.
+        if waiting > 0 && self.link_up(self.current.as_deref()) {
+            lead.push(Span::styled(" · ", th::MUTED.fg()));
+            let x: usize = lead.iter().map(Span::width).sum();
+            let text = needs_you(waiting);
+            at = (!self.needing().is_empty()).then_some((x as u16, text.width() as u16));
+            lead.push(Span::styled(text, th::ATTENTION.fg().bold()));
+        }
+        (lead, at)
     }
 
     /// The name of a plain thread is its first prompt (ripd cuts it to 60 characters): the same
@@ -1651,7 +1740,7 @@ impl App {
         (!self.link_up(self.current.as_deref())).then(|| {
             (
                 0,
-                Span::styled("○ reconnecting…", th::ERROR.fg().bold()),
+                vec![Span::styled("○ reconnecting…", th::ERROR.fg().bold())],
                 None,
             )
         })
@@ -1660,7 +1749,11 @@ impl App {
     /// `@mini`: the thread runs on a saved host.
     fn host_chip(&self, id: &str) -> Option<Chip> {
         let name = &self.peers[self.host_of(id)?].name;
-        Some((4, Span::styled(format!("@{name}"), th::ACCENT.fg()), None))
+        Some((
+            4,
+            vec![Span::styled(format!("@{name}"), th::ACCENT.fg())],
+            None,
+        ))
     }
 
     /// `○ mini offline`: saved hosts that do not answer (their rows stay, dimmed).
@@ -1674,28 +1767,28 @@ impl App {
         Some(Span::styled(text, th::WARNING.fg()))
     }
 
+    /// A thread that waits for an answer (approval or question) and that the person can reach.
+    fn waits(&self, t: &Thread) -> bool {
+        t.state == State::AwaitingApproval
+            && !self.offline(&t.id)
+            && !matches!(t.role, Role::Worker { .. })
+    }
+
     /// Threads other than the open one that wait for an answer (approval or question).
     pub(super) fn needing(&self) -> Vec<&Thread> {
         self.threads
             .iter()
             .filter(|t| {
-                t.state == State::AwaitingApproval
-                    && !self.offline(&t.id)
-                    && !matches!(t.role, Role::Worker { .. })
+                self.waits(t)
                     && !(self.screen == Screen::Thread && self.current.as_deref() == Some(&t.id))
             })
             .collect()
     }
 
-    /// `2 need you`: click it for the list of those threads.
+    /// `1 needs you`, `2 need you`: click it for the list of those threads.
     fn need_chip(&self) -> Option<Span<'static>> {
         let n = self.needing().len();
-        (n > 0).then(|| {
-            Span::styled(
-                format!("{} {n} need you", icon(Icon::Approval)),
-                th::WARNING.fg().bold(),
-            )
-        })
+        (n > 0).then(|| Span::styled(needs_you(n), th::ATTENTION.fg().bold()))
     }
 
     /// The row above the prompt while the view is off the end: a small pill in the middle of the
@@ -2248,6 +2341,11 @@ pub(super) fn foot_hints(items: &[(&str, &str)], w: usize) -> Line<'static> {
     let mut line = hints(items, w.saturating_sub(2 * pad));
     line.spans.insert(0, Span::raw(" ".repeat(pad)));
     line
+}
+
+/// `1 needs you`, `3 need you`.
+fn needs_you(n: usize) -> String {
+    format!("{n} need{} you", if n == 1 { "s" } else { "" })
 }
 
 /// `left`, then `right` flush against the right edge.

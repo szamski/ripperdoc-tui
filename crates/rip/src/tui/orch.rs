@@ -260,7 +260,7 @@ impl Look {
     fn role(self) -> th::Role {
         match self {
             Look::Working => th::RUNNING,
-            Look::NeedsYou => th::WARNING,
+            Look::NeedsYou => th::ATTENTION,
             Look::Failed => th::ERROR,
             Look::Done => th::OK,
             Look::Idle => th::MUTED,
@@ -270,7 +270,7 @@ impl Look {
     fn dot(self, tick: u64) -> Span<'static> {
         match self {
             Look::Working => layout::spinner_span(tick),
-            Look::NeedsYou => Span::styled(icon(Icon::Approval), th::WARNING.fg().bold()),
+            Look::NeedsYou => Span::styled(icon(Icon::Approval), th::ATTENTION.fg().bold()),
             Look::Failed => Span::styled(icon(Icon::Failed), th::ERROR.fg().bold()),
             Look::Done => Span::styled(icon(Icon::Check), th::OK.fg()),
             Look::Idle => Span::styled(icon(Icon::Idle), th::MUTED.fg()),

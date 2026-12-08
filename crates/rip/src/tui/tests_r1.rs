@@ -392,7 +392,7 @@ fn the_important_chips_survive_at_45_columns() {
     let head = render(&mut a, 45, 24);
     let head = head.lines().next().unwrap();
     assert!(
-        head.contains("need you") || head.contains("connected"),
+        head.contains("needs you") || head.contains("connected"),
         "{head:?}"
     );
     assert!(head.width() <= 45);

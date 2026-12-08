@@ -12,11 +12,14 @@ use super::{
     icons::{Icon, icon},
     layout::spinner_span,
     local_ms, theme as th,
-    ui::{clip, fmt_tokens_short},
+    ui::{clip, fmt_tokens_short, unix_secs},
 };
 use ratatui::text::{Line, Span};
 use rip_proto::{EventKind, State};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use unicode_width::UnicodeWidthStr;
 
 /// What a finished turn used, for its summary line.
@@ -115,7 +118,7 @@ impl App {
         Some(now.saturating_sub(base)).filter(|n| *n > 0)
     }
 
-    /// `⠸ Running cargo test… 1m20s` left, `15:42 ⇣12.3k [stop]` right: the row above the prompt
+    /// `⠸ Running cargo test… 1m20s` (or `⠸ Waiting for approval · 14s`) left, `15:42 ⇣12.3k [stop]` right: the row above the prompt
     /// while a turn runs. The second value says the row ends in a `[stop]` button (`Hit::Stop`).
     pub(super) fn activity_line(&self, w: usize) -> Option<(Line<'static>, bool)> {
         let id = self.current.as_ref()?;
@@ -123,22 +126,45 @@ impl App {
             .cur()
             .is_some_and(|t| t.state == State::AwaitingApproval)
             && !self.sent.contains_key(id);
-        // The card (approval or question) is the one signal that something waits.
-        if waiting || !self.working(id) {
+        if !waiting && !self.working(id) {
             return None;
         }
         let act = self.act.get(id);
-        let since = act
-            .map(|a| a.start)
-            .or_else(|| self.sent.get(id).map(|s| s.at));
-        let elapsed = since.map_or(String::new(), |s| format!(" {}", duration(s.elapsed())));
+        // While the agent waits for the person the row says so, and for how long (the oldest
+        // request); the card above it is what to answer.
+        let since = if waiting {
+            self.pending()
+                .iter()
+                .map(|e| e.ts)
+                .filter(|t| *t > 0)
+                .min()
+                .map(|t| Duration::from_secs((unix_secs() - t / 1000).max(0) as u64))
+        } else {
+            act.map(|a| a.start.elapsed())
+                .or_else(|| self.sent.get(id).map(|s| s.at.elapsed()))
+        };
+        let elapsed = since.map_or(String::new(), |d| {
+            format!("{}{}", if waiting { " · " } else { " " }, duration(d))
+        });
         let tokens = self.turn_tokens(id).map_or(String::new(), |n| {
             format!("{} {} ", icon(Icon::Tokens), fmt_tokens_short(n))
         });
         let time = clock(local_ms()).map_or(String::new(), |c| format!("{c} "));
         let stop = "[stop]";
         // The time goes first when the row is short, then the tokens.
-        let label = format!("{}…", self.doing_now(id));
+        let label = if waiting {
+            if self
+                .pending()
+                .first()
+                .is_some_and(|e| rip_proto::ask::parse(&e.payload["questions"]).is_some())
+            {
+                "Waiting for your answer".to_string()
+            } else {
+                "Waiting for approval".to_string()
+            }
+        } else {
+            format!("{}…", self.doing_now(id))
+        };
         let mut right = format!("{time}{tokens}");
         let fits =
             |right: &str| 2 + label.width() + elapsed.width() + 2 + right.width() + stop.len() <= w;
@@ -160,7 +186,7 @@ impl App {
             th::MUTED.fg().bold()
         };
         // The command or file of a tool in its own colour, the verb secondary.
-        let tool = act.is_some_and(|a| a.status == "tool");
+        let tool = !waiting && act.is_some_and(|a| a.status == "tool");
         let (verb, arg) = match label.split_once(' ') {
             Some((v, a)) if tool => (format!("{v} "), a.to_string()),
             _ => (label.clone(), String::new()),
