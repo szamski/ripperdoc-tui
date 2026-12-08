@@ -1021,6 +1021,19 @@ impl App {
         true
     }
 
+    /// The agent `id`, as a click on its row of the card opens it (the rows are those of the last
+    /// draw).
+    pub(super) fn open_agent_row(&mut self, id: &str) {
+        if let Some(i) = self
+            .panel
+            .rows
+            .iter()
+            .position(|r| *r == Nav::Agent(id.into()))
+        {
+            self.panel_act(Act::Row(i));
+        }
+    }
+
     pub(super) fn panel_act(&mut self, act: Act) {
         match act {
             Act::Editor => self.open_editor(),
@@ -1384,6 +1397,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::screens;
     use super::super::tests_look::{app, draw, ev, open, text};
     use super::*;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -1521,128 +1535,8 @@ mod tests {
             )
             .unwrap();
         };
-        let at = |seq: u64, ts: i64, kind, p| Event {
-            thread: T.into(),
-            seq,
-            ts,
-            kind,
-            payload: p,
-        };
-        let (mut a, _l) = app();
-        a.now_ms = Some(NOW);
-        open(&mut a, T, State::Running);
-        a.panel.hidden = false;
-        a.panel.git.insert(
-            T.into(),
-            GitInfo {
-                branch: Some("main".into()),
-                added: 12,
-                removed: 3,
-            },
-        );
-        let numbered = |n: usize| {
-            (1..=n)
-                .map(|i| format!("line {i}"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let mut evs = vec![
-            ev(
-                T,
-                1,
-                EventKind::UserMsg,
-                json!({"text": "Audit the modules of the compiler."}),
-            ),
-            ev(
-                T,
-                2,
-                EventKind::AgentText,
-                json!({"text": "Splitting the audit: a thread per module, and subagents for what they share."}),
-            ),
-        ];
-        for (i, d) in [
-            "Map the query paths",
-            "Find the callers of events_of",
-            "Check the error enums",
-        ]
-        .iter()
-        .enumerate()
-        {
-            evs.push(ev(
-                T,
-                10 + 2 * i as u64,
-                EventKind::Task,
-                json!({"id": format!("d{i}"), "status": "running", "description": d}),
-            ));
-            evs.push(ev(
-                T,
-                11 + 2 * i as u64,
-                EventKind::Task,
-                json!({"id": format!("d{i}"), "status": "completed", "duration_ms": 4_000}),
-            ));
-        }
-        // The agent at work: its prompt, what it read and ran.
-        let agent = "w1";
-        evs.push(at(
-            30,
-            1_000,
-            EventKind::ToolCall,
-            json!({"id": agent, "name": "Agent", "input": {
-                "description": "Write up the audit while the threads finish",
-                "prompt": "Write up the audit in docs/AUDIT.md while the module threads finish: one section per module, link each thread's report, list the open questions at the end."}}),
-        ));
-        let child = |seq: u64, ts: i64, id: &str, name: &str, input| {
-            at(
-                seq,
-                ts,
-                EventKind::ToolCall,
-                json!({"id": id, "name": name, "input": input, "parent": agent}),
-            )
-        };
-        let res = |seq: u64, ts: i64, id: &str, content: &str| {
-            at(
-                seq,
-                ts,
-                EventKind::ToolResult,
-                json!({"id": id, "content": content, "is_error": false, "parent": agent}),
-            )
-        };
-        evs.push(at(31, 1_100, EventKind::AgentText, json!({"text": "I'll read the current notes first, then collect what the threads found.", "parent": agent})));
-        evs.push(child(
-            32,
-            1_200,
-            "c1",
-            "Read",
-            json!({"file_path": "docs/AUDIT.md"}),
-        ));
-        evs.push(res(33, 1_300, "c1", &numbered(40)));
-        evs.push(child(
-            34,
-            1_400,
-            "c2",
-            "Grep",
-            json!({"pattern": "TODO", "path": "src/"}),
-        ));
-        evs.push(res(
-            35,
-            1_500,
-            "c2",
-            "src/lib.rs:3: // TODO: split the resolver pass",
-        ));
-        evs.push(child(
-            36,
-            1_600,
-            "c3",
-            "Bash",
-            json!({"command": "cd ~/work/compiler && cargo test --lib 2>&1 | tail -n 40"}),
-        ));
-        evs.push(res(37, 4_000, "c3", &format!("running 41 tests\ntest lexer::empty_input ... ok\ntest parser::precedence ... ok\n{}", numbered(39))));
-        evs.push(at(38, 4_100, EventKind::AgentText, json!({"text": "All 41 tests pass. The audit has 11 sections and 3 open questions.", "parent": agent})));
-        a.events.insert(T.into(), evs);
-
         // 05: the card.
-        a.side.shown = true;
-        a.side.manual = true;
+        let (mut a, _l) = screens::card();
         let buf = th::scoped(th::Theme::Ripperdoc, || draw(&mut a, 150, 32));
         save("05-card", &buf);
         let shown = render(&mut a, 150, 32);
@@ -1656,13 +1550,7 @@ mod tests {
         }
 
         // 06: the agent view.
-        let i = a
-            .panel
-            .rows
-            .iter()
-            .position(|r| *r == Nav::Agent(agent.into()))
-            .expect("the agent is a row");
-        a.panel_act(Act::Row(i));
+        let (mut a, _l) = screens::agent();
         let buf = th::scoped(th::Theme::Ripperdoc, || draw(&mut a, 150, 32));
         save("06-agent", &buf);
         let shown = render(&mut a, 150, 32);
@@ -1674,57 +1562,8 @@ mod tests {
         ] {
             assert!(shown.contains(want), "06 {want}\n{shown}");
         }
-        a.overlay = None;
-        a.panel.view = None;
-
         // 07: the tools of a turn.
-        let mut evs = vec![ev(T, 1, EventKind::UserMsg, json!({"text": "go"}))];
-        let tcall = |seq: u64, ts: i64, id: &str, name: &str, input| {
-            at(
-                seq,
-                ts,
-                EventKind::ToolCall,
-                json!({"id": id, "name": name, "input": input}),
-            )
-        };
-        let tres = |seq: u64, ts: i64, id: &str, content: &str| {
-            at(
-                seq,
-                ts,
-                EventKind::ToolResult,
-                json!({"id": id, "content": content, "is_error": false}),
-            )
-        };
-        evs.push(tcall(2, 1_000, "b1", "Bash", json!({"command": "cd ~/work/compiler && python3 - <<'EOF'\nimport json, pathlib\nmods = sorted(p.name for p in pathlib.Path('src').iterdir() if p.is_dir())\nprint(json.dumps({\"modules\": mods}))\nEOF"})));
-        evs.push(tres(
-            3,
-            1_400,
-            "b1",
-            &format!(
-                "{{\"modules\": [\"cli\", \"codegen\", \"config\", \"errors\", \"lexer\", …]}}\n{}",
-                numbered(11)
-            ),
-        ));
-        evs.push(tcall(4, 2_000, "t1", "thread_create", json!({"prompt": "Audit the parser module: error recovery, precedence, tests.", "cwd": "~/work/compiler", "worktree": true, "agent": "claude"})));
-        evs.push(tres(5, 2_100, "t1", "thread f2e53b3e"));
-        evs.push(tcall(
-            6,
-            3_000,
-            "r1",
-            "Read",
-            json!({"file_path": "src/parser/mod.rs"}),
-        ));
-        evs.push(tres(7, 3_100, "r1", &numbered(312)));
-        evs.push(tcall(
-            8,
-            4_000,
-            "g1",
-            "Grep",
-            json!({"pattern": "fn parse_"}),
-        ));
-        evs.push(tres(9, 4_100, "g1", &numbered(18)));
-        a.events.insert(T.into(), evs);
-        a.open_output(None);
+        let (mut a, _l) = screens::tools();
         let buf = th::scoped(th::Theme::Ripperdoc, || draw(&mut a, 150, 32));
         save("07-tools", &buf);
         let shown = render(&mut a, 150, 32);

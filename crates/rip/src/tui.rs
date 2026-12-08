@@ -39,6 +39,7 @@ mod panel;
 mod popout;
 mod ports;
 mod rexev;
+pub mod screens;
 mod select;
 mod settings;
 mod side;

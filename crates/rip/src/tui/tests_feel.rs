@@ -33,28 +33,7 @@ pub(super) fn app() -> (App, UnixListener) {
     (a, l)
 }
 
-pub(super) fn thread(id: &str, state: State) -> Thread {
-    Thread {
-        id: id.into(),
-        project: "/p".into(),
-        provider: Provider::Claude {
-            permission_mode: None,
-            model: None,
-            effort: None,
-        },
-        cwd: "/p/proj".into(),
-        state,
-        provider_session: None,
-        role: Role::Plain,
-        worktree: None,
-        imported_from: None,
-        title: Some(format!("thread {id}")),
-        model: None,
-        updated_at: 0,
-        archived_at: None,
-        created_by: None,
-    }
-}
+pub(super) use super::screens::titled as thread;
 
 pub(super) fn open(a: &mut App, id: &str, state: State) {
     a.upsert(thread(id, state));

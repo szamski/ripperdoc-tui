@@ -3,321 +3,17 @@
 //! says in text, and `dump_the_conversation_screens` writing them as ANSI to `$RIP_DUMP_DIR`.
 
 use super::{
+    screens::{
+        CONV_ID, NOW, at, commands, home, idle, idle_conversation, narrow, reports, with_side,
+    },
     tests_design::ansi,
-    tests_look::{app, draw, ev, text, thread},
+    tests_look::{draw, text},
     theme as th, *,
 };
 use ratatui::buffer::Buffer;
-use std::{os::unix::net::UnixListener, path::Path};
+use std::path::Path;
 
-const NOW: i64 = 1_795_000_000_000;
-const ID: &str = "e0000000-1";
-
-fn at(seq: u64, ts: i64, kind: EventKind, p: Value) -> Event {
-    Event {
-        ts,
-        ..ev(ID, seq, kind, p)
-    }
-}
-
-fn tool(seq: u64, name: &str, input: Value, ts: i64) -> Event {
-    at(
-        seq,
-        ts,
-        EventKind::ToolCall,
-        json!({"id": format!("t{seq}"), "name": name, "input": input}),
-    )
-}
-
-fn result(seq: u64, of: u64, content: &str, err: bool, ts: i64) -> Event {
-    at(
-        seq,
-        ts,
-        EventKind::ToolResult,
-        json!({"id": format!("t{of}"), "content": content, "is_error": err}),
-    )
-}
-
-fn idle(seq: u64, ts: i64) -> Event {
-    at(seq, ts, EventKind::StateChanged, json!({"state": "idle"}))
-}
-
-/// The thread the sidebar of the design lists first, with its model and mode.
-fn base(state: State) -> (App, UnixListener) {
-    let (mut a, l) = app();
-    a.now_ms = Some(NOW + 3_600_000);
-    let mut t = thread(ID, state, "events query is slow", NOW);
-    t.provider = Provider::Claude {
-        permission_mode: Some("auto".into()),
-        model: Some("claude-opus-5-5".into()),
-        effort: None,
-    };
-    a.upsert(t);
-    a.screen = Screen::Thread;
-    a.current = Some(ID.into());
-    a.usage.insert(
-        ID.into(),
-        rip_proto::Usage {
-            provider: "claude".into(),
-            model: Some("claude-opus-5-5".into()),
-            context_used: 105_000,
-            context_window: Some(256_000),
-            eco: Some(rip_proto::Eco {
-                wh_min: 0.3,
-                wh_max: 0.3,
-                gco2_min: 0.1,
-                gco2_max: 0.1,
-                ml_min: 0.1,
-                ml_max: 0.1,
-            }),
-            ..Default::default()
-        },
-    );
-    a.limits = vec![super::tests_look::limit("five_hour", 18.0, "allowed")];
-    (a, l)
-}
-
-const SQL: &str = "The table has an index on `id` only, so **every read of a thread walks all events.**\nA migration that adds the missing index fixes it:\n\n```sql\n-- migrations/0007.sql\nCREATE INDEX IF NOT EXISTS idx_events_thread_seq ON events (thread, seq);\n```";
-
-/// 02: the idle conversation.
-fn idle_conversation(w: u16) -> (App, UnixListener) {
-    let (mut a, l) = base(State::Idle);
-    let t = NOW;
-    let msg = if w < 100 {
-        "A thread's events load slowly on a big database. Fix it."
-    } else {
-        "A thread's events load slowly on a big database. Find out why and fix it."
-    };
-    let user = at(1, t, EventKind::UserMsg, json!({"text": msg}));
-    let evs = vec![
-        user.clone(),
-        tool(2, "Read", json!({"file_path": "crates/ripd/src/db.rs"}), t),
-        result(3, 2, "ok", false, t),
-        tool(4, "Read", json!({"file_path": "migrations/0006.sql"}), t),
-        result(5, 4, "ok", false, t),
-        tool(6, "Grep", json!({"pattern": "events"}), t),
-        result(7, 6, "ok", false, t),
-        at(8, t + 5_000, EventKind::AgentText, json!({"text": SQL})),
-        tool(
-            9,
-            "Bash",
-            json!({"command": "cargo test -p ripd db::"}),
-            t + 6_000,
-        ),
-        result(10, 9, "ok", false, t + 7_000),
-        tool(
-            11,
-            "Edit",
-            json!({"file_path": "migrations/0007.sql", "old_string": "", "new_string": "x"}),
-            t + 8_000,
-        ),
-        result(12, 11, "ok", false, t + 9_000),
-        at(
-            13,
-            t + 10_000,
-            EventKind::AgentText,
-            json!({"text": "Done. The index is in migrations/0007.sql and the six db:: tests pass. Reading a thread now seeks instead of scanning."}),
-        ),
-        idle(14, t + 79_000),
-    ];
-    // The thinking before the first read: 4 seconds, seen live while the message was all there was.
-    a.events.insert(ID.into(), vec![user]);
-    let live = a.live.entry(ID.into()).or_default();
-    live.push("thinking", "the table has no index on thread");
-    live.spent = Duration::from_secs(4);
-    live.push("text", "x");
-    draw(&mut a, w, 30);
-    a.live.remove(ID);
-    a.events.insert(ID.into(), evs);
-    // `Thought for 4s` is recorded by the cache at the first draw; the rest is stored.
-    a.tally.stats.entry(ID.into()).or_default().insert(
-        1,
-        super::status::TurnStat {
-            tokens: Some(51_000),
-            model: Some("claude-opus-5-5".into()),
-        },
-    );
-    (a, l)
-}
-
-/// 04: a turn with a failed and a running command and an edit.
-fn commands() -> (App, UnixListener) {
-    let (mut a, l) = base(State::Running);
-    let t = a.now_ms.unwrap() - 41_000;
-    let users = at(
-        1,
-        t,
-        EventKind::UserMsg,
-        json!({"text": "Check the build, the docs and the examples before the release."}),
-    );
-    let new = "users.post(\"/\", (req, res) => {\n  const { email, name } = req.body;\n  if (!email) return res.status(400).json({ error: \"email is required\" });\n  const id = String(db.size + 1);\n  db.set(id, { id, email, name });";
-    let old = "users.post(\"/\", (req, res) => {\n  const id = String(db.size + 1);\n  db.set(id, { id, ...req.body });";
-    let evs = vec![
-        users,
-        tool(2, "Bash", json!({"command": "cargo check"}), t),
-        result(3, 2, "ok", false, t + 3_000),
-        tool(
-            4,
-            "Edit",
-            json!({"file_path": "src/routes/users.js", "old_string": old, "new_string": new}),
-            t + 4_000,
-        ),
-        result(
-            5,
-            4,
-            "The file src/routes/users.js has been updated. Here's the result of running `cat -n`:\n     6\tusers.post(\"/\", (req, res) => {\n     7\t  const { email, name } = req.body;",
-            false,
-            t + 5_000,
-        ),
-        tool(
-            6,
-            "Bash",
-            json!({"command": "cargo test --workspace"}),
-            t + 6_000,
-        ),
-        result(
-            7,
-            6,
-            "Exit code 101\ntest result: FAILED. 40 passed; 1 failed; 0 ignored\nfailures:  parser::empty_input",
-            true,
-            t + 18_000,
-        ),
-        tool(
-            8,
-            "Bash",
-            json!({"command": "cargo clippy --all-targets"}),
-            t + 30_000,
-        ),
-    ];
-    a.events.insert(ID.into(), evs);
-    a.act.insert(
-        ID.into(),
-        chat::Act {
-            status: "tool".into(),
-            detail: Some("Bash: cargo clippy --all-targets".into()),
-            start: Instant::now() - Duration::from_secs(4),
-        },
-    );
-    a.turn_base.insert(ID.into(), Some(103_600));
-    // The job behind the running card, with what it has printed.
-    a.jobs.list.push(super::jobs::Job {
-        id: "j1".into(),
-        call: "t8".into(),
-        thread: ID.into(),
-        cmd: "cargo clippy --all-targets".into(),
-        start: a.now_ms.unwrap() / 1000 - 4,
-        pid: std::process::id(),
-        block: "block:j1".into(),
-        ..Default::default()
-    });
-    a.jobs.tails.insert(
-        "block:j1".into(),
-        vec![
-            "    Checking ripd v0.1.0 (crates/ripd)".into(),
-            "    Checking rip v0.1.0 (crates/rip)".into(),
-        ],
-    );
-    (a, l)
-}
-
-/// 16: the parent of two threads that reported, the view a few rows off the end.
-fn reports() -> (App, UnixListener) {
-    let (mut a, l) = base(State::Running);
-    let t = NOW;
-    let rep = |seq: u64, title: &str, body: &str| {
-        at(
-            seq,
-            t + 20_000,
-            EventKind::UserMsg,
-            json!({"text": format!("[ripd] thread a40dada1-32fb-4cdf-90b6-e09a99e8958c ({title}) finished:\n{body}")}),
-        )
-    };
-    let text = |seq: u64, s: &str| at(seq, t + 21_000, EventKind::AgentText, json!({"text": s}));
-    let evs = vec![
-        at(
-            1,
-            t,
-            EventKind::UserMsg,
-            json!({"text": "Check the build, the docs and the examples before the release."}),
-        ),
-        tool(2, "Bash", json!({"command": "cargo check"}), t),
-        result(3, 2, "ok", false, t + 1_000),
-        tool(4, "Bash", json!({"command": "cargo clippy"}), t + 1_000),
-        result(5, 4, "ok", false, t + 2_000),
-        tool(6, "Bash", json!({"command": "cargo test"}), t + 2_000),
-        result(7, 6, "1 test failed", false, t + 8_000),
-        tool(8, "Read", json!({"file_path": "src/a.rs"}), t + 8_500),
-        result(9, 8, "ok", false, t + 8_900),
-        text(
-            10,
-            "Build and lint are fine, one test fails (parser::empty_input); waiting for the two children.",
-        ),
-        idle(11, t + 9_000),
-        rep(
-            12,
-            "Check the docs for broken links",
-            "DOCS: no broken links in 34 pages; two anchors point at renamed headings (guide/setup.md#install, api.md#threads). Fixed both.",
-        ),
-        text(
-            13,
-            "DOCS: no broken links in 34 pages; two anchors point at renamed headings\n(guide/setup.md#install, api.md#threads). Fixed both.",
-        ),
-        rep(
-            14,
-            "Run the examples and report what fails",
-            "EXAMPLES: all three run; the CLI one takes 41s because it builds in debug.",
-        ),
-        text(
-            15,
-            "EXAMPLES: all three run; the CLI one takes 41s because it builds in debug.\n\nBoth children are done. Docs are fixed, the examples pass; one test still fails.",
-        ),
-    ];
-    // The view is read a few rows up while the last two blocks come in: `2 new`.
-    let n = evs.len() - 2;
-    a.events.insert(ID.into(), evs[..n].to_vec());
-    draw(&mut a, 140, 16);
-    a.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
-    draw(&mut a, 140, 16);
-    a.events.insert(ID.into(), evs);
-    (a, l)
-}
-
-/// 01: Home.
-fn home() -> (App, UnixListener) {
-    let (mut a, l) = app();
-    a.now_ms = Some(NOW + 2 * 3_600_000);
-    a.branch = Some("main".into());
-    a.cwd = "/Users/me/Work/acme-api".into();
-    let mut t = thread(
-        "e1000000-1",
-        State::AwaitingApproval,
-        "refactor acp map_update",
-        NOW + 2 * 3_600_000 - 5_000,
-    );
-    t.provider = Provider::Acp {
-        command: vec!["grok".into(), "agent".into(), "stdio".into()],
-    };
-    a.upsert(t);
-    a.upsert(thread(
-        "e1000000-2",
-        State::Idle,
-        "docs: routines page",
-        NOW + 2 * 3_600_000 - 720_000,
-    ));
-    a.upsert(thread(
-        "e1000000-3",
-        State::Idle,
-        "bump ratatui to 0.30",
-        NOW,
-    ));
-    a.screen = Screen::Home;
-    a.current = None;
-    (a, l)
-}
-
-fn narrow() -> (App, UnixListener) {
-    idle_conversation(80)
-}
+const ID: &str = CONV_ID;
 
 fn shot(a: &mut App, w: u16, h: u16) -> Buffer {
     th::scoped(th::Theme::Ripperdoc, || draw(a, w, h))
@@ -538,7 +234,7 @@ fn the_narrow_terminal_keeps_every_row_inside_80_columns_and_the_caption_in_the_
 
 #[test]
 fn the_approval_card_has_two_rows_between_its_thin_edges() {
-    let (mut a, _l) = super::tests_fig::design();
+    let (mut a, _l) = super::screens::design();
     let rows = rows_of(&shot(&mut a, 140, 28));
     let all = rows.join("\n");
     let (r, row) = row_with(&rows, "◆ Bash wants to run");
@@ -568,20 +264,14 @@ fn dump_the_conversation_screens() {
     };
     let (mut a, _l) = home();
     put("s01", &shot(&mut a, 140, 30));
-    let (mut a, _l) = idle_conversation(140);
-    a.side.shown = true;
-    a.side.manual = true;
+    let (mut a, _l) = with_side(idle_conversation(140));
     put("s02", &shot(&mut a, 140, 30));
-    let (mut a, _l) = commands();
-    a.side.shown = true;
-    a.side.manual = true;
+    let (mut a, _l) = with_side(commands());
     put("s04", &shot(&mut a, 140, 30));
-    let (mut a, _l) = reports();
-    a.side.shown = true;
-    a.side.manual = true;
+    let (mut a, _l) = with_side(reports());
     put("s16", &shot(&mut a, 140, 16));
     let (mut a, _l) = narrow();
     put("s17", &shot(&mut a, 80, 30));
-    let (mut a, _l) = super::tests_fig::design();
+    let (mut a, _l) = super::screens::design();
     put("s08", &shot(&mut a, 140, 28));
 }

@@ -4,51 +4,16 @@
 //! `RIP_DUMP_DIR` makes `dump_orchestrate` write the screens to look at.
 
 use super::{
-    orch::{Form, Orch, Snap, View},
+    orch::{Orch, Snap, View},
+    screens::{COORD, coordinator, figma_form, figma_program, unit, worker},
     tests_design::ansi,
     tests_feel::{app, call, ctrl, press, quiet, render, serving, thread, typed},
     tests_look::draw,
     theme as th, *,
 };
 use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
-use rip_proto::orch::{Gate, InboxPointer, InboxRow, Unit};
+use rip_proto::orch::{Gate, InboxPointer, InboxRow};
 use std::path::Path;
-
-const COORD: &str = "c0000000-1";
-
-fn coordinator(program: &str, state: State) -> Thread {
-    Thread {
-        role: Role::Coordinator {
-            program: program.into(),
-        },
-        updated_at: 1_795_000_000_000,
-        ..thread(COORD, state)
-    }
-}
-
-fn worker(id: &str, program: &str, unit: &str, state: State) -> Thread {
-    Thread {
-        role: Role::Worker {
-            program: program.into(),
-            parent: COORD.into(),
-            unit: unit.into(),
-        },
-        updated_at: 1_795_000_000_000,
-        ..thread(id, state)
-    }
-}
-
-fn unit(id: &str, state: &str, branch: &str, pr: &str) -> Unit {
-    Unit {
-        id: id.into(),
-        track: "main".into(),
-        state: state.into(),
-        branch: branch.into(),
-        pr: pr.into(),
-        sha: String::new(),
-        brief: String::new(),
-    }
-}
 
 /// A program in flight: u1 works, u2 is done and reported, u3 waits for an approval, one gate is open.
 fn running_program() -> (App, std::os::unix::net::UnixListener) {
@@ -644,100 +609,9 @@ fn a_program_is_drawn_in_every_theme_with_the_same_text() {
     }
 }
 
-/// The Figma frame 15a: the form with a name, grok, a task being typed and a folder.
-fn figma_form() -> App {
-    let (mut a, l) = app();
-    drop(l);
-    a.cwd = format!(
-        "{}/Work/acme-api",
-        std::env::var("HOME").unwrap_or_default()
-    );
-    let mut f = Form::new(false);
-    f.slug = "release-checks".into();
-    f.prompt = "Check the docs, the examples and the changelog before the release".into();
-    f.field = 2;
-    a.overlay = Some(Overlay::Orch(Orch::Form(f)));
-    a
-}
-
-/// The Figma frame 15b: a grok coordinator waiting at the gate `ship`, three workers that reported,
-/// their three reports unread, the gate selected.
-fn figma_program() -> App {
-    let (mut a, l) = app();
-    drop(l);
-    let now = 1_795_000_000_000 + 600_000;
-    a.now_ms = Some(now);
-    let grok = Provider::Acp {
-        command: vec!["grok".into()],
-    };
-    a.upsert(Thread {
-        provider: grok,
-        updated_at: now - 60_000,
-        ..coordinator("release-checks", State::Idle)
-    });
-    let mut v = View::new("release-checks");
-    let mut units = vec![];
-    let mut inbox = vec![];
-    for (i, (name, goal, report, ago)) in [
-        (
-            "docs",
-            "Check every link in the docs",
-            "DOCS: no broken links in 34 pages",
-            120_000,
-        ),
-        (
-            "examples",
-            "Run every example and report what fails",
-            "EXAMPLES: all three run; the CLI one is slow (41s)",
-            60_000,
-        ),
-        (
-            "changelog",
-            "Check that the changelog names every change",
-            "CHANGELOG: one change is missing (#212 health checks)",
-            0,
-        ),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let id = format!("w0000000-{}", i + 1);
-        a.upsert(Thread {
-            updated_at: now - ago,
-            ..worker(&id, "release-checks", name, State::Idle)
-        });
-        v.goals.insert(name.into(), goal.into());
-        units.push(unit(name, "in-flight", "", ""));
-        inbox.push(InboxRow {
-            pointer: InboxPointer {
-                ts: "2026-12-07T10:00:00.000Z".into(),
-                agent: id,
-                unit: name.into(),
-                status: "done".into(),
-                report: format!("/r/{name}.md"),
-            },
-            text: Some(report.into()),
-        });
-    }
-    v.snap = Snap {
-        units,
-        inbox,
-        gates: vec![Gate::Open {
-            id: "ship".into(),
-            question: "All checks are in. Ship the release?".into(),
-            options: "yes|no".into(),
-            default_answer: "no".into(),
-        }],
-        ok: true,
-    };
-    v.sel = 7;
-    a.overlay = Some(Overlay::Orch(Orch::Program(v)));
-    a
-}
-
 #[test]
 fn the_form_is_boxed_fields_after_the_design() {
-    let mut a = figma_form();
+    let mut a = figma_form().0;
     let text = render(&mut a, 120, 34);
     for want in [
         "Orchestrate  new program",
@@ -783,7 +657,7 @@ fn the_form_is_boxed_fields_after_the_design() {
 
 #[test]
 fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
-    let mut a = figma_program();
+    let mut a = figma_program().0;
     let text = render(&mut a, 120, 34);
     for want in [
         "Orchestrate  release-checks  · 0 working · needs you: 1 gate",
@@ -824,7 +698,7 @@ fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
         "the gate moved when the card left it\n{moved}"
     );
     // The card is magenta, as what needs the person is everywhere.
-    let mut b = figma_program();
+    let mut b = figma_program().0;
     let buf = draw(&mut b, 120, 34);
     assert_eq!(buf[(2, at as u16 - 1)].symbol(), "╭");
     let magenta = th::ATTENTION.blend(th::BG, 0.8).fg().fg;
@@ -856,10 +730,10 @@ fn dump_orchestrate() {
         std::fs::write(Path::new(&dir).join(format!("{name}.ansi.txt")), ansi(buf)).unwrap();
     };
     for (name, mut a, h) in [
-        ("15a", figma_form(), 34),
-        ("15b", figma_program(), 34),
-        ("15b-tight", figma_program(), 24),
-        ("15a-tight", figma_form(), 16),
+        ("15a", figma_form().0, 34),
+        ("15b", figma_program().0, 34),
+        ("15b-tight", figma_program().0, 24),
+        ("15a-tight", figma_form().0, 16),
     ] {
         write(name, &th::scoped(t, || draw(&mut a, 120, h)));
     }

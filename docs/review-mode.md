@@ -55,6 +55,20 @@ not fail the run. The agent reports the usage of every finished turn (`turn_comp
 from what it said, the context from its `used` steps), so the summary line under an answer and
 `/usage` show numbers. `crates/rip/tests/review.rs` plays `tour` this way.
 
+## The screens gallery
+
+`rip demo screens` shows the 18 screens of the Figma design (01 Home ... 17 narrow terminal) one
+at a time in the real app, in the `ripperdoc` theme, at the size of your terminal. There is no
+ripd and no agent: every screen is an `App` built in-process with fixture state (the same fixtures
+the screen tests use, `crates/rip/src/tui/screens.rs`), in a scratch directory that is gone at the
+end, so nothing of yours is read or written. The keys go to the gallery, not to the screen:
+`←` `→` (also `h` `l`, `PgUp` `PgDn`) switch, `q` or `Esc` quit; the last row says `N/18 · name`.
+Resizing redraws. 16 (reports, a short terminal) and 17 (narrow) keep to 16 rows and 80 columns.
+14 (the image) needs kitty graphics (Rex, Ghostty, kitty).
+
+`rip demo screens --headless --dump DIR [--size WxH]` (default 120x40) writes `NAME.txt` and
+`NAME.ansi.txt` for each screen without a terminal; run it with `COLORTERM=truecolor` for colors.
+
 ## Scenarios
 
 The built-in ones are in `contrib/demo/*.toml` (embedded in the binary):

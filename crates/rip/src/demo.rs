@@ -216,10 +216,20 @@ pub fn run(o: Opts) -> Result<()> {
              rip demo --script FILE    play a scenario file\n\
              rip demo NAME --headless --dump DIR [--size WxH]   no terminal: a frame per step into DIR\n\n{}\n\
              While it plays: space pause/resume, right = one step (paused), +/- speed, q quit.\n\
-             Format: docs/review-mode.md",
+             Format: docs/review-mode.md\n\n\
+             rip demo screens          the 18 screens of the Figma design, one at a time (no ripd, no agent)\n\
+             \x20                         left/right (h/l, PgUp/PgDn) switch, q or Esc quit\n\
+             rip demo screens --headless --dump DIR [--size WxH]   write each screen as text and ANSI",
             script::list()
         );
         return Ok(());
+    }
+    if o.name.as_deref() == Some("screens") && o.script.is_none() {
+        return match (o.headless, o.dump) {
+            (true, Some(dir)) => crate::tui::screens::dump(&dir, parse_size(&o.size)?),
+            (true, None) => bail!("--headless needs --dump DIR"),
+            (false, _) => crate::tui::screens::run(),
+        };
     }
     let (text, sc) = script::load(o.name.as_deref(), o.script.as_deref())?;
     let size = parse_size(&o.size)?;

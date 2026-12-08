@@ -66,6 +66,11 @@ pub(super) fn enabled() -> bool {
     with(|s| s.enabled)
 }
 
+/// Nothing goes to the terminal (a dump of the screens draws pictures into its cells only).
+pub(super) fn disable() {
+    with(|s| s.enabled = false);
+}
+
 pub(super) fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
@@ -167,12 +172,15 @@ impl Store {
     fn send(&mut self, s: &str) {
         #[cfg(test)]
         self.out.push(s.into());
+        // Only where pictures are drawn at all (a dump of the screens builds them without).
         #[cfg(not(test))]
-        {
+        if self.enabled {
             let mut o = std::io::stdout();
             let _ = o.write_all(s.as_bytes());
             let _ = o.flush();
+            SENT.store(true, Ordering::Relaxed);
         }
+        #[cfg(test)]
         SENT.store(true, Ordering::Relaxed);
     }
 
@@ -342,8 +350,8 @@ pub(super) fn poll() -> bool {
     })
 }
 
-#[cfg(test)]
-fn busy() -> bool {
+/// A picture is being decoded.
+pub(super) fn busy() -> bool {
     with(|s| s.src.values().any(|v| matches!(v, Src::Loading)))
 }
 

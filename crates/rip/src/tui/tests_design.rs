@@ -8,7 +8,6 @@ use super::{
     theme as th, *,
 };
 use ratatui::{
-    buffer::Buffer,
     style::{Color, Modifier},
     text::{Line, Span},
 };
@@ -16,8 +15,8 @@ use rip_proto::State;
 use std::path::Path;
 
 /// Files that may name a colour: the logo turns its inks into the colour of a role, and needs the
-/// type for it; review mode writes the cells it drew as ANSI (`--dump`), which maps every colour.
-const ALLOWED: [&str; 2] = ["tui/logo.rs", "tui/auto.rs"];
+/// type for it; review mode and the screens gallery write the cells they drew as ANSI (`--dump`), which maps every colour.
+const ALLOWED: [&str; 3] = ["tui/logo.rs", "tui/auto.rs", "tui/screens.rs"];
 
 fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -209,57 +208,7 @@ fn blocks_keep_their_width_and_say_what_they_are_in_every_theme() {
 
 // ---- evidence ---------------------------------------------------------------------------------
 
-fn sgr(c: Color, bg: bool) -> String {
-    let base = if bg { 40 } else { 30 };
-    match c {
-        Color::Reset => format!("{}", base + 9),
-        Color::Rgb(r, g, b) => format!("{};2;{r};{g};{b}", base + 8),
-        Color::Indexed(i) => format!("{};5;{i}", base + 8),
-        Color::Black => format!("{base}"),
-        Color::Red => format!("{}", base + 1),
-        Color::Green => format!("{}", base + 2),
-        Color::Yellow => format!("{}", base + 3),
-        Color::Blue => format!("{}", base + 4),
-        Color::Magenta => format!("{}", base + 5),
-        Color::Cyan => format!("{}", base + 6),
-        Color::Gray => format!("{}", base + 7),
-        Color::DarkGray => format!("{}", base + 60),
-        Color::LightRed => format!("{}", base + 61),
-        Color::LightGreen => format!("{}", base + 62),
-        Color::LightYellow => format!("{}", base + 63),
-        Color::LightBlue => format!("{}", base + 64),
-        Color::LightMagenta => format!("{}", base + 65),
-        Color::LightCyan => format!("{}", base + 66),
-        Color::White => format!("{}", base + 67),
-    }
-}
-
-/// `buf` as text with ANSI colours (`cat` it in a terminal).
-pub(super) fn ansi(buf: &Buffer) -> String {
-    let a = buf.area;
-    let mut out = String::new();
-    for y in 0..a.height {
-        for x in 0..a.width {
-            let c = &buf[(x, y)];
-            let m = c.modifier;
-            let mut codes = vec!["0".to_string(), sgr(c.fg, false), sgr(c.bg, true)];
-            for (f, code) in [
-                (Modifier::BOLD, "1"),
-                (Modifier::DIM, "2"),
-                (Modifier::ITALIC, "3"),
-                (Modifier::UNDERLINED, "4"),
-                (Modifier::REVERSED, "7"),
-            ] {
-                if m.contains(f) {
-                    codes.push(code.into());
-                }
-            }
-            out.push_str(&format!("\x1b[{}m{}", codes.join(";"), c.symbol()));
-        }
-        out.push_str("\x1b[0m\n");
-    }
-    out
-}
+pub(super) use super::screens::ansi;
 
 /// Writes Home, a thread list with the picked row on a green dot and the model picker in five
 /// themes to `$RIP_DUMP_DIR` (run with `COLORTERM=truecolor`); nothing without the variable.

@@ -1,72 +1,15 @@
 //! Stage 20, the look: the `terminal` theme draws nothing but the terminal's own colours, the
 //! cards and the picker at a phone's width and a laptop's, and the header drops whole chips.
 
+pub(super) use super::screens::{app, draw, ev, limit, open, thread};
 use super::theme as th;
 use super::*;
 use ratatui::{
-    Terminal,
-    backend::TestBackend,
     buffer::Buffer,
     style::{Color, Modifier},
 };
-use rip_proto::{Role, State};
-use std::{os::unix::net::UnixListener, sync::atomic::Ordering};
-
-pub(super) fn app() -> (App, UnixListener) {
-    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = N.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("rk{}-{n}.sock", std::process::id()));
-    let l = UnixListener::bind(&path).unwrap();
-    let conn = Conn::open_at(&path).unwrap();
-    std::fs::remove_file(&path).unwrap();
-    let mut a = App::new(conn);
-    a.anim = false;
-    a.branch = Some("main".into());
-    a.cwd = "/p/proj".into();
-    // Never the developer's own config.
-    a.home = std::env::temp_dir().join(format!("rk-home-{}-{n}", std::process::id()));
-    std::fs::create_dir_all(&a.home).unwrap();
-    (a, l)
-}
-
-pub(super) fn thread(id: &str, state: State, title: &str, updated_at: i64) -> Thread {
-    Thread {
-        id: id.into(),
-        project: "/p".into(),
-        provider: Provider::Claude {
-            permission_mode: None,
-            model: None,
-            effort: None,
-        },
-        cwd: "/p/proj".into(),
-        state,
-        provider_session: None,
-        role: Role::Plain,
-        worktree: None,
-        imported_from: None,
-        title: Some(title.into()),
-        model: None,
-        updated_at,
-        archived_at: None,
-        created_by: None,
-    }
-}
-
-pub(super) fn ev(thread: &str, seq: u64, kind: EventKind, payload: Value) -> Event {
-    Event {
-        thread: thread.into(),
-        seq,
-        ts: 0,
-        kind,
-        payload,
-    }
-}
-
-pub(super) fn open(a: &mut App, id: &str, state: State) {
-    a.upsert(thread(id, state, "fix the build", 0));
-    a.screen = Screen::Thread;
-    a.current = Some(id.into());
-}
+use rip_proto::State;
+use std::os::unix::net::UnixListener;
 
 /// A turn with everything the transcript can show: markdown, code, a tool group.
 fn conversation(id: &str) -> Vec<Event> {
@@ -108,21 +51,6 @@ fn request(id: &str, seq: u64, tool: &str, input: Value, qs: Option<Value>) -> E
         p["questions"] = q;
     }
     ev(id, seq, EventKind::ApprovalRequest, p)
-}
-
-pub(super) fn limit(window: &str, pct: f64, status: &str) -> rip_proto::Limit {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs() as i64;
-    rip_proto::Limit {
-        provider: "claude".into(),
-        window: window.into(),
-        used_pct: pct,
-        resets_at: now + 4350,
-        status: status.into(),
-        overage: false,
-    }
 }
 
 /// The main screens, by name.
@@ -207,12 +135,6 @@ pub(super) fn scene(name: &str) -> (App, UnixListener) {
         _ => {}
     }
     (a, l)
-}
-
-pub(super) fn draw(a: &mut App, w: u16, h: u16) -> Buffer {
-    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-    term.draw(|f| a.draw(f)).unwrap();
-    term.backend().buffer().clone()
 }
 
 pub(super) fn text(buf: &Buffer) -> String {

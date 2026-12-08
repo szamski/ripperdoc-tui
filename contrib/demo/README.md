@@ -16,5 +16,6 @@ Format, controls and what is real or simulated: [docs/review-mode.md](../../docs
 | `orchestrate.toml` | the `/orchestrate` form and a running program |
 | `media.toml` | an image, a mermaid diagram, `/usage` |
 | `ratelimit.toml`, `billing.toml`, `review.toml` | older recordings |
+| *(none: `rip demo screens`)* | not a scenario: the 18 screens of the Figma design as static fixtures, one at a time (no ripd, no agent; `crates/rip/src/tui/screens.rs`, [docs](../../docs/review-mode.md#the-screens-gallery)) |
 
 Check one without a terminal: `rip demo tour --headless --dump /tmp/frames`.

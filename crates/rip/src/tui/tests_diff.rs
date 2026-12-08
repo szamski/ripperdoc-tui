@@ -1,7 +1,7 @@
 //! The diff view of Stage 20: everything the thread changed first, ←/→ through the turns, folding,
 //! and the restore with its yes and its refusals. A fake ripd answers `snapshots.*`.
 
-use super::*;
+use super::{screens::ripd, *};
 use ratatui::{
     Terminal,
     backend::TestBackend,
@@ -22,51 +22,6 @@ fn diff_text(turn: u64) -> String {
     );
     let new = "diff --git a/docs/new.md b/docs/new.md\nnew file mode 100644\n--- /dev/null\n+++ b/docs/new.md\n@@ -0,0 +1 @@\n+hello\n";
     if turn == 1 { lib } else { lib + new }
-}
-
-fn snapshot_diff(turn: u64, diff: String) -> Value {
-    json!({"turn": turn, "files": [], "diff": diff, "truncated": false})
-}
-
-/// A ripd that answers `snapshots.*`; `restore` answers the n-th restore. The receiver sees every
-/// (method, params).
-fn ripd(
-    l: UnixListener,
-    diff: impl Fn(u64) -> String + Send + 'static,
-    restore: Vec<Value>,
-) -> mpsc::Receiver<(String, Value)> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let (s, _) = l.accept().unwrap();
-        let mut w = s.try_clone().unwrap();
-        let mut restores = restore.into_iter();
-        for line in std::io::BufReader::new(s).lines().map_while(|l| l.ok()) {
-            let m: Value = serde_json::from_str(&line).unwrap();
-            let method = m["method"].as_str().unwrap().to_string();
-            let result = match method.as_str() {
-                "snapshots.list" => json!([
-                    {"id": 1, "kind": "turn", "turn": 1, "before": "a", "after": "b", "ts": 1},
-                    {"id": 2, "kind": "turn", "turn": 2, "before": "b", "after": "c", "ts": 2},
-                ]),
-                "snapshots.diff" => {
-                    let t = m["params"]["turn"].as_u64().unwrap();
-                    snapshot_diff(t, diff(t))
-                }
-                "snapshots.restore" => restores.next().unwrap(),
-                _ => Value::Null,
-            };
-            let _ = tx.send((method, m["params"].clone()));
-            // A restore answer `{"__error": text}` is ripd refusing.
-            let reply = match result["__error"].as_str() {
-                Some(e) => {
-                    json!({"jsonrpc": "2.0", "id": m["id"], "error": {"code": -32000, "message": e}})
-                }
-                None => json!({"jsonrpc": "2.0", "id": m["id"], "result": result}),
-            };
-            let _ = writeln!(w, "{reply}");
-        }
-    });
-    rx
 }
 
 fn app() -> (App, UnixListener) {
@@ -453,25 +408,7 @@ fn a_thread_without_snapshots_and_the_home_screen_say_so() {
 #[test]
 fn the_diff_view_matches_the_design() {
     let dir = std::env::var("RIP_DUMP_DIR").ok();
-    let health = [
-        "const express = require(\"express\");",
-        "const router = express.Router();",
-        "",
-        "// Liveness: the process is up. Readiness: the index answers.",
-        "router.get(\"/healthz\", (_req, res) => res.json({ ok: true }));",
-    ]
-    .iter()
-    .map(|l| format!("+{l}\n"))
-    .chain((6..=16).map(|i| format!("+router.use(\"/check{i}\");\n")))
-    .collect::<String>();
-    let diff = format!(
-        "diff --git a/src/routes/health.js b/src/routes/health.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/routes/health.js\n@@ -0,0 +1,16 @@\n{health}\
-diff --git a/src/routes/users.js b/src/routes/users.js\n--- a/src/routes/users.js\n+++ b/src/routes/users.js\n@@ -4,7 +4,9 @@ export const users = Router();\n const db = new Map();\n \n users.post(\"/\", (req, res) => {{\n+  const {{ email, name }} = req.body;\n+  if (!email) return res.status(400).json({{ error: \"email is required\" }});\n   const id = String(db.size + 1);\n-  db.set(id, {{ id, ...req.body }});\n+  db.set(id, {{ id, email, name }});\n   res.status(201).json(db.get(id));\n }});\n"
-    );
-    let (mut a, l) = app();
-    super::tests_look::open(&mut a, "tttt1234-1", rip_proto::State::Idle);
-    let _rx = ripd(l, move |_| diff.clone(), vec![]);
-    open(&mut a);
+    let (mut a, _l) = super::screens::diff();
     let buf = theme::scoped(theme::Theme::Ripperdoc, || frame(&mut a, 150, 32));
     let shown = render(&mut a, 150, 32);
     for want in [
