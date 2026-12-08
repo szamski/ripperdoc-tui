@@ -113,9 +113,7 @@ fn a_click_selects_a_block_and_a_second_one_opens_it() {
     click(&mut a, x, y);
     assert!(render(&mut a, w, h).contains("✓ ls"));
 
-    // Esc lets go (and does nothing else); so does a click on nothing.
-    press(&mut a, KeyCode::Esc);
-    assert!(a.block_at.is_none() && a.armed.is_none() && a.screen == Screen::Thread);
+    // A click on nothing lets go (Esc with a block selected is Home: `esc_walks_the_ladder`).
     click(&mut a, x, y);
     assert!(a.block_at.is_some());
     let text = render(&mut a, w, h);
@@ -153,7 +151,7 @@ fn a_click_on_text_selects_its_message_and_enter_opens_a_selected_tool_line() {
 }
 
 #[test]
-fn the_scrollbar_thumb_is_a_block_on_a_track() {
+fn the_scrollbar_thumb_is_a_quiet_block_on_a_faint_track() {
     // 100 rows seen through 10: a thumb of one row, at the bottom while the view follows the end.
     assert_eq!(bar_thumb(100, 10, 0), (9, 1));
     assert_eq!(bar_thumb(100, 10, 90), (0, 1));
@@ -181,7 +179,7 @@ fn the_scrollbar_thumb_is_a_block_on_a_track() {
         (0..h).map(|y| buf[(w - 1, y)].clone()).collect::<Vec<_>>()
     };
     theme::scoped(theme::Theme::Cyberpunk, || {
-        // Following the end: a dim track, the thumb in the last row of it.
+        // Following the end: a faint track, the thumb in the last row of it, fainter than at rest.
         let cells = col(&mut a);
         let (thumb, track): (Vec<_>, Vec<_>) = cells.iter().partition(|c| c.symbol() == "█");
         assert!(!thumb.is_empty() && !track.is_empty());
@@ -198,20 +196,64 @@ fn the_scrollbar_thumb_is_a_block_on_a_track() {
                 .count()
                 > 3
         );
+        let rest = theme::BAND.blend(theme::HILITE, 0.4);
         assert!(
             thumb
                 .iter()
-                .all(|c| c.fg == theme::HILITE.color() && c.bg == theme::HILITE.bg_color())
+                .all(|c| c.fg == rest.color() && c.bg == rest.bg_color())
         );
-        // Scrolled back it is brighter, and higher.
+        // Scrolled back it is the theme's `scrollbar_fg` (HILITE), and higher; no arrows.
         a.scroll = 20;
         let up = col(&mut a);
         assert!(
             up.iter()
-                .all(|c| c.symbol() != "█" || c.bg == theme::MUTED.bg_color())
+                .all(|c| c.symbol() != "█" || c.bg == theme::HILITE.bg_color())
         );
-        assert!(up.iter().any(|c| c.bg == theme::HILITE.bg_color()));
+        assert!(up.iter().all(|c| !"▲▼↑↓".contains(c.symbol())));
         let at = |cs: &[Cell]| cs.iter().position(|c| c.symbol() == "█").unwrap();
         assert!(at(&up) < at(&cells));
     });
+}
+
+#[test]
+fn the_pill_above_the_prompt_is_small_clickable_and_the_prompt_is_unfocused_while_it_shows() {
+    let (mut a, _l) = app();
+    let id = "9c1c0004-1";
+    open(&mut a, id, State::Idle);
+    let evs = (1..=40)
+        .map(|n| {
+            ev(
+                id,
+                n,
+                EventKind::UserMsg,
+                json!({"text": format!("message {n}")}),
+            )
+        })
+        .collect();
+    a.events.insert(id.into(), evs);
+    let (w, h) = (60, 20);
+    // At the end: no pill, the prompt has the keys (no placeholder).
+    let text = render(&mut a, w, h);
+    assert!(
+        !text.contains("↓ bottom") && !text.contains("❯ message"),
+        "{text}"
+    );
+    // Scrolled away with an empty prompt: the pill, and the prompt waits unfocused.
+    a.scroll = 12;
+    let text = render(&mut a, w, h);
+    assert!(
+        text.contains("↓ bottom") && text.contains("❯ message"),
+        "{text}"
+    );
+    // The pill is in the middle of the transcript, not a bar across it.
+    let (x, y) = find(&text, "↓ bottom");
+    assert!(x > 10 && x < 40, "{x}");
+    click(&mut a, x, y);
+    assert_eq!(a.scroll, 0);
+    let text = render(&mut a, w, h);
+    assert!(!text.contains("↓ bottom"), "{text}");
+    // Text in the prompt is being written, scrolled away or not: it keeps the keys.
+    a.scroll = 12;
+    a.input = "draft".into();
+    assert!(!a.browsing());
 }

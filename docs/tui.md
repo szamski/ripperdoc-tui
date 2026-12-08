@@ -15,11 +15,15 @@ rip --host mini             # only the host "mini" (see hosts.md)
 - **Thread sidebar** (`Ctrl+b`): a column of about 30 columns on the left of Home and the thread, like the thread list of a GUI app. See [The thread sidebar](#the-thread-sidebar).
 - **Thread card** (`Alt+a`): on a terminal with 110 columns or more, a card floats at the right of the transcript, like the one in T3 Code's thread view. See [The thread card](#the-thread-card).
 - **Overlays**: full-screen layers on top, such as the thread picker, Settings, the diff view, tool output, `/queue`, `/search` and the T3 import.
-- **Cards**: `/help`, `/usage`, the mode list and the agent layer are cards over the screen they were opened from. `/help` lists keys and commands by group; typing filters them, the picked row opens its whole text, `Esc` clears the filter and then closes. `/usage` shows this thread (context, tokens, cost) and each limit window as bars of its use and of the time gone by; `↑↓` scroll, `y` copies it. Clicking the context or limit chips of the header opens it too.
+- **Cards**: `/help`, `/usage`, the mode list and the agent layer are cards over the screen they were opened from. `/help` lists keys and commands by group; typing filters them, the picked row opens its whole text, `Esc` clears the filter and then closes. `/usage` shows this thread (context, tokens, cost, the energy estimate) and each limit window as bars of its use (`used`) and of the time gone by (`elapsed`), named as Claude Code names them: `Session (5h)`, `Weekly · all models`, `Weekly · Opus`, `Weekly · Sonnet`, `Weekly · Fable`, `Usage credit`; a window also has a `trend` line of its use over the period (from the samples ripd keeps); a window says something only when it is close to its limit, reached, or running on usage credit. Under `History` come a bar for each of the last 14 days (input plus output tokens, the cache read and written under them), a sparkline of the last 24 hours and a bar for each model; the history is asked from ripd when the card opens (`loading…` until it answers, `history starts today` while nothing is recorded). `↑↓` scroll, `y` copies it. Clicking the context or limit chips of the header opens it too.
 
-The header of a thread always shows the context size, the account's rate-limit windows (`5h`, `7d`; warm from 80%) and, from 100 columns, the energy estimate of the thread (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` (or a click on those chips) shows the full picture, including the cost.
+The header of a thread always shows the context size, the account's rate-limit windows (`5h` the session, `week`, a model's weekly limit as `Opus`, `Sonnet` or `Fable`, `credit` the usage credit; warm from 80%) and, from 100 columns, the energy estimate of the thread as `↯ 3 Wh` (`eco` in [configuration](configuration.md)). At 45 columns it keeps only the context size and the 5-hour percentage. `/usage` (or a click on those chips) shows the full picture, including the cost.
 
-Tool calls between two agent messages collapse into one line (`◈ Ran 3 commands, edited 2 files`). Click it, or press `Ctrl+t`, to unfold. Subagents get one line each (`⧉`).
+Tool calls between two agent messages collapse into one line (`◈ Ran 3 commands, edited 2 files`). Click it, or press `Ctrl+t` (the footer says `expand tools` or `fold tools`, and Settings has it as Tool call density), to unfold. Subagents get one line each (`⧉`).
+
+### Edits
+
+An `Edit`, `MultiEdit` or `Write` that went through shows its diff under the band, whether the tool group is folded or not: `Edit src/a.rs +3 -1`, then the changed lines the way `/diff` draws them (sign, tint, `⋯` where unchanged lines are skipped; `Write` and an edit that creates a file are all added). The line numbers are the ones the tool's result gives (Claude's `cat -n` snippet); when the result does not say where the edit is, the gutter has no numbers rather than wrong ones. A diff longer than ten rows is cut with `⋯ N more lines`; click its band, or jump to it with `[` / `]` and press `Enter`, to open the rest, and again to fold it back (`Ctrl+t` opens them all). A shorter one folds to its band. An edit that failed is the plain call and error line. ACP agents (Grok) give the same block from the same `old_string`/`new_string` input, or from a `diff` entry in the result.
 
 ### Command cards and the drawer
 
@@ -40,7 +44,7 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 | `Ctrl+c` | clear the prompt (`Ctrl+z` brings it back); empty: stop a turn, twice quit |
 | `Ctrl+z` | undo the last edit of the prompt |
 | `Ctrl+y` | paste what `Ctrl+w`, `Ctrl+u`, `Ctrl+k` or `Alt+d` cut last |
-| `↑↓` | an empty prompt recalls your earlier messages |
+| `Alt+h` | find one of your earlier messages and put it in the prompt (`/history`): typing filters, `↑↓` pick, `Enter` uses it, `Esc` closes |
 | `Alt+←` `→` | a word at a time; `Ctrl+a` / `Ctrl+e`: line start / end |
 | `Ctrl+w` `u` `k` | cut a word, to the line start, to the line end |
 | `Ctrl+v` | an image or the text from the clipboard |
@@ -55,15 +59,15 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 
 | Key | What it does |
 | --- | --- |
-| `Esc` | back to Home |
+| `Esc` | empty prompt, idle thread: give the keys to the conversation (the last block is selected, like `↑`); from the conversation, or with text in the prompt: back to Home (the draft is kept). A popup or layer closes first |
 | `Esc Esc` | stop the turn (the second `Esc` within 0.8 s) |
 | `Ctrl+s` | in a turn, the follow-up `Enter` does not do: queue it (or steer, when Settings make `Enter` queue) |
 | `PgUp` `PgDn` | the transcript (also `Alt+↑` `↓` and the wheel) |
 | `Ctrl+u` `d` | half a page up, down (empty prompt) |
 | `Ctrl+e` | the end of the transcript |
-| `[` `]` | the previous, next block: a message, a thought, a tool group (empty prompt; also `Ctrl+↑` `↓`) |
+| `↑` `↓` | walk the conversation block by block (a message, a thought, a tool group): with an empty prompt, or once a block is selected; with text on several rows they move in it. `↓` past the last block, a click on the prompt or typing gives the prompt the keys back (also `[` `]` and `Ctrl+↑` `↓`) |
 | `Enter` | open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same) |
-| `Ctrl+t` | fold or unfold all tool groups |
+| `Ctrl+t` | expand or fold all tool calls and subagents (footer: `expand tools` / `fold tools`) |
 | `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
 | `Alt+o` `Alt+v` `Alt+p` `Alt+l` | pop out into the drawer: the diff, the file of the last tool call, this thread, its log (`/pop`) |
 | `Alt+t` | the terminal of a command card in the drawer, or put it away |
@@ -139,7 +143,9 @@ These tables list the keys of `crates/rip/src/tui/keys.rs`, by where they apply;
 
 ## The thread sidebar
 
-`Ctrl+b` shows a column on the left, `Ctrl+b` again hides it (`Home`, thread and the footer hint do the same; a click on the hint too). It lists the family of the open thread (its parent, siblings and children, each child under its parent) and, under `Active`, the other threads that work or wait for you. A row has the state (the spinner while it works, `●` idle, `?` waiting, `✕` failed), the title, the time it has been at it (or since it last did anything), and under the title what it is doing now (`Running cargo test`, `needs you`, `failed`). The open thread is lifted; the row under the pointer too.
+`Ctrl+b` shows a column on the left, `Ctrl+b` again hides it (`Home`, thread and the footer hint do the same; a click on the hint too). It has a header (`Threads`, with how many it lists) and two sections, as in Grok Build's dashboard: `Current`, the family of the open thread (its parent, siblings and children, each child under its parent), and `Active`, the other threads that work or wait for you (`▾ Active 3 ────`). A click or `Enter` on a section's header folds it. A row has the state (the spinner while it works, `●` idle, `?` waiting, `✕` failed), the title, the muted time it has been at it (or since it last did anything), and under the title what it is doing now (`Running cargo test`, `needs you`, `failed`). The open thread (and the row of the cursor) is lifted across the width with a `┃` down its side; the row under the pointer is lifted less. With nothing to list it says what goes there.
+
+A section lists eight threads; the quiet ones after them fold under `+ N more` (a click or `Enter` lists them, `- show fewer` folds them again). What works, waits for you or is on the way to the open thread is never folded, and one quiet row is not worth a `more` row of its own.
 
 - **Keys**: `Ctrl+b` gives the sidebar the arrows: `↑↓` `PgUp` `PgDn` `Home` `End` move, `Enter` opens the thread, `Esc` gives the keys back to the prompt (typing does too). A click on a row opens it, the wheel over the column scrolls it (not the transcript).
 - **Programs**: when the open thread belongs to an [Orchestrate](#orchestrate) program, the first row is the program (`slug  working/total`); a click on it opens its program view.
@@ -154,7 +160,8 @@ On a terminal of 110 columns or more (what the sidebar leaves of it) the thread 
 
 - **Machine**: the name of the machine the thread runs on (this one, the `--host` / `--remote` name, or the saved host) and, for a thread on this machine, `Open in editor`: the thread's directory in `$VISUAL` (unless it is a terminal editor such as `vim`), else `code`, else the system opener.
 - **Git**: the branch of the thread's directory and `Changes +N −M`, the lines added and removed since `HEAD` (staged, unstaged and new files). A click on it opens the diff view (`/diff`). ripd answers (`thread.git`), so it is right for threads on other hosts too. It is asked when a thread opens, when a turn ends and when an `Edit`, `Write` or `Bash` call returns; never on a timer.
-- **Agents**: the subagents of the thread, running ones first: the state (spinner, `✓`, `✕`), the task, the time and the last tool call. `Enter` or a click opens what the agent did, read-only, in a text layer (`Esc` closes it). A foreground agent's view lists its tool calls from the stream (claude does not forward its text). A background agent's tool result names its transcript (`output_file`): while its view is open ripd reads that file from the last offset once a second (`agent.tail`; the first read takes the end of a big file) until the agent ends, and the view shows its prompt, text, tool calls and results.
+- **Agents**: the subagents of the thread, a bounded list. The running ones come first, two lines each (the state spinner, the task, the time, the last tool call), four of them, then `+N more` (a click or `Enter` lists them all, `show fewer` folds them again). The finished ones are a group of their own under `Finished N` (one line each: `✓`, `✕`, the task, the time); it is open by itself when three or fewer finished or nothing runs, folded otherwise, and a click or `Enter` on its header folds or opens it; it too lists four and `+N more`. The header and the `more` rows are rows of the list like the agents (`↑↓` `PgUp` `PgDn` `Home` `End` move over all of them). What does not fit the card (at most 16 lines of the list) scrolls: with the cursor, or with the wheel over the card; `↑ N` in the header and `↓ N more` below say so.
+- **An agent's view**: `Enter` or a click on an agent opens what it did, read-only, in a text layer (`Esc` closes it, `y` copies it as plain text) laid out like the conversation: the task as a message block, its text as markdown, its tool calls and results as the same rows the conversation uses (`⏺ Read  src/db.rs`, `↳ 42 lines`, `✕` for a failure). A foreground agent's view lists its tool calls from the stream (claude does not forward its text). A background agent's tool result names its transcript (`output_file`): while its view is open ripd reads that file from the last offset once a second (`agent.tail`; the first read takes the end of a big file) until the agent ends, and the view shows its prompt, text, tool calls and results.
 
 ## Slash commands
 
@@ -171,7 +178,8 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/next` | | the next thread that needs you (`Alt+n`) |
 | `/model` | | agent, model and effort (`Ctrl+p`) |
 | `/mode` | | pick the permission mode (`Shift+Tab`: the next one) |
-| `/tools` | yes | fold or unfold the tool groups (`Ctrl+t`) |
+| `/tools` | yes | expand or fold the tool calls (`Ctrl+t`) |
+| `/history` | | find an earlier message and reuse it (`Alt+h`) |
 | `/output` | yes | the full output of the tools of the last turn |
 | `/steer TEXT` | yes | send TEXT into the running turn (`Ctrl+s`) |
 | `/queue [clear]` | yes | the queued messages; `clear` drops them |
@@ -276,7 +284,7 @@ In a thread:
 
 | | Agent idle | Agent working | Approval waiting |
 | --- | --- | --- | --- |
-| `Esc` | back to Home (the draft is kept) | the first press arms; a second within 0.8 s stops the turn | does nothing |
+| `Esc` | empty prompt: select the last block; then (or with text in the prompt) back to Home, the draft is kept | the first press arms; a second within 0.8 s stops the turn | does nothing |
 | `Ctrl+c` | clears the prompt if it has text (`Ctrl+z` restores it); on an empty prompt, press twice to quit | clears the prompt if it has text, otherwise stops the turn | same as agent working |
 
 `Ctrl+q` always quits at once. Quitting never stops the agents: they keep running in `ripd`.
@@ -285,7 +293,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 ## Drafts and history
 
 - Home and every thread keep their own unsent draft.
-- `↑` on an empty prompt recalls earlier messages: this thread's first, then those from all threads. `↑↓` walk through them; editing ends the walk.
+- `Alt+h` (or `/history`) opens a finder over earlier messages: this thread's first, then those from all threads (the last 100). Typing filters them as you go, `Enter` puts the picked one in the prompt, where you can edit it. `↑↓` are the conversation's, not the history's.
 - `Ctrl+z` undoes prompt edits. `Ctrl+y` yanks the last cut.
 
 ## Working with a running agent
@@ -296,7 +304,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 
 ## Diff, undo, fork, search, copy
 
-- **Diff** (`F3`, `/diff`): shows what the thread changed, all turns first. `←` `→` (or `[` `]`) walk the turns. `Tab`/`n` and `Shift+Tab`/`p` move between files, and `Enter`/`Space` folds a file. `u` restores the files to before the turn shown, which also undoes every later turn. It asks `y/N` first and warns about files edited outside the agent. `Esc`/`q` closes the view.
+- **Diff** (`F3`, `/diff`): shows what the thread changed, all turns first. Each file is a header strip (status, path, `+N -M`) over its lines: the line number (the new file's; the old one on a removed line), the sign, the text, a changed line tinted from the sign to the edge (in the `terminal` theme, which keeps your background, in the colour of its sign instead), and `⋯ N unchanged lines` where the diff skips some (with the function git names). The pop-out (`rip view diff`) draws the same rows. `←` `→` (or `[` `]`) walk the turns. `Tab`/`n` and `Shift+Tab`/`p` move between files, and `Enter`/`Space` folds a file. `u` restores the files to before the turn shown, which also undoes every later turn. It asks `y/N` first and warns about files edited outside the agent. `Esc`/`q` closes the view.
 - **Undo** (`/undo`): the diff view on the newest turn.
 - **Pop out** (`/pop`, `Alt+o` diff, `Alt+v` file, `Alt+p` thread, `Alt+l` log): the same thing in the drawer under the TUI (see [rex.md](rex.md#the-drawer)). The diff and the file (`/pop file PATH[:LINE]`, default: the file of the last tool call) update live; `q` closes the pane. Outside Rex, on a phone-sized terminal, with an ad-hoc `--remote` or for a file of another host, nothing opens: the TUI shows the diff, the file (a text layer) or the output of the last turn itself, and says why in one line.
 - **Fork** (`/fork [TURN]`): a new thread with the conversation up to that turn.
@@ -307,12 +315,14 @@ Details: [worktrees-and-undo.md](worktrees-and-undo.md).
 
 ## Attachments
 
-Paste or type an image path into the prompt and it becomes a chip (`[img: name]`). You can also use `/attach PATH`, or `Ctrl+v` to attach the clipboard image (macOS). `Ctrl+x` removes the last chip.
+Click an image in the transcript, or press `F4` / `/image` for the last one of the thread: it opens as large as the window allows (a small one is enlarged), centred, with `Esc:close` centred right under it; any key closes it. Paste or type an image path into the prompt and it becomes a chip (`[img: name]`). You can also use `/attach PATH`, or `Ctrl+v` to attach the clipboard image (macOS). `Ctrl+x` removes the last chip.
 From the shell: `rip send <thread> "look at this" --attach shot.png`.
 
 ## Mouse
 
-Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options, the caption and the hints of the footer (a hint does what its key does). Drag the scrollbar at the right edge to move through the thread. Drag over the transcript to select and copy text. What a click would hit is lifted under the pointer. To use the terminal's own selection instead, hold Shift (Option on macOS), or turn capture off with `Ctrl+g` (saved as `mouse=off`).
+The prompt and the conversation take turns having the keys. With the keys the prompt is bright and has a cursor and no placeholder; while you browse (a block selected, or the view scrolled away with an empty prompt) its frame and text are dim, `message` shows and there is no cursor. When the view is off the end of the thread a small pill, `↓ bottom` (or `↓ 3 new` while rows arrive), sits above the prompt: click it, or press `Ctrl+e`. The scrollbar at the right edge is a thin column in the theme's quiet greys, fainter while the view follows the end; a terminal's own scrollbar cannot be used in the alternate screen.
+
+Mouse capture is on by default: the wheel scrolls, and you can click menu rows, picker rows, tool lines, approval options, the caption and the hints of the footer (a hint does what its key does). Drag the scrollbar at the right edge to move through the thread. Drag over the transcript to select and copy text. What a click would hit is lifted under the pointer. To use the terminal's own selection instead, hold Shift (Option on macOS), or turn capture off in Settings (Capture mouse) or with `Ctrl+g` (saved as `mouse=off`); the footer does not list it.
 
 ## Links and terminal features
 
@@ -376,6 +386,7 @@ The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` a
 | Primitive | What it is |
 | --- | --- |
 | `selectable(left, right, w, pad, state)` | one row of a list or menu, full width: padding, `❯` when selected, the left spans, the right ones flush right (a key hint, a value, an age). `RowState::{Rest, Hover, Selected}` |
+| `barred(left, right, w, pad, state)` | the same row as Grok's dashboard draws it: a `┃` bar in the accent instead of the `❯` (and on every line of a two-line row), the sidebar's rows |
 | `section_title(title, w)` | `Title ────` |
 | `raised_block(lines, w, pad, meta)` | a message: full-width raised surface, a blank row above and below, padding, `meta` (a time) flush right on the first row |
 | `left_bar_block(lines, bar, w)` | a dim `┃`, a blank, the content: live thinking, quotes |
@@ -386,5 +397,7 @@ The default theme `terminal` has no surfaces: `BG`, `RAISED`, `BAND`, `HILITE` a
 **The grid.** One left rail (`pad_x` columns in: header, prompt box, footer, the `┃` of a message, cards, layers), one content column (`INDENT` = 3 columns after it: the text of a message, the chevron of a band, the bar of a thought, prose) and one right rail (`pad_x` from the edge: boxes, the header's chips). Text inside a surface keeps `PAD_RIGHT` = 1 before its edge. Home's card is as wide as the prompt below it. A folder is written by `ui::short_path` only (`~` for home, the middle as `…`, the last folders whole). `tests_grid.rs` holds the main screens to this.
 
 **Key hints** read one way everywhere: the bold key (`Ctrl+a`, `Shift+Tab`, `↑↓`, `Esc`), a colon, the lowercase action, ` │ ` between pairs: `Enter:open │ Esc:close │ ↑↓:select`. The footer, the pickers, the menus and the cards all go through `ui::hints` / `ui::foot_hints`; the keys of the footers and pickers are in `keys.rs`, and a chord (`Ctrl+`, `Alt+`, `Shift+`, F-key) means one action on every screen.
+
+**Under the pointer** the look depends on what the target is, not one block everywhere (Grok Build does the same): a row of a list is lifted across its width (`th::hover(line)`, `th::hover_row`); a text button or a link (`[Copy]`, `[open]`, the footer hints, the mode and model captions, `[×]`) is underlined and its quiet grey turns to the text colour (`th::hover_text`); a chip of the header (the context and limit chips, `N need you`) gets a pill, the `HOVER` surface a space wider than the chip on each side (`th::hover_pill`; the header keeps a space at its right edge for it); `[stop]` turns red by itself. Which a hit area gets is one table, `feel::hover_look`; a new `Hit` must be put in it. Without surfaces (`terminal`) the row and the pill fall back to the accent and an underline.
 
 A row, a block and a card are lines of an exact width, so a selection fills edge to edge and a hit rect can be the whole row. Lists inside a card draw their rows over the card's frame, not its padded inside.

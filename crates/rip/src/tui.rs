@@ -17,6 +17,7 @@ mod complete;
 pub(crate) mod diff;
 mod drawer;
 mod edit;
+mod edits;
 mod feel;
 mod history;
 mod hosts;
@@ -61,6 +62,8 @@ mod tests_complete;
 mod tests_design;
 #[cfg(test)]
 mod tests_diff;
+#[cfg(test)]
+mod tests_edits;
 #[cfg(test)]
 mod tests_feel;
 #[cfg(test)]
@@ -399,6 +402,8 @@ enum Hit {
     SettingsClose,
     /// A row of the scrollbar (0 = top): the view jumps to that place of the thread.
     Bar(usize),
+    /// The pill above the prompt of a view that left the end: back to the end.
+    Bottom,
     /// The "N need you" chip: the picker, filtered to those threads.
     Need,
     /// The first-run hint line of Home: a click dismisses it.
@@ -432,6 +437,8 @@ enum Hit {
     /// A thread of the sidebar, and the header of a program in it (the row of what was drawn).
     Side(usize),
     SideProg(usize),
+    /// The header of a section of the sidebar, or its `N more` row (the row of what was drawn).
+    SideHead(usize),
     /// A row of the card at the right of a thread (`panel`).
     Panel(panel::Act),
 }
@@ -492,6 +499,9 @@ enum Msg {
     Note(String),
     /// What a helper thread of the card (`panel`) asked ripd.
     Panel(Box<panel::Reply>),
+    /// The usage history for the open `/usage` card (`None`: ripd gave none) and the zone it is
+    /// drawn in.
+    History(Option<Box<rip_proto::usage::History>>, i32),
 }
 
 const PAUSE: Duration = Duration::from_millis(250);
@@ -1530,6 +1540,11 @@ impl App {
             Msg::Drawer(out) => self.drawer_done(out),
             Msg::Note(text) => self.toast(text),
             Msg::Panel(r) => self.panel_reply(*r),
+            Msg::History(h, tz) => {
+                if let Some(Overlay::Usage(u)) = &mut self.overlay {
+                    u.set_history(h.map(|h| *h), tz);
+                }
+            }
             Msg::Thread(t) => {
                 if !matches!(t.state, State::Running | State::AwaitingApproval) {
                     self.act.remove(&t.id);
@@ -1898,10 +1913,12 @@ impl App {
         if self.sel.take().is_some() && k.code == KeyCode::Esc {
             return;
         }
-        // Then the block that is selected.
+        // Then the block that is selected, while a turn runs (Esc Esc stops it from the prompt);
+        // an idle thread takes Esc to Home from there (`thread_key`).
         if k.code == KeyCode::Esc
             && self.screen == Screen::Thread
             && self.overlay.is_none()
+            && self.current.as_deref().is_some_and(|id| self.busy(id))
             && self.block_at.take().is_some()
         {
             return;
@@ -1949,6 +1966,7 @@ impl App {
                 KeyCode::Char('p') => return self.pop_out(popout::Pop::Thread),
                 KeyCode::Char('l') => return self.pop_out(popout::Pop::Tail),
                 KeyCode::Char('t') => return self.toggle_drawer(),
+                KeyCode::Char('h') => return self.open_history(),
                 KeyCode::Char('e') => {
                     self.edit_req = true;
                     return;
@@ -2109,7 +2127,6 @@ impl App {
     /// Text at the cursor (typing, a paste).
     fn insert(&mut self, t: &str) {
         self.checkpoint();
-        self.ed.recall = None;
         edit::insert(&mut self.input, &mut self.cursor, t);
     }
 
@@ -2334,6 +2351,7 @@ impl App {
             }
             "queue" if arg == "clear" => self.unqueue(true),
             "queue" => self.open_queue(),
+            "history" => self.open_history(),
             "diff" => self.open_diff(),
             "image" => self.open_image(),
             "undo" => self.open_undo(),
@@ -2523,7 +2541,8 @@ impl App {
             }
             _ => return,
         };
-        if self.overlay.is_none() && self.side_wheel(Position::new(m.column, m.row), up) {
+        let at = Position::new(m.column, m.row);
+        if self.overlay.is_none() && (self.side_wheel(at, up) || self.panel_wheel(at, up)) {
             return;
         }
         match self.overlay.take() {
@@ -2648,7 +2667,7 @@ impl App {
                 }
             }
             Some(Hit::Orch(i)) => self.orch_click(i),
-            Some(Hit::Side(i) | Hit::SideProg(i)) => self.side_click(i),
+            Some(Hit::Side(i) | Hit::SideProg(i) | Hit::SideHead(i)) => self.side_click(i),
             Some(Hit::Panel(a)) => self.panel_act(a),
             Some(Hit::Bar(row)) => {
                 self.scroll = feel::bar_scroll(row, self.view_h.max(2), self.anchor.1);
@@ -2685,7 +2704,13 @@ impl App {
                 self.armed = None;
                 if self.screen == Screen::Thread {
                     self.scroll = 0;
+                    self.block_at = None;
                 }
+            }
+            // The pill above the prompt: back to the end of the thread, and the prompt.
+            Some(Hit::Bottom) => {
+                self.scroll = 0;
+                self.block_at = None;
             }
             Some(Hit::Allow) => self.answer(Decision::Allow),
             Some(Hit::Deny) => self.answer(Decision::Deny),
@@ -2852,6 +2877,9 @@ impl App {
                 _ if waiting => {}
                 // Twice: the first only arms the stop, so a stray Esc cannot kill a long turn.
                 Some(id) if self.busy(id) => self.armed = Some(Instant::now()),
+                // The prompt hands the keys to the conversation (the last block, like ↑); from
+                // there, or with text in the prompt, Esc is Home.
+                _ if bare && !self.browsing() && !self.blocks.is_empty() => self.browse(true),
                 _ => self.go_home(),
             },
             KeyCode::PageUp => self.scroll += h,
@@ -2867,11 +2895,15 @@ impl App {
                     (at + 1).min(last)
                 };
             }
-            // The arrows walk the history first; with nothing to recall they scroll.
-            KeyCode::Up if !alt && self.recall(true) => {}
-            KeyCode::Down if !alt && self.recall(false) => {}
-            KeyCode::Up if self.input.is_empty() || alt => self.scroll_by(true),
-            KeyCode::Down if self.input.is_empty() || alt => self.scroll_by(false),
+            // Alt+↑↓ scroll a line at a time, whatever the prompt holds.
+            KeyCode::Up if alt => self.scroll_by(true),
+            KeyCode::Down if alt => self.scroll_by(false),
+            // The arrows walk the conversation block by block (like Grok's scrollback) while the
+            // prompt is empty or a block is selected; else they move in the text of the prompt
+            // (`edit`). The earlier messages are Alt+h.
+            KeyCode::Up | KeyCode::Down if self.input.is_empty() || self.block_at.is_some() => {
+                self.browse(k.code == KeyCode::Up)
+            }
             KeyCode::Enter if waiting && bare => {
                 let o = self.opts()[self.opt.min(self.opts().len() - 1)];
                 self.run_opt(o);

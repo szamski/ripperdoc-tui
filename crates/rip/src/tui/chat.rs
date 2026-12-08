@@ -6,6 +6,7 @@ use super::{
     App, Screen,
     blocks::{self, Delivery, THOUGHT_KEY, Thought},
     cards::{self, CARD_KEY, Card, Run},
+    edits::{self, EDIT_KEY, Edit},
     icons::{self, Icon, icon},
     layout::{band_line, spinner_span},
     local_ms, md,
@@ -533,6 +534,19 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                 .as_str()
                 .is_some_and(|id| c.cards.contains_key(id))
     };
+    // The diff of each edit that went through, under its call.
+    let edits = edits::build(evs);
+    let edit_of = |e: &Event| {
+        edits
+            .get(e.payload["id"].as_str()?)
+            .filter(|_| e.kind == EventKind::ToolCall && regular(e))
+    };
+    let result_of_edit = |e: &Event| {
+        e.kind == EventKind::ToolResult
+            && e.payload["id"]
+                .as_str()
+                .is_some_and(|id| edits.contains_key(id))
+    };
     sep(out, last, Blk::Tool);
     let id = evs[0].seq;
     let open = c.open != c.unfolded.contains(&id);
@@ -569,7 +583,9 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                 c.marks.borrow_mut().exts.push((from, out.len() - from));
             } else if let Some(card) = card_of(e) {
                 card_rows(out, e.seq, card, c);
-            } else if result_of_card(e) {
+            } else if let Some(ed) = edit_of(e) {
+                edit_rows(out, e.seq, ed, c);
+            } else if result_of_card(e) || result_of_edit(e) {
             } else if regular(e)
                 || (e.kind == EventKind::ToolResult
                     && e.payload["parent"].is_null()
@@ -589,13 +605,27 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
             c.marks.borrow_mut().exts.push((out.len(), 1));
             out.push(sub_line(s, c.w, c.now));
         }
-        // What runs, and what failed, stays in view under the band; a success is in its count.
+        // What runs, and what failed, stays in view under the band; a success is in its count. An
+        // edit shows what it changed.
         for e in evs {
             if let Some(card) = card_of(e).filter(|cd| cd.run != Run::Ok) {
                 card_rows(out, e.seq, card, c);
+            } else if let Some(ed) = edit_of(e) {
+                edit_rows(out, e.seq, ed, c);
             }
         }
     }
+}
+
+/// An edit: its band is a fold of its own (`EDIT_KEY | seq`), the diff is under it.
+fn edit_rows(out: &mut Vec<Line<'static>>, seq: u64, edit: &Edit, c: &Ctx) {
+    let key = EDIT_KEY | seq;
+    let rows = edits::render(edit, c.unfolded.contains(&key), c.open, c.w);
+    let mut m = c.marks.borrow_mut();
+    m.folds.push((out.len(), key));
+    m.exts.push((out.len(), rows.len()));
+    drop(m);
+    out.extend(rows);
 }
 
 /// A command card: its band is a fold of its own (`CARD_KEY | seq`) and the click target of the
@@ -914,6 +944,39 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
             }
         }
     }
+}
+
+/// What a subagent did (`events`: its prompt, text and tool calls, none of them a child of anything),
+/// as the conversation draws agent work: the user block of the prompt, markdown for the text, and the
+/// tool calls and results as the rows of an opened group. The view of an agent of the card (`panel`)
+/// is made of these.
+pub(super) fn agent_rows(events: &[Event], w: usize) -> Vec<Line<'static>> {
+    let subs = tools::subs(events);
+    let (decided, unfolded, stats, cards) = Default::default();
+    let marks = RefCell::new(Marks::default());
+    let ctx = Ctx {
+        w,
+        all: events,
+        thoughts: &[],
+        decided: &decided,
+        open: true,
+        subs: &subs,
+        now: 0,
+        live: None,
+        tick: 0,
+        busy: false,
+        waiting: false,
+        unfolded: &unfolded,
+        marks: &marks,
+        steer: None,
+        stats: &stats,
+        model: None,
+        cards: &cards,
+        shown: None,
+    };
+    let (mut out, mut last) = (vec![], Blk::None);
+    run(&mut out, &mut last, events, &ctx, false);
+    out
 }
 
 /// `12s`, `2m05s`, `1h02m`.

@@ -249,12 +249,13 @@ fn one_grammar_of_key_hints_everywhere() {
         Ctx::Import,
     ];
     for ctx in ctxs {
-        for bits in 0..16u8 {
+        for bits in 0..32u8 {
             let f = Flags {
                 claude: bits & 1 != 0,
-                mouse: bits & 2 != 0,
+                tools: bits & 2 != 0,
                 steer: bits & 4 != 0,
                 many: bits & 8 != 0,
+                browse: bits & 16 != 0,
             };
             for (key, word) in keys::footer(ctx, f) {
                 assert!(

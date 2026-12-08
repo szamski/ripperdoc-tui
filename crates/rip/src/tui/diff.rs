@@ -4,10 +4,17 @@
 //! back to how they were before the turn shown (after a yes). Added and removed lines are tinted
 //! and signed, a file is a header that folds, long lines wrap (the `↳` marks a continuation), so
 //! nothing is cut off at 45 columns.
+//!
+//! The rows are Grok Build's diff block (Apache-2.0; `xai-grok-pager/src/scrollback/blocks/tool/
+//! edit.rs` `render_diff_hunks_core`, `gutter_layout`, `render_gutter`, `hunk_gap_lines`): a
+//! line-number gutter (the new file's number, the old one on a removed line), the background of a
+//! changed line from the content on, `… N unchanged lines` where hunks leave a gap. The `@@`
+//! headers of git become those separators. Not ported: syntax colours (no highlighter here) and
+//! Grok's per-hunk selection.
 
 use super::{
     Hit, Overlay, Screen, theme as th,
-    ui::{hints, wrap},
+    ui::{clip, hints, wrap},
 };
 use crate::find::restore_notes;
 use ratatui::{
@@ -52,7 +59,18 @@ struct File {
     del: usize,
     /// Past the header lines of git's diff: the first `@@` was seen.
     body: bool,
-    lines: Vec<(Kind, String)>,
+    lines: Vec<Row>,
+    /// Where the next line of the new file is, and of the old one (the counters of the walk).
+    next: (usize, usize),
+}
+
+/// A line of a file's diff. `num` is the line number the gutter shows: the new file's, the old
+/// one's on a removed line; on a `Hunk` it is the count of unchanged lines before it (the text is
+/// the function git names).
+struct Row {
+    kind: Kind,
+    text: String,
+    num: usize,
 }
 
 /// One screen of diff: the files of the turn (or of all of them), as parsed.
@@ -165,6 +183,20 @@ fn path_of(rest: &str) -> String {
     }
 }
 
+/// `(old start, new start, section)` of a `@@ -a,b +c,d @@ section` line; zeros when it is not one.
+fn hunk_start(line: &str) -> (usize, usize, &str) {
+    let rest = line.trim_start_matches('@').trim_start();
+    let (spans, section) = rest.split_once("@@").unwrap_or((rest, ""));
+    let num = |sign: char| {
+        spans
+            .split_whitespace()
+            .find_map(|t| t.strip_prefix(sign))
+            .and_then(|t| t.split(',').next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    (num('-'), num('+'), section.trim())
+}
+
 fn parse(d: &SnapshotDiff) -> Page {
     let mut files: Vec<File> = vec![];
     for line in d.diff.lines() {
@@ -176,6 +208,7 @@ fn parse(d: &SnapshotDiff) -> Page {
                 del: 0,
                 body: false,
                 lines: vec![],
+                next: (1, 1),
             });
             continue;
         }
@@ -193,27 +226,65 @@ fn parse(d: &SnapshotDiff) -> Page {
                 || line.starts_with("old mode")
                 || line.starts_with("new mode")
             {
-                f.lines.push((Kind::Meta, clean(line)));
+                f.lines.push(Row {
+                    kind: Kind::Meta,
+                    text: clean(line),
+                    num: 0,
+                });
                 continue;
             } else {
                 // index, ---, +++, similarity: nothing the header does not say.
                 continue;
             }
         }
+        if line.starts_with("@@") {
+            // `@@ -a,b +c,d @@ section`: where the hunk starts, and so how much it skips.
+            let (old_at, new_at, section) = hunk_start(line);
+            let gap = if new_at == 0 {
+                0
+            } else {
+                new_at.saturating_sub(f.next.0)
+            };
+            f.next = (new_at.max(1), old_at.max(1));
+            if gap > 0 {
+                f.lines.push(Row {
+                    kind: Kind::Hunk,
+                    text: clean(section),
+                    num: gap,
+                });
+            }
+            continue;
+        }
         let (kind, text) = match line.as_bytes().first() {
-            Some(b'@') => (Kind::Hunk, line),
             Some(b'+') => (Kind::Add, &line[1..]),
             Some(b'-') => (Kind::Del, &line[1..]),
             Some(b'\\') => (Kind::Meta, line),
             Some(b' ') => (Kind::Ctx, &line[1..]),
             _ => (Kind::Ctx, line),
         };
-        match kind {
-            Kind::Add => f.add += 1,
-            Kind::Del => f.del += 1,
-            _ => {}
-        }
-        f.lines.push((kind, clean(text)));
+        let num = match kind {
+            Kind::Add => {
+                f.add += 1;
+                f.next.0 += 1;
+                f.next.0 - 1
+            }
+            Kind::Del => {
+                f.del += 1;
+                f.next.1 += 1;
+                f.next.1 - 1
+            }
+            Kind::Ctx => {
+                f.next.0 += 1;
+                f.next.1 += 1;
+                f.next.0 - 1
+            }
+            _ => 0,
+        };
+        f.lines.push(Row {
+            kind,
+            text: clean(text),
+            num,
+        });
     }
     // A cut diff still lists every file.
     for sf in d.files.iter().filter(|_| d.truncated) {
@@ -225,6 +296,7 @@ fn parse(d: &SnapshotDiff) -> Page {
                 del: 0,
                 body: false,
                 lines: vec![],
+                next: (1, 1),
             });
         }
     }
@@ -271,10 +343,6 @@ pub(crate) fn clip_left(s: &str, w: usize) -> String {
     format!("…{}", tail.into_iter().rev().collect::<String>())
 }
 
-fn tint(c: th::Role) -> th::Role {
-    c.blend(th::BG, 0.86)
-}
-
 fn status_color(s: char) -> th::Role {
     match s {
         'A' => th::OK,
@@ -302,7 +370,7 @@ fn header(f: &File, i: usize, d: &Diff, w: usize) -> Line<'static> {
             if on {
                 th::ACCENT.fg().bold()
             } else {
-                th::TEXT.fg().bold()
+                th::PATH.fg().bold()
             },
         ),
     ];
@@ -314,45 +382,90 @@ fn header(f: &File, i: usize, d: &Diff, w: usize) -> Line<'static> {
         spans.push(Span::styled(format!(" +{}", f.add), th::OK.fg()));
         spans.push(Span::styled(format!(" -{}", f.del), th::ERROR.fg()));
     }
-    let line = Line::from(spans);
+    // A strip across the width, a notch lighter under the cursor.
+    let line = Line::from(spans).style(th::BAND.bg_style());
     if on { th::lift(line) } else { line }
 }
 
-/// Every row of the page at width `w`, and the row of each file's header. The first column is the
-/// sign (`↳` on a continuation); the last stays free for the scroll arrows.
+/// The rows of one file's lines at width `w`: the gutter (the line number, then the sign; `↳` on a
+/// continuation) and the text, a changed line tinted from the sign to the edge. No number where the
+/// file has none (a diff built from a tool call that does not know where it is).
+fn body_rows(f: &File, w: usize, rows: &mut Vec<Line<'static>>) {
+    let most = f.lines.iter().map(|r| r.num).max().unwrap_or(0);
+    let nw = if most == 0 { 0 } else { most.to_string().len() };
+    // ` 12 + `: the number, the sign and a space; the text takes the rest.
+    let room = w.saturating_sub(nw + 4).max(1);
+    for r in &f.lines {
+        if r.kind == Kind::Hunk {
+            let n = r.num;
+            // Without a count (a diff of a tool call: where the hunks lie is not known).
+            let skip = match n {
+                0 => "⋯".to_string(),
+                n => format!("⋯ {n} unchanged line{}", if n == 1 { "" } else { "s" }),
+            };
+            let text = if r.text.is_empty() {
+                skip
+            } else {
+                format!("{skip} · {}", r.text)
+            };
+            rows.push(Line::from(vec![
+                Span::raw(" ".repeat(nw + 2)),
+                Span::styled(
+                    clip(&text, w.saturating_sub(nw + 3)),
+                    th::FAINT.fg().italic(),
+                ),
+            ]));
+            continue;
+        }
+        let (sign, num_style, line_style) = match r.kind {
+            Kind::Add => ("+", th::OK.fg(), th::diff_line(true)),
+            Kind::Del => ("-", th::ERROR.fg(), th::diff_line(false)),
+            Kind::Meta => (" ", th::MUTED.fg(), th::MUTED.fg().italic()),
+            _ => (" ", th::FAINT.fg(), th::MUTED.fg()),
+        };
+        let num = if r.num > 0 {
+            format!(" {:>nw$} ", r.num)
+        } else {
+            " ".repeat(nw + 2)
+        };
+        for (n, part) in fold(&r.text, room).into_iter().enumerate() {
+            let pad = room.saturating_sub(part.width());
+            let (num, mark) = if n == 0 {
+                (num.clone(), sign)
+            } else {
+                (" ".repeat(nw + 2), "↳")
+            };
+            rows.push(Line::from(vec![
+                Span::styled(num, num_style),
+                Span::styled(
+                    mark,
+                    if n == 0 {
+                        line_style.patch(num_style)
+                    } else {
+                        line_style.fg(th::DIM.color())
+                    },
+                ),
+                Span::styled(format!(" {part}{}", " ".repeat(pad)), line_style),
+            ]));
+        }
+    }
+}
+
+/// Every row of the page at width `w`, and the row of each file's header. A row is the gutter (the
+/// line number, then the sign; `↳` on a continuation) and the text; a changed line is tinted from
+/// the sign to the edge. The last column stays free for the scroll arrows.
 fn build(d: &Diff, w: usize) -> (Vec<Line<'static>>, Vec<usize>) {
     let (mut rows, mut heads) = (vec![], vec![]);
-    let room = w.saturating_sub(2).max(1);
     for (i, f) in d.page.files.iter().enumerate() {
+        if i > 0 {
+            rows.push(Line::default());
+        }
         heads.push(rows.len());
         rows.push(header(f, i, d, w));
         if d.folded.contains(&i) {
             continue;
         }
-        for (kind, text) in &f.lines {
-            let (sign, style) = match kind {
-                Kind::Add => ("+", th::OK.on(tint(th::OK))),
-                Kind::Del => ("-", th::ERROR.on(tint(th::ERROR))),
-                Kind::Ctx => (" ", th::MUTED.fg()),
-                Kind::Hunk => (" ", th::ACCENT.recede(0.25).fg().italic()),
-                Kind::Meta => (" ", th::MUTED.fg().italic()),
-            };
-            for (n, part) in fold(text, room).into_iter().enumerate() {
-                let pad = room.saturating_sub(part.width());
-                let mark = if n == 0 { sign } else { "↳" };
-                rows.push(Line::from(vec![
-                    Span::styled(
-                        mark,
-                        if n == 0 {
-                            style
-                        } else {
-                            style.fg(th::DIM.color())
-                        },
-                    ),
-                    Span::styled(format!("{part}{}", " ".repeat(pad + 1)), style),
-                ]));
-            }
-        }
+        body_rows(f, w, &mut rows);
     }
     (rows, heads)
 }
@@ -381,6 +494,150 @@ pub(crate) fn render(d: &SnapshotDiff, w: usize) -> Shown {
         files: view.page.files.len(),
         add,
         del,
+    }
+}
+
+/// Lines of `old` and `new` told apart: what both have at the start and the end is unchanged, the
+/// middle is compared by longest common subsequence.
+// ponytail: O(n*m) in the changed middle, capped at 250k cells (past it the middle is all removed,
+// then all added); a Myers diff if edits of thousands of lines matter.
+fn line_diff<'a>(old: &'a str, new: &'a str) -> Vec<(Kind, &'a str)> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (old.lines().collect(), new.lines().collect());
+    let pre = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suf = a[pre..]
+        .iter()
+        .rev()
+        .zip(b[pre..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (ma, mb) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
+    let mut out: Vec<(Kind, &str)> = a[..pre].iter().map(|l| (Kind::Ctx, *l)).collect();
+    if ma.len() * mb.len() <= 250_000 {
+        let w = mb.len() + 1;
+        // `t[i * w + j]`: the length of the common run of `ma[i..]` and `mb[j..]`.
+        let mut t = vec![0u32; (ma.len() + 1) * w];
+        for i in (0..ma.len()).rev() {
+            for j in (0..mb.len()).rev() {
+                t[i * w + j] = if ma[i] == mb[j] {
+                    t[(i + 1) * w + j + 1] + 1
+                } else {
+                    t[(i + 1) * w + j].max(t[i * w + j + 1])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < ma.len() || j < mb.len() {
+            if i < ma.len() && j < mb.len() && ma[i] == mb[j] {
+                out.push((Kind::Ctx, ma[i]));
+                i += 1;
+                j += 1;
+            } else if i < ma.len() && (j == mb.len() || t[(i + 1) * w + j] >= t[i * w + j + 1]) {
+                out.push((Kind::Del, ma[i]));
+                i += 1;
+            } else {
+                out.push((Kind::Add, mb[j]));
+                j += 1;
+            }
+        }
+    } else {
+        out.extend(ma.iter().map(|l| (Kind::Del, *l)));
+        out.extend(mb.iter().map(|l| (Kind::Add, *l)));
+    }
+    out.extend(a[a.len() - suf..].iter().map(|l| (Kind::Ctx, *l)));
+    out
+}
+
+/// Unchanged lines kept around a change.
+const CONTEXT: usize = 3;
+
+/// The rows of what a tool call changed, at width `w`, the way `/diff` shows a file: one `(old,
+/// new)` text per hunk (the `Edit` of Claude is one, `MultiEdit` several), `⋯` between hunks.
+/// `start` is the line the first hunk begins at, when something told (the result of the tool);
+/// without it the gutter has no numbers rather than wrong ones.
+pub(super) fn inline(hunks: &[(String, String)], start: Option<usize>, w: usize) -> Shown {
+    let mut f = File {
+        path: String::new(),
+        status: 'M',
+        add: 0,
+        del: 0,
+        body: true,
+        lines: vec![],
+        next: (0, 0),
+    };
+    for (i, (old, new)) in hunks.iter().enumerate() {
+        if i > 0 {
+            f.lines.push(Row {
+                kind: Kind::Hunk,
+                text: String::new(),
+                num: 0,
+            });
+        }
+        let at = start.filter(|_| i == 0);
+        let step = usize::from(at.is_some());
+        let (mut n, mut o) = (at.unwrap_or(0), at.unwrap_or(0));
+        let d = line_diff(old, new);
+        // Unchanged lines more than `CONTEXT` from a change are a gap (`⋯ N unchanged lines`); at
+        // the ends of a hunk of many only when it is the only one.
+        let near = |i: usize| {
+            d[i.saturating_sub(CONTEXT)..(i + CONTEXT + 1).min(d.len())]
+                .iter()
+                .any(|(k, _)| *k != Kind::Ctx)
+        };
+        let (mut gap, mut kept) = (0, false);
+        for (j, (kind, text)) in d.iter().enumerate() {
+            if *kind == Kind::Ctx && !near(j) {
+                gap += 1;
+                continue;
+            }
+            if gap > 0 {
+                if hunks.len() == 1 || kept {
+                    f.lines.push(Row {
+                        kind: Kind::Hunk,
+                        text: String::new(),
+                        num: gap,
+                    });
+                }
+                (n, o, gap) = (n + gap * step, o + gap * step, 0);
+            }
+            kept = true;
+            let num = match kind {
+                Kind::Add => {
+                    f.add += 1;
+                    n += step;
+                    n - step
+                }
+                Kind::Del => {
+                    f.del += 1;
+                    o += step;
+                    o - step
+                }
+                _ => {
+                    n += step;
+                    o += step;
+                    n - step
+                }
+            };
+            f.lines.push(Row {
+                kind: *kind,
+                text: clean(text),
+                num,
+            });
+        }
+        if gap > 0 && hunks.len() == 1 {
+            f.lines.push(Row {
+                kind: Kind::Hunk,
+                text: String::new(),
+                num: gap,
+            });
+        }
+    }
+    let mut rows = vec![];
+    body_rows(&f, w, &mut rows);
+    Shown {
+        rows,
+        files: 1,
+        add: f.add,
+        del: f.del,
     }
 }
 

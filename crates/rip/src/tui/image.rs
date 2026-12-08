@@ -15,7 +15,6 @@ use image::{DynamicImage, ImageReader, Limits, imageops::FilterType};
 use ratatui::{
     buffer::Buffer,
     layout::{Rect, Size},
-    style::Style,
     text::{Line, Span},
     widgets::Widget,
 };
@@ -357,11 +356,21 @@ fn busy() -> bool {
 /// Cells of a `img`-pixel picture in a box of `max_cols` x `max_rows`, kept in proportion and
 /// never above its own size.
 pub(super) fn fit(img: (u32, u32), font: (u16, u16), max_cols: u16, max_rows: u16) -> (u16, u16) {
+    fit_to(img, font, max_cols, max_rows, false)
+}
+
+/// [`fit`], and with `grow` a small picture is enlarged to fill the box too.
+fn fit_to(
+    img: (u32, u32),
+    font: (u16, u16),
+    max_cols: u16,
+    max_rows: u16,
+    grow: bool,
+) -> (u16, u16) {
     let (iw, ih) = (f64::from(img.0.max(1)), f64::from(img.1.max(1)));
     let (fw, fh) = (f64::from(font.0.max(1)), f64::from(font.1.max(1)));
-    let s = (f64::from(max_cols) * fw / iw)
-        .min(f64::from(max_rows) * fh / ih)
-        .min(1.0);
+    let s = (f64::from(max_cols) * fw / iw).min(f64::from(max_rows) * fh / ih);
+    let s = if grow { s } else { s.min(1.0) };
     (
         ((iw * s / fw).ceil() as u16).clamp(1, max_cols.max(1)),
         ((ih * s / fh).ceil() as u16).clamp(1, max_rows.max(1)),
@@ -554,53 +563,53 @@ pub(super) fn thumbs(buf: &mut Buffer, area: Rect, paths: &[PathBuf]) {
     });
 }
 
-/// The picture of `path` as large as the screen allows, with a line of help under it.
+/// Where the zoomed picture and the line under it go in `area`: the largest picture that fits
+/// above a one-row hint (enlarged if it is small), the two as one block centred in both
+/// directions, the hint centred on the picture. Returns `(picture, hint)`; the hint is `hint_w`
+/// wide at most.
+pub(super) fn zoom(area: Rect, img: (u32, u32), font: (u16, u16), hint_w: u16) -> (Rect, Rect) {
+    let (cols, rows) = fit_to(img, font, area.width, area.height.saturating_sub(1), true);
+    let x = area.x + (area.width - cols) / 2;
+    let y = area.y + (area.height.saturating_sub(rows + 1)) / 2;
+    let pic = Rect::new(x, y, cols, rows);
+    let hw = hint_w.min(area.width);
+    let hx = (i32::from(x) + i32::from(cols) / 2 - i32::from(hw) / 2)
+        .clamp(i32::from(area.x), i32::from(area.right() - hw)) as u16;
+    (pic, Rect::new(hx, pic.bottom(), hw, 1))
+}
+
+/// The picture of `path` as large as the screen allows, centred in the window, with the way out
+/// centred directly under it.
 pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
     with(|s| {
-        let foot = Rect::new(area.x, area.bottom().saturating_sub(1), area.width, 1);
-        let body = Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1));
-        let name = path
-            .file_name()
-            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
-        let dims = s.dims(path, false);
-        // The name and size, then the way out in the footers' own grammar.
-        let help = format!(
-            " {name} {}",
-            dims.map_or(String::new(), |(w, h)| format!("{w}×{h}"))
-        );
-        buf.set_stringn(foot.x, foot.y, &help, foot.width as usize, th::MUTED.fg());
-        let keys = super::ui::hints(&[("Esc", "close")], foot.width as usize);
-        let x = foot.x
-            + (unicode_width::UnicodeWidthStr::width(help.as_str()) as u16 + 3).min(foot.width);
-        buf.set_line(x, foot.y, &keys, foot.right().saturating_sub(x));
-        let Some(d) = dims else {
-            buf.set_stringn(
-                body.x,
-                body.y,
-                "[image: cannot be shown]",
-                body.width as usize,
-                Style::new(),
+        let keys = super::ui::hints(&[("Esc", "close")], area.width as usize);
+        let kw = keys.width() as u16;
+        let Some(d) = s.dims(path, false) else {
+            let note = "[image: cannot be shown]";
+            let nw = note.width() as u16;
+            let (x, y) = (
+                area.x + area.width.saturating_sub(nw) / 2,
+                area.y + area.height / 2,
+            );
+            buf.set_stringn(x, y, note, area.width as usize, th::MUTED.fg());
+            buf.set_line(
+                area.x + area.width.saturating_sub(kw) / 2,
+                y + 1,
+                &keys,
+                area.width,
             );
             return;
         };
-        let (cols, rows) = fit(d, font(), body.width, body.height);
-        // Fitted to the screen, so a large image is shown larger than the thumbnails' limit.
-        if let Some(pr) = s.proto(path, cols, rows) {
-            let at = Rect::new(
-                body.x + (body.width - cols) / 2,
-                body.y + (body.height - rows) / 2,
-                cols,
-                rows,
-            );
+        let (at, hint) = zoom(area, d, font(), kw);
+        if let Some(pr) = s.proto(path, at.width, at.height) {
             SlicedImage::new(&pr.sliced, SignedPosition::from((0, 0))).render(at, buf);
         } else {
-            buf.set_stringn(
-                body.x,
-                body.y,
-                "loading image…",
-                body.width as usize,
-                th::MUTED.fg(),
-            );
+            let note = "loading image…";
+            let x = at.x + at.width.saturating_sub(note.width() as u16) / 2;
+            buf.set_stringn(x, at.y, note, area.width as usize, th::MUTED.fg());
+        }
+        if hint.bottom() <= area.bottom() {
+            buf.set_line(hint.x, hint.y, &keys, hint.width);
         }
         s.evict();
     });

@@ -112,6 +112,36 @@ fn a_picture_fits_the_width_and_the_height_and_is_never_enlarged() {
 }
 
 #[test]
+fn the_zoomed_picture_is_as_large_as_fits_centred_with_its_hint_right_under_it() {
+    let font = (10, 20);
+    let hint = 9; // `Esc:close`
+    // 120x40, a 640x320 picture: it takes the whole width (120x30 cells) and, with the hint row,
+    // the block of 31 rows sits in the middle.
+    let (pic, h) = image::zoom(Rect::new(0, 0, 120, 40), (640, 320), font, hint);
+    assert_eq!(pic, Rect::new(0, 4, 120, 30));
+    assert_eq!(h, Rect::new(56, 34, 9, 1));
+    // A small picture is enlarged to the box, not left at its own size, and the box may be offset.
+    let area = Rect::new(3, 2, 80, 24);
+    let (pic, h) = image::zoom(area, (100, 100), font, hint);
+    assert_eq!((pic.width, pic.height), (46, 23));
+    assert!(pic.width * 10 > 100, "enlarged");
+    // Both ways centred (within a cell), the hint on the row below the picture, on its middle.
+    let side = (pic.x - area.x).abs_diff(area.right() - pic.right());
+    let block = (pic.y - area.y).abs_diff(area.bottom() - h.bottom());
+    assert!(side <= 1 && block <= 1, "{pic:?} {h:?}");
+    assert_eq!(h.y, pic.bottom());
+    assert!((pic.x + pic.width / 2).abs_diff(h.x + h.width / 2) <= 1);
+    // A tall picture is held by the rows; the hint stays in the area.
+    let (pic, h) = image::zoom(area, (400, 4000), font, hint);
+    assert_eq!(pic.height, 23);
+    assert!(pic.width < 10 && h.right() <= area.right() && h.bottom() <= area.bottom());
+    assert!((pic.x + pic.width / 2).abs_diff(h.x + h.width / 2) <= 1);
+    // A window narrower than the hint clips it to the window.
+    let (_, h) = image::zoom(Rect::new(0, 0, 6, 10), (100, 100), font, hint);
+    assert_eq!((h.x, h.width), (0, 6));
+}
+
+#[test]
 fn without_graphics_an_image_is_one_line_of_text() {
     let d = dir("fallback");
     let f = d.join("shot.png");
@@ -314,7 +344,17 @@ fn a_tool_screenshot_shows_in_the_transcript_and_f4_opens_it() {
     testing::settle();
     term.draw(|f| a.draw(f)).unwrap();
     term.draw(|f| a.draw(f)).unwrap();
-    assert!(screen(&term).contains("Esc:close"));
+    let shown = screen(&term);
+    assert!(shown.contains("Esc:close"));
+    // The hint is centred in the window (60 columns, `Esc:close` is 9), a little under the middle.
+    let (y, row) = shown
+        .lines()
+        .enumerate()
+        .find(|(_, l)| l.contains("Esc:close"))
+        .unwrap();
+    let x = row.find("Esc:close").unwrap();
+    assert!((25..=26).contains(&x), "row {y}: {row:?}");
+    assert!((13..=27).contains(&y), "row {y}\n{shown}");
     a.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
     assert!(a.imgview.is_none());
     a.key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE));
@@ -429,7 +469,7 @@ fn usage_shows_the_bars_and_scrolls_when_the_screen_is_short() {
     assert!(
         tall.contains("used")
             && tall.contains("42%")
-            && tall.contains("time")
+            && tall.contains("elapsed")
             && tall.contains('█'),
         "{tall}"
     );
@@ -437,11 +477,12 @@ fn usage_shows_the_bars_and_scrolls_when_the_screen_is_short() {
     // A short screen shows the top; the rest is a scroll away.
     let short = draw(&mut a, 10);
     assert!(
-        short.contains("claude 5h") && !short.contains("allowed"),
+        short.contains("Session (5h)") && !short.contains("elapsed"),
         "{short}"
     );
     a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-    assert!(draw(&mut a, 10).contains("allowed"));
+    // The end is the history, still asked for.
+    assert!(draw(&mut a, 10).contains("loading…"));
 }
 
 /// Stage 1 x stage 2: the link and hover pass leaves the cells of a picture alone (a link there

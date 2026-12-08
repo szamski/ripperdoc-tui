@@ -313,6 +313,7 @@ async fn dispatch(hub: &Arc<Hub>, method: &str, params: Value) -> Result<Value> 
                 .await?,
         )?,
         "agents.installed" => hub::agents_installed(),
+        "usage.history" => serde_json::to_value(hub.usage_history(parse_or_default(params)?)?)?,
         "rules.list" => serde_json::to_value(hub.rules_list()?)?,
         "rules.delete" => serde_json::to_value(
             hub.rules_delete(&parse::<rip_proto::rules::DeleteRule>(params)?.id)?,

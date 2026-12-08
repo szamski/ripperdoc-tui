@@ -3,6 +3,7 @@
 //! shows the limits, the estimate and the context.
 
 use super::tests_feel::{app, ev, open, press, render, thread};
+use super::theme as th;
 use super::ui::unix_secs;
 use super::*;
 use ratatui::{
@@ -10,6 +11,7 @@ use ratatui::{
     backend::{CrosstermBackend, TestBackend},
     buffer::Buffer,
     crossterm::event::{MouseButton, MouseEvent, MouseEventKind},
+    style::Modifier,
 };
 
 fn mouse(a: &mut App, kind: MouseEventKind, column: u16, row: u16) {
@@ -61,13 +63,13 @@ fn a_click_on_a_footer_hint_does_what_its_key_does() {
     let (x, y) = row_of(&text, "Ctrl+s:queue");
     click(&mut a, x + 2, y);
     assert_eq!(a.job.take().expect("a job").mode, "queue");
-    // `?:help` opens the key list, `Ctrl+t:tools` flips the tool groups.
+    // `?:help` opens the key list, `Ctrl+t:expand tools` flips the tool groups.
     let (x, y) = row_of(&text, "?:help");
     click(&mut a, x, y);
     assert!(matches!(a.overlay, Some(Overlay::List(_))));
     a.overlay = None;
     let before = a.tools_open;
-    let (x, y) = row_of(&render(&mut a, 120, 24), "Ctrl+t:tools");
+    let (x, y) = row_of(&render(&mut a, 120, 24), "Ctrl+t:expand tools");
     click(&mut a, x + 1, y);
     assert_ne!(a.tools_open, before);
     // Hints that are not actions of their own (`Esc Esc` while idle is stop: not clickable then).
@@ -106,6 +108,69 @@ fn hover_lifts_what_a_click_would_hit_and_sets_the_pointer() {
     assert_eq!(a.pointer_shape(), "text");
     mouse(&mut a, MouseEventKind::Moved, 5, 0);
     assert_eq!(a.pointer_shape(), "default");
+}
+
+#[test]
+fn the_pointer_shows_a_chip_as_a_pill_a_button_as_a_link_and_a_row_as_a_lifted_row() {
+    let (mut a, _l) = app();
+    a.mouse = true;
+    a.fx.caps.pointer = true;
+    let id = "fx00aa11-9";
+    open(&mut a, id, State::Idle);
+    a.events.insert(
+        id.into(),
+        vec![ev(
+            id,
+            1,
+            EventKind::AgentText,
+            json!({"text": "Here:\n\n```sh\nls\n```"}),
+        )],
+    );
+    let json = r#"{"provider":"claude","model":"claude-opus-5-5","input_tokens":1,"output_tokens":1,
+        "cache_read_tokens":0,"cache_write_tokens":0,"cost_usd":1.0,"context_used":226670,
+        "context_window":1000000}"#;
+    let m = rip_proto::Rpc::notification(
+        "usage",
+        json!({"thread": id, "usage": serde_json::from_str::<Value>(json).unwrap()}),
+    );
+    a.net(usage(m).expect("a usage message"));
+    let groknight = th::Theme::by_name("groknight").unwrap();
+    let (rest, hover, bg) = th::scoped(groknight, || {
+        let rest = frame(&mut a, 100, 24);
+        let hover = th::HOVER.bg_color();
+        let r = a.hit_named("usage").expect("the context chip").0;
+        mouse(&mut a, MouseEventKind::Moved, r.x + 2, r.y);
+        (rest, (r, frame(&mut a, 100, 24)), hover)
+    });
+    // The chip: the surface behind it, and a space on each side of it (a pill); not further.
+    let (r, lit) = hover;
+    for x in r.x - 1..=r.right() {
+        assert_eq!(lit[(x, r.y)].bg, bg, "{x}: the pill");
+        assert_ne!(rest[(x, r.y)].bg, bg, "{x}");
+    }
+    assert_ne!(lit[(r.x - 2, r.y)].bg, bg, "the pill is one space wider");
+    // [Copy]: no block behind it, its letters underlined (the quiet grey turned to the text colour).
+    let (lit, plain, r) = th::scoped(groknight, || {
+        let plain = frame(&mut a, 100, 24);
+        let r = a.hit_named("copy").expect("the copy button").0;
+        mouse(&mut a, MouseEventKind::Moved, r.x + 1, r.y);
+        (frame(&mut a, 100, 24), plain, r)
+    });
+    for x in r.x..r.right() {
+        let (p, l) = (&plain[(x, r.y)], &lit[(x, r.y)]);
+        assert_eq!(p.bg, l.bg, "{x}: no block");
+        if !l.symbol().trim().is_empty() {
+            assert!(l.modifier.contains(Modifier::UNDERLINED), "{x}");
+        }
+    }
+    // A row of a list keeps the lift across its width (a footer hint is a button: no block).
+    let (lit, r) = th::scoped(groknight, || {
+        let r = a.hit_named("key:help").expect("a footer hint").0;
+        mouse(&mut a, MouseEventKind::Moved, r.x, r.y);
+        (frame(&mut a, 100, 24), r)
+    });
+    assert!(lit[(r.x, r.y)].modifier.contains(Modifier::UNDERLINED));
+    assert_ne!(lit[(r.x, r.y)].bg, bg);
 }
 
 fn long_thread(a: &mut App, id: &str, n: u64) {
@@ -283,7 +348,7 @@ fn the_header_always_shows_the_limits_the_estimate_and_the_context() {
     let head = |a: &mut App, w| render(a, w, 24).lines().next().unwrap().to_string();
     // No window yet: the context, and the estimate where there is room.
     let h = head(&mut a, 120);
-    assert!(h.contains("226K / 1.0M") && h.contains("~414 Wh"), "{h}");
+    assert!(h.contains("226K / 1.0M") && h.contains("↯ 414 Wh"), "{h}");
     assert!(!head(&mut a, 80).contains("Wh"));
     // A quiet account still shows its windows (it used to wait for 70%).
     let now = unix_secs();
@@ -301,12 +366,12 @@ fn the_header_always_shows_the_limits_the_estimate_and_the_context() {
     ]));
     let h = head(&mut a, 120);
     assert!(
-        h.contains("5h ░░░░ 12%") && h.contains("7d 3%") && h.contains("~414 Wh"),
+        h.contains("5h ░░░░ 12%") && h.contains("week 3%") && h.contains("↯ 414 Wh"),
         "{h}"
     );
     let h = head(&mut a, 80);
     assert!(
-        h.contains("5h 12% ↻") && h.contains("7d 3%") && h.contains("226K / 1.0M"),
+        h.contains("5h 12% ↻") && h.contains("week 3%") && h.contains("226K / 1.0M"),
         "{h}"
     );
     // At a phone's width the context and the 5-hour percentage still fit.

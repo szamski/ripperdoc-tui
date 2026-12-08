@@ -16,11 +16,15 @@
 //! hand.
 //!
 //! Ported from Grok Build (Apache-2.0) `xai-grok-pager/src/views/dashboard/{row.rs, row_title.rs,
-//! row_activity.rs, render.rs}`: a row is a state glyph, the title, the age at the right and, under
-//! the title, one dim line of what the agent is doing (only for a row that has something to say);
-//! the selected row is lifted across the width. The tree and the toggle follow T3 Code's thread
-//! sidebar (`apps/web/src/components/Sidebar.tsx`: threads grouped under their parent, a toggle
-//! that hides the column).
+//! row_activity.rs, render.rs}`: a header with the count, sections that fold (`▾ Active 3 ───`, a
+//! click or Enter on one folds it), rows that are a state glyph, the title, the muted age at the
+//! right and, under the title, one dim line of what the agent is doing (only for a row that has
+//! something to say); the selected row is lifted across the width with a bar down its side, the one
+//! under the pointer is lifted less. A section lists `CAP` threads and folds the quiet ones beyond
+//! them under `N more` (Grok's idle overflow row, `render_idle_overflow`); what works, waits for
+//! the user or is on the way to the open thread is never folded. The tree and the toggle follow
+//! T3 Code's thread sidebar (`apps/web/src/components/Sidebar.tsx`: threads grouped under their
+//! parent, a toggle that hides the column).
 
 use super::{
     App, Hit,
@@ -38,6 +42,7 @@ use ratatui::{
 };
 use rip_proto::{Role, State, Thread};
 use std::collections::{HashMap, HashSet};
+use unicode_width::UnicodeWidthStr;
 
 /// The widest the column is, and what the terminal must have for it to open by itself and, at
 /// all, for `Ctrl+b` to show it.
@@ -48,16 +53,35 @@ pub(super) const MIN: u16 = 60;
 const DEPTH: usize = 8;
 /// Rows a wheel notch moves.
 const STEP: usize = 3;
+/// Threads a section lists before the quiet ones fold, and the fewest worth a `N more` row (one
+/// folded row costs the line of the row that folds it).
+const CAP: usize = 8;
+const MIN_FOLD: usize = 2;
 
-/// What a row of the sidebar opens.
+/// What a row of the sidebar opens (or folds).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Target {
     Thread(String),
     Program(String),
+    /// A section's header: folds it.
+    Section(&'static str),
+    /// A section's `N more` row: lists the rest, or folds it again.
+    More(&'static str),
 }
 
 enum Row {
-    Title(&'static str),
+    /// The header of the column, with the number of threads in it.
+    Head(usize),
+    Section {
+        key: &'static str,
+        label: &'static str,
+        count: usize,
+    },
+    More {
+        key: &'static str,
+        hidden: usize,
+        open: bool,
+    },
     /// The header of an orchestrate program: workers working, workers in all.
     Prog {
         slug: String,
@@ -96,6 +120,11 @@ pub(super) struct Side {
     pub(super) progs: HashSet<String>,
     /// The threads (`""`: Home) it was hidden on by hand: no automatic opening there.
     pub(super) declined: HashSet<String>,
+    /// Sections folded by hand, and sections that list every thread; the section whose `N more`
+    /// row the cursor goes back to at the next draw (it was folded again).
+    pub(super) collapsed: HashSet<&'static str>,
+    pub(super) expanded: HashSet<&'static str>,
+    reseat: Option<&'static str>,
 }
 
 fn parent_of(t: &Thread) -> Option<&str> {
@@ -167,6 +196,75 @@ impl App {
         self.walk(root, 0, all, rows);
     }
 
+    /// The threads between the open one and the top of its family (the open one included).
+    fn chain(&self) -> HashSet<String> {
+        let mut out = HashSet::new();
+        let mut at = self
+            .current
+            .as_deref()
+            .and_then(|id| self.threads.iter().find(|t| t.id == id));
+        for _ in 0..DEPTH {
+            let Some(t) = at else { break };
+            out.insert(t.id.clone());
+            at = parent_of(t).and_then(|p| self.threads.iter().find(|t| t.id == p));
+        }
+        out
+    }
+
+    /// `items` (thread rows in tree order) as a section: its header, then the rows, the quiet ones
+    /// past `CAP` folded under `N more` unless the section was opened. Nothing is hidden that works,
+    /// waits for the user or is on the way to the open thread.
+    fn section(
+        &self,
+        rows: &mut Vec<Row>,
+        key: &'static str,
+        label: &'static str,
+        items: Vec<Row>,
+    ) {
+        let threads = items
+            .iter()
+            .filter(|r| matches!(r, Row::Thread { .. }))
+            .count();
+        rows.push(Row::Section {
+            key,
+            label,
+            count: threads,
+        });
+        if self.side.collapsed.contains(key) {
+            return;
+        }
+        let chain = self.chain();
+        let quiet = |id: &str| {
+            self.threads
+                .iter()
+                .find(|t| t.id == id)
+                .is_some_and(|t| !(working(t) || chain.contains(id) || self.active_below(t, 0)))
+        };
+        // The rows that fold when the section is not opened: the quiet ones past the cap.
+        let mut at = 0;
+        let folds: Vec<bool> = items
+            .iter()
+            .map(|r| match r {
+                Row::Thread { id, .. } => {
+                    at += 1;
+                    at > CAP && quiet(id)
+                }
+                _ => false,
+            })
+            .collect();
+        let hidden = folds.iter().filter(|f| **f).count();
+        let open = self.side.expanded.contains(key);
+        let fold = !open && hidden >= MIN_FOLD;
+        for (row, hide) in items.into_iter().zip(folds) {
+            if !(fold && hide) {
+                rows.push(row);
+            }
+        }
+        if fold || (open && hidden >= MIN_FOLD) {
+            rows.push(Row::More { key, hidden, open });
+        }
+    }
+
     fn side_rows(&self) -> Vec<Row> {
         let live: Vec<&Thread> = self
             .threads
@@ -188,12 +286,10 @@ impl App {
                 None => break,
             }
         }
-        let mut rows = vec![];
+        let mut family = vec![];
         if let Some(r) = root {
-            rows.push(Row::Title("Threads"));
-            self.tree_rows(r, true, &mut rows);
+            self.tree_rows(r, true, &mut family);
         }
-        let family = rows.len();
         let mut others = vec![];
         for t in &live {
             let top = parent_of(t).is_none_or(|p| !known(p));
@@ -201,14 +297,32 @@ impl App {
                 self.tree_rows(t, false, &mut others);
             }
         }
-        if !others.is_empty() {
-            rows.push(Row::Title("Active"));
-            rows.append(&mut others);
-        } else if family > 0 && family <= 2 {
-            rows.push(Row::Note("Nothing else is running."));
+        let count = |rows: &[Row]| {
+            rows.iter()
+                .filter(|r| matches!(r, Row::Thread { .. }))
+                .count()
+        };
+        let (nf, no) = (count(&family), count(&others));
+        let mut rows = vec![Row::Head(nf + no)];
+        if nf + no == 0 {
+            rows.extend(
+                [
+                    "No threads yet.",
+                    "Start one from the prompt;",
+                    "its children and subagents",
+                    "are listed here.",
+                ]
+                .map(Row::Note),
+            );
+            return rows;
         }
-        if rows.is_empty() {
-            rows.push(Row::Note("No active threads."));
+        if nf > 0 {
+            self.section(&mut rows, "family", "Current", family);
+        }
+        if no > 0 {
+            self.section(&mut rows, "active", "Active", others);
+        } else if nf <= 2 {
+            rows.push(Row::Note("Nothing else is running."));
         }
         rows
     }
@@ -339,6 +453,26 @@ impl App {
     }
 
     fn side_go(&mut self, t: Target) {
+        // A section folds, a `N more` row opens or closes: the cursor stays in the column.
+        match t {
+            Target::Section(key) => {
+                let s = &mut self.side;
+                if !s.collapsed.remove(key) {
+                    s.collapsed.insert(key);
+                }
+                return;
+            }
+            Target::More(key) => {
+                let s = &mut self.side;
+                if !s.expanded.remove(key) {
+                    s.expanded.insert(key);
+                } else {
+                    s.reseat = Some(key);
+                }
+                return;
+            }
+            _ => {}
+        }
         self.side.focus = false;
         self.side.free = false;
         match t {
@@ -348,6 +482,7 @@ impl App {
                 }
             }
             Target::Program(slug) => self.open_program(&slug),
+            Target::Section(_) | Target::More(_) => {}
         }
     }
 
@@ -375,17 +510,8 @@ impl App {
 
     // ---- drawing ---------------------------------------------------------------------------------
 
-    fn side_line(
-        &self,
-        spans: Vec<Span<'static>>,
-        right: Vec<Span<'static>>,
-        w: usize,
-        state: RowState,
-    ) -> Line<'static> {
-        layout::selectable(spans, right, w, 1, state)
-    }
-
-    /// The lines of a thread row: the title, and what it is doing when it is doing something.
+    /// The lines of a thread row: the title and its age, and under it what it is doing when it is
+    /// doing something. A selected row has its bar on both.
     fn thread_lines(
         &self,
         t: &Thread,
@@ -394,7 +520,7 @@ impl App {
         state: RowState,
     ) -> Vec<Line<'static>> {
         let here = self.current.as_deref() == Some(&t.id);
-        let indent = || Span::raw("  ".repeat(depth));
+        let indent = || Span::raw(format!(" {}", "  ".repeat(depth)));
         let title = match (here, working(t)) {
             (true, _) => th::TEXT.fg().bold(),
             (_, true) => th::TEXT.fg(),
@@ -409,7 +535,7 @@ impl App {
             _ if t.updated_at > 0 => age(self.ripd_now() - t.updated_at),
             _ => String::new(),
         };
-        let mut out = vec![self.side_line(
+        let mut out = vec![layout::barred(
             vec![
                 indent(),
                 self.dot(t.state),
@@ -418,6 +544,7 @@ impl App {
             ],
             vec![Span::styled(when, th::MUTED.fg())],
             w,
+            1,
             state,
         )];
         let doing = match t.state {
@@ -427,33 +554,66 @@ impl App {
             State::Idle => None,
         };
         if let Some((text, role)) = doing {
-            let line = self.side_line(
+            // Under the title: the width of the glyph and its gap in.
+            out.push(layout::barred(
                 vec![indent(), Span::raw("  "), Span::styled(text, role.fg())],
                 vec![],
                 w,
-                RowState::Rest,
-            );
-            out.push(match state {
-                RowState::Selected => th::lift(line),
-                RowState::Hover => th::hover(line),
-                RowState::Rest => line,
-            });
+                1,
+                state,
+            ));
         }
         out
     }
 
     /// The row's look: the cursor while the sidebar has the keys, else the open thread; the
     /// pointer's row under both.
-    fn side_state(&self, i: usize, here: bool, prog: bool) -> RowState {
+    fn side_state(&self, i: usize, here: bool, pointer: Hit) -> RowState {
         let s = &self.side;
-        let hover = self.hover == Some(if prog { Hit::SideProg(i) } else { Hit::Side(i) });
         if s.focus && s.sel == i || !s.focus && here {
             RowState::Selected
-        } else if hover {
+        } else if self.hover == Some(pointer) {
             RowState::Hover
         } else {
             RowState::Rest
         }
+    }
+
+    /// `▾ Active 3 ───────`: the chevron and the label muted and bold, the count fainter, a rule to
+    /// the end. The cursor makes the label the accent, the pointer the text colour.
+    fn section_head(
+        &self,
+        i: usize,
+        key: &str,
+        label: &str,
+        count: usize,
+        w: usize,
+    ) -> Line<'static> {
+        let chevron = if self.side.collapsed.contains(key) {
+            Icon::Chevron
+        } else {
+            Icon::ChevronDown
+        };
+        let on = self.side.focus && self.side.sel == i;
+        let name = if on {
+            th::ACCENT.fg().bold()
+        } else if self.hover == Some(Hit::SideHead(i)) {
+            th::TEXT.fg().bold()
+        } else {
+            th::MUTED.fg().bold()
+        };
+        let used = 3 + label.width() + 1 + count.to_string().width() + 1;
+        Line::from(vec![
+            Span::raw(" "),
+            Span::styled(icon(chevron), th::MUTED.fg()),
+            Span::raw(" "),
+            Span::styled(label.to_string(), name),
+            Span::styled(format!(" {count}"), th::FAINT.fg()),
+            Span::styled(
+                format!(" {}", "─".repeat(w.saturating_sub(used + 1))),
+                th::BORDER.fg(),
+            ),
+        ])
     }
 
     pub(super) fn draw_side(&mut self, f: &mut Frame, rect: Rect) {
@@ -461,15 +621,50 @@ impl App {
         let w = rect.width.saturating_sub(1) as usize;
         let room = rect.height.saturating_sub(1) as usize;
         let mut drawn = Vec::with_capacity(rows.len());
+        // Each line with the row it belongs to (`FILL`: none, a gap between sections).
+        const FILL: usize = usize::MAX;
         let mut lines: Vec<(usize, Line<'static>)> = vec![];
         let mut here = None;
         for (i, row) in rows.iter().enumerate() {
             match row {
-                Row::Title(t) => {
-                    let mut l = layout::section_title(t, w.saturating_sub(2));
-                    l.spans.insert(0, Span::raw(" "));
-                    lines.push((i, l));
+                Row::Head(n) => {
+                    let right = n.to_string();
+                    let gap = w.saturating_sub(2 + "Threads".len() + right.len() + 1);
+                    lines.push((
+                        i,
+                        Line::from(vec![
+                            Span::raw(" "),
+                            Span::styled("Threads", th::TEXT.fg().bold()),
+                            Span::raw(" ".repeat(gap + 1)),
+                            Span::styled(right, th::MUTED.fg()),
+                            Span::raw(" "),
+                        ]),
+                    ));
+                    lines.push((FILL, Line::default()));
                     drawn.push(None);
+                }
+                Row::Section { key, label, count } => {
+                    if i > 1 {
+                        lines.push((FILL, Line::default()));
+                    }
+                    lines.push((i, self.section_head(i, key, label, *count, w)));
+                    drawn.push(Some(Target::Section(key)));
+                }
+                Row::More { key, hidden, open } => {
+                    let state = self.side_state(i, false, Hit::SideHead(i));
+                    let (sign, text) = if *open {
+                        ("-", "show fewer".to_string())
+                    } else {
+                        ("+", format!("{hidden} more"))
+                    };
+                    let left = vec![
+                        Span::raw(" "),
+                        Span::styled(sign, th::FAINT.fg()),
+                        Span::raw(" "),
+                        Span::styled(text, th::MUTED.fg()),
+                    ];
+                    lines.push((i, layout::barred(left, vec![], w, 1, state)));
+                    drawn.push(Some(Target::More(key)));
                 }
                 Row::Note(n) => {
                     let text = format!(" {n}");
@@ -481,14 +676,15 @@ impl App {
                     working,
                     total,
                 } => {
-                    let state = self.side_state(i, false, true);
+                    let state = self.side_state(i, false, Hit::SideProg(i));
                     let left = vec![
+                        Span::raw(" "),
                         Span::styled(icon(Icon::Subagent), th::ACCENT.fg()),
                         Span::raw(" "),
                         Span::styled(slug.clone(), th::TEXT.fg().bold()),
                     ];
                     let right = Span::styled(format!("{working}/{total}"), th::MUTED.fg());
-                    lines.push((i, self.side_line(left, vec![right], w, state)));
+                    lines.push((i, layout::barred(left, vec![right], w, 1, state)));
                     drawn.push(Some(Target::Program(slug.clone())));
                 }
                 Row::Thread { id, depth } => {
@@ -500,13 +696,19 @@ impl App {
                     if is_here {
                         here = Some(i);
                     }
-                    let state = self.side_state(i, is_here, false);
+                    let state = self.side_state(i, is_here, Hit::Side(i));
                     for l in self.thread_lines(t, *depth, w, state) {
                         lines.push((i, l));
                     }
                     drawn.push(Some(Target::Thread(id.clone())));
                 }
             }
+        }
+        // A section folded again: the cursor goes with its `N more` row.
+        if let Some(key) = self.side.reseat.take()
+            && let Some(at) = drawn.iter().position(|t| *t == Some(Target::More(key)))
+        {
+            self.side.sel = at;
         }
         // The cursor starts on the open thread (else the first row that opens something).
         if self.side.snap {
@@ -555,6 +757,9 @@ impl App {
             match drawn.get(row) {
                 Some(Some(Target::Thread(_))) => self.hit(at, Hit::Side(row)),
                 Some(Some(Target::Program(_))) => self.hit(at, Hit::SideProg(row)),
+                Some(Some(Target::Section(_) | Target::More(_))) => {
+                    self.hit(at, Hit::SideHead(row))
+                }
                 _ => {}
             }
         }

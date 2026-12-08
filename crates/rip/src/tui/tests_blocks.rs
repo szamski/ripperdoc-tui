@@ -803,7 +803,7 @@ fn a_copy_is_a_toast_beside_the_hints_not_an_error_in_their_place() {
     let screen = shown(&mut a, 100, 20);
     let foot = screen.lines().last().unwrap();
     assert!(
-        foot.contains("Esc:home") && foot.trim_end().ends_with("✓ Copied 2 lines"),
+        foot.contains("Esc:browse") && foot.trim_end().ends_with("✓ Copied 2 lines"),
         "{foot}"
     );
     // Neutral news: the OK colour, never the error one.

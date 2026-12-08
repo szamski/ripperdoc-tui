@@ -263,12 +263,17 @@ impl<W: Write> Player<'_, W> {
 
     /// A tool call is announced; `end` closes it.
     fn start(&mut self, name: &str, arg: &str) -> Result<String, Stop> {
+        let (_, key) = tool_kind(name);
+        self.start_with(name, json!({key: arg}))
+    }
+
+    fn start_with(&mut self, name: &str, raw: Value) -> Result<String, Stop> {
         self.calls += 1;
         let id = format!("call-{}", self.calls);
-        let (kind, key) = tool_kind(name);
+        let (kind, _) = tool_kind(name);
         self.update(
             json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": name,
-            "kind": kind, "status": "in_progress", "rawInput": {key: arg}}),
+            "kind": kind, "status": "in_progress", "rawInput": raw}),
         )?;
         Ok(id)
     }
@@ -290,7 +295,17 @@ impl<W: Write> Player<'_, W> {
         out: &str,
         edit: Option<(&str, &str)>,
     ) -> Result<(), Stop> {
-        let id = self.start(name, arg)?;
+        // An edit carries its old and new text, as Grok's `search_replace` does: the TUI draws the diff.
+        let id = match edit {
+            Some((from, to)) => {
+                let (_, key) = tool_kind(name);
+                self.start_with(
+                    name,
+                    json!({key: arg, "old_string": from, "new_string": to}),
+                )?
+            }
+            None => self.start(name, arg)?,
+        };
         self.pause(1200)?;
         if let Some((from, to)) = edit {
             let file = self.cwd.join(arg);

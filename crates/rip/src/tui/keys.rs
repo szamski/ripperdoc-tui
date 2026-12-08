@@ -57,11 +57,14 @@ impl Facts {
 #[derive(Clone, Copy, Default)]
 pub(super) struct Flags {
     pub claude: bool,
-    pub mouse: bool,
+    /// The tool calls are open (Ctrl+t then folds them), else folded (it opens them).
+    pub tools: bool,
     /// Enter steers a working thread instead of queueing (Settings).
     pub steer: bool,
     /// More than one request waits.
     pub many: bool,
+    /// Esc from the prompt selects the last block (empty prompt, nothing selected), else it is Home.
+    pub browse: bool,
 }
 
 /// `id`, key, footer word, `/help` sentence.
@@ -103,9 +106,9 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "history",
-                "↑↓",
+                "Alt+h",
                 "history",
-                "an empty prompt recalls your earlier messages",
+                "find one of your earlier messages and put it in the prompt (/history)",
             ),
             Bind(
                 "move",
@@ -179,7 +182,18 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
     (
         "Navigation",
         &[
-            Bind("home", "Esc", "home", "back to Home"),
+            Bind(
+                "home",
+                "Esc",
+                "home",
+                "back to Home (from the conversation, or with text in the prompt)",
+            ),
+            Bind(
+                "esc_browse",
+                "Esc",
+                "browse",
+                "empty prompt: give the keys to the conversation (the last block, like ↑); Esc again is Home",
+            ),
             Bind(
                 "scroll",
                 "PgUp PgDn",
@@ -195,17 +209,22 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             Bind("bottom", "Ctrl+e", "bottom", "the end of the transcript"),
             Bind(
                 "blocks",
-                "[ ]",
-                "blocks",
-                "the previous, next block: a message, a thought, a tool group (empty prompt; also Ctrl+↑ ↓)",
+                "↑↓",
+                "browse",
+                "the previous, next block of the conversation: a message, a thought, a tool group (empty prompt, or a block selected; also [ ] and Ctrl+↑ ↓). Down past the last one, a click on the prompt or typing is back in the prompt; with text on several rows ↑↓ move in it",
             ),
             Bind(
                 "fold",
                 "Enter",
                 "fold",
-                "open or close the selected block: a thought, a tool group, a command card (empty prompt). A click selects a block and frames it, a double click opens it, Esc lets go of it",
+                "open or close the selected block: a thought, a tool group, a command card (empty prompt). A click selects a block and frames it, a double click opens it",
             ),
-            Bind("tools", "Ctrl+t", "tools", "fold or unfold all tool groups"),
+            Bind(
+                "tools",
+                "Ctrl+t",
+                "tools",
+                "expand or fold all tool calls and subagents (Settings: Tool call density)",
+            ),
         ],
     ),
     (
@@ -300,7 +319,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "mouse",
                 "Ctrl+g",
                 "mouse",
-                "wheel and touch scrolling on or off",
+                "wheel and touch scrolling on or off (also in Settings: Capture mouse)",
             ),
             Bind("help", "?", "help", "this list (on an empty prompt)"),
             Bind(
@@ -503,12 +522,37 @@ pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
         Ctx::Busy => &[
             "stop", "send", "steer", "tools", "help", "quit", "sidebar", "panel", "drawer",
         ],
+        Ctx::Idle if f.claude && f.browse => &[
+            "esc_browse",
+            "help",
+            "blocks",
+            "tools",
+            "mode",
+            "threads",
+            "history",
+            "quit",
+            "sidebar",
+            "panel",
+            "drawer",
+        ],
+        Ctx::Idle if f.browse => &[
+            "esc_browse",
+            "help",
+            "blocks",
+            "tools",
+            "threads",
+            "history",
+            "quit",
+            "sidebar",
+            "panel",
+            "drawer",
+        ],
         Ctx::Idle if f.claude => &[
-            "home", "help", "mouse", "tools", "mode", "threads", "history", "quit", "sidebar",
+            "home", "help", "blocks", "tools", "mode", "threads", "history", "quit", "sidebar",
             "panel", "drawer",
         ],
         Ctx::Idle => &[
-            "home", "help", "mouse", "tools", "threads", "history", "quit", "sidebar", "panel",
+            "home", "help", "blocks", "tools", "threads", "history", "quit", "sidebar", "panel",
             "drawer",
         ],
         Ctx::Home if f.claude => &[
@@ -542,8 +586,9 @@ pub(super) fn footer(ctx: Ctx, f: Flags) -> Vec<(&'static str, &'static str)> {
                 "send" if ctx == Ctx::Busy => "queue",
                 // Ctrl+s does what Enter does not.
                 "steer" if f.steer => "queue",
-                "mouse" if f.mouse => "mouse on",
-                "mouse" => "mouse off",
+                // The word says what the key does now, not what it is.
+                "tools" if f.tools => "fold tools",
+                "tools" => "expand tools",
                 _ => b.2,
             };
             (b.1, word)
@@ -579,7 +624,13 @@ pub(super) const CMDS: &[Cmd] = &[
         "pick the permission mode (Shift+Tab: the next one)",
         false,
     ),
-    Cmd("tools", "", "fold or unfold the tool groups (Ctrl+t)", true),
+    Cmd("tools", "", "expand or fold the tool calls (Ctrl+t)", true),
+    Cmd(
+        "history",
+        "",
+        "find an earlier message and reuse it (Alt+h)",
+        false,
+    ),
     Cmd(
         "output",
         "",

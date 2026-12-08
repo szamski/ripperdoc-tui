@@ -845,6 +845,10 @@ impl App {
                 }
                 right.push(c.clone());
             }
+            // A space after the last chip: the pill of the pointer (`theme::hover_pill`) has room.
+            if !right.is_empty() {
+                right.push(Span::raw(" "));
+            }
             right
         };
         let mut right = build(&chips);
@@ -946,7 +950,7 @@ impl App {
         v
     }
 
-    /// `5h ▓▓▓░ 75% ↻1h12m · 7d 18% · $0.42 · ~3 Wh`, as much of it as `w` columns allow (at
+    /// `5h ▓▓▓░ 75% ↻1h12m · week 18% · $0.42 · ↯ 3 Wh`, as much of it as `w` columns allow (at
     /// 45 only the 5-hour percentage); warm from 80% used. The cost (`full` only, for the `/usage`
     /// view) and the estimate (when `eco` is on, from 100 columns) are of this thread, the windows
     /// of the account. The header always shows the windows that run.
@@ -954,11 +958,6 @@ impl App {
         let limits = self.live_limits();
         let worst = limits.iter().map(|l| l.used_pct).fold(0.0, f64::max);
         let u = self.usage.get(self.current.as_ref()?);
-        let short = |name: &str| match name {
-            "five_hour" => "5h".to_string(),
-            "seven_day" => "7d".to_string(),
-            n => n.replace("seven_day_", "7d ").replace('_', " "),
-        };
         let pct = |l: &Limit| l.used_pct.round() as u32;
         let mut parts: Vec<String> = vec![];
         let tier = if w >= 100 {
@@ -970,7 +969,7 @@ impl App {
         };
         let take = if tier == 0 { 1 } else { limits.len() };
         for (i, l) in limits.iter().take(take).enumerate() {
-            let name = short(&l.window);
+            let name = super::chart::tag(&l.window);
             parts.push(if i == 0 && tier == 2 {
                 let on = (l.used_pct / 25.0).round().clamp(0.0, 4.0) as usize;
                 format!(
@@ -999,7 +998,11 @@ impl App {
                 });
             }
             if let Some(e) = u.eco.filter(|_| self.eco && tier == 2) {
-                parts.push(format!("~{} Wh", fmt_wh((e.wh_min + e.wh_max) / 2.0)));
+                parts.push(format!(
+                    "{} {} Wh",
+                    icon(Icon::Energy),
+                    fmt_wh((e.wh_min + e.wh_max) / 2.0)
+                ));
             }
         }
         if parts.is_empty() {
@@ -1021,7 +1024,7 @@ impl App {
         let (text, color) = if limits.iter().any(|l| l.status == "rejected") {
             ("limit reached", th::ERROR)
         } else if limits.iter().any(|l| l.overage) {
-            ("overage", th::WARNING)
+            ("usage credit", th::WARNING)
         } else if limits.iter().any(|l| l.status != "allowed") {
             ("near limit", th::WARNING)
         } else {
@@ -1074,7 +1077,10 @@ impl App {
     /// the caption in the bottom border. A long text wraps and its tail stays in view, where
     /// typing happens. Without focus the content recedes into the ground.
     fn draw_input(&self, f: &mut Frame, a: Rect, placeholder: &str, caption: &str) {
-        let focus = self.focus && self.overlay.is_none();
+        // Two states, side by side: the prompt has the keys (bright frame, a cursor), or the
+        // conversation has (dim frame and text, no cursor: `browsing`).
+        let browsing = self.browsing();
+        let focus = self.focus && self.overlay.is_none() && !browsing;
         let fade = if focus { 0.0 } else { 0.5 };
         let room = (a.width as usize).saturating_sub(5);
         let (rows, (cur_row, cur_col)) = self.input_layout(a.width);
@@ -1135,10 +1141,12 @@ impl App {
         spans.extend(caption_spans(&text, focus));
         spans.push(Span::raw(" "));
         f.render_widget(Line::from(spans), at);
-        f.set_cursor_position((
-            a.x + 4 + cur_col.min(room.saturating_sub(1)) as u16,
-            a.y + 1 + row as u16,
-        ));
+        if !browsing {
+            f.set_cursor_position((
+                a.x + 4 + cur_col.min(room.saturating_sub(1)) as u16,
+                a.y + 1 + row as u16,
+            ));
+        }
     }
 
     /// `claude · acceptEdits` for a thread (Home has its own for the next one).
@@ -1376,19 +1384,7 @@ impl App {
         // The block that is selected (a click, or the last jump).
         self.block_paint(f.buffer_mut(), &blank);
         if off_bottom && self.scroll > 0 {
-            let new = self.anchor.1.saturating_sub(self.bottom);
-            let text = if new > 0 {
-                format!(" ↓ {new} new │ Ctrl+e:bottom")
-            } else {
-                " ↓ Ctrl+e:bottom".into()
-            };
-            f.render_widget(
-                Line::styled(
-                    clip(&text, pos.width as usize),
-                    th::ACCENT.on(th::HILITE).bold(),
-                ),
-                pos,
-            );
+            self.bottom_pill(f, chat, pos);
         }
         if agents > 0 {
             let text = format!(
@@ -1458,11 +1454,16 @@ impl App {
         }
         let caption = self.thread_mode((input.width as usize).saturating_sub(5));
         let rich = self.rich_approvals();
+        // The prompt that has the keys shows its cursor and no placeholder.
+        let typing = self.focus && self.overlay.is_none() && !self.browsing();
         self.draw_input(
             f,
             input,
             match (pend.is_empty(), choice, rich) {
-                (true, ..) => "message",
+                // The placeholder is for the prompt that waits unfocused; with the keys, the
+                // cursor is all there is.
+                (true, ..) if !typing => "message",
+                (true, ..) => "",
                 _ if asking => "type your own answer",
                 (_, Some(Choice::Always), _) => "y saves the rule · esc cancels",
                 (_, Some(Choice::Reason), _) => "why? enter sends · esc cancels",
@@ -1512,9 +1513,13 @@ impl App {
                     self.cur().map(|t| &t.provider),
                     Some(Provider::Claude { .. })
                 ),
-                mouse: self.mouse,
+                tools: self.tools_open,
                 steer: self.steer,
                 many: pend.len() > 1,
+                browse: self.input.is_empty()
+                    && self.attached.is_empty()
+                    && !self.browsing()
+                    && !self.blocks.is_empty(),
             };
             let items = keys::footer(facts.ctx(), flags);
             // A toast takes the end of the row; the hints that do not fit beside it give way.
@@ -1688,16 +1693,41 @@ impl App {
         })
     }
 
-    /// One column at the right edge of the transcript, from the first row of it to the last: a
-    /// track, and a thumb as long as the view is of the whole. Dim while the view follows the end
-    /// (the terminal theme draws nothing then), brighter once it left it.
+    /// The row above the prompt while the view is off the end: a small pill in the middle of the
+    /// transcript, `↓ bottom` or `↓ 3 new` (rows that came in meanwhile). A click, or Ctrl+e, is
+    /// back at the end. Quiet while nothing is new, the text colour once something is.
     ///
-    /// Ported from Grok Build (Apache-2.0) `xai-grok-pager-render/src/render/scrollbar.rs`: the track
-    /// and thumb colours follow the mode (`scrollbar_styles`), and the thumb is a full block that
-    /// carries its colour as background too (`thumb_fill_style`: some terminals draw `█` striped
-    /// otherwise). A click or drag on it is `bar_scroll` (`feel`); Grok's `scrollbar_click_to_offset`
-    /// puts the middle of the thumb where the pointer is, here the ends of the track are the ends of
-    /// the thread and the rows between are in proportion.
+    /// Grok Build (Apache-2.0) has a lone `▼` there (`app/agent_view/render.rs`
+    /// `draw_scroll_arrow`, `hit_follow_indicator`: centred on the row under the transcript, grey,
+    /// brighter under the pointer, a click goes to the end); here it is a padded label on a surface.
+    fn bottom_pill(&self, f: &mut Frame, chat: Rect, row: Rect) {
+        let new = self.anchor.1.saturating_sub(self.bottom);
+        let text = if new > 0 {
+            format!(" ↓ {new} new ")
+        } else {
+            " ↓ bottom ".to_string()
+        };
+        let w = (text.width() as u16).min(chat.width);
+        let at = Rect::new(chat.x + (chat.width - w) / 2, row.y, w, 1);
+        let fg = if new > 0 { th::TEXT } else { th::MUTED };
+        f.render_widget(Line::styled(clip(&text, w as usize), fg.on(th::RAISED)), at);
+        self.hit(at, Hit::Bottom);
+    }
+
+    /// One column at the right edge of the transcript, from the first row of it to the last: a
+    /// faint track and a thumb as long as the view is of the whole. The thumb is fainter still
+    /// while the view follows the end (the terminal theme draws nothing then) and brighter once it
+    /// left it.
+    ///
+    /// Ported from the scrollbar of Grok Build's transcript (Apache-2.0)
+    /// `xai-grok-pager/src/views/agent.rs` `render_scrollbar` and `xai-grok-pager-render`
+    /// `render/scrollbar.rs`: the theme's `scrollbar_bg` is the track (`BAND` here, a 5% lift of the
+    /// ground) and `scrollbar_fg` the thumb (`HILITE`, 14%), blended 40% toward the track while
+    /// following; no arrows. The thumb is a full block that carries its colour as background too
+    /// (`thumb_fill_style`: some terminals draw `█` striped otherwise). A click or drag on it is
+    /// `bar_scroll` (`feel`); Grok's `scrollbar_click_to_offset` puts the middle of the thumb where
+    /// the pointer is, here the ends of the track are the ends of the thread and the rows between
+    /// are in proportion.
     fn scrollbar(&self, f: &mut Frame, a: Rect) {
         let (total, h) = (self.anchor.1, a.height as usize);
         if total <= h || h == 0 || a.x == 0 {
@@ -1707,17 +1737,18 @@ impl App {
             self.hit(Rect::new(a.x, a.y + y as u16, 1, 1), Hit::Bar(y));
         }
         let (top, thumb) = super::feel::bar_thumb(total, h, self.scroll);
-        let (track, color) = if self.scroll == 0 {
-            // Nearly invisible while the view follows the end.
-            if th::theme() == th::Theme::Terminal {
-                return;
-            }
-            (th::BAND, th::HILITE)
+        let following = self.scroll == 0;
+        // Nearly invisible while the view follows the end.
+        if following && th::theme() == th::Theme::Terminal {
+            return;
+        }
+        let color = if following {
+            th::BAND.blend(th::HILITE, 0.4)
         } else {
-            (th::HILITE, th::MUTED)
+            th::HILITE
         };
         // The track is only a tint: what sits in the column (a long line) stays.
-        f.buffer_mut().set_style(a, track.bg_style());
+        f.buffer_mut().set_style(a, th::BAND.bg_style());
         let fill = if th::theme().has_surfaces() {
             color.fg().bg(color.bg_color())
         } else {

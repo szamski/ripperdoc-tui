@@ -36,7 +36,7 @@ fn tour_plays_headless_and_dumps_its_frames() {
     // line with the usage the scripted agent reported (model, time, rate).
     assert!(frames[3].contains("Thought for"), "{}", frames[3]);
     assert!(
-        frames[5].contains("✓ Copied 2 lines") && frames[5].contains("Ctrl+t:tools"),
+        frames[5].contains("✓ Copied 2 lines") && frames[5].contains("Ctrl+t:expand tools"),
         "{}",
         frames[5]
     );

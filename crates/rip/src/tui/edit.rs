@@ -105,15 +105,6 @@ fn cut(from: usize, to: usize, s: &mut String, kill: Option<&mut String>) -> usi
     from
 }
 
-/// Whether `at` is on the first line of `s`, or on its last.
-pub fn on_first_line(s: &str, at: usize) -> bool {
-    !s[..clamp(s, at)].contains('\n')
-}
-
-pub fn on_last_line(s: &str, at: usize) -> bool {
-    !s[clamp(s, at)..].contains('\n')
-}
-
 /// Runs `editor` (a shell command, `$VISUAL` / `$EDITOR`) on a private file holding `text` and
 /// returns what the file holds afterwards, without the final newline the editors add. Waits for
 /// the editor, so the caller has to give the terminal back first.
@@ -308,13 +299,11 @@ mod tests {
     }
 
     #[test]
-    fn kills_are_kept_for_the_yank_and_rows_are_told_apart() {
+    fn kills_are_kept_for_the_yank() {
         let (mut s, mut i, mut kill) = ("one two three".to_string(), 13, String::new());
         apply_kill(&mut s, &mut i, c('w'), &mut kill);
         assert_eq!((s.as_str(), kill.as_str()), ("one two ", "three"));
         apply_kill(&mut s, &mut i, c('u'), &mut kill);
         assert_eq!((s.as_str(), kill.as_str()), ("", "one two "));
-        assert!(on_first_line("a\nb", 1) && !on_first_line("a\nb", 2));
-        assert!(on_last_line("a\nb", 2) && !on_last_line("a\nb", 1));
     }
 }

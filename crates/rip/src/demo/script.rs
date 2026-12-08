@@ -12,13 +12,18 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 /// The scenarios shipped in the binary.
-pub const BUILTIN: [(&str, &str); 8] = [
+pub const BUILTIN: [(&str, &str); 10] = [
     ("tour", include_str!("../../../../contrib/demo/tour.toml")),
     (
         "commands",
         include_str!("../../../../contrib/demo/commands.toml"),
     ),
+    (
+        "panels",
+        include_str!("../../../../contrib/demo/panels.toml"),
+    ),
     ("steer", include_str!("../../../../contrib/demo/steer.toml")),
+    ("keys", include_str!("../../../../contrib/demo/keys.toml")),
     (
         "orchestrate",
         include_str!("../../../../contrib/demo/orchestrate.toml"),

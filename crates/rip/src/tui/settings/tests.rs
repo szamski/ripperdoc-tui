@@ -429,7 +429,7 @@ fn layer_over_a_thread_at_100x32() {
     let out = render(&mut a, 100, 42);
     // The thread stays visible above and below the layer, which is centred and 76 wide.
     assert!(out[0].starts_with("  /p/proj"), "{out:#?}");
-    assert!(out.iter().any(|r| r.contains("│ ❯ messag")), "{out:#?}");
+    assert!(out.iter().any(|r| r.contains("│ ❯")), "{out:#?}");
     let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
     let pad = " ".repeat(12);
     let want = [

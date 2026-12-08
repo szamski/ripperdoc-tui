@@ -16,7 +16,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Clear, Paragraph},
 };
-use rip_proto::{EventKind, is_whole};
+use rip_proto::{Event, EventKind, is_whole};
 use std::{
     io::Write,
     process::{Command, Stdio},
@@ -36,6 +36,11 @@ pub(super) struct Viewer {
     total: usize,
     h: usize,
     pub note: String,
+    /// What the layer draws instead of `text` (which is then what `y` copies): the events of an
+    /// agent's work, laid out as the conversation lays out agent work (`chat::agent_rows`), with
+    /// the rows kept for the width they were made for.
+    pub src: Option<Vec<Event>>,
+    rich: Option<(usize, Vec<Line<'static>>)>,
 }
 
 impl Viewer {
@@ -47,7 +52,14 @@ impl Viewer {
             total: 0,
             h: 10,
             note: String::new(),
+            src: None,
+            rich: None,
         }
+    }
+
+    /// New contents: the text, and the agent's work to draw instead of it (`None`: draw the text).
+    pub fn show(&mut self, text: String, src: Option<Vec<Event>>) {
+        (self.text, self.src, self.rich) = (text, src, None);
     }
 
     fn max(&self) -> usize {
@@ -187,6 +199,7 @@ impl App {
             self.limits.clone(),
             self.eco,
         )));
+        self.fetch_usage_history();
     }
 
     /// The tool calls and results of the turn that holds line `at` of the transcript (the last
@@ -293,24 +306,42 @@ impl App {
         let w = area.width as usize;
         match self.overlay.take() {
             Some(Overlay::Viewer(mut v)) => {
-                let rows = rows_of(&v.text, w.saturating_sub(2));
-                (v.total, v.h) = (rows.len(), body.height as usize);
-                v.top = v.top.min(v.max());
+                let inner = w.saturating_sub(2);
+                let shown: Vec<Line> = if let Some(src) = &v.src {
+                    if v.rich.as_ref().is_none_or(|(rw, _)| *rw != inner) {
+                        v.rich = Some((inner, super::chat::agent_rows(src, inner)));
+                    }
+                    let rows = v.rich.as_ref().map_or(&[][..], |(_, r)| r);
+                    (v.total, v.h) = (rows.len(), body.height as usize);
+                    v.top = v.top.min(v.max());
+                    rows.iter()
+                        .skip(v.top)
+                        .take(v.h)
+                        .map(|l| {
+                            let mut spans = vec![Span::raw(" ")];
+                            spans.extend(l.spans.iter().cloned());
+                            Line::from(spans).style(l.style)
+                        })
+                        .collect()
+                } else {
+                    let rows = rows_of(&v.text, inner);
+                    (v.total, v.h) = (rows.len(), body.height as usize);
+                    v.top = v.top.min(v.max());
+                    rows.into_iter()
+                        .skip(v.top)
+                        .take(v.h)
+                        .map(|(head, t)| {
+                            let st = if head {
+                                th::SECONDARY.fg().bold()
+                            } else {
+                                th::TEXT.fg()
+                            };
+                            Line::from(vec![Span::raw(" "), Span::styled(t, st)])
+                        })
+                        .collect()
+                };
                 let right = format!("{}/{}", (v.top + v.h).min(v.total), v.total);
                 head_row(f, self, head, &v.title, &right);
-                let shown: Vec<Line> = rows
-                    .into_iter()
-                    .skip(v.top)
-                    .take(v.h)
-                    .map(|(head, t)| {
-                        let st = if head {
-                            th::SECONDARY.fg().bold()
-                        } else {
-                            th::TEXT.fg()
-                        };
-                        Line::from(vec![Span::raw(" "), Span::styled(t, st)])
-                    })
-                    .collect();
                 f.render_widget(Paragraph::new(shown), body);
                 let line = if v.note.is_empty() {
                     foot_hints(&[("Esc", "close"), ("↑↓", "scroll"), ("y", "copy")], w)

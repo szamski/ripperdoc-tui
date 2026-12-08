@@ -330,7 +330,6 @@ pub struct Theme(u8);
 impl Theme {
     /// The colours of the terminal emulator.
     pub const Terminal: Theme = Theme(0);
-    #[allow(dead_code)]
     pub const Cyberpunk: Theme = Theme(14);
 
     /// The position in `NAMES`.
@@ -377,8 +376,7 @@ pub fn set_theme(setting: &str) {
     );
 }
 
-/// Runs `f` with `t` whatever the setting says (tests).
-#[cfg(test)]
+/// Runs `f` with `t` whatever the setting says (tests, the logo's brand colours).
 pub fn scoped<R>(t: Theme, f: impl FnOnce() -> R) -> R {
     let before = FORCED.replace(Some(t));
     let out = f();
@@ -586,6 +584,22 @@ pub const RUNNING: Role = Role::pure(Slot::Running);
 /// Inline code and what is code-like.
 pub const CODE: Role = Role::pure(Slot::Code);
 pub const PATH: Role = Role::pure(Slot::Path);
+
+/// The ground of an added (`add`) or removed line of a diff: its state colour faded into the
+/// ground, so text stays readable on it in every theme (Grok Build's `diff_insert_bg` /
+/// `diff_delete_bg`). `terminal` has no fill (see `diff_line`).
+pub fn diff_bg(add: bool) -> Role {
+    (if add { OK } else { ERROR }).blend(BG, 0.80)
+}
+
+/// The text of an added or removed line: plain text on `diff_bg` in the RGB themes; in `terminal`,
+/// which keeps its own ground, the line's state colour itself (Grok Build `diff_uses_line_fg`).
+pub fn diff_line(add: bool) -> Style {
+    match theme() {
+        Theme::Terminal => (if add { OK } else { ERROR }).fg(),
+        _ => TEXT.on(diff_bg(add)),
+    }
+}
 
 impl Rgb {
     /// `t` of the way from `self` to `to` (0 = self, 1 = to).
@@ -859,10 +873,20 @@ pub fn hover(line: Line<'static>) -> Line<'static> {
     }
 }
 
-/// The pointer is over the cells of `area`: the `HOVER` surface under them, except where the selection
+// The pointer over a target looks different by what the target is, as in Grok Build
+// (`xai-grok-pager/src/views/{dock/mod.rs, dashboard/{chrome,render}.rs, turn_status.rs}`, Apache-2.0):
+// a row of a list is lifted across its width (`hover`, `hover_row`); a text button or a link
+// brightens and is underlined (`hover_text`); a chip of the header gets a pill, a space wider than
+// the chip on each side (`hover_pill`); `[stop]` turns red by itself (`status`). Which one a hit
+// area gets is `feel::hover_look`.
+
+/// A pass over the cells the pointer is on, painted into the frame once it is drawn.
+pub type Look = fn(&mut Buffer, Rect);
+
+/// A list row under the pointer: the `HOVER` surface across `area`, except where the selection
 /// already is (it stays the stronger). Without surfaces (`terminal`) the plain text under it turns
 /// the accent (a status colour stays what it is).
-pub fn hover_cells(buf: &mut Buffer, area: Rect) {
+pub fn hover_row(buf: &mut Buffer, area: Rect) {
     if !theme().has_surfaces() {
         let accent = ACCENT.color();
         for y in area.top()..area.bottom() {
@@ -882,6 +906,47 @@ pub fn hover_cells(buf: &mut Buffer, area: Rect) {
             }
         }
     }
+}
+
+/// A text button or a link under the pointer: what is written there is underlined, and the quiet
+/// greys turn to the text colour (a status colour stays what it is). Blanks are left alone, so the
+/// underline does not run over the gaps of a label.
+pub fn hover_text(buf: &mut Buffer, area: Rect) {
+    let quiet = [MUTED.color(), FAINT.color(), SECONDARY.color(), DIM.color()];
+    let (text, accent) = (TEXT.color(), ACCENT.color());
+    let surfaces = theme().has_surfaces();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let Some(cell) = buf
+                .cell_mut((x, y))
+                .filter(|c| !c.symbol().trim().is_empty())
+            else {
+                continue;
+            };
+            if cell.fg != Color::Reset && quiet.contains(&cell.fg) {
+                cell.set_fg(text);
+            } else if cell.fg == Color::Reset && !surfaces {
+                cell.set_fg(accent);
+            }
+            cell.modifier.remove(Modifier::DIM);
+            cell.modifier.insert(Modifier::UNDERLINED);
+        }
+    }
+}
+
+/// A chip of the header under the pointer: the `HOVER` surface behind it, a space wider than the
+/// chip on each side (a pill). Without surfaces (`terminal`) it is a link.
+pub fn hover_pill(buf: &mut Buffer, area: Rect) {
+    if !theme().has_surfaces() {
+        return hover_text(buf, area);
+    }
+    let wide = Rect::new(
+        area.x.saturating_sub(1),
+        area.y,
+        area.width + 2,
+        area.height,
+    );
+    hover_row(buf, wide.intersection(buf.area));
 }
 
 /// Text selected with the pointer: the `HILITE` surface behind it; without surfaces (`terminal`)

@@ -169,7 +169,7 @@ fn with_one_thread_it_says_so_and_on_home_it_lists_what_works() {
     a.current = None;
     let screen = render(&mut a, 120, 30);
     let side = left(&screen, 30);
-    assert!(!side.contains("Threads"), "{side}");
+    assert!(!side.contains("Current"), "{side}");
     assert!(
         side.contains("Active") && side.contains("fix login"),
         "{side}"
@@ -329,7 +329,153 @@ fn a_click_on_a_row_opens_that_thread_and_the_rows_are_named_targets() {
     assert_eq!(a.current.as_deref(), Some(C1));
     let side = left(&render(&mut a, 120, 30), 30);
     assert!(side.contains("refactor parser"), "the family stays: {side}");
-    assert_eq!(a.side.drawn.len(), 7);
+    assert_eq!(
+        a.side.drawn.len(),
+        8,
+        "the header, two sections and five rows"
+    );
+}
+
+/// The open thread P with `working` children at work and `quiet` idle ones after them.
+fn crowd(working: usize, quiet: usize) -> (App, UnixListener) {
+    let (mut a, l) = app();
+    a.now_ms = Some(NOW + 3_600_000);
+    open(&mut a, P, State::Running);
+    a.upsert(thread(P, State::Running, "audit", NOW));
+    for i in 0..working {
+        a.upsert(child(
+            &format!("a1{i:06}-1"),
+            P,
+            State::Running,
+            &format!("busy {i}"),
+        ));
+    }
+    for i in 0..quiet {
+        a.upsert(child(
+            &format!("a2{i:06}-1"),
+            P,
+            State::Idle,
+            &format!("quiet {i}"),
+        ));
+    }
+    a.side_track(false);
+    a.side.shown = true;
+    a.side.manual = true;
+    (a, l)
+}
+
+#[test]
+fn a_crowd_folds_its_quiet_threads_and_a_click_lists_them_and_a_header_folds_the_section() {
+    let (mut a, _l) = crowd(6, 6);
+    let side = left(&render(&mut a, 120, 40), 30);
+    // The header counts them, the section too; eight are listed, what works among them.
+    assert!(
+        side.contains("Threads") && side.contains("Current 13"),
+        "{side}"
+    );
+    assert!(
+        side.contains("busy 5") && side.contains("quiet 0"),
+        "{side}"
+    );
+    assert!(
+        !side.contains("quiet 1") && side.contains("5 more"),
+        "{side}"
+    );
+    // The row is a target, named for review mode; a click lists the rest, another folds them again
+    // with the cursor on the row.
+    let (r, h) = a.hit_named("side-section:1").expect("the overflow row");
+    assert!(matches!(h, Hit::SideHead(_)));
+    click(&mut a, Position::new(r.x + 3, r.y));
+    let side = left(&render(&mut a, 120, 40), 30);
+    assert!(
+        side.contains("quiet 5") && side.contains("show fewer"),
+        "{side}"
+    );
+    let (r, _) = a.hit_named("side-section:1").unwrap();
+    click(&mut a, Position::new(r.x + 3, r.y));
+    let side = left(&render(&mut a, 120, 40), 30);
+    assert!(
+        !side.contains("quiet 5") && side.contains("5 more"),
+        "{side}"
+    );
+    // A click on a section's header folds it (its count stays), another opens it.
+    let (r, _) = a.hit_named("side-section").expect("the header");
+    click(&mut a, Position::new(r.x + 3, r.y));
+    let side = left(&render(&mut a, 120, 40), 30);
+    assert!(
+        side.contains("Current 13") && !side.contains("busy 0"),
+        "{side}"
+    );
+    click(&mut a, Position::new(r.x + 3, r.y));
+    assert!(left(&render(&mut a, 120, 40), 30).contains("busy 0"));
+}
+
+#[test]
+fn what_works_or_leads_to_the_open_thread_is_never_folded_and_one_quiet_row_is_listed() {
+    // Nine at work: all listed past the cap of eight; nothing to fold.
+    let (mut a, _l) = crowd(9, 0);
+    let side = left(&render(&mut a, 120, 40), 30);
+    assert!(side.contains("busy 8") && !side.contains("more"), "{side}");
+    // One quiet row past the cap is not worth a row of its own.
+    let (mut a, _l) = crowd(8, 1);
+    let side = left(&render(&mut a, 120, 40), 30);
+    assert!(side.contains("quiet 0") && !side.contains("more"), "{side}");
+    // The open thread is listed wherever it is: it is on the way, and a quiet one.
+    let (mut a, _l) = crowd(0, 12);
+    a.current = Some("a2000011-1".into());
+    let side = left(&render(&mut a, 120, 60), 30);
+    assert!(side.contains("quiet 11"), "{side}");
+}
+
+#[test]
+fn with_nothing_to_list_it_has_a_header_and_says_what_goes_there() {
+    let (mut a, _l) = app();
+    a.screen = Screen::Home;
+    a.side.shown = true;
+    a.side.manual = true;
+    let side = left(&render(&mut a, 120, 30), 30);
+    assert!(side.contains("Threads"), "{side}");
+    assert!(
+        side.contains("No threads yet.") && side.contains("are listed here."),
+        "{side}"
+    );
+}
+
+#[test]
+fn a_row_is_barred_on_both_lines_and_lifted_across_the_width_by_the_cursor_and_less_by_the_pointer()
+{
+    let (mut a, _l) = family();
+    let screen = render(&mut a, 120, 30);
+    let side = left(&screen, 30);
+    // The open thread (selected while the keys are not the column's): its bar on the title and the
+    // line under it; the rest have none.
+    let rows: Vec<&str> = side.lines().collect();
+    let at = rows
+        .iter()
+        .position(|l| l.contains("refactor parser"))
+        .unwrap();
+    assert!(
+        rows[at].starts_with(" ┃") && rows[at + 1].starts_with(" ┃"),
+        "{side}"
+    );
+    assert!(!rows[at + 2].starts_with(" ┃"), "{side}");
+    // With surfaces the lift is the whole width, the pointer's row has the lighter surface.
+    let t = th::Theme::by_name("groknight").unwrap();
+    a.hover = a.hit_named("side:1").map(|(_, h)| h);
+    let buf = th::scoped(t, || {
+        (
+            draw(&mut a, 120, 30),
+            th::HILITE.bg_color(),
+            th::HOVER.bg_color(),
+        )
+    });
+    let (buf, hilite, hover) = buf;
+    let (r0, _) = a.hit_named("side").unwrap();
+    let (r1, _) = a.hit_named("side:1").unwrap();
+    for x in [0, 1, 14, 28] {
+        assert_eq!(buf[(x, r0.y)].bg, hilite, "{x}");
+        assert_eq!(buf[(x, r1.y)].bg, hover, "{x}");
+    }
 }
 
 #[test]

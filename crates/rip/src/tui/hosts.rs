@@ -109,7 +109,8 @@ pub(super) fn scope_msg(host: &str, m: Msg) -> Msg {
         | Msg::Tail(..)
         | Msg::Drawer(_)
         | Msg::Note(_)
-        | Msg::Panel(_)) => m,
+        | Msg::Panel(_)
+        | Msg::History(..)) => m,
     }
 }
 

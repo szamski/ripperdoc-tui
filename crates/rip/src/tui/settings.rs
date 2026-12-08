@@ -232,7 +232,7 @@ pub const ROWS: [Row; 24] = [
         name: "Eco estimate",
         kind: Kind::Choice(ON_OFF),
         default: "on",
-        tip: "Energy estimate (~3 Wh) in the header, where the model is known.",
+        tip: "Energy estimate (↯ 3 Wh) in the header, where the model is known.",
     },
     Row {
         section: "Usage",

@@ -646,6 +646,16 @@ impl Conn {
         )?)
     }
 
+    /// Usage over time: days, the last 24 hours, models and limit-window samples.
+    pub fn usage_history(
+        &mut self,
+        p: &rip_proto::usage::HistoryParams,
+    ) -> Result<rip_proto::usage::History> {
+        Ok(serde_json::from_value(
+            self.call("usage.history", serde_json::to_value(p)?)?,
+        )?)
+    }
+
     /// Accepts any unique id prefix.
     pub fn resolve(&mut self, prefix: &str) -> Result<String> {
         let mut hits = self

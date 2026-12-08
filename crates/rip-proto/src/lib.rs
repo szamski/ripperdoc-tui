@@ -8,6 +8,7 @@ pub mod panel;
 pub mod routine;
 pub mod rules;
 pub mod term;
+pub mod usage;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -54,10 +54,12 @@ pub enum Icon {
     Chevron,
     /// An expanded one (`glyphs::chevron_down`).
     ChevronDown,
+    /// The energy estimate: a lightning bolt.
+    Energy,
 }
 
 #[cfg(test)]
-const ALL: [Icon; 22] = [
+const ALL: [Icon; 23] = [
     Icon::Prompt,
     Icon::Branch,
     Icon::Agent,
@@ -80,6 +82,7 @@ const ALL: [Icon; 22] = [
     Icon::Select,
     Icon::Chevron,
     Icon::ChevronDown,
+    Icon::Energy,
 ];
 
 /// `(nerd, unicode, ascii, width)`. Every variant must be at most `width` columns wide (a test
@@ -108,6 +111,8 @@ fn def(i: Icon) -> (&'static str, &'static str, &'static str, usize) {
         Icon::Select => ("❯", "❯", ">", 1),
         Icon::Chevron => ("\u{f054}", "›", ">", 1),
         Icon::ChevronDown => ("\u{f078}", "⌄", "v", 1),
+        // `↯` is one column in every terminal font; `⚡` is an emoji that takes two in some.
+        Icon::Energy => ("\u{f0e7}", "↯", "~", 1),
     }
 }
 

@@ -2,7 +2,15 @@
 //! with `Open in editor`, the git branch of its directory, `Changes +N −M` (a click opens the diff
 //! view, `/diff`), and under them the subagents of the thread: state, task, time, the last thing
 //! each did. Enter or a click on an agent opens what it did, read-only and live, in a text layer
-//! (`viewer`); Esc closes it.
+//! (`viewer`) laid out like the conversation (`chat::agent_rows`); Esc closes it.
+//!
+//! The list of agents is bounded, as Grok Build's dock bounds its subagents
+//! (`xai-grok-pager/src/views/dock/mod.rs`, Apache-2.0: a header per group, `show N more`, a band
+//! that scrolls): the running ones come first, two lines each, at most `SHOWN` until `+N more` is
+//! opened; the finished ones are a group of their own (`Finished N`, one line each, a click folds
+//! it), open by itself when there are few of them or nothing runs. Both the group header and the
+//! overflow row can be reached with the keys and the pointer; what does not fit the card scrolls
+//! (↑↓, the wheel).
 //!
 //! The card is drawn on the raised surface over the empty margin of a wide terminal: the
 //! conversation column is narrowed to make room (`panel_split`), and below `MIN` columns there is
@@ -27,14 +35,14 @@ use super::{
     icons::{Icon, icon},
     layout::{self, RowState},
     theme as th,
-    tools::{self, Child, Status, Sub},
+    tools::{self, Status, Sub},
     ui::{clip, hints},
     viewer::Viewer,
 };
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
-    layout::Rect,
+    layout::{Position, Rect},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear},
 };
@@ -44,7 +52,7 @@ use rip_proto::{
 };
 use serde_json::json;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     process::{Command, Stdio},
     sync::OnceLock,
     time::{Duration, Instant},
@@ -69,13 +77,40 @@ const TERMINAL: [&str; 9] = [
     "vi", "vim", "nvim", "nano", "emacs", "hx", "micro", "pico", "ed",
 ];
 
+/// Agents listed before `+N more`, per group; finished agents fold by themselves above `FEW`.
+const SHOWN: usize = 4;
+const FEW: usize = 3;
+/// The most lines the list of agents takes in the card, and the rows a wheel notch moves.
+const LIST_MAX: usize = 16;
+const STEP: usize = 3;
+
 /// What a click on the card does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Act {
     Editor,
     Changes,
-    /// The agent in row `n` of the card.
-    Agent(usize),
+    /// The row `n` of what the keys reach in the list of agents (see `Nav`).
+    Row(usize),
+}
+
+/// What makes the lines of a row of the list once its look is known.
+type Make<'a> = &'a dyn Fn(RowState) -> Vec<Line<'static>>;
+
+/// The two groups of the list.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Group {
+    Running,
+    Done,
+}
+
+/// A row of the list of agents the keys and the pointer reach.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Nav {
+    Agent(String),
+    /// The header of the finished agents: folds them.
+    Head,
+    /// `+N more` (opens the group) or `show fewer`.
+    More(Group),
 }
 
 /// An answer of a helper thread.
@@ -118,8 +153,18 @@ pub(super) struct Panel {
     /// Where the card was drawn (empty while it is not), and what the area had at the last frame.
     pub(super) rect: Rect,
     room: u16,
-    /// The agents of the rows drawn, in order.
-    rows: Vec<String>,
+    /// The rows of the list drawn, in order.
+    rows: Vec<Nav>,
+    /// Groups opened past `SHOWN` (running, finished); the finished group as the person left it
+    /// (`None`: as the count says); the first line of the list in view, and whether the wheel
+    /// moved it (it then does not follow the cursor); where the cursor goes at the next draw.
+    more: [bool; 2],
+    done_open: Option<bool>,
+    /// What `done_open` is without the person's word, as of the last draw.
+    done_by_default: bool,
+    top: usize,
+    free: bool,
+    reseat: Option<Nav>,
     git: HashMap<String, GitInfo>,
     asking: bool,
     again: bool,
@@ -242,15 +287,97 @@ fn transcript(lines: &[AgentLine], skipped: bool) -> String {
     out
 }
 
-/// What the stream has of an agent whose own work does not come through it: its tool calls.
-fn calls(children: &[Child]) -> String {
-    let mut out =
-        String::from("The text of this agent is not in the stream; these are its tool calls.\n\n");
-    for c in children {
-        if c.failed {
-            out.push_str(&format!("    ✕ {}\n", c.text));
-        } else {
-            out.push_str(&format!("▸ {}\n", c.text));
+/// What the stream has of an agent whose own work does not come through it: its tool calls (and
+/// their results), as events with no parent so that the conversation's rows draw them.
+fn call_events(evs: &[Event], agent: &str) -> Vec<Event> {
+    let note = Event {
+        thread: String::new(),
+        seq: 0,
+        ts: 0,
+        kind: EventKind::Info,
+        payload: json!({"message": "The text of this agent is not in the stream; these are its tool calls."}),
+    };
+    std::iter::once(note)
+        .chain(
+            evs.iter()
+                .filter(|e| {
+                    matches!(e.kind, EventKind::ToolCall | EventKind::ToolResult)
+                        && e.payload["parent"] == agent
+                })
+                .map(|e| {
+                    let mut e = e.clone();
+                    if let Some(p) = e.payload.as_object_mut() {
+                        p.remove("parent");
+                    }
+                    e
+                }),
+        )
+        .collect()
+}
+
+/// The plain text of `call_events`, what the layer copies.
+fn calls(evs: &[Event]) -> String {
+    let mut out = String::new();
+    for e in evs {
+        match e.kind {
+            EventKind::Info => {
+                out.push_str(&format!("{}\n\n", super::ui::flat(&e.payload["message"])))
+            }
+            EventKind::ToolCall => out.push_str(&format!(
+                "▸ {}  {}\n",
+                super::ui::flat(&e.payload["name"]),
+                super::ui::brief(&e.payload["input"]).replace('\n', " ")
+            )),
+            _ => {
+                let bad = e.payload["is_error"] == true;
+                let body = super::ui::flat(&e.payload["content"]);
+                let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+                out.push_str(&format!("    {}{}\n", if bad { "✕ " } else { "" }, first));
+            }
+        }
+    }
+    out
+}
+
+/// A transcript read from its file as the events the conversation's rows are made of: the prompt a
+/// message of the user, the text a message of the agent, a tool a call and the result after it
+/// (they come in the order the calls were made).
+fn tail_events(thread: &str, lines: &[AgentLine], skipped: bool) -> Vec<Event> {
+    let mut out: Vec<Event> = vec![];
+    let mut waiting: VecDeque<String> = VecDeque::new();
+    let mut push = |kind, payload| {
+        out.push(Event {
+            thread: thread.into(),
+            seq: out.len() as u64 + 1,
+            ts: 0,
+            kind,
+            payload,
+        })
+    };
+    if skipped {
+        push(
+            EventKind::Info,
+            json!({"message": "Earlier work is not shown, the transcript is long."}),
+        );
+    }
+    for (n, l) in lines.iter().enumerate() {
+        match l.kind.as_str() {
+            "prompt" => push(EventKind::UserMsg, json!({"text": l.text})),
+            "text" => push(EventKind::AgentText, json!({"text": l.text, "whole": true})),
+            "tool" => {
+                let id = format!("t{n}");
+                waiting.push_back(id.clone());
+                // `brief` finds the argument under `command`.
+                push(
+                    EventKind::ToolCall,
+                    json!({"id": id, "name": l.name, "input": {"command": l.text}}),
+                );
+            }
+            kind => push(
+                EventKind::ToolResult,
+                json!({"id": waiting.pop_front().unwrap_or_default(), "content": l.text,
+                    "is_error": kind == "error"}),
+            ),
         }
     }
     out
@@ -336,6 +463,153 @@ impl App {
     }
 
     // ---- drawing -----------------------------------------------------------------------------
+
+    /// The lines of one agent: running, two (what it is and the last thing it did); finished, one.
+    fn agent_row(&self, s: &Sub, now: i64, w: usize, st: RowState) -> Vec<Line<'static>> {
+        let running = s.status() == Status::Running;
+        let glyph = match s.status() {
+            Status::Running => layout::spinner_span(self.tick),
+            Status::Done => Span::styled(icon(Icon::Check), th::OK.fg()),
+            Status::Failed => Span::styled(icon(Icon::Cross), th::ERROR.fg()),
+            Status::Stopped => Span::styled(icon(Icon::Paused), th::FAINT.fg()),
+        };
+        let time = duration(Duration::from_secs(s.secs(now)));
+        let desc = if running {
+            th::TEXT.fg()
+        } else {
+            th::SECONDARY.fg()
+        };
+        let mut lines = vec![layout::selectable(
+            vec![glyph, Span::raw(" "), Span::styled(s.desc.clone(), desc)],
+            vec![Span::styled(time, th::MUTED.fg())],
+            w,
+            1,
+            st,
+        )];
+        if !running {
+            return lines;
+        }
+        let last = s.children.last().map_or_else(
+            // A background agent's tools are not in the stream: its view has them.
+            || {
+                if s.output.is_some() {
+                    "in the background"
+                } else {
+                    "working…"
+                }
+                .to_string()
+            },
+            |c| c.text.replace('\n', " "),
+        );
+        // The marker of the cursor is on the first line only.
+        let under = layout::selectable(
+            vec![Span::raw("  "), Span::styled(last, th::MUTED.fg())],
+            vec![],
+            w,
+            1,
+            RowState::Rest,
+        );
+        lines.push(match st {
+            RowState::Selected => th::lift(under),
+            RowState::Hover => th::hover(under),
+            RowState::Rest => under,
+        });
+        lines
+    }
+
+    /// The list of agents as lines, each with the row of `panel.rows` it belongs to (`None`: none),
+    /// and `panel.rows` itself: the running agents, then the finished ones under their header.
+    fn agent_lines(
+        &mut self,
+        agents: &[(String, Sub)],
+        now: i64,
+        w: usize,
+    ) -> Vec<(Line<'static>, Option<usize>)> {
+        let (run, done): (Vec<_>, Vec<_>) = agents
+            .iter()
+            .partition(|(_, s)| s.status() == Status::Running);
+        self.panel.done_by_default = run.is_empty() || done.len() <= FEW;
+        let done_open = self.panel.done_open.unwrap_or(self.panel.done_by_default);
+        let (hover, focus, sel) = (self.hover, self.panel.focus, self.panel.sel);
+        let state = |i: usize| {
+            if focus && i == sel {
+                RowState::Selected
+            } else if hover == Some(Hit::Panel(Act::Row(i))) {
+                RowState::Hover
+            } else {
+                RowState::Rest
+            }
+        };
+        let (mut rows, mut out) = (vec![], vec![]);
+        let mut add = |nav: Nav, make: Make| {
+            let i = rows.len();
+            out.extend(make(state(i)).into_iter().map(|l| (l, Some(i))));
+            rows.push(nav);
+        };
+        let more = |add: &mut dyn FnMut(Nav, Make), g: Group, n: usize, open: bool| {
+            let text = if open {
+                "show fewer".to_string()
+            } else {
+                format!("+{} more", n - SHOWN)
+            };
+            add(Nav::More(g), &|st| {
+                vec![layout::selectable(
+                    vec![Span::raw("  "), Span::styled(text.clone(), th::MUTED.fg())],
+                    vec![],
+                    w,
+                    1,
+                    st,
+                )]
+            });
+        };
+        let cap = |g: Group, n: usize| {
+            if self.panel.more[g as usize] {
+                n
+            } else {
+                n.min(SHOWN)
+            }
+        };
+        for (id, s) in run.iter().take(cap(Group::Running, run.len())) {
+            add(Nav::Agent(id.clone()), &|st| self.agent_row(s, now, w, st));
+        }
+        if run.len() > SHOWN {
+            more(&mut add, Group::Running, run.len(), self.panel.more[0]);
+        }
+        if !done.is_empty() {
+            let (chevron, n) = (
+                if done_open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::Chevron
+                },
+                done.len(),
+            );
+            add(Nav::Head, &|st| {
+                vec![layout::selectable(
+                    vec![
+                        Span::styled(icon(chevron), th::MUTED.fg()),
+                        Span::raw(" "),
+                        Span::styled("Finished", th::MUTED.fg().bold()),
+                        Span::styled(format!(" {n}"), th::FAINT.fg()),
+                    ],
+                    vec![],
+                    w,
+                    1,
+                    st,
+                )]
+            });
+            if done_open {
+                for (id, s) in done.iter().take(cap(Group::Done, n)) {
+                    add(Nav::Agent(id.clone()), &|st| self.agent_row(s, now, w, st));
+                }
+                if n > SHOWN {
+                    more(&mut add, Group::Done, n, self.panel.more[1]);
+                }
+            }
+        }
+        self.panel.rows = rows;
+        out
+    }
 
     /// The card, beside the transcript that `draw_thread` just drew in `main`.
     pub(super) fn draw_panel(&mut self, f: &mut Frame, main: Rect) {
@@ -433,9 +707,13 @@ impl App {
                 Some(Act::Changes),
             ));
         }
-        // The agents: two lines each, as many as the height has room for.
+        // The agents: a bounded list (see the module doc), scrolled when it does not fit.
         let used: usize = body.iter().map(|(l, _)| l.len()).sum();
-        let room = usize::from(chat.height).saturating_sub(used + 2 + 3);
+        // What the list leaves out: the borders, its rule and header, and the hints.
+        let keep = 2 + 2 + if self.panel.focus { 2 } else { 0 };
+        let room = usize::from(chat.height)
+            .saturating_sub(used + keep)
+            .min(LIST_MAX);
         self.panel.rows.clear();
         if !agents.is_empty() && room >= 2 {
             body.push((vec![rule()], None));
@@ -443,11 +721,38 @@ impl App {
                 .iter()
                 .filter(|(_, s)| s.status() == Status::Running)
                 .count();
-            let head = if running > 0 {
+            let mut all = self.agent_lines(&agents, now, inner_w);
+            if let Some(n) = self.panel.reseat.take()
+                && let Some(at) = self.panel.rows.iter().position(|r| *r == n)
+            {
+                self.panel.sel = at;
+                all = self.agent_lines(&agents, now, inner_w);
+            }
+            // One line of the room says what is below when the list does not fit.
+            let view = if all.len() > room { room - 1 } else { room };
+            let mut top = self.panel.top.min(all.len().saturating_sub(view));
+            if self.panel.focus && !self.panel.free {
+                let sel = Some(self.panel.sel);
+                if let (Some(first), Some(last)) = (
+                    all.iter().position(|(_, n)| *n == sel),
+                    all.iter().rposition(|(_, n)| *n == sel),
+                ) {
+                    if first < top {
+                        top = first;
+                    } else if last >= top + view {
+                        top = last + 1 - view;
+                    }
+                }
+            }
+            self.panel.top = top;
+            let mut head = if running > 0 {
                 format!("Agents · {running} running")
             } else {
-                "Agents".to_string()
+                format!("Agents · {}", agents.len())
             };
+            if top > 0 {
+                head.push_str(&format!(" · ↑ {top}"));
+            }
             body.push((
                 vec![Line::from(vec![
                     Span::raw(" "),
@@ -455,62 +760,20 @@ impl App {
                 ])],
                 None,
             ));
-            let shown = agents.len().min((room.saturating_sub(1)) / 2);
-            for (i, (id, s)) in agents.iter().take(shown).enumerate() {
-                self.panel.rows.push(id.clone());
-                let st = state_of(&self.panel, self.hover, Act::Agent(i), i == self.panel.sel);
-                let glyph = match s.status() {
-                    Status::Running => layout::spinner_span(self.tick),
-                    Status::Done => Span::styled(icon(Icon::Check), th::OK.fg()),
-                    Status::Failed => Span::styled(icon(Icon::Cross), th::ERROR.fg()),
-                    Status::Stopped => Span::styled(icon(Icon::Paused), th::FAINT.fg()),
-                };
-                let time = duration(Duration::from_secs(s.secs(now)));
-                let desc = if s.status() == Status::Running {
-                    th::TEXT.fg()
-                } else {
-                    th::SECONDARY.fg()
-                };
-                let mut lines = vec![row(
-                    vec![glyph, Span::raw(" "), Span::styled(s.desc.clone(), desc)],
-                    vec![Span::styled(time, th::MUTED.fg())],
-                    st,
-                )];
-                let last = s.children.last().map_or_else(
-                    // A background agent's tools are not in the stream: its view has them.
-                    || {
-                        (s.status() == Status::Running).then(|| {
-                            if s.output.is_some() {
-                                "in the background"
-                            } else {
-                                "working…"
-                            }
-                            .to_string()
-                        })
-                    },
-                    |c| Some(c.text.replace('\n', " ")),
-                );
-                if let Some(text) = last {
-                    // The marker of the cursor is on the first line only.
-                    let under = row(
-                        vec![Span::raw("  "), Span::styled(text, th::MUTED.fg())],
-                        vec![],
-                        RowState::Rest,
-                    );
-                    lines.push(match st {
-                        RowState::Selected => th::lift(under),
-                        RowState::Hover => th::hover(under),
-                        RowState::Rest => under,
-                    });
+            let below = all.len().saturating_sub(top + view);
+            let mut group: Vec<(Vec<Line<'static>>, Option<Act>)> = vec![];
+            for (line, nav) in all.into_iter().skip(top).take(view) {
+                match group.last_mut() {
+                    Some((lines, act)) if nav.is_some() && *act == nav.map(Act::Row) => {
+                        lines.push(line)
+                    }
+                    _ => group.push((vec![line], nav.map(Act::Row))),
                 }
-                body.push((lines, Some(Act::Agent(i))));
             }
-            if agents.len() > shown {
+            body.append(&mut group);
+            if below > 0 {
                 body.push((
-                    vec![Line::styled(
-                        format!("   +{} more", agents.len() - shown),
-                        th::FAINT.fg(),
-                    )],
+                    vec![Line::styled(format!("   ↓ {below} more"), th::FAINT.fg())],
                     None,
                 ));
             }
@@ -605,12 +868,16 @@ impl App {
             return false;
         }
         let last = self.panel.rows.len().saturating_sub(1);
+        // The cursor moved: the list follows it again.
+        self.panel.free = false;
         match k.code {
             KeyCode::Up => self.panel.sel = self.panel.sel.saturating_sub(1),
             KeyCode::Down => self.panel.sel = (self.panel.sel + 1).min(last),
+            KeyCode::PageUp => self.panel.sel = self.panel.sel.saturating_sub(5),
+            KeyCode::PageDown => self.panel.sel = (self.panel.sel + 5).min(last),
             KeyCode::Home => self.panel.sel = 0,
             KeyCode::End => self.panel.sel = last,
-            KeyCode::Enter => self.open_agent(self.panel.sel),
+            KeyCode::Enter => self.panel_act(Act::Row(self.panel.sel)),
             KeyCode::Esc => self.panel.focus = false,
             // What is typed goes to the prompt.
             _ => {
@@ -621,13 +888,45 @@ impl App {
         true
     }
 
+    /// The wheel over the card scrolls the list of agents; `false`: the pointer is elsewhere.
+    pub(super) fn panel_wheel(&mut self, at: Position, up: bool) -> bool {
+        let p = &mut self.panel;
+        if p.rect.width == 0 || !p.rect.contains(at) {
+            return false;
+        }
+        p.top = if up {
+            p.top.saturating_sub(STEP)
+        } else {
+            p.top + STEP
+        };
+        p.free = true;
+        true
+    }
+
     pub(super) fn panel_act(&mut self, act: Act) {
         match act {
             Act::Editor => self.open_editor(),
             Act::Changes => self.open_diff(),
-            Act::Agent(i) => {
+            Act::Row(i) => {
                 self.panel.sel = i;
-                self.open_agent(i);
+                self.panel.free = false;
+                match self.panel.rows.get(i).cloned() {
+                    Some(Nav::Agent(_)) => self.open_agent(i),
+                    Some(Nav::Head) => {
+                        let p = &mut self.panel;
+                        let open = p.done_open.unwrap_or(p.done_by_default);
+                        p.done_open = Some(!open);
+                    }
+                    Some(Nav::More(g)) => {
+                        let open = &mut self.panel.more[g as usize];
+                        *open = !*open;
+                        // Closed again: the cursor goes with the row that took its place.
+                        if !*open {
+                            self.panel.reseat = Some(Nav::More(g));
+                        }
+                    }
+                    None => {}
+                }
             }
         }
     }
@@ -655,7 +954,8 @@ impl App {
     // ---- the view of an agent ----------------------------------------------------------------
 
     fn open_agent(&mut self, i: usize) {
-        let (Some(id), Some(thread)) = (self.panel.rows.get(i).cloned(), self.current.clone())
+        let (Some(Nav::Agent(id)), Some(thread)) =
+            (self.panel.rows.get(i).cloned(), self.current.clone())
         else {
             return;
         };
@@ -691,31 +991,30 @@ impl App {
     }
 
     /// The text of the open view, from what is known now, into the layer (staying at the end if it
-    /// was there).
+    /// was there). The layer draws the events it is made of, the text is what `y` copies.
     fn view_text(&mut self) {
-        let Some(agent) = self.panel.view.as_ref().map(|v| v.agent.clone()) else {
-            return;
-        };
-        let sub = self
-            .agents()
-            .into_iter()
-            .find(|(a, _)| *a == agent)
-            .map(|(_, s)| s);
         let Some(v) = &mut self.panel.view else {
             return;
         };
-        v.seen = self.events.get(&v.thread).map_or(0, Vec::len);
-        let text = match (&v.path, &v.err, v.lines.is_empty()) {
-            (Some(_), Some(e), true) => format!("The transcript cannot be read: {e}\n"),
-            (Some(_), _, true) => "Reading the transcript…\n".to_string(),
-            (Some(_), ..) => transcript(&v.lines, v.skipped),
-            (None, ..) => calls(sub.as_ref().map_or(&[][..], |s| &s.children)),
+        let evs = self.events.get(&v.thread).map_or(&[][..], Vec::as_slice);
+        v.seen = evs.len();
+        let (text, src) = match (&v.path, &v.err, v.lines.is_empty()) {
+            (Some(_), Some(e), true) => (format!("The transcript cannot be read: {e}\n"), None),
+            (Some(_), _, true) => ("Reading the transcript…\n".to_string(), None),
+            (Some(_), ..) => (
+                transcript(&v.lines, v.skipped),
+                Some(tail_events(&v.thread, &v.lines, v.skipped)),
+            ),
+            (None, ..) => {
+                let own = call_events(evs, &v.agent);
+                (calls(&own), Some(own))
+            }
         };
         if let Some(Overlay::Viewer(w)) = &mut self.overlay
             && w.title == v.title
         {
             let end = w.at_end();
-            w.text = text;
+            w.show(text, src);
             if end {
                 w.top = usize::MAX;
             }
@@ -1117,8 +1416,12 @@ mod tests {
     fn enter_on_an_agent_opens_what_it_did_and_esc_closes_it() {
         let (mut a, _l) = thread_with_agents();
         render(&mut a, 120, 40);
-        // Running agents come first, the newest of the finished after them.
-        assert_eq!(a.panel.rows, ["ag1", "ag3", "ag2"].map(String::from));
+        // Running agents come first, then the finished ones under their header (open: there are few).
+        let agent = |id: &str| Nav::Agent(id.into());
+        assert_eq!(
+            a.panel.rows,
+            [agent("ag1"), agent("ag3"), Nav::Head, agent("ag2")]
+        );
         alt_a(&mut a);
         press(&mut a, KeyCode::Down);
         press(&mut a, KeyCode::Up);
@@ -1151,9 +1454,9 @@ mod tests {
         render(&mut a, 120, 40);
         assert!(
             a.hit_named("panel:2")
-                .is_some_and(|(_, h)| h == Hit::Panel(Act::Agent(0)))
+                .is_some_and(|(_, h)| h == Hit::Panel(Act::Row(0)))
         );
-        a.panel_act(Act::Agent(0));
+        a.panel_act(Act::Row(0));
         assert!(matches!(a.overlay, Some(Overlay::Viewer(_))));
     }
 
@@ -1161,8 +1464,13 @@ mod tests {
     fn a_background_agent_is_read_from_its_transcript_as_the_answers_come() {
         let (mut a, _l) = thread_with_agents();
         render(&mut a, 120, 40);
-        let at = a.panel.rows.iter().position(|r| r == "ag3").unwrap();
-        a.panel_act(Act::Agent(at));
+        let at = a
+            .panel
+            .rows
+            .iter()
+            .position(|r| *r == Nav::Agent("ag3".into()))
+            .unwrap();
+        a.panel_act(Act::Row(at));
         let v = a.panel.view.as_ref().unwrap();
         assert_eq!(v.path.as_deref(), Some("/tmp/c/tasks/a3.output"));
         assert!(v.busy, "the first question is out");
@@ -1200,6 +1508,178 @@ mod tests {
         assert!(view_text(&a).contains("cannot be read: not there"));
         a.panel_poll();
         assert!(!a.panel.view.as_ref().unwrap().busy);
+    }
+
+    /// `running` agents at work and `done` finished ones, the newest last.
+    fn crowd(a: &mut App, running: usize, done: usize) {
+        let mut evs = vec![ev(T, 1, EventKind::UserMsg, json!({"text": "audit"}))];
+        let mut seq = 2;
+        for i in 0..done {
+            for p in [
+                json!({"id": format!("d{i}"), "status": "running", "description": format!("done {i}")}),
+                json!({"id": format!("d{i}"), "status": "completed", "duration_ms": 5_000}),
+            ] {
+                evs.push(ev(T, seq, EventKind::Task, p));
+                seq += 1;
+            }
+        }
+        for i in 0..running {
+            evs.push(ev(
+                T,
+                seq,
+                EventKind::Task,
+                json!({"id": format!("r{i}"), "status": "running", "description": format!("run {i}")}),
+            ));
+            seq += 1;
+        }
+        a.events.insert(T.into(), evs);
+    }
+
+    /// What the card shows (the columns of the screen from its left edge).
+    fn card(a: &mut App, w: u16, h: u16) -> String {
+        let screen = render(a, w, h);
+        screen
+            .lines()
+            .map(|l| l.chars().skip(a.panel.rect.x as usize).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn row_of(a: &App, nav: &Nav) -> usize {
+        a.panel.rows.iter().position(|r| r == nav).unwrap()
+    }
+
+    #[test]
+    fn a_long_list_is_bounded_its_overflow_rows_open_it_and_the_finished_fold() {
+        let (mut a, _l) = thread_with_agents();
+        crowd(&mut a, 9, 12);
+        let screen = card(&mut a, 120, 40);
+        // Four running agents, then `+5 more`; the finished ones are a folded group.
+        for needle in [
+            "Agents · 9 running",
+            "run 0",
+            "run 3",
+            "+5 more",
+            "Finished 12",
+        ] {
+            assert!(screen.contains(needle), "{needle}\n{screen}");
+        }
+        for needle in ["run 4", "done 11"] {
+            assert!(!screen.contains(needle), "{needle}\n{screen}");
+        }
+        assert!(
+            a.panel.rect.height <= a.chat_at.0.height,
+            "the card fits its column"
+        );
+        // The overflow row is a hit area like an agent: the pointer reaches it, a click opens it.
+        let more = row_of(&a, &Nav::More(Group::Running));
+        let (r, hit) = a.hit_named(&format!("panel:{}", more + 2)).expect("a row");
+        assert_eq!(hit, Hit::Panel(Act::Row(more)), "{r:?}");
+        a.panel_act(Act::Row(more));
+        assert_eq!(a.panel.sel, more);
+        let screen = card(&mut a, 120, 40);
+        // All nine are listed now (the list scrolls: the room has sixteen lines).
+        assert!(screen.contains("run 7") && screen.contains("↓"), "{screen}");
+        // Opened, the cursor is on the first row that came in; folded again it goes back to the row.
+        let fewer = row_of(&a, &Nav::More(Group::Running));
+        a.panel_act(Act::Row(fewer));
+        render(&mut a, 120, 40);
+        assert!(!a.panel.more[0]);
+        assert_eq!(a.panel.rows[a.panel.sel], Nav::More(Group::Running));
+        // The header of the finished agents opens the group (four, then `+8 more`) and folds it.
+        a.panel_act(Act::Row(row_of(&a, &Nav::Head)));
+        let screen = card(&mut a, 120, 40);
+        assert!(
+            screen.contains("done 11") && screen.contains("+8 more"),
+            "{screen}"
+        );
+        assert!(!screen.contains("done 7"), "{screen}");
+        a.panel_act(Act::Row(row_of(&a, &Nav::Head)));
+        assert!(!card(&mut a, 120, 40).contains("done 11"));
+    }
+
+    #[test]
+    fn what_does_not_fit_the_card_scrolls_with_the_wheel_and_follows_the_cursor() {
+        let (mut a, _l) = thread_with_agents();
+        crowd(&mut a, 12, 0);
+        a.panel.more = [true, true];
+        let screen = card(&mut a, 120, 30);
+        assert!(
+            screen.contains("run 0") && !screen.contains("run 11"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("↓"),
+            "it says there is more below\n{screen}"
+        );
+        // The wheel moves the list; the card's header says how far.
+        let at = Position::new(a.panel.rect.x + 4, a.panel.rect.y + 3);
+        assert!(a.panel_wheel(at, false));
+        let screen = card(&mut a, 120, 30);
+        assert!(
+            !screen.contains("run 0") && screen.contains("↑"),
+            "{screen}"
+        );
+        assert!(
+            !a.panel_wheel(Position::new(2, 2), false),
+            "elsewhere it is not the card's"
+        );
+        // The cursor at the last row brings the end into view.
+        alt_a(&mut a);
+        press(&mut a, KeyCode::End);
+        let screen = card(&mut a, 120, 30);
+        assert!(
+            screen.contains("run 11") && screen.contains("show fewer"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn an_agents_work_is_drawn_like_the_conversation_markdown_and_tool_rows() {
+        let (mut a, _l) = thread_with_agents();
+        render(&mut a, 120, 40);
+        let at = row_of(&a, &Nav::Agent("ag3".into()));
+        a.panel_act(Act::Row(at));
+        let lines = vec![
+            line("prompt", "", "Count the files"),
+            line(
+                "text",
+                "",
+                "Counting **all** the files:\n\n- one\n- two\n\n```sh\nls | wc -l\n```",
+            ),
+            line("tool", "Bash", "ls | wc -l"),
+            line("result", "", "42"),
+            line("tool", "Read", "src/db.rs"),
+            line("error", "", "no such file"),
+            line("text", "", "Done: 42 files."),
+        ];
+        let tail = AgentTail {
+            lines,
+            offset: 10,
+            fresh: true,
+            skipped: false,
+        };
+        a.panel_reply(Reply::Tail(T.into(), "ag3".into(), Ok(tail)));
+        let screen = render(&mut a, 120, 30);
+        // Markdown, not its marks: no asterisks, a bullet list, the code in its block; the tool calls
+        // are the rows of the conversation (`⏺ Bash  ls | wc -l`, `↳ 42`, a failure with its cross).
+        assert!(screen.contains("Counting all the files:"), "{screen}");
+        assert!(!screen.contains("**"), "{screen}");
+        assert!(
+            screen.contains("Count the files"),
+            "the task is a block of its own\n{screen}"
+        );
+        for needle in [
+            "⏺ Bash  ls | wc -l",
+            "↳ 42",
+            "⏺ Read  src/db.rs",
+            "✕ no such file",
+            "Done: 42 files.",
+        ] {
+            assert!(screen.contains(needle), "{needle}\n{screen}");
+        }
+        // What `y` copies is still the plain text.
+        assert!(view_text(&a).contains("▸ Bash  ls | wc -l\n    42"));
     }
 
     #[test]

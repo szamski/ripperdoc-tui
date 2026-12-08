@@ -408,15 +408,28 @@ pub fn reduced_motion() -> bool {
 
 // ---- painting -----------------------------------------------------------------------------------
 
-/// The ink as a colour of the theme: the face is the text colour, the extrusion the dim one, the
-/// glitch the accent. Quiet on purpose: the logo is grey in every theme (Grok Build's start screen).
+/// The ink as a colour, the brand's whatever the theme (the logo is the one coloured thing on Home);
+/// 16 colours are the bright yellow and magenta of the palette.
 fn color(i: Ink) -> Color {
-    match i {
-        Ink::Core | Ink::White => th::TEXT,
-        Ink::Shade | Ink::Dim => th::DIM,
-        Ink::Cyan => th::ACCENT,
+    if th::mode() == th::Mode::Ansi16 {
+        return match i {
+            Ink::Core => Color::LightYellow,
+            Ink::Shade => Color::LightMagenta,
+            Ink::Cyan => Color::Cyan,
+            Ink::White => Color::White,
+            Ink::Dim => Color::DarkGray,
+        };
     }
-    .color()
+    th::scoped(th::Theme::Cyberpunk, || {
+        match i {
+            Ink::Core => th::BRAND,
+            Ink::Shade => th::ERROR,
+            Ink::Cyan => th::ACCENT,
+            Ink::White => th::TEXT,
+            Ink::Dim => th::DIM,
+        }
+        .color()
+    })
 }
 
 fn style(c: &Cell, env: Env) -> Style {

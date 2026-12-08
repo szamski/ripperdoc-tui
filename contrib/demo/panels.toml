@@ -1,0 +1,282 @@
+title = "Many threads in the sidebar, many agents in the card, an agent's view"
+about = """The thread sidebar and the card at the right of a thread with more to list than they \
+have room for. A thread fans out to child threads (some work, some are done: the quiet ones \
+fold under `N more`) and to many subagents: the running one comes first, the finished ones are a \
+group under their header, `+N more` opens a group, and a click on an agent opens its work, laid \
+out like the conversation. Needs 140 columns or more for the sidebar and the card together."""
+agent = "main"
+
+[agents.main]
+
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "Eleven modules to audit. Six deserve their own thread, the rest are quick; I look at the shared parts myself with subagents."
+
+[[agents.main.scene.step]]
+say = "Splitting the audit: a thread per module, and subagents for what they share.\n\n"
+
+[[agents.main.scene.step]]
+child = "auditor"
+prompt = "Audit the parser module"
+
+[[agents.main.scene.step]]
+child = "auditor"
+prompt = "Audit the lexer module"
+
+[[agents.main.scene.step]]
+child = "auditor"
+prompt = "Audit the resolver module"
+
+[[agents.main.scene.step]]
+child = "auditor"
+prompt = "Audit the typeck module"
+
+[[agents.main.scene.step]]
+child = "auditor"
+prompt = "Audit the codegen module"
+
+[[agents.main.scene.step]]
+child = "auditor"
+prompt = "Audit the linker module"
+
+[[agents.main.scene.step]]
+child = "quick"
+prompt = "Check the cli notes"
+
+[[agents.main.scene.step]]
+child = "quick"
+prompt = "Check the config notes"
+
+[[agents.main.scene.step]]
+child = "quick"
+prompt = "Check the logging notes"
+
+[[agents.main.scene.step]]
+child = "quick"
+prompt = "Check the errors notes"
+
+[[agents.main.scene.step]]
+child = "quick"
+prompt = "Check the docs notes"
+
+[[agents.main.scene.step]]
+subagent = "Map the query paths"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "paths"
+out = "src/lib.rs:12: paths"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/paths.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "Find the callers of events_of"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "events_of"
+out = "src/lib.rs:12: events_of"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/events_of.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "List the public types"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "types"
+out = "src/lib.rs:12: types"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/types.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "Check the error enums"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "enums"
+out = "src/lib.rs:12: enums"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/enums.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "Trace the config loading"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "loading"
+out = "src/lib.rs:12: loading"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/loading.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "Count the unsafe blocks"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "blocks"
+out = "src/lib.rs:12: blocks"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/blocks.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "Review the migrations"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "migrations"
+out = "src/lib.rs:12: migrations"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/migrations.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "Read the CI setup"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "setup"
+out = "src/lib.rs:12: setup"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "src/setup.rs"
+out = "Read 64 lines"
+[[agents.main.scene.step.steps]]
+wait = 300
+
+[[agents.main.scene.step]]
+subagent = "Write up the audit while the threads finish"
+[[agents.main.scene.step.steps]]
+tool = "Read"
+arg = "docs/AUDIT.md"
+out = "Read 40 lines"
+[[agents.main.scene.step.steps]]
+tool = "Grep"
+arg = "TODO"
+out = "src/lib.rs:3: TODO"
+[[agents.main.scene.step.steps]]
+wait = 40000
+[[agents.main.scene.step.steps]]
+tool = "Bash"
+arg = "cargo test --lib"
+out = "test result: ok. 41 passed; 0 failed"
+
+[[agents.main.scene.step]]
+say = "All the modules are audited; the notes are in docs/AUDIT.md.\n"
+
+[agents.auditor]
+
+[[agents.auditor.scene]]
+
+[[agents.auditor.scene.step]]
+think = "Read the module, then the tests around it."
+
+[[agents.auditor.scene.step]]
+tool = "Read"
+arg = "src/lib.rs"
+out = "Read 120 lines"
+
+[[agents.auditor.scene.step]]
+wait = 30000
+
+[[agents.auditor.scene.step]]
+say = "Nothing to report.\n"
+
+[agents.quick]
+
+[[agents.quick.scene]]
+
+[[agents.quick.scene.step]]
+say = "Nothing to report.\n"
+
+[[person]]
+caption = "Home: a task that fans out to many threads and subagents"
+type = "Audit the modules of the compiler"
+
+[[person]]
+caption = "Enter starts the parent thread"
+key = "enter"
+until = "thread_create"
+within = 90
+
+[[person]]
+caption = "Eleven child threads: the sidebar opens by itself; the working ones stay, the done ones past eight fold under `N more`"
+when = "Check the docs notes"
+wait = 3000
+
+[[person]]
+caption = "A click on `N more` lists the rest (and `show fewer` folds them again)"
+click = "side-section:1"
+wait = 1500
+
+[[person]]
+caption = "A click on the header of a section folds it"
+click = "side-section"
+wait = 1200
+
+[[person]]
+caption = "And again opens it"
+click = "side-section"
+wait = 800
+
+[[person]]
+caption = "The card at the right: the agent that runs comes first; the finished ones are a group under their header, folded while there are many"
+when = "Finished 8"
+wait = 1500
+
+[[person]]
+caption = "Alt+a gives the card the keys, Down goes to the header of the finished agents and Enter opens the group: four, and `+N more`"
+key = "alt+a"
+wait = 600
+
+[[person]]
+caption = "Down to the group's header"
+key = "down"
+
+[[person]]
+caption = "Enter opens it"
+key = "enter"
+wait = 900
+
+[[person]]
+caption = "End goes to the `+4 more` row; Enter lists the rest, and the list scrolls with the arrows and the wheel when it does not fit"
+key = "end"
+
+[[person]]
+caption = "Enter opens the rest"
+key = "enter"
+wait = 900
+
+[[person]]
+caption = "Home, and Enter on the agent that runs: its work as the conversation draws it, a tool call and its result per row"
+key = "home"
+
+[[person]]
+caption = "Enter opens its view"
+key = "enter"
+wait = 1500
+
+[[person]]
+caption = "Esc closes the view"
+key = "esc"
+wait = 500

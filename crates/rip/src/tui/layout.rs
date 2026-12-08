@@ -135,6 +135,39 @@ pub fn selectable(
     }
 }
 
+/// A row as Grok's dashboard draws it (`xai-grok-pager/src/views/dashboard/render.rs`, Apache-2.0):
+/// `pad` blank, a bar (`┃`, the accent) when the row is selected, else a blank, `left`, the gap,
+/// `right` flush against the end, `pad` blank. A row of two lines is barred on both, so the lift is
+/// one block with a rule down its side.
+pub fn barred(
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
+    w: usize,
+    pad: usize,
+    state: RowState,
+) -> Line<'static> {
+    let bar = if state == RowState::Selected {
+        Span::styled(icon(Icon::Rail), th::ACCENT.fg().bold())
+    } else {
+        blanks(1)
+    };
+    let room = w.saturating_sub(pad * 2 + 1);
+    let rw = width(&right);
+    let left = cut(left, room.saturating_sub(rw + usize::from(rw > 0)));
+    let gap = room.saturating_sub(width(&left) + rw);
+    let mut spans = vec![blanks(pad), bar];
+    spans.extend(left);
+    spans.push(blanks(gap));
+    spans.extend(right);
+    spans.push(blanks(pad));
+    let line = Line::from(spans);
+    match state {
+        RowState::Selected => th::lift(line),
+        RowState::Hover => th::hover(line),
+        RowState::Rest => line,
+    }
+}
+
 /// `Title ─────────` in `w` columns: the title bold and muted, a dim rule to the end.
 pub fn section_title(title: &str, w: usize) -> Line<'static> {
     let rule = w.saturating_sub(title.width() + 1);

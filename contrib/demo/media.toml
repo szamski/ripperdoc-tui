@@ -1,7 +1,7 @@
-title = "An image, a mermaid diagram and /usage"
+title = "An image, a mermaid diagram, the diffs of edits and /usage"
 about = """A picture as a tool result (drawn with kitty graphics in Rex, Ghostty and kitty; one text line \
 elsewhere), a mermaid diagram (rendered when `mmdc` is installed, else the code with a hint), and \
-the /usage card. The limit windows of /usage come from Claude's own events, so a scripted agent \
+the diff of each edit under it in the conversation (cut at ten rows, a click opens the rest), the /usage card with its history charts, and /diff (what the thread changed, with line numbers and tinted lines). The limit windows of /usage come from Claude's own events, so a scripted agent \
 shows the thread's usage only."""
 agent = "main"
 
@@ -40,6 +40,35 @@ for row in rows.iter().take(20) {
 }"""
 
 [[agents.main.scene.step]]
+edit = "src/routes/users.js"
+from = '''  const id = String(db.size + 1);
+  db.set(id, { id, ...req.body });'''
+to = '''  const { email, name } = req.body;
+  if (!email) return res.status(400).json({ error: "email is required" });
+  const id = String(db.size + 1);
+  db.set(id, { id, email, name });'''
+
+[[agents.main.scene.step]]
+edit = "src/routes/health.js"
+from = ""
+to = '''const express = require("express");
+const router = express.Router();
+
+// Liveness: the process is up. Readiness: the index answers.
+router.get("/healthz", (_req, res) => res.json({ ok: true }));
+
+router.get("/readyz", async (_req, res) => {
+  try {
+    await index.ping();
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(503).json({ ok: false, error: String(err) });
+  }
+});
+
+module.exports = router;'''
+
+[[agents.main.scene.step]]
 used = 61500
 
 [[agents.main.scene.step]]
@@ -56,16 +85,51 @@ until = "That is the whole change"
 within = 90
 
 [[person]]
+caption = "Each edit shows its diff under it: a number gutter where the result says where, tinted lines; a long one is cut at ten rows"
+when = "more lines"
+wait = 1500
+
+[[person]]
+caption = "A click on the band of the long diff opens the rest; another folds it back"
+click = "fold:2"
+wait = 1500
+
+[[person]]
 caption = "The person types a slash command"
 type = "/usage"
 wait = 1500
 
 [[person]]
-caption = "Enter runs /usage: the context and what the thread has used"
+caption = "Enter runs /usage: the thread, the limits and the history ripd keeps (days, last 24 hours, models)"
 key = "enter"
-until = "Usage"
+until = "Last 24 hours"
 wait = 3000
 
 [[person]]
 caption = "Esc closes the card"
 key = "esc"
+
+[[person]]
+caption = "/diff opens what the thread changed: file header, line numbers, tinted lines"
+type = "/diff"
+wait = 800
+
+[[person]]
+caption = "Enter opens the diff view"
+key = "enter"
+until = "users.js"
+wait = 1500
+
+[[person]]
+caption = "Esc closes the diff"
+key = "esc"
+
+[[person]]
+caption = "/image zooms the last picture: centred, `Esc:close` right under it (a headless frame has no picture, only its place and the hint)"
+type = "/image"
+wait = 500
+
+[[person]]
+caption = "Enter runs /image"
+key = "enter"
+wait = 1500

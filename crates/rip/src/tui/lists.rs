@@ -1,5 +1,6 @@
-//! The layers that list things to act on: the queue of the open thread (`/queue`) and the hits of
-//! `/search`. Each is a column of one-line rows; what a key does depends on `Kind`. (`/undo` is the
+//! The layers that list things to act on: the queue of the open thread (`/queue`), the hits of
+//! `/search` and the earlier messages of Alt+h (`/history`, filtered as you type with the matcher
+//! of the completion popup). Each is a column of one-line rows; what a key does depends on `Kind`. (`/undo` is the
 //! diff view, which puts a turn back.)
 
 use super::{
@@ -11,7 +12,7 @@ use super::{
 };
 use ratatui::{
     Frame,
-    crossterm::event::{KeyCode, KeyEvent},
+    crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::Rect,
     text::{Line, Span},
     widgets::Paragraph,
@@ -26,6 +27,8 @@ pub(super) enum Kind {
     Queue,
     /// Enter opens the thread.
     Search,
+    /// Typing filters your earlier messages, Enter puts the picked one in the prompt.
+    History,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +44,10 @@ pub(super) struct Rows {
     pub title: String,
     pub items: Vec<Item>,
     pub sel: usize,
+    /// `History`: what is typed, and every message it filters (newest first; an item's `id` is
+    /// its index here).
+    pub query: String,
+    pub pool: Vec<String>,
 }
 
 impl Rows {
@@ -50,7 +57,29 @@ impl Rows {
             title: title.into(),
             items,
             sel: 0,
+            query: String::new(),
+            pool: vec![],
         }
+    }
+
+    /// `History`: the messages that match the query, the best first (the newest first among equals).
+    fn refilter(&mut self) {
+        let mut hits: Vec<(i32, usize)> = self
+            .pool
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| Some((super::complete::score(&self.query, t)?, i)))
+            .collect();
+        hits.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
+        self.items = hits
+            .into_iter()
+            .map(|(_, i)| Item {
+                label: one_line(&self.pool[i]),
+                id: i as u64,
+                thread: String::new(),
+            })
+            .collect();
+        self.sel = 0;
     }
 }
 
@@ -119,6 +148,59 @@ impl App {
         )));
     }
 
+    /// Alt+h (`/history`): a finder over the messages you sent before (this thread's first, then
+    /// the rest). Typing filters, Enter puts the picked one in the prompt.
+    pub(super) fn open_history(&mut self) {
+        let pool = self.history_list();
+        if pool.is_empty() {
+            self.status = "no earlier messages yet".into();
+            return;
+        }
+        let mut r = Rows::new(Kind::History, "History", vec![]);
+        r.pool = pool;
+        r.refilter();
+        self.overlay = Some(Overlay::Rows(r));
+    }
+
+    /// A key of the history finder: letters go to the query, the arrows move.
+    fn history_key(&mut self, mut r: Rows, k: KeyEvent) -> Option<Rows> {
+        let n = r.items.len().saturating_sub(1);
+        let page = self.view_h.max(1);
+        let mods = k.modifiers;
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Esc => return None,
+            KeyCode::Enter => {
+                if let Some(text) = r.items.get(r.sel).map(|it| r.pool[it.id as usize].clone()) {
+                    self.checkpoint();
+                    self.set_input(text);
+                    self.block_at = None;
+                    return None;
+                }
+            }
+            KeyCode::Up => r.sel = r.sel.saturating_sub(1),
+            KeyCode::Down => r.sel = (r.sel + 1).min(n),
+            KeyCode::Char('p') if ctrl => r.sel = r.sel.saturating_sub(1),
+            KeyCode::Char('n') if ctrl => r.sel = (r.sel + 1).min(n),
+            KeyCode::PageUp => r.sel = r.sel.saturating_sub(page),
+            KeyCode::PageDown => r.sel = (r.sel + page).min(n),
+            KeyCode::Backspace => {
+                r.query.pop();
+                r.refilter();
+            }
+            KeyCode::Char('u') if ctrl => {
+                r.query.clear();
+                r.refilter();
+            }
+            KeyCode::Char(c) if !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) => {
+                r.query.push(c);
+                r.refilter();
+            }
+            _ => {}
+        }
+        Some(r)
+    }
+
     /// `/fork [turn]`: a new thread that starts from this conversation (up to the end of `turn`).
     pub(super) fn fork_thread(&mut self, turn: Option<u64>) {
         let Some(id) = self.current.clone() else {
@@ -163,6 +245,9 @@ impl App {
     }
 
     pub(super) fn rows_key(&mut self, mut r: Rows, k: KeyEvent) -> Option<Rows> {
+        if r.kind == Kind::History {
+            return self.history_key(r, k);
+        }
         if r.kind == Kind::Queue {
             r.items = self.queue_items();
         }
@@ -252,12 +337,43 @@ pub(super) fn draw(
         match r.kind {
             Kind::Queue => "queued",
             Kind::Search => "threads",
+            Kind::History if r.items.len() == 1 => "message",
+            Kind::History => "messages",
         }
     );
     head_row(f, app, head, &r.title, &count);
     r.sel = r.sel.min(r.items.len().saturating_sub(1));
+    // The finder: a search row and its rule above the list, the cursor in the query.
+    let body = if r.kind == Kind::History {
+        let [filter, rule, list] = ratatui::layout::Layout::vertical([
+            ratatui::layout::Constraint::Length(1),
+            ratatui::layout::Constraint::Length(1),
+            ratatui::layout::Constraint::Fill(1),
+        ])
+        .areas(body);
+        let field = if r.query.is_empty() {
+            Span::styled(" type to filter", th::MUTED.fg())
+        } else {
+            Span::raw(format!(" {}", r.query))
+        };
+        f.render_widget(
+            Line::from(vec![Span::styled(" /", th::MUTED.fg()), field]),
+            filter,
+        );
+        f.render_widget(Line::styled("─".repeat(w), th::BORDER.fg()), rule);
+        let at = 3 + r.query.chars().count() as u16;
+        f.set_cursor_position((filter.x + at.min(filter.width.saturating_sub(1)), filter.y));
+        list
+    } else {
+        body
+    };
     if r.items.is_empty() {
-        f.render_widget(Line::styled(" nothing left", th::MUTED.fg()), body);
+        let none = if r.kind == Kind::History {
+            " no matching message"
+        } else {
+            " nothing left"
+        };
+        f.render_widget(Line::styled(none, th::MUTED.fg()), body);
     }
     let h = body.height as usize;
     let first = (r.sel + 1).saturating_sub(h);
@@ -307,6 +423,7 @@ pub(super) fn draw(
                 ("x", "remove"),
             ],
             Kind::Search => &[("Enter", "open"), ("Esc", "close"), ("↑↓", "select")],
+            Kind::History => &[("Enter", "use"), ("Esc", "close"), ("↑↓", "select")],
         };
         foot_hints(items, w)
     };

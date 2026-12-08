@@ -1,0 +1,140 @@
+title = "Up and Down walk the conversation, Alt+h finds an old message, a pill takes you back down"
+about = "The prompt and the conversation take turns having the keys: with an empty prompt Up selects the last block, Up and Down walk the blocks, typing is back in the prompt, and Esc from the prompt does the same as Up, then Esc goes Home. Alt+h is a finder over what you sent before. Off the end of the thread a small pill says so, and a click on it goes back down."
+agent = "main"
+
+[agents.main]
+
+# The first prompt: a few tool calls and a long enough answer to need scrolling.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+tool = "Grep"
+arg = "fn parse_config"
+out = "src/config.rs:12:pub fn parse_config(text: &str) -> Config {"
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "src/config.rs"
+out = "Read 88 lines"
+
+[[agents.main.scene.step]]
+say = """The loader parses the TOML straight into `Config`, so a typo in a key is ignored.\n\n
+Three things follow from that:\n
+1. unknown keys are accepted without a word;\n
+2. a number out of range reaches the code that uses it;\n
+3. the first problem hides the others, because the loader stops at it.\n\n
+The fix is to check the table before it becomes a `Config`: walk the keys, compare them with the \
+known ones and collect the errors in a list, so one message names every wrong key and where it \
+was found.\n\n
+The callers change too: `main`, the reload handler and the test helpers get a `Result` instead \
+of a panic, and `main` prints the list and exits with a code of its own.\n\n
+That is the plan. Nothing is changed yet.\n"""
+
+# The second prompt.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "tests/config.rs"
+out = "Read 41 lines"
+
+[[agents.main.scene.step]]
+say = """A missing file is a different failure from a bad one: `load()` returns the defaults and a \
+note, and fails only when the file exists and is wrong.\n\n
+The callers do not need to know which case it was; the note is for the log.\n\n
+The tests cover both now: a missing file gives the defaults, a bad file gives the list of errors.\n"""
+
+[[person]]
+caption = "Home: the person starts with a first question"
+type = "Make the config loader validate what it reads"
+
+[[person]]
+caption = "Enter starts the thread"
+key = "enter"
+until = "Nothing is changed yet"
+live = true
+
+[[person]]
+caption = "A second message, so there is something to walk through"
+type = "A missing file should give the defaults, not an error"
+
+[[person]]
+caption = "Enter sends it"
+key = "enter"
+until = "errors."
+live = true
+wait = 600
+
+[[person]]
+caption = "The prompt has the keys: a cursor, no placeholder. The conversation is at its end"
+wait = 800
+
+[[person]]
+caption = "Up on an empty prompt goes into the conversation: the last block is framed, the prompt is dim and has no cursor"
+key = "up"
+wait = 800
+
+[[person]]
+caption = "Up again: the previous block, like Grok's scrollback (a message, an answer, a band)"
+key = "up"
+wait = 800
+
+[[person]]
+caption = "And again"
+key = "up"
+wait = 800
+
+[[person]]
+caption = "Down walks back toward the prompt"
+key = "down"
+wait = 800
+
+[[person]]
+caption = "Typing is back in the prompt at once (the frame lets go, the cursor is back)"
+type = "and"
+wait = 600
+
+[[person]]
+caption = "With text in the prompt the arrows are the editor's. Ctrl+c clears it"
+key = "ctrl+c"
+wait = 400
+
+[[person]]
+caption = "Alt+h opens the history: what you sent before, this thread's first. Typing filters"
+key = "alt+h"
+wait = 800
+
+[[person]]
+caption = "A few letters narrow it down"
+type = "miss"
+wait = 800
+
+[[person]]
+caption = "Enter puts the message in the prompt, to send again or to edit"
+key = "enter"
+wait = 800
+
+[[person]]
+caption = "Ctrl+c clears it; the view scrolls up with PgUp"
+key = "ctrl+c"
+wait = 300
+
+[[person]]
+caption = "Scrolled off the end: a small pill says so (and counts what came in meanwhile); the prompt waits dim"
+key = "pgup"
+wait = 800
+
+[[person]]
+caption = "The pill is clickable (Ctrl+e does the same)"
+click = "bottom"
+wait = 800
+
+[[person]]
+caption = "Esc on the empty prompt gives the keys to the conversation, like Up: the last block is framed, the footer says Esc:home"
+key = "esc"
+wait = 800
+
+[[person]]
+caption = "Esc from the conversation is Home"
+key = "esc"
+wait = 800

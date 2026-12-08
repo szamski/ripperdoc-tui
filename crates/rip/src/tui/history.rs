@@ -1,5 +1,5 @@
 //! What belongs to the prompt besides its text: a draft per thread, the undo stack and the kill
-//! ring of the line editor, and the history of sent messages that the up arrow recalls.
+//! ring of the line editor, and the history of sent messages that Alt+h searches (`lists`).
 
 use super::{App, Screen, edit, forget_clips};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -17,14 +17,6 @@ pub(super) struct Draft {
     pub chips: Vec<PathBuf>,
 }
 
-/// A walk through earlier messages: `list` is newest first, `shown` is what the prompt got from
-/// it (an edit makes the prompt differ, and the walk is over), `saved` what was there before.
-pub(super) struct Recall {
-    list: Vec<String>,
-    at: usize,
-    shown: String,
-}
-
 #[derive(Default)]
 pub(super) struct Editor {
     /// (text, cursor) before each edit, newest last.
@@ -33,7 +25,6 @@ pub(super) struct Editor {
     pub kill: String,
     /// The last edit was a letter typed: the next letter joins it in one undo step.
     typing: bool,
-    pub recall: Option<Recall>,
 }
 
 /// The messages of the history file, newest first (one JSON string a line).
@@ -64,7 +55,6 @@ impl App {
         let input = std::mem::take(&mut self.input);
         self.cursor = usize::MAX;
         self.ed.undo.clear();
-        self.ed.recall = None;
         if input.is_empty() && chips.is_empty() {
             self.drafts.remove(&key);
         } else {
@@ -108,7 +98,6 @@ impl App {
     /// ctrl+z: the prompt as it was before the last edit. Nothing to undo says so.
     pub(super) fn undo(&mut self) {
         self.ed.typing = false;
-        self.ed.recall = None;
         match self.ed.undo.pop() {
             Some((text, at)) => {
                 self.input = text;
@@ -156,7 +145,7 @@ impl App {
     }
 
     /// Everything a thread's own messages and then those sent elsewhere, newest first, each once.
-    fn history_list(&self) -> Vec<String> {
+    pub(super) fn history_list(&self) -> Vec<String> {
         let mine = self
             .current
             .as_ref()
@@ -171,58 +160,6 @@ impl App {
             .filter(|t| !t.trim().is_empty() && seen.insert(t.clone()))
             .take(KEEP)
             .collect()
-    }
-
-    /// ↑ (`older`) or ↓ on the prompt: the walk through earlier messages. `false` when the key is
-    /// not for it (text being written, the cursor on another row, nothing to recall) and the
-    /// caller does what the key does otherwise.
-    pub(super) fn recall(&mut self, older: bool) -> bool {
-        let walking = self
-            .ed
-            .recall
-            .as_ref()
-            .is_some_and(|r| r.shown == self.input);
-        if !walking {
-            self.ed.recall = None;
-            if !older || !self.input.is_empty() {
-                return false;
-            }
-            let list = self.history_list();
-            let Some(first) = list.first().cloned() else {
-                return false;
-            };
-            self.ed.recall = Some(Recall {
-                list,
-                at: 0,
-                shown: first.clone(),
-            });
-            self.set_input(first);
-            return true;
-        }
-        // A recalled text of several rows is walked only from its first row up, last row down.
-        let at = self.cursor();
-        if (older && !edit::on_first_line(&self.input, at))
-            || (!older && !edit::on_last_line(&self.input, at))
-        {
-            return false;
-        }
-        let Some(r) = self.ed.recall.as_mut() else {
-            return false;
-        };
-        let text = if older {
-            r.at = (r.at + 1).min(r.list.len() - 1);
-            r.list[r.at].clone()
-        } else if r.at == 0 {
-            self.ed.recall = None;
-            self.set_input(String::new());
-            return true;
-        } else {
-            r.at -= 1;
-            r.list[r.at].clone()
-        };
-        r.shown = text.clone();
-        self.set_input(text);
-        true
     }
 
     /// A message went out: the history file keeps it for the next session, any thread.
@@ -250,7 +187,6 @@ impl App {
             self.checkpoint();
             self.input.clear();
             self.cursor = usize::MAX;
-            self.ed.recall = None;
             true
         } else if !self.attached.is_empty() {
             let chips = std::mem::take(&mut self.attached);

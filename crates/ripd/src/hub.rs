@@ -697,6 +697,7 @@ impl Hub {
         db.execute_batch(orch::SCHEMA)?;
         routines::init(&db)?;
         remote::init(&db)?;
+        usage::init(&db)?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
         let (snap, mut snaps) = mpsc::unbounded_channel::<(String, u64)>();
         let search = search::Index::open(&path.with_file_name("search.db"), &db);

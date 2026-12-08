@@ -6,7 +6,7 @@
 //! elsewhere (the keys of `keys.rs`).
 
 use super::{
-    App, Hit, Overlay, Screen,
+    App, Hit, Overlay, Screen, diff,
     links::{self, Ctx, Target},
     theme as th,
 };
@@ -241,6 +241,58 @@ pub(super) struct Fx {
     exists: Exists,
 }
 
+/// How the pointer shows what a hit area is (`None`: the area paints its own, or none). A list row
+/// is lifted across its width, a text button or a link brightens and is underlined, a chip of the
+/// header gets a pill (see the helpers in `theme`).
+fn hover_look(h: &Hit) -> Option<th::Look> {
+    match h {
+        Hit::Pick(_)
+        | Hit::Import(_)
+        | Hit::Fold(_)
+        | Hit::Queued(_)
+        | Hit::Approval(_)
+        | Hit::AskOpt(_)
+        | Hit::SettingsRow(_)
+        | Hit::Orch(_)
+        | Hit::ModelOpt(..)
+        | Hit::Allow
+        | Hit::Deny
+        | Hit::Always
+        | Hit::Why
+        | Hit::Confirm
+        | Hit::Cancel
+        | Hit::Diff(diff::Act::File(_)) => Some(th::hover_row),
+        Hit::Usage | Hit::Need | Hit::Bottom => Some(th::hover_pill),
+        Hit::Tool(_)
+        | Hit::Copy(_)
+        | Hit::Open(_)
+        | Hit::Url(_)
+        | Hit::Mode
+        | Hit::Model
+        | Hit::Key(_)
+        | Hit::Hint
+        | Hit::SettingsClose
+        | Hit::AskNext
+        | Hit::AskSkip
+        | Hit::ModelApply
+        | Hit::Diff(_) => Some(th::hover_text),
+        // Rows that paint their own lift (`RowState::Hover`), the pointer's own widgets, `[stop]`
+        // (red by itself) and pictures.
+        Hit::Menu(_)
+        | Hit::Recent(_)
+        | Hit::ModalRow(_)
+        | Hit::Row(_)
+        | Hit::Side(_)
+        | Hit::SideProg(_)
+        | Hit::SideHead(_)
+        | Hit::Panel(_)
+        | Hit::Stop
+        | Hit::Input
+        | Hit::Bar(_)
+        | Hit::Image(_) => None,
+    }
+}
+
 /// Ghostty drops a progress report it has not heard of for 15 seconds.
 const KEEP: Duration = Duration::from_secs(8);
 
@@ -278,23 +330,15 @@ impl App {
             if let Some((r, _)) = self.fx.links.iter().find(|(r, _)| r.contains(at)) {
                 f.buffer_mut()
                     .set_style(*r, th::LINK.fg().add_modifier(Modifier::UNDERLINED));
-            } else if let Some((r, h)) = self
+            } else if let Some((r, look)) = self
                 .hits
                 .borrow()
                 .iter()
                 .rev()
                 .find(|(r, _)| r.contains(at))
-                && !matches!(
-                    h,
-                    Hit::Input
-                        | Hit::Bar(_)
-                        | Hit::Menu(_)
-                        | Hit::Recent(_)
-                        | Hit::Image(_)
-                        | Hit::ModalRow(_)
-                )
+                .and_then(|(r, h)| hover_look(h).map(|l| (*r, l)))
             {
-                th::hover_cells(f.buffer_mut(), *r);
+                look(f.buffer_mut(), r);
             }
         }
         if self.fx.caps.links {
@@ -468,6 +512,7 @@ impl App {
             "home" if self.screen == Screen::Thread => self.go_home(),
             "help" => self.open_help(),
             "mouse" => self.toggle_mouse(),
+            "history" => self.open_history(),
             "tools" => self.toggle_tools(),
             "mode" | "home_mode" => self.open_mode(),
             "threads" => self.open_picker(),

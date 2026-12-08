@@ -10,7 +10,7 @@
 //! (`scrollback/selection.rs`: `┌┐` above, `│` down both sides, `└┘` below, `┆` where the block runs
 //! off the view, in the colour of `theme.selection_border`).
 
-use super::{App, Hit, Msg, Overlay, theme as th};
+use super::{App, Hit, Msg, Overlay, Screen, theme as th};
 use ratatui::{buffer::Buffer, text::Line};
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
@@ -31,6 +31,32 @@ pub(super) fn button_x(line: &Line, label: &str) -> Option<u16> {
 }
 
 impl App {
+    /// The conversation has the keys, not the prompt: a block is selected (↑↓ walk the blocks), or
+    /// the view left the end while the prompt is empty. Typing, a click on the prompt, Esc or ↓ past
+    /// the last block give the prompt the keys back. An approval or question that waits never
+    /// counts: its hints are in the prompt.
+    pub(super) fn browsing(&self) -> bool {
+        self.screen == Screen::Thread
+            && self.pending().is_empty()
+            && (self.block_at.is_some()
+                || (self.scroll > 0 && self.input.is_empty() && self.attached.is_empty()))
+    }
+
+    /// ↑ / ↓ of the conversation (Grok's select previous / next entry). From the prompt (nothing
+    /// selected, the view at the end) ↑ picks the last block, the one nearest the prompt; after that
+    /// it is `jump_block`.
+    pub(super) fn browse(&mut self, up: bool) {
+        if up
+            && self.block_at.is_none()
+            && self.scroll == 0
+            && let Some(r) = self.blocks.last()
+        {
+            self.block_at = Some(*r);
+        } else {
+            self.jump_block(up);
+        }
+    }
+
     /// `[` / `]` (ctrl+up / down): the view goes to the previous / next block: a message (yours or
     /// the agent's) or a band (a tool group, a thought). That block is the one Enter turns. The
     /// jump goes on from the block it landed on while that is in view, else from the top row; a

@@ -1000,11 +1000,11 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
     ]));
     let wide = render(&mut a, 120, 40);
     let head = wide.lines().next().unwrap();
-    for want in ["58K / 256K", "5h ▓▓▓░ 75% ↻1h12m · 7d 18%"] {
+    for want in ["58K / 256K", "5h ▓▓▓░ 75% ↻1h12m · week 18%"] {
         assert!(head.contains(want), "{want}\n{wide}");
     }
     // The cost is not a header chip; the energy estimate is, at 100 columns and more.
-    assert!(!head.contains('$') && head.contains("~3.0 Wh"), "{wide}");
+    assert!(!head.contains('$') && head.contains("↯ 3.0 Wh"), "{wide}");
     assert!(!wide.contains("opus") && !wide.contains("limit"), "{wide}");
     // The tokens the turn has added to the context.
     assert!(
@@ -1023,13 +1023,13 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
         mid.lines()
             .next()
             .unwrap()
-            .contains("5h 75% ↻1h12m · 7d 18%"),
+            .contains("5h 75% ↻1h12m · week 18%"),
         "{mid}"
     );
     let narrow = render(&mut a, 45, 30);
     let head = narrow.lines().next().unwrap();
     assert!(
-        head.contains("5h 75%") && !head.contains("7d") && !head.contains('$'),
+        head.contains("5h 75%") && !head.contains("week") && !head.contains('$'),
         "{narrow}"
     );
     // From 80% the chip is warm; a window the provider refuses, or overage, warns in words.
@@ -1056,7 +1056,7 @@ fn usage_and_limits_fill_the_header_the_status_line_and_the_warning() {
         "allowed",
         true,
     )]));
-    assert!(render(&mut a, 120, 40).contains("overage"));
+    assert!(render(&mut a, 120, 40).contains("usage credit"));
     // Another provider's windows are not this thread's.
     let mut other = limit("five_hour", 99.0, 600, "rejected", false);
     other.provider = "grok".into();
@@ -1512,7 +1512,7 @@ fn arrows_wheel_and_halves_scroll_and_a_row_says_where_you_are() {
     // Off the bottom a row of its own says so (and how to get back).
     a.key(alt(KeyCode::Up));
     let text = render(&mut a, 45, 24);
-    assert!(text.contains(" ↓ Ctrl+e:bottom"), "{text}");
+    assert!(text.contains(" ↓ bottom "), "{text}");
     // With text in the prompt the arrows move its cursor; only alt+up/down scroll.
     a.input = "draft".into();
     a.key(key(KeyCode::Up));
@@ -1564,16 +1564,10 @@ fn what_you_read_stays_put_while_news_arrives_and_is_counted() {
     assert_eq!(rows_of(&before)[1..10], rows_of(&after)[1..10], "{after}");
     let new = a.anchor.1 - a.bottom;
     assert!(new >= 5, "{new}");
-    assert!(
-        after.contains(&format!("↓ {new} new │ Ctrl+e:bottom")),
-        "{after}"
-    );
+    assert!(after.contains(&format!(" ↓ {new} new ")), "{after}");
     a.key(ctrl('e'));
     let end = render(&mut a, 45, 24);
-    assert!(
-        end.contains("three") && !end.contains("new │ Ctrl+e"),
-        "{end}"
-    );
+    assert!(end.contains("three") && !end.contains(" new "), "{end}");
 }
 
 #[test]
@@ -1869,11 +1863,11 @@ fn ctrl_g_switches_the_mouse_and_keeps_the_choice_in_the_config() {
     a.home = files(&[]);
     open(&mut a, "7711aa77-1", State::Idle);
     assert!(a.mouse && state::read_mouse(&a.home));
-    assert!(render(&mut a, 45, 20).contains("Ctrl+g:mouse on"));
+    // The footer does not carry it (it is a Settings row, "Capture mouse").
+    assert!(!render(&mut a, 120, 20).contains("Ctrl+g"));
     a.key(ctrl('g'));
     assert!(!a.mouse && a.mouse_sync);
     assert!(!state::read_mouse(&a.home));
-    assert!(render(&mut a, 45, 20).contains("Ctrl+g:mouse off"));
     assert!(
         std::fs::read_to_string(a.home.join("config"))
             .unwrap()
@@ -3242,21 +3236,21 @@ fn the_prompt_box_carries_its_caption_and_the_footer_drops_hints_that_do_not_fit
     assert!(text.contains("─ claude · default · default ─╯"), "{text}");
     assert!(
         text.contains(
-            "Esc:home │ ?:help │ Ctrl+g:mouse on │ Ctrl+t:tools │ Shift+Tab:mode │ Ctrl+r:threads │ ↑↓:history │ Ctrl+q:quit"
+            "Esc:home │ ?:help │ ↑↓:browse │ Ctrl+t:expand tools │ Shift+Tab:mode │ Ctrl+r:threads │ Alt+h:history │ Ctrl+q:quit"
         ),
         "{text}"
     );
     let text = render(&mut a, 45, 24);
     assert!(text.contains("─ claude · default · default ─╯"), "{text}");
     let foot = rows_of(&text).pop().unwrap();
-    assert_eq!(foot, " Esc:home │ ?:help │ Ctrl+g:mouse on", "{text}");
+    assert_eq!(foot, " Esc:home │ ?:help │ ↑↓:browse", "{text}");
     // A running turn: stopping and steering come first.
     a.upsert(thread("1201aa11-1", State::Running));
     let text = render(&mut a, 120, 24);
     let foot = rows_of(&text).pop().unwrap();
     assert!(
         foot.trim().starts_with(
-            "Esc Esc:stop │ Enter:steer │ Ctrl+s:queue │ Ctrl+t:tools │ Shift+Tab:mode"
+            "Esc Esc:stop │ Enter:steer │ Ctrl+s:queue │ Ctrl+t:expand tools │ Shift+Tab:mode"
         ),
         "{foot:?}"
     );

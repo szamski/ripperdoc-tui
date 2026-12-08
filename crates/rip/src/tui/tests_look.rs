@@ -229,6 +229,15 @@ pub(super) fn text(buf: &Buffer) -> String {
         .join("\n")
 }
 
+/// The logo is the one coloured thing on Home, in the brand's colours whatever the theme: its block
+/// glyphs in the Cyberpunk inks (`logo::color`) are not counted.
+fn brand_logo(c: &ratatui::buffer::Cell, col: Color) -> bool {
+    let inks = th::scoped(th::Theme::Cyberpunk, || {
+        [th::BRAND, th::ERROR, th::ACCENT, th::TEXT, th::DIM].map(|r| r.color())
+    });
+    c.symbol().chars().all(|g| "█▀▄▌▐ ".contains(g)) && inks.contains(&col)
+}
+
 /// The cells whose colour is an RGB or a palette index: the terminal theme has none.
 fn fixed_colours(buf: &Buffer) -> Vec<(u16, u16, Color)> {
     let a = buf.area;
@@ -237,7 +246,7 @@ fn fixed_colours(buf: &Buffer) -> Vec<(u16, u16, Color)> {
         for x in 0..a.width {
             let c = &buf[(x, y)];
             for col in [c.fg, c.bg, c.underline_color] {
-                if matches!(col, Color::Rgb(..) | Color::Indexed(_)) {
+                if matches!(col, Color::Rgb(..) | Color::Indexed(_)) && !brand_logo(c, col) {
                     out.push((x, y, col));
                 }
             }
@@ -476,7 +485,7 @@ fn the_header_drops_whole_chips_as_the_screen_narrows() {
         // A chip is there whole or not at all.
         for (part, whole) in [
             ("/ 256K", "58K / 256K"),
-            ("7d", "7d 18%"),
+            ("week", "week 18%"),
             ("5h", "5h"),
             ("↻", "↻1h12m"),
         ] {
@@ -488,19 +497,22 @@ fn the_header_drops_whole_chips_as_the_screen_narrows() {
         if head.contains("5h") {
             assert!(head.contains("75%"), "{w}: {head:?}");
         }
-        if head.contains("7d") {
-            assert!(head.contains("5h"), "7d is the first to go: {head:?}");
+        if head.contains("week") {
+            assert!(head.contains("5h"), "week is the first to go: {head:?}");
         }
         widest = widest.max(head.matches("·").count());
     }
     // At 45 columns the context and the 5-hour percentage are what is left, and at 140 everything.
     let narrow = text(&th::scoped(th::Theme::Terminal, || draw(&mut a, 45, 24)));
     let head = narrow.lines().next().unwrap();
-    assert!(head.contains("5h 75%") && !head.contains("7d"), "{head:?}");
+    assert!(
+        head.contains("5h 75%") && !head.contains("week"),
+        "{head:?}"
+    );
     let wide = text(&th::scoped(th::Theme::Terminal, || draw(&mut a, 140, 24)));
     let head = wide.lines().next().unwrap();
     assert!(
-        head.contains("58K / 256K") && head.contains("7d 18%"),
+        head.contains("58K / 256K") && head.contains("week 18%"),
         "{head:?}"
     );
     assert!(widest >= 1);

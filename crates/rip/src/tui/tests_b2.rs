@@ -319,8 +319,8 @@ fn usage_fits_a_phone_and_scrolls_where_the_screen_is_short() {
             "Tokens",
             "cache read",
             "Limits",
-            "claude 5h",
-            "claude 7d",
+            "Session (5h)",
+            "Weekly · all models",
             "82%",
         ] {
             assert!(t.contains(want), "{w}x{h}: {want}\n{t}");
@@ -341,15 +341,13 @@ fn usage_fits_a_phone_and_scrolls_where_the_screen_is_short() {
     // A short screen: the top first, the end after End; the keys say so.
     let short = render(&mut a, 60, 12);
     assert!(
-        short.contains("This thread")
-            && !short.contains("claude 7d")
-            && short.contains("↑↓:scroll"),
+        short.contains("This thread") && !short.contains("Weekly") && short.contains("↑↓:scroll"),
         "{short}"
     );
     press(&mut a, KeyCode::End);
     let end = render(&mut a, 60, 12);
     assert!(
-        end.contains("allowed") && !end.contains("This thread"),
+        end.contains("History") && end.contains("loading…") && !end.contains("This thread"),
         "{end}"
     );
     press(&mut a, KeyCode::Home);

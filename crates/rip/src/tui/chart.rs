@@ -1,15 +1,23 @@
 //! The bars of `/usage`, from what ripd already reports: each limit window's use against the time
 //! that has gone by in it (is the account burning faster than the window passes?), and the tokens
 //! of the open thread by kind. Plain `█░` cells in lines, so they scroll with the text and every
-//! terminal draws them, at 40 columns too. There is no history of usage over time in ripd; that is
-//! a decision for later.
+//! terminal draws them, at 40 columns too. The history (`usage.history` of ripd) is drawn the same
+//! way: a bar per day, a sparkline of the last 24 hours (the eight block heights of ratatui's
+//! `Sparkline`, as text so it scrolls), a bar per model and a sparkline of each limit window's use
+//! over its period. Grok Build has no such chart (its usage modal is the allowance bar only).
 //!
 //! The bar is Grok Build's allowance bar (`xai-grok-pager/src/views/usage_modal.rs`
 //! `allowance_lines`, Apache-2.0): a filled part, a dim rest, the percentage after it.
 
-use super::{theme as th, ui::fmt_tokens};
-use ratatui::text::{Line, Span};
-use rip_proto::{Limit, Usage};
+use super::{
+    theme as th,
+    ui::{clip, fmt_tokens},
+};
+use ratatui::{
+    symbols::bar::NINE_LEVELS as BARS,
+    text::{Line, Span},
+};
+use rip_proto::{Limit, Usage, usage::History, usage::LimitSample};
 use unicode_width::UnicodeWidthStr;
 
 /// One bar's worth: the label and the value with the text it shows.
@@ -40,12 +48,45 @@ fn length(window: &str) -> Option<i64> {
     }
 }
 
+/// What a window is called in `/usage`: Claude Code's own names for the limits (`five_hour` the
+/// 5-hour limit, `seven_day` the weekly one, `seven_day_opus` / `_sonnet` / `_overage_included`
+/// the weekly limit of that model, `overage` the usage credit).
 pub(super) fn short(window: &str) -> String {
     match window {
-        "five_hour" => "5h".into(),
-        "seven_day" => "7d".into(),
-        w => w.replace('_', " "),
+        "five_hour" => "Session (5h)".into(),
+        "seven_day" => "Weekly · all models".into(),
+        "overage" => "Usage credit".into(),
+        w => match w.strip_prefix("seven_day_") {
+            Some(m) => format!("Weekly · {}", model(m)),
+            None => capital(&w.replace('_', " ")),
+        },
     }
+}
+
+/// [`short`] for the header, where every column counts: `5h`, `week`, the model, `credit`.
+pub(super) fn tag(window: &str) -> String {
+    match window {
+        "five_hour" => "5h".into(),
+        "seven_day" => "week".into(),
+        "overage" => "credit".into(),
+        w => w
+            .strip_prefix("seven_day_")
+            .map_or_else(|| w.replace('_', " "), model),
+    }
+}
+
+/// The model of a `seven_day_<model>` window: `overage_included` is the Fable limit.
+fn model(m: &str) -> String {
+    match m {
+        "overage_included" => "Fable".into(),
+        m => capital(&m.replace('_', " ")),
+    }
+}
+
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
 }
 
 /// The widest the filled-and-empty part of a bar gets.
@@ -71,7 +112,7 @@ pub(super) fn window_rows(l: &Limit, now: i64) -> Vec<Row> {
     }];
     if let Some(g) = gone {
         rows.push(Row {
-            label: "time".into(),
+            label: "elapsed".into(),
             value: g.round() as u64,
             text: format!("{g:.0}%"),
             kind: Kind::Time,
@@ -126,11 +167,200 @@ pub(super) fn rows(rows: &[Row], w: usize, max: Option<u64>) -> Vec<Line<'static
                 Kind::Tokens => th::SECONDARY,
             };
             let mut spans = vec![Span::styled(format!("{:<lw$} ", r.label), th::MUTED.fg())];
-            spans.extend(meter(r.value as f64 * 100.0 / top as f64, bar, fill));
+            // A quiet day (a kind that is never 0 otherwise) has no bar, only its dash.
+            if r.value == 0 && r.kind == Kind::Tokens {
+                spans.push(Span::raw(" ".repeat(bar)));
+            } else {
+                spans.extend(meter(r.value as f64 * 100.0 / top as f64, bar, fill));
+            }
             spans.push(Span::styled(format!(" {:>tw$}", r.text), th::TEXT.fg()));
             Line::from(spans)
         })
         .collect()
+}
+
+// ---- history ------------------------------------------------------------------------------------
+
+/// How many days the day bars show.
+pub(super) const DAYS: i64 = 14;
+/// Cells of the sparkline of the last 24 hours: one an hour.
+pub(super) const HOURS: usize = 24;
+/// The models listed before `+N more`.
+const MODELS: usize = 5;
+
+/// Nothing recorded yet.
+pub(super) fn is_empty(h: &History) -> bool {
+    h.days.is_empty() && h.hours.is_empty() && h.models.is_empty() && h.limits.is_empty()
+}
+
+/// Weekday (0 is Sunday) and day of the month of a unix second at `tz` seconds east of UTC.
+fn civil(ts: i64, tz: i32) -> (usize, i64) {
+    let days = (ts + i64::from(tz)).div_euclid(86400);
+    // Howard Hinnant's `civil_from_days`, for the day of the month.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    (
+        (days + 4).rem_euclid(7) as usize,
+        doy - (153 * mp + 2) / 5 + 1,
+    )
+}
+
+/// Input and output tokens: what the bars count (the cache is far bigger and says less).
+fn io(s: &rip_proto::usage::Spend) -> u64 {
+    s.input + s.output
+}
+
+/// One row for each of the last `DAYS` days up to the day of `now` (a quiet day is an empty bar),
+/// and the cache reads and writes of those days.
+pub(super) fn day_rows(h: &History, now: i64, tz: i32) -> (Vec<Row>, (u64, u64)) {
+    let today = (now + i64::from(tz)).div_euclid(86400);
+    let mut cache = (0, 0);
+    let rows = (0..DAYS)
+        .map(|k| {
+            let day = today - (DAYS - 1 - k);
+            let mut n = 0;
+            for b in h
+                .days
+                .iter()
+                .filter(|b| (b.start + i64::from(tz)).div_euclid(86400) == day)
+            {
+                n += io(&b.spend);
+                cache = (cache.0 + b.spend.cache_read, cache.1 + b.spend.cache_write);
+            }
+            const WEEK: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+            let (wd, d) = civil(day * 86400, 0);
+            Row {
+                label: if k == DAYS - 1 {
+                    "today".into()
+                } else {
+                    format!("{} {d:>2}", WEEK[wd])
+                },
+                value: n,
+                text: if n == 0 { "–".into() } else { fmt_tokens(n) },
+                kind: Kind::Tokens,
+            }
+        })
+        .collect();
+    (rows, cache)
+}
+
+/// The block that stands for `v` of `max` (`1..=8` eighths), nothing for 0.
+fn block(v: f64, max: f64) -> &'static str {
+    let all = [
+        BARS.one_eighth,
+        BARS.one_quarter,
+        BARS.three_eighths,
+        BARS.half,
+        BARS.five_eighths,
+        BARS.three_quarters,
+        BARS.seven_eighths,
+        BARS.full,
+    ];
+    let i = ((v / max.max(f64::MIN_POSITIVE)) * 8.0)
+        .ceil()
+        .clamp(1.0, 8.0) as usize;
+    all[i - 1]
+}
+
+/// A sparkline: a cell for each value, scaled to `max`. `None` is a cell with nothing to say (not
+/// yet, or before anything was known), 0 a dim low line, anything else its height, at least a
+/// notch above the dim one so the quiet hours and the busy ones read apart.
+pub(super) fn spark(values: &[Option<f64>], max: f64, fill: th::Role) -> Vec<Span<'static>> {
+    values
+        .iter()
+        .map(|v| match v {
+            None => Span::raw(" "),
+            Some(v) if *v <= 0.0 => Span::styled(BARS.one_eighth, th::DIM.fg()),
+            Some(v) => {
+                let mut b = block(*v, max);
+                if b == BARS.one_eighth {
+                    b = BARS.one_quarter;
+                }
+                Span::styled(b, fill.fg())
+            }
+        })
+        .collect()
+}
+
+/// The input and output tokens of each of the last `HOURS` hours up to the hour of `now`, and
+/// their sum.
+pub(super) fn hour_cells(h: &History, now: i64, tz: i32) -> (Vec<Option<f64>>, u64) {
+    let this = (now + i64::from(tz)).div_euclid(3600);
+    let mut total = 0;
+    let cells = (0..HOURS as i64)
+        .map(|k| {
+            let hour = this - (HOURS as i64 - 1 - k);
+            let n: u64 = h
+                .hours
+                .iter()
+                .filter(|b| (b.start + i64::from(tz)).div_euclid(3600) == hour)
+                .map(|b| io(&b.spend))
+                .sum();
+            total += n;
+            Some(n as f64)
+        })
+        .collect();
+    (cells, total)
+}
+
+/// A bar for each of the biggest models by input and output, and how many more there are.
+pub(super) fn model_rows(h: &History) -> (Vec<Row>, usize) {
+    let rows = h
+        .models
+        .iter()
+        .filter(|m| io(&m.spend) > 0)
+        .take(MODELS)
+        .map(|m| Row {
+            label: clip(&m.model, 18),
+            value: io(&m.spend),
+            text: fmt_tokens(io(&m.spend)),
+            kind: Kind::Tokens,
+        })
+        .collect();
+    let more = h.models.iter().filter(|m| io(&m.spend) > 0).count();
+    (rows, more.saturating_sub(MODELS))
+}
+
+/// How full the window of `l` was over its period, `w` cells from its start to its end (a window
+/// of unknown length: from its first sample to `now`): the last sample at or before the end of each
+/// cell, nothing before the first sample or after `now`. `None` when there is no sample of this
+/// run of the window.
+pub(super) fn trend(
+    l: &Limit,
+    samples: &[LimitSample],
+    now: i64,
+    w: usize,
+) -> Option<Vec<Option<f64>>> {
+    let s: Vec<&LimitSample> = samples
+        .iter()
+        .filter(|s| s.provider == l.provider && s.window == l.window && s.resets_at == l.resets_at)
+        .collect();
+    let first = s.first()?.ts;
+    let (from, to) = match length(&l.window) {
+        Some(len) => (l.resets_at - len, l.resets_at),
+        None => (first, now.max(first + 1)),
+    };
+    let mut at = 0;
+    let mut cur = None;
+    Some(
+        (0..w as i64)
+            .map(|i| {
+                let (start, end) = (
+                    from + (to - from) * i / w as i64,
+                    from + (to - from) * (i + 1) / w as i64,
+                );
+                while at < s.len() && s[at].ts <= end {
+                    cur = Some(s[at].used_pct);
+                    at += 1;
+                }
+                cur.filter(|_| start < now)
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -157,13 +387,31 @@ mod tests {
             .iter()
             .map(|r| (r.label.as_str(), r.value, r.kind))
             .collect();
-        assert_eq!(rows, [("used", 90, Kind::Used), ("time", 80, Kind::Time)]);
+        assert_eq!(
+            rows,
+            [("used", 90, Kind::Used), ("elapsed", 80, Kind::Time)]
+        );
         // 50% of a week used when 20% of it has gone by is ahead of time.
         let d = window_rows(&limit("seven_day", 50.0, 86400 * 7 * 8 / 10, now), now);
         assert_eq!(d[0].kind, Kind::Ahead);
         assert_eq!(d[1].value, 20);
         // A window of unknown length has no time bar.
         assert_eq!(window_rows(&limit("monthly", 30.0, 100, now), now).len(), 1);
+    }
+
+    #[test]
+    fn windows_are_named_as_claude_code_names_them() {
+        for (w, long, tag_) in [
+            ("five_hour", "Session (5h)", "5h"),
+            ("seven_day", "Weekly · all models", "week"),
+            ("seven_day_opus", "Weekly · Opus", "Opus"),
+            ("seven_day_sonnet", "Weekly · Sonnet", "Sonnet"),
+            ("seven_day_overage_included", "Weekly · Fable", "Fable"),
+            ("overage", "Usage credit", "credit"),
+        ] {
+            assert_eq!((short(w).as_str(), tag(w).as_str()), (long, tag_), "{w}");
+        }
+        assert_eq!(short("monthly"), "Monthly");
     }
 
     #[test]

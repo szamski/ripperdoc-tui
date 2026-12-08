@@ -317,6 +317,63 @@ fn the_first_esc_expires_and_the_footer_says_esc_esc() {
 }
 
 #[test]
+fn esc_walks_the_ladder_prompt_then_conversation_then_home() {
+    let (mut a, _l) = app();
+    let id = "f200aa11-3";
+    open(&mut a, id, State::Idle);
+    turns(&mut a, id, 2);
+    let text = render(&mut a, 80, 16);
+    // The prompt has the keys: Esc goes to Home from here only once the conversation had them.
+    assert!(!a.browsing() && text.contains("Esc:browse"), "{text}");
+    press(&mut a, KeyCode::Esc);
+    assert!(a.screen == Screen::Thread && a.browsing());
+    assert_eq!(a.block_at, a.blocks.last().copied());
+    let text = render(&mut a, 80, 16);
+    assert!(
+        text.contains("Esc:home") && text.contains("❯ message"),
+        "{text}"
+    );
+    // The conversation has the keys: Esc is Home.
+    press(&mut a, KeyCode::Esc);
+    assert!(a.screen == Screen::Home && a.block_at.is_none());
+
+    // Text in the prompt: Esc is Home at once (the draft is kept).
+    a.open_thread(id.into());
+    typed(&mut a, "half");
+    assert!(foot(&mut a, 80, 16).contains("Esc:home"));
+    press(&mut a, KeyCode::Esc);
+    assert!(a.screen == Screen::Home);
+
+    // A conversation scrolled off its end counts as having the keys.
+    a.open_thread(id.into());
+    a.input.clear();
+    a.scroll = 3;
+    assert!(a.browsing());
+    press(&mut a, KeyCode::Esc);
+    assert!(a.screen == Screen::Home);
+
+    // An open popup takes the Esc first; nothing is selected or left.
+    a.open_thread(id.into());
+    a.input.clear();
+    typed(&mut a, "/he");
+    assert!(a.popup().is_some());
+    press(&mut a, KeyCode::Esc);
+    assert!(a.screen == Screen::Thread && a.popup().is_none() && a.block_at.is_none());
+
+    // While a turn runs Esc keeps the stop chord: the prompt never gives its keys away.
+    let (mut b, l) = app();
+    let rx = serving(l, |_, _| json!({}));
+    let run = "f200aa11-4";
+    open(&mut b, run, State::Running);
+    turns(&mut b, run, 2);
+    render(&mut b, 80, 16);
+    press(&mut b, KeyCode::Esc);
+    assert!(b.armed.is_some() && !b.browsing() && b.screen == Screen::Thread);
+    press(&mut b, KeyCode::Esc);
+    assert_eq!(call(&rx).0, "thread.interrupt");
+}
+
+#[test]
 fn ctrl_c_clears_the_draft_then_stops_the_turn_and_ctrl_z_brings_the_text_back() {
     let (mut a, l) = app();
     let rx = serving(l, |_, _| json!({}));
@@ -405,7 +462,7 @@ fn every_thread_and_home_keeps_its_own_draft() {
 // ---- I5: history --------------------------------------------------------------------------
 
 #[test]
-fn the_up_arrow_recalls_this_threads_messages_then_the_rest_and_the_down_arrow_walks_back() {
+fn the_arrows_walk_the_conversation_and_alt_h_finds_an_earlier_message() {
     let (mut a, _l) = app();
     a.remember("global one");
     a.remember("q1");
@@ -414,27 +471,66 @@ fn the_up_arrow_recalls_this_threads_messages_then_the_rest_and_the_down_arrow_w
     let id = "f500aa11-1";
     open(&mut a, id, State::Idle);
     turns(&mut a, id, 2);
-    let want = ["q2", "q1", "global two", "global one", "global one"];
-    for w in want {
-        press(&mut a, KeyCode::Up);
-        assert_eq!(a.input, w);
-    }
-    assert_eq!(a.scroll, 0, "the arrows did not scroll");
-    for w in ["global two", "q1", "q2", ""] {
+    render(&mut a, 45, 16);
+    // An empty prompt: ↑ goes into the conversation (the last block, framed) and does not recall.
+    assert!(!a.browsing());
+    press(&mut a, KeyCode::Up);
+    assert_eq!(a.block_at, a.blocks.last().copied());
+    assert!(a.browsing());
+    assert_eq!(a.input, "");
+    // The prompt is dim and has no cursor, and says so with its placeholder.
+    let text = render(&mut a, 45, 16);
+    assert!(text.contains("❯ message"), "{text}");
+    let at = a.block_at;
+    press(&mut a, KeyCode::Up);
+    assert_ne!(a.block_at, at);
+    // ↓ walks back, and past the last block the prompt has the keys again.
+    for _ in 0..8 {
         press(&mut a, KeyCode::Down);
-        assert_eq!(a.input, w);
+        render(&mut a, 45, 16);
     }
-    // Editing what was recalled edits it: the walk is over and Up moves the cursor.
+    assert!(a.block_at.is_none() && !a.browsing() && a.scroll == 0);
+    // With the keys the prompt shows no placeholder.
+    assert!(!render(&mut a, 45, 16).contains("❯ message"));
+    // Typing while a block is selected writes in the prompt.
     press(&mut a, KeyCode::Up);
-    typed(&mut a, "!");
-    assert_eq!(a.input, "q2!");
+    typed(&mut a, "x");
+    assert!(!a.browsing());
+    assert_eq!(a.input, "x");
+    a.input.clear();
+    // Alt+h: this thread's messages first, then the rest; typing filters; Enter uses the one.
+    a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    let Some(Overlay::Rows(r)) = &a.overlay else {
+        panic!("no finder")
+    };
+    let labels: Vec<_> = r.items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, ["q2", "q1", "global two", "global one"]);
+    typed(&mut a, "glob");
+    press(&mut a, KeyCode::Down);
+    let text = render(&mut a, 60, 16);
+    assert!(
+        text.contains("/ glob") && text.contains("global one"),
+        "{text}"
+    );
+    assert!(!text.contains("q2"), "{text}");
+    press(&mut a, KeyCode::Enter);
+    assert!(a.overlay.is_none());
+    assert_eq!(a.input, "global one");
+    // Esc leaves the finder without touching the prompt.
+    a.input.clear();
+    a.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    press(&mut a, KeyCode::Esc);
+    assert!(a.overlay.is_none() && a.input.is_empty());
+    // With text on several rows the arrows move in it; ↑ on the first row stays in the prompt.
+    a.input = "one\ntwo".into();
     press(&mut a, KeyCode::Up);
-    assert_eq!((a.input.as_str(), a.cursor()), ("q2!", 0));
-    // Nothing to recall: the arrow scrolls as before.
+    assert!(a.block_at.is_none());
+    assert_eq!(a.cursor(), 3);
+    // A thread without messages has no history.
     let (mut b, _l) = app();
     open(&mut b, id, State::Idle);
-    press(&mut b, KeyCode::Up);
-    assert_eq!((b.input.as_str(), b.scroll), ("", STEP));
+    b.key(KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT));
+    assert!(b.overlay.is_none() && b.status.contains("no earlier"));
 }
 
 #[test]
@@ -563,12 +659,13 @@ fn the_footer_and_help_come_from_one_table() {
         Ctx::Reason,
     ];
     for ctx in ctxs {
-        for bits in 0..16u8 {
+        for bits in 0..32u8 {
             let f = Flags {
                 claude: bits & 1 != 0,
-                mouse: bits & 2 != 0,
+                tools: bits & 2 != 0,
                 steer: bits & 4 != 0,
                 many: bits & 8 != 0,
+                browse: bits & 16 != 0,
             };
             let items = keys::footer(ctx, f);
             assert!(!items.is_empty());

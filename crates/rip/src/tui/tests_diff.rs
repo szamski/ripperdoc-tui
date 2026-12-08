@@ -136,9 +136,9 @@ fn it_opens_on_everything_the_thread_changed_and_reads_at_both_widths() {
             "2 files +2 -1",
             "src/lib.rs",
             "docs/new.md",
-            "-old line",
-            "+new line",
-            "@@ -1,3 +1,3 @@ fn main",
+            "- old line",
+            "+ new line",
+            " 1   keep",
         ] {
             assert!(text.contains(want), "{w} cols: no {want:?}\n{text}");
         }
@@ -164,15 +164,46 @@ fn added_and_removed_lines_are_signed_and_coloured() {
         let _rx = ripd(l, diff_text, vec![]);
         open(&mut a);
         let buf = frame(&mut a, 45, 24);
+        // The gutter is ` 2 `: the number, then the sign, then the text.
         let sign_row = |sign: &str| {
             (0..24)
-                .find(|&y| buf[(0, y)].symbol() == sign && buf[(1, y)].symbol() != " ")
+                .find(|&y| buf[(3, y)].symbol() == sign && buf[(5, y)].symbol() != " ")
                 .unwrap_or_else(|| panic!("no {sign} row"))
         };
-        assert_eq!(buf[(0, sign_row("+"))].fg, theme::OK.color());
-        assert_eq!(buf[(0, sign_row("-"))].fg, theme::ERROR.color());
-        assert_ne!(buf[(5, sign_row("+"))].bg, buf[(5, 23)].bg, "tinted");
+        let (add, del) = (sign_row("+"), sign_row("-"));
+        assert_eq!(buf[(3, add)].fg, theme::OK.color());
+        assert_eq!(buf[(1, add)].fg, theme::OK.color(), "the number too");
+        assert_eq!(buf[(3, del)].fg, theme::ERROR.color());
+        assert_eq!(buf[(5, add)].bg, theme::diff_bg(true).bg_color());
+        assert_eq!(buf[(5, del)].bg, theme::diff_bg(false).bg_color());
+        assert_ne!(buf[(5, add)].bg, buf[(5, 23)].bg, "tinted");
+        assert_ne!(buf[(1, add)].bg, buf[(5, add)].bg, "the gutter is not");
     });
+}
+
+#[test]
+fn the_gutter_numbers_the_lines_and_hunks_say_what_they_skip() {
+    let (mut a, l) = app();
+    let two = |_| {
+        "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n@@ -18,3 +18,3 @@ fn later\n ctx\n-old\n+new\n tail\n"
+            .to_string()
+    };
+    let _rx = ripd(l, two, vec![]);
+    open(&mut a);
+    let t = render(&mut a, 60, 16);
+    for want in [
+        " 1   one",
+        " 2 - two",
+        " 2 + TWO",
+        "⋯ 15 unchanged lines · fn later",
+        "18   ctx",
+        "19 - old",
+        "19 + new",
+        "20   tail",
+    ] {
+        assert!(t.contains(want), "no {want:?}\n{t}");
+    }
+    assert!(!t.contains("@@"), "{t}");
 }
 
 #[test]
@@ -214,7 +245,7 @@ fn a_tap_on_the_arrows_and_a_header_does_what_the_keys_do() {
     // A tap on a file header folds it.
     a.click(Position::new(1, 1));
     let text = render(&mut a, 45, 24);
-    assert!(text.contains("▸") && !text.contains("+new line"), "{text}");
+    assert!(text.contains("▸") && !text.contains("+ new line"), "{text}");
 }
 
 #[test]
@@ -224,13 +255,13 @@ fn a_file_folds_and_tab_moves_between_files() {
     open(&mut a);
     press(&mut a, KeyCode::Enter);
     let text = render(&mut a, 120, 24);
-    assert!(text.contains("▸") && !text.contains("+new line") && text.contains("+hello"));
+    assert!(text.contains("▸") && !text.contains("+ new line") && text.contains("+ hello"));
     press(&mut a, KeyCode::Tab);
     press(&mut a, KeyCode::Enter);
     let text = render(&mut a, 120, 24);
-    assert!(!text.contains("+hello"), "{text}");
+    assert!(!text.contains("+ hello"), "{text}");
     press(&mut a, KeyCode::Enter);
-    assert!(render(&mut a, 120, 24).contains("+hello"));
+    assert!(render(&mut a, 120, 24).contains("+ hello"));
 }
 
 #[test]
@@ -248,12 +279,12 @@ fn a_tall_diff_scrolls_and_says_there_is_more() {
     let _rx = ripd(l, big, vec![]);
     open(&mut a);
     let text = render(&mut a, 45, 12);
-    assert!(text.contains("+line 0") && !text.contains("+line 79") && text.contains('▼'));
+    assert!(text.contains("+ line 0") && !text.contains("+ line 79") && text.contains('▼'));
     press(&mut a, KeyCode::End);
     let text = render(&mut a, 45, 12);
-    assert!(text.contains("+line 79") && !text.contains("+line 0\n") && text.contains('▲'));
+    assert!(text.contains("+ line 79") && !text.contains("+ line 0\n") && text.contains('▲'));
     press(&mut a, KeyCode::Home);
-    assert!(render(&mut a, 45, 12).contains("+line 0"));
+    assert!(render(&mut a, 45, 12).contains("+ line 0"));
 }
 
 #[test]
