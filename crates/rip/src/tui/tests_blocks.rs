@@ -105,7 +105,7 @@ fn thinking_thread(a: &mut App, id: &str) {
 }
 
 #[test]
-fn the_user_block_is_raised_behind_an_accent_bar_with_padding_and_a_muted_time() {
+fn the_user_block_is_one_raised_row_behind_an_accent_bar() {
     let (mut a, _l) = app();
     let id = "b1000001-1";
     open(&mut a, id, State::Idle);
@@ -123,23 +123,18 @@ fn the_user_block_is_raised_behind_an_accent_bar_with_padding_and_a_muted_time()
     let rows: Vec<&str> = screen.lines().collect();
     let at = rows
         .iter()
-        .position(|r| r.contains("┃  fix the build"))
+        .position(|r| r.contains("▍ fix the build"))
         .unwrap();
-    // A row of padding above and below, the bar on all three, the time at the right end.
-    assert_eq!(rows[at - 1].trim(), "┃", "{screen}");
-    assert_eq!(rows[at + 1].trim(), "┃", "{screen}");
-    let clock = &rows[at][rows[at].len() - 5..];
-    assert_eq!(clock.as_bytes()[2], b':', "{screen}");
+    // One row of text: no padding row above or below it, and no time (the design has none).
+    assert!(
+        !rows[at - 1].contains('▍') && !rows[at + 1].contains('▍'),
+        "{screen}"
+    );
+    assert!(rows[at].trim_end().ends_with("fix the build"), "{screen}");
     // Under the accent colour of the theme, apart from the dimmer bar of a message not delivered.
     let buf = draw(&mut a, 100, 16);
-    let bar = buf[(2, at as u16)].fg;
+    let bar = buf[(3, at as u16)].fg;
     assert_eq!(bar, th::ACCENT.fg().fg.unwrap_or(bar));
-    // A phone has no room for the time.
-    let narrow = shown(&mut a, 45, 16);
-    assert!(
-        narrow.contains("┃ fix the build") && !narrow.contains(&clock.to_string()),
-        "{narrow}"
-    );
 }
 
 /// The `terminal` theme with `reported` as the background the terminal told: the screen of a
@@ -164,7 +159,7 @@ fn terminal_message(reported: Option<th::Rgb>) -> (String, ratatui::buffer::Buff
             let screen = text(&buf);
             let at = screen
                 .lines()
-                .position(|r| r.contains("┃  fix the build"))
+                .position(|r| r.contains("▍ fix the build"))
                 .unwrap();
             (screen, buf, at)
         })
@@ -183,12 +178,13 @@ fn in_the_terminal_theme_the_message_stands_out_by_a_fill_derived_from_the_repor
         Color::Reset,
         "the ground stays the terminal's: {screen}"
     );
-    // The padding rows above and below are on it too, to the time's column.
-    for row in [at - 1, at, at + 1] {
-        assert_eq!(buf[(90, row as u16)].bg, fill, "row {row}\n{screen}");
+    // The one row of the message is on it to the right edge, the rows around it are not.
+    assert_eq!(buf[(90, at as u16)].bg, fill, "row {at}\n{screen}");
+    for row in [at - 1, at + 1] {
+        assert_ne!(buf[(90, row as u16)].bg, fill, "row {row}\n{screen}");
     }
     assert!(
-        screen.contains("┃  fix the build"),
+        screen.contains("▍ fix the build"),
         "the bar stays: {screen}"
     );
     if let Color::Rgb(r, g, b) = fill {
@@ -217,9 +213,8 @@ fn in_the_terminal_theme_without_an_answer_the_message_has_no_fill_but_keeps_its
         assert_eq!(buf[(x, row as u16)].bg, Color::Reset, "{screen}");
     }
     let rows: Vec<&str> = screen.lines().collect();
-    assert!(rows[at].contains("┃  fix the build"), "{screen}");
-    assert_eq!(rows[at - 1].trim(), "┃", "{screen}");
-    assert_eq!(rows[at + 1].trim(), "┃", "{screen}");
+    assert!(rows[at].contains("▍ fix the build"), "{screen}");
+    assert!(rows[at + 1].trim().is_empty(), "{screen}");
 }
 
 /// Writes the message in `terminal` with a dark reported ground, a light one and none to
@@ -303,7 +298,7 @@ fn a_tool_band_counts_what_ran_and_what_runs() {
         .insert(id.into(), working("tool", Some("Bash: cargo test"), 3));
     let screen = shown(&mut a, 100, 20);
     assert!(
-        screen.contains("› ⠋ Exploring 1 file, running 1 command · now: Bash cargo test"),
+        screen.contains("› Explored 1 file, ran 1 command · now: cargo test"),
         "{screen}"
     );
     a.events.get_mut(id).unwrap().extend([
@@ -552,25 +547,28 @@ fn the_status_line_above_the_prompt_has_the_clock_the_tokens_and_a_stop_button()
     let rows: Vec<&str> = screen.lines().collect();
     let at = rows
         .iter()
-        .position(|r| r.contains("Running cargo test… 48s"))
+        .position(|r| r.contains("Running cargo test · 48s"))
         .unwrap();
     let row = rows[at];
     assert!(row.trim_start().starts_with("⠋ Running"), "{row:?}");
-    assert!(row.contains("12.3k") && row.ends_with("[stop]"), "{row:?}");
+    assert!(
+        row.contains("12.3k") && row.ends_with("[esc] stop"),
+        "{row:?}"
+    );
     assert!(
         rows[at + 1].contains('╭'),
         "directly above the prompt\n{screen}"
     );
-    // [stop] is a click target, the same one the hover lights.
+    // [esc] stop is a click target, the same one the hover lights.
     let x = row
-        .find("[stop]")
+        .find("[esc] stop")
         .map(|i| row[..i].chars().count())
         .unwrap() as u16;
     assert_eq!(a.hit_at(Position::new(x + 1, at as u16)), Some(Hit::Stop));
-    // At 40 columns the clock goes first, then the tokens: [stop] stays.
+    // At 40 columns the clock goes first, then the tokens: [esc] stop stays.
     let narrow = shown(&mut a, 40, 20);
     assert!(
-        narrow.contains("Running cargo test… 48s") && narrow.contains("[stop]"),
+        narrow.contains("Running cargo test · 48s") && narrow.contains("[esc] stop"),
         "{narrow}"
     );
 }
@@ -714,19 +712,20 @@ fn what_ripd_writes_into_a_thread_is_a_muted_system_line_never_the_persons_bar()
     let row = |s: &str, needle: &str| s.lines().find(|l| l.contains(needle)).unwrap().to_string();
     // The notice is one muted line, the brief a closed band; only the person's message has the bar.
     assert!(
-        !row(&screen, "ripd · inbox: 1 new").contains('┃'),
+        !row(&screen, "ripd · inbox: 1 new").contains('▍'),
         "{screen}"
     );
     assert!(
-        !row(&screen, "Brief · coordinator").contains('┃'),
+        !row(&screen, "Brief · coordinator").contains('▍'),
         "{screen}"
     );
     assert!(
         !screen.contains("STANDING") && !screen.contains("[ripd]"),
         "{screen}"
     );
-    assert!(screen.contains("┃  fix the build"), "{screen}");
-    assert_eq!(screen.matches('┃').count(), 3, "{screen}");
+    assert!(screen.contains("▍ fix the build"), "{screen}");
+    // The row of the message and the brand of the header: nothing else wears a bar.
+    assert_eq!(screen.matches('▍').count(), 2, "{screen}");
     // The band opens on a click, its text behind a dim bar of its own.
     double_click_on(&mut a, &screen, "› Brief · coordinator");
     let screen = shown(&mut a, 100, 24);
@@ -735,7 +734,7 @@ fn what_ripd_writes_into_a_thread_is_a_muted_system_line_never_the_persons_bar()
         "{screen}"
     );
     assert!(
-        !row(&screen, "Brief · coordinator").contains('┃'),
+        !row(&screen, "Brief · coordinator").contains('▍'),
         "{screen}"
     );
     // The muted line is muted: not the text colour of the person's message.
@@ -755,7 +754,7 @@ fn what_ripd_writes_into_a_thread_is_a_muted_system_line_never_the_persons_bar()
 fn sent_steering_and_queued_messages_look_different() {
     use super::blocks::{Delivery, user_block};
     let bar = |steer, d| {
-        let l = user_block("go", &[], 60, steer, d, Some("12:00".into()));
+        let l = user_block("go", &[], 60, steer, d);
         let bar = l
             .iter()
             .find_map(|l| l.spans.first().map(|s| s.style.fg))
@@ -781,7 +780,7 @@ fn sent_steering_and_queued_messages_look_different() {
 }
 
 #[test]
-fn a_copy_is_a_toast_beside_the_hints_not_an_error_in_their_place() {
+fn a_copy_is_a_toast_under_the_prompt_not_an_error_in_its_place() {
     let (mut a, _l) = app();
     let id = "b1000042-1";
     open(&mut a, id, State::Idle);
@@ -802,15 +801,12 @@ fn a_copy_is_a_toast_beside_the_hints_not_an_error_in_their_place() {
     assert!(a.status.is_empty());
     let screen = shown(&mut a, 100, 20);
     let foot = screen.lines().last().unwrap();
-    assert!(
-        foot.contains("Esc:browse") && foot.trim_end().ends_with("✓ Copied 2 lines"),
-        "{foot}"
-    );
+    assert!(foot.trim_end().ends_with("✓ Copied 2 lines"), "{foot}");
     // Neutral news: the OK colour, never the error one.
     let buf = draw(&mut a, 100, 20);
     let x = foot.chars().position(|c| c == '✓').unwrap() as u16;
     assert_ne!(buf[(x, 19)].fg, th::ERROR.color());
-    // It goes by itself; the hints keep the whole row.
+    // It goes by itself and the row goes with it.
     a.toast = a
         .toast
         .take()
@@ -818,4 +814,8 @@ fn a_copy_is_a_toast_beside_the_hints_not_an_error_in_their_place() {
     assert!(a.expire() && a.toast.is_none());
     let foot = shown(&mut a, 100, 20);
     assert!(!foot.contains("Copied"), "{foot}");
+    assert!(
+        foot.lines().last().unwrap().trim_start().starts_with('╰'),
+        "{foot}"
+    );
 }

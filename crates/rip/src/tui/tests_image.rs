@@ -126,15 +126,20 @@ fn the_zoomed_picture_is_sent_once_at_its_own_size_and_placed_in_the_whole_box()
     testing::sent();
     image::view(&mut buf, area, &f);
     let sent = testing::sent();
-    let (pic, _) = image::zoom(area, (400, 200), (10, 20), 9);
-    assert_eq!(pic, Rect::new(0, 4, 120, 30));
+    // The picture is the largest that fits what the modal's frame leaves (its border, a title row).
+    let room = Rect::new(1, 2, 118, 37);
+    let (pic, _) = image::zoom(room, (400, 200), (10, 20), 9);
+    assert!(pic.width >= 100 && pic.x > 0, "{pic:?}");
     let apc = &sent[0];
     // The terminal gets the source pixels and the cells of the whole box, and scales them itself.
-    assert!(apc.contains("s=400,v=200,c=120,r=30"), "{apc}");
+    let cells = format!("s=400,v=200,c={},r={}", pic.width, pic.height);
+    assert!(apc.contains(&cells), "{cells}: {apc}");
     // And its placeholders cover the picture's rect, centred.
     assert_ne!(buf[(pic.x, pic.y)].symbol(), " ");
     assert_ne!(buf[(pic.right() - 1, pic.bottom() - 1)].symbol(), " ");
     assert_eq!(buf[(0, 0)].symbol(), " ");
+    // In a frame of the modals, with its title and the way out under it.
+    assert_eq!(buf[(pic.x - 1, pic.y - 2)].symbol(), "╭");
 }
 
 #[test]
@@ -510,14 +515,14 @@ fn usage_shows_the_bars_and_scrolls_when_the_screen_is_short() {
     );
     assert!(tall.contains("resets in"), "{tall}");
     // A short screen shows the top; the rest is a scroll away.
-    let short = draw(&mut a, 10);
+    let short = draw(&mut a, 8);
     assert!(
         short.contains("Session (5h)") && !short.contains("elapsed"),
         "{short}"
     );
     a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     // The end is the history, still asked for.
-    assert!(draw(&mut a, 10).contains("loading…"));
+    assert!(draw(&mut a, 8).contains("loading…"));
 }
 
 /// Stage 1 x stage 2: the link and hover pass leaves the cells of a picture alone (a link there

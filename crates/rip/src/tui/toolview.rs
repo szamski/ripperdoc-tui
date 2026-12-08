@@ -17,7 +17,7 @@ use super::{
     blocks::{self, Delivery},
     edits,
     icons::{Icon, icon},
-    layout::band_line,
+    layout::raised_block,
     md, theme as th,
     ui::{brief, clip, flat, wrap},
 };
@@ -33,26 +33,42 @@ use unicode_width::UnicodeWidthStr;
 /// Rows of a command, a JSON value, a text, a result shown before `⋯ N more lines`.
 const CODE: usize = 12;
 const TEXT: usize = 10;
-const OUT: usize = 8;
+const OUT: usize = 3;
 /// What a result keeps (bytes): the rest is cut with a note.
 const MAX_OUT: usize = 60_000;
+/// Tools that read: their call is one row, `Read  path  ↳ Read 312 lines`, until it is opened.
+const QUIET: [&str; 4] = ["Read", "Grep", "Glob", "LS"];
+
+/// What the rows are of: the calls of a turn, or the whole work of one agent.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Kind {
+    /// A turn's tools: the calls that only read start folded.
+    Tools,
+    /// An agent's transcript: every call open, its prompt a block of its own.
+    Agent,
+}
 
 pub(super) struct Rows {
     pub lines: Vec<Line<'static>>,
     /// The rows a click opens or closes, with the key of what they fold.
     pub folds: Vec<(usize, String)>,
+    /// The header row of each code block and its code (a click on its `[Copy]` copies it).
+    pub copies: Vec<(usize, String)>,
 }
 
 struct B<'a> {
     out: Vec<Line<'static>>,
     folds: Vec<(usize, String)>,
+    copies: Vec<(usize, String)>,
     w: usize,
     open: &'a HashSet<String>,
     all: bool,
+    kind: Kind,
 }
 
-/// `evs` as rows `w` columns wide; `open` is what the person opened, `all` opens everything.
-pub(super) fn rows(evs: &[Event], w: usize, open: &HashSet<String>, all: bool) -> Rows {
+/// `evs` as rows `w` columns wide; `open` is what the person flipped (a fold's own state is the
+/// other one), `all` opens everything.
+pub(super) fn rows(evs: &[Event], w: usize, open: &HashSet<String>, all: bool, kind: Kind) -> Rows {
     let by = |kind: EventKind| -> HashMap<&str, &Event> {
         evs.iter()
             .filter(|e| e.kind == kind)
@@ -64,25 +80,28 @@ pub(super) fn rows(evs: &[Event], w: usize, open: &HashSet<String>, all: bool) -
     let mut b = B {
         out: vec![],
         folds: vec![],
+        copies: vec![],
         w: w.max(20),
         open,
         all,
+        kind,
     };
     for e in evs {
         let id = e.payload["id"].as_str().unwrap_or_default();
-        let from = b.out.len();
         match e.kind {
             EventKind::ToolCall => b.call(e, results.get(id).copied(), edits.get(id)),
             // The result of a call is under it; one whose call is not here stands alone.
             EventKind::ToolResult if calls.contains_key(id) => {}
-            EventKind::ToolResult => b.result(e, 0),
+            EventKind::ToolResult => b.result("", e, 0),
+            EventKind::UserMsg if kind == Kind::Agent => {
+                b.prompt(e.payload["text"].as_str().unwrap_or_default());
+            }
             EventKind::UserMsg => b.out.extend(blocks::user_block(
                 e.payload["text"].as_str().unwrap_or_default(),
                 &[],
                 b.w,
                 false,
                 Delivery::Sent,
-                None,
             )),
             EventKind::AgentText => b.markdown(e.payload["text"].as_str().unwrap_or_default()),
             EventKind::Info if e.payload["thinking"] == true => b.thinking(e),
@@ -102,17 +121,11 @@ pub(super) fn rows(evs: &[Event], w: usize, open: &HashSet<String>, all: bool) -
             ),
             _ => {}
         }
-        // A blank row between blocks, not after the last.
-        if b.out.len() > from {
-            b.out.push(Line::default());
-        }
-    }
-    if b.out.last().is_some_and(|l| l.spans.is_empty()) {
-        b.out.pop();
     }
     Rows {
         lines: b.out,
         folds: b.folds,
+        copies: b.copies,
     }
 }
 
@@ -140,14 +153,58 @@ fn brief_key(input: &Value) -> Option<&'static str> {
         .find(|k| input[k].as_str().is_some())
 }
 
+/// How long a call took (its result's time less its own), `0.4s`, `1m05s`; nothing when the
+/// events carry no times (the stream of an agent read from its file).
+fn took(call: &Event, result: Option<&Event>) -> Option<String> {
+    let ms = result?.ts.checked_sub(call.ts).filter(|_| call.ts > 0)?;
+    (ms > 0).then(|| {
+        let s = ms as f64 / 1000.0;
+        if s < 60.0 {
+            format!("{s:.1}s")
+        } else {
+            format!("{}m{:02}s", ms / 60_000, ms / 1000 % 60)
+        }
+    })
+}
+
+/// What a reading tool found, in one phrase: `Read 312 lines`, `18 matches`; `None` where the
+/// output itself is as short.
+fn gist(name: &str, text: &str) -> Option<String> {
+    let n = text.lines().filter(|l| !l.trim().is_empty()).count();
+    let s = |n: usize| if n == 1 { "" } else { "s" };
+    match name {
+        "Read" => Some(format!("Read {n} line{}", s(n))),
+        "Grep" if n > 1 => Some(format!("{n} matches")),
+        "Glob" if n > 1 => Some(format!("{n} files")),
+        "LS" if n > 1 => Some(format!("{n} entries")),
+        _ => None,
+    }
+}
+
+/// The colour of a value of a call's input: the accent for a boolean or a number, else text.
+fn value_style(v: &Value) -> Style {
+    match v {
+        Value::Bool(_) | Value::Number(_) => th::ACCENT.fg(),
+        _ => th::TEXT.fg(),
+    }
+}
+
 impl B<'_> {
     fn is_open(&self, key: &str) -> bool {
         self.all || self.open.contains(key)
     }
 
-    /// `rows` (indented by `ind`), cut to `shown` rows with a fold row under them that opens the
-    /// rest; open, all of them and a fold row that closes. A cut of one row is not made.
-    fn folded(&mut self, key: String, mut rows: Vec<Line<'static>>, shown: usize, ind: usize) {
+    /// `rows` (indented by `ind`), cut to `shown` rows with a fold row under them (`lead` columns
+    /// further in) that opens the rest; open, all of them and a fold row that closes. A cut of one
+    /// row is not made.
+    fn folded(
+        &mut self,
+        key: String,
+        mut rows: Vec<Line<'static>>,
+        shown: usize,
+        ind: usize,
+        lead: usize,
+    ) {
         let total = rows.len();
         if total <= shown + 1 {
             set_in(&mut rows, ind);
@@ -171,15 +228,60 @@ impl B<'_> {
         };
         self.folds.push((self.out.len(), key));
         self.out.push(Line::from(vec![
-            Span::raw(" ".repeat(ind)),
-            Span::styled(text, th::FAINT.fg().italic()),
+            Span::raw(" ".repeat(ind + lead)),
+            Span::styled(text, th::MARK.fg()),
         ]));
     }
 
     /// Markdown as the conversation draws it.
     fn markdown(&mut self, text: &str) {
-        let rows = md::render(text, self.w);
-        self.out.extend(rows.into_iter().map(no_copy));
+        let (rows, copies) = md::render_blocks(text, self.w);
+        self.copies
+            .extend(copies.into_iter().map(|(r, c)| (self.out.len() + r, c)));
+        self.out.extend(rows);
+    }
+
+    /// The prompt an agent was given: a raised block behind a bar in the accent, under a label.
+    fn prompt(&mut self, text: &str) {
+        let pad = 2;
+        let mut body = vec![Line::from(Span::styled(
+            "PROMPT FROM THE THREAD",
+            th::ACCENT.fg().bold(),
+        ))];
+        let mut words = vec![];
+        wrap(
+            &mut words,
+            text.trim_end(),
+            self.w.saturating_sub(2 * pad + 1).max(1),
+            th::TEXT.fg(),
+            "",
+        );
+        // The block keeps the spans, not the style of the line.
+        body.extend(words.into_iter().map(|l| {
+            let st = l.style;
+            Line::from(
+                l.spans
+                    .into_iter()
+                    .map(|s| Span::styled(s.content, st.patch(s.style)))
+                    .collect::<Vec<_>>(),
+            )
+        }));
+        let mut rows = raised_block(body, self.w, pad);
+        // The bar in every row, where there are surfaces; a theme without them has its own.
+        let rail = icon(Icon::Mark);
+        for l in &mut rows {
+            match l.spans.first() {
+                Some(s) if s.content == rail => {
+                    l.spans[0] = Span::styled(rail.clone(), th::ACCENT.fg())
+                }
+                Some(_) => {
+                    l.spans[0] = Span::styled(rail.clone(), th::ACCENT.fg());
+                    l.spans.insert(1, Span::raw(" ".repeat(pad - 1)));
+                }
+                None => {}
+            }
+        }
+        self.out.extend(rows);
     }
 
     fn thinking(&mut self, e: &Event) {
@@ -193,7 +295,7 @@ impl B<'_> {
         );
         let body = rows.split_off(1);
         self.out.extend(rows);
-        self.folded(format!("{}/think", e.seq), body, TEXT, 2);
+        self.folded(format!("{}/think", e.seq), body, TEXT, 2, 0);
     }
 
     /// `code` as a code block of language `lang`, folded.
@@ -207,25 +309,24 @@ impl B<'_> {
             + 1;
         let fence = "`".repeat(ticks);
         let src = format!("{fence}{lang}\n{}\n{fence}", code.trim_end_matches('\n'));
-        let rows: Vec<_> = md::render(&src, self.w.saturating_sub(ind))
-            .into_iter()
-            .map(no_copy)
-            .collect();
-        // The language row stays with the header of the block, not in the fold.
+        let (rows, _) = md::render_blocks(&src, self.w.saturating_sub(ind));
+        // The language row (with its `[Copy]`) stays with the header of the block, not in the fold.
         let mut body = rows;
         let head = (!body.is_empty()).then(|| body.remove(0));
         if let Some(mut h) = head {
+            self.copies
+                .push((self.out.len(), code.trim_end_matches('\n').to_string()));
             set_in(std::slice::from_mut(&mut h), ind);
             self.out.push(h);
         }
-        self.folded(key, body, CODE, ind);
+        self.folded(key, body, CODE, ind, 0);
     }
 
     /// A text value under its `key:`, wrapped, folded.
     fn text(&mut self, id: &str, key: &str, text: &str, ind: usize) {
         self.out.push(Line::from(vec![
             Span::raw(" ".repeat(ind)),
-            Span::styled(format!("{key}:"), th::FAINT.fg()),
+            Span::styled(format!("{key}:"), th::MUTED.fg()),
         ]));
         let mut rows = vec![];
         wrap(
@@ -235,10 +336,11 @@ impl B<'_> {
             th::TEXT.fg(),
             "",
         );
-        self.folded(format!("{id}/{key}"), rows, TEXT, ind + 2);
+        self.folded(format!("{id}/{key}"), rows, TEXT, ind + 2, 0);
     }
 
-    /// One call: its header, its input, its result.
+    /// One call: its header, then (open) its input and its result; folded, the header and the
+    /// first thing the result says on one row.
     fn call(&mut self, e: &Event, result: Option<&Event>, edit: Option<&edits::Edit>) {
         let p = &e.payload;
         let id = p["id"]
@@ -268,42 +370,108 @@ impl B<'_> {
         }
         let name = flat(&p["name"]);
         // The title: what the call says it is for, else what it is about (a tool whose input has
-        // no such argument says it in the rows under the header).
+        // no such argument says it in the rows under the header). A search says its pattern and,
+        // after it, where.
         let said = input["description"]
             .as_str()
             .filter(|d| !d.trim().is_empty());
-        let by = brief_key(input).filter(|k| *k != "command");
-        let said_by = brief(input);
-        let title = said
-            .or_else(|| brief_key(input).map(|_| first(&said_by)))
-            .unwrap_or_default()
-            .to_string();
-        let room = self
-            .w
-            .saturating_sub(ind + 4 + name.width() + 2 + usize::from(bad) * 2);
-        let mut head = vec![Span::styled(name.clone(), th::SECONDARY.fg().bold())];
+        let (title, extra, skip): (String, String, Vec<&str>) =
+            match (said, input["pattern"].as_str()) {
+                (None, Some(pat)) => (
+                    first(pat).to_string(),
+                    input["path"]
+                        .as_str()
+                        .map_or(String::new(), |d| format!("  in {d}")),
+                    vec!["pattern", "path"],
+                ),
+                _ => {
+                    let by = brief_key(input).filter(|k| *k != "command");
+                    let said_by = brief(input);
+                    (
+                        said.or_else(|| brief_key(input).map(|_| first(&said_by)))
+                            .unwrap_or_default()
+                            .to_string(),
+                        String::new(),
+                        ["description"].into_iter().chain(by).collect(),
+                    )
+                }
+            };
+        // A command that begins with `cd dir &&` is titled by what comes after it; the block under
+        // the header has all of it.
+        let mut title = title;
+        let mut stripped = false;
+        if said.is_none()
+            && let Some((_, rest)) = input["command"]
+                .as_str()
+                .and_then(|c| first(c).strip_prefix("cd "))
+                .and_then(|c| c.split_once(" && "))
+        {
+            title = rest.to_string();
+            stripped = true;
+        }
+        let quiet = QUIET.contains(&name.as_str());
+        let key = format!("{id}/call");
+        // A call that only reads starts folded in the tools of a turn, and so does nothing else; a
+        // click on its row (or `e`) flips it.
+        let shut_by_default = self.kind == Kind::Tools && quiet && !bad;
+        let open = self.all || (self.open.contains(&key) == shut_by_default);
+        let tail = took(e, result).map_or(String::new(), |t| format!("   {t}"));
+        let chev = if open {
+            Icon::ChevronDown
+        } else {
+            Icon::Chevron
+        };
+        let room = self.w.saturating_sub(
+            ind + 2 + name.width() + 2 + usize::from(bad) * 2 + extra.width() + tail.width(),
+        );
+        let mut head = vec![
+            Span::styled(icon(chev), th::MUTED.fg()),
+            Span::raw(" "),
+            Span::styled(name.clone(), th::SECONDARY.fg().bold()),
+        ];
         if bad {
             head.push(Span::styled(
                 format!(" {}", icon(Icon::Cross)),
                 th::ERROR.recede(0.3).fg(),
             ));
         }
-        let path = by.is_some_and(|k| k.ends_with("path"));
         head.push(Span::styled(
             format!("  {}", clip(&title, room)),
-            if path { th::PATH.fg() } else { th::MUTED.fg() },
+            th::TEXT.fg(),
         ));
-        let mut band = vec![band_line(head, self.w - ind, 0, true)];
+        if !extra.is_empty() {
+            head.push(Span::styled(extra, th::MUTED.fg()));
+        }
+        if open {
+            head.push(Span::styled(tail, th::MUTED.fg()));
+        } else if let Some(r) = result {
+            // The folded row: what the result says first, after the header.
+            let text = flat(&r.payload["content"]);
+            let said = gist(&name, &text).unwrap_or_else(|| first(&text).to_string());
+            let used: usize = head.iter().map(Span::width).sum();
+            let room = self.w.saturating_sub(ind + used + 5);
+            if room > 4 && !said.is_empty() {
+                head.push(Span::styled(
+                    format!("   ↳ {}", clip(&said, room)),
+                    th::MUTED.fg(),
+                ));
+            }
+        }
+        self.folds.push((self.out.len(), key));
+        let mut band = vec![Line::from(head)];
         set_in(&mut band, ind);
         self.out.extend(band);
-        self.input(&id, input, by, said.is_some(), ind + 2);
+        if !open {
+            return;
+        }
+        self.input(&id, input, &skip, said.is_some() || stripped, ind + 4);
         if let Some(r) = result {
-            self.result(r, ind + 2);
+            self.result(&name, r, ind + 2);
         }
     }
 
     /// The input of a call, but what the header says of it already.
-    fn input(&mut self, id: &str, input: &Value, by: Option<&str>, titled: bool, ind: usize) {
+    fn input(&mut self, id: &str, input: &Value, skip: &[&str], titled: bool, ind: usize) {
         let Some(obj) = input.as_object() else {
             match input {
                 Value::String(s) if !s.is_empty() => self.text(id, "input", s, ind),
@@ -312,8 +480,25 @@ impl B<'_> {
             }
             return;
         };
+        // The short values stand in two columns: the keys padded to the longest one.
+        let w = self.w;
+        let short = |k: &str, v: &Value| match v {
+            Value::String(s) => {
+                k != "command"
+                    && !s.contains('\n')
+                    && s.width() + k.width() + 2 <= w.saturating_sub(ind)
+            }
+            Value::Array(_) | Value::Object(_) => false,
+            _ => true,
+        };
+        let kw = obj
+            .iter()
+            .filter(|(k, v)| !skip.contains(&k.as_str()) && short(k, v))
+            .map(|(k, _)| k.width())
+            .max()
+            .unwrap_or(0);
         for (k, v) in obj {
-            if k == "description" || Some(k.as_str()) == by {
+            if skip.contains(&k.as_str()) {
                 continue;
             }
             match v {
@@ -323,36 +508,34 @@ impl B<'_> {
                         self.code(format!("{id}/{k}"), "bash", s, ind);
                     }
                 }
-                Value::String(s)
-                    if s.contains('\n')
-                        || s.width() + k.width() + 2 > self.w.saturating_sub(ind) =>
-                {
-                    self.text(id, k, s, ind)
-                }
-                Value::String(s) => self.pair(k, s, ind),
+                Value::String(s) if !short(k, v) => self.text(id, k, s, ind),
                 Value::Array(_) | Value::Object(_) => {
                     self.out.push(Line::from(vec![
                         Span::raw(" ".repeat(ind)),
-                        Span::styled(format!("{k}:"), th::FAINT.fg()),
+                        Span::styled(format!("{k}:"), th::MUTED.fg()),
                     ]));
                     self.code(format!("{id}/{k}"), "json", &pretty(v), ind + 2);
                 }
-                v => self.pair(k, &v.to_string(), ind),
+                Value::String(s) => self.pair(k, s, value_style(v), kw, ind),
+                v => self.pair(k, &v.to_string(), value_style(v), kw, ind),
             }
         }
     }
 
-    /// `key: value`, the key faint.
-    fn pair(&mut self, k: &str, v: &str, ind: usize) {
+    /// `key  value`: the key muted, padded to `kw` and two more columns.
+    fn pair(&mut self, k: &str, v: &str, style: Style, kw: usize, ind: usize) {
         self.out.push(Line::from(vec![
             Span::raw(" ".repeat(ind)),
-            Span::styled(format!("{k}: "), th::FAINT.fg()),
-            Span::styled(v.to_string(), th::TEXT.fg()),
+            Span::styled(
+                format!("{k}{}", " ".repeat(kw.saturating_sub(k.width()) + 2)),
+                th::MUTED.fg(),
+            ),
+            Span::styled(v.to_string(), style),
         ]));
     }
 
-    /// What came back, in muted rows (`↳` before the first), folded.
-    fn result(&mut self, r: &Event, ind: usize) {
+    /// What came back, in muted rows (`↳` before the first, which is a shade lighter), folded.
+    fn result(&mut self, name: &str, r: &Event, ind: usize) {
         let bad = r.payload["is_error"] == true;
         let mut text = flat(&r.payload["content"]);
         if text.len() > MAX_OUT {
@@ -372,34 +555,52 @@ impl B<'_> {
         };
         let text = text.trim_end();
         let mut rows = vec![];
+        let quiet = QUIET.contains(&name);
+        let said = gist(name, text).filter(|_| !bad);
         if text.trim().is_empty() {
             rows.push(Line::from(vec![
-                Span::styled(mark, st),
+                Span::styled(mark.clone(), st),
                 Span::styled("(no output)", th::FAINT.fg()),
             ]));
+        } else if let Some(g) = &said {
+            // A reader's output is behind what it says of it: one row, the rest in the fold.
+            rows.push(Line::from(vec![
+                Span::styled(mark.clone(), st),
+                Span::styled(g.clone(), st),
+            ]));
+            wrap(
+                &mut rows,
+                text,
+                self.w.saturating_sub(ind),
+                st,
+                &" ".repeat(mark.width()),
+            );
         } else {
             wrap(&mut rows, text, self.w.saturating_sub(ind), st, &mark);
+            // The first row is a shade lighter than the rows under it.
+            if !bad
+                && !quiet
+                && let Some(c) = rows.first_mut().and_then(|l| l.spans.first_mut())
+                && let Some(rest) = c.content.strip_prefix(mark.as_str())
+            {
+                let rest = rest.to_string();
+                rows[0] = Line::from(vec![
+                    Span::styled(mark.clone(), st),
+                    Span::styled(rest, th::SECONDARY.fg()),
+                ]);
+            }
         }
         // The mark is part of the first row: the fold cuts after it, not before.
         let id = r.payload["id"]
             .as_str()
             .map_or_else(|| r.seq.to_string(), String::from);
-        self.folded(format!("{id}/out"), rows, OUT, ind);
+        let shown = if said.is_some() { 1 } else { OUT };
+        self.folded(format!("{id}/out"), rows, shown, ind, mark.width());
     }
 }
 
 fn pretty(v: &Value) -> String {
     serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
-}
-
-/// A row of a code block without its `[Copy]`: the button belongs to the conversation.
-fn no_copy(mut l: Line<'static>) -> Line<'static> {
-    for s in &mut l.spans {
-        if s.content == md::COPY {
-            s.content = " ".repeat(md::COPY.len()).into();
-        }
-    }
-    l
 }
 
 #[cfg(test)]
@@ -466,7 +667,7 @@ mod tests {
             result(2, "b1", &numbered(20)),
         ];
         let none = HashSet::new();
-        let r = rows(&evs, 80, &none, false);
+        let r = rows(&evs, 80, &none, false, Kind::Tools);
         let t = plain(&r);
         // The header says what it is for; the command has its real lines, not `\n`.
         assert!(t.contains("⌄ Bash  Patch the tests"), "{t}");
@@ -475,24 +676,26 @@ mod tests {
             "{t}"
         );
         // The result is muted rows under it, cut with the count of what is left.
-        assert!(t.contains("↳ line 1") && t.contains("line 8"), "{t}");
+        assert!(t.contains("↳ line 1") && t.contains("line 3"), "{t}");
         assert!(
-            !t.contains("line 9") && t.contains("⋯ 12 more lines"),
+            !t.contains("line 4") && t.contains("⋯ 17 more lines"),
             "{t}"
         );
+        // The header row is a fold of its own, the result's is the last.
+        assert!(r.folds.iter().any(|(_, k)| k == "b1/call"));
         let (row, key) = r.folds.last().cloned().unwrap();
         assert_eq!(key, "b1/out");
         assert!(
             r.lines[row]
                 .spans
                 .iter()
-                .any(|s| s.content.contains("12 more"))
+                .any(|s| s.content.contains("17 more"))
         );
         // Opened: all of it, and a row that folds it again.
         let open = HashSet::from([key]);
-        let t = plain(&rows(&evs, 80, &open, false));
+        let t = plain(&rows(&evs, 80, &open, false, Kind::Tools));
         assert!(t.contains("line 20") && t.contains("⋯ show less"), "{t}");
-        assert!(plain(&rows(&evs, 80, &none, true)).contains("line 20"));
+        assert!(plain(&rows(&evs, 80, &none, true, Kind::Tools)).contains("line 20"));
     }
 
     #[test]
@@ -508,12 +711,12 @@ mod tests {
             ),
             result(2, "a1", "launched"),
         ];
-        let t = plain(&rows(&evs, 80, &HashSet::new(), false));
+        let t = plain(&rows(&evs, 80, &HashSet::new(), false, Kind::Tools));
         assert!(t.contains("⌄ Agent  Audit the TUI"), "{t}");
-        assert!(t.contains("subagent_type: impl-hard"), "{t}");
+        assert!(t.contains("subagent_type  impl-hard"), "{t}");
         // The prompt under its key with its lines, the object as pretty JSON; no escapes.
         assert!(
-            t.contains("prompt:\n    Read the code.\n    Then report."),
+            t.contains("prompt:\n      Read the code.\n      Then report."),
             "{t}"
         );
         assert!(t.contains("\"deep\": true") && !t.contains("\\n"), "{t}");
@@ -538,9 +741,13 @@ mod tests {
             ),
             result(4, "e1", "The file src/a.rs has been updated successfully."),
         ];
-        let t = plain(&rows(&evs, 80, &HashSet::new(), false));
+        // The tools of a turn start with a call that only reads folded to one row; an agent's
+        // transcript has it open.
+        let t = plain(&rows(&evs, 80, &HashSet::new(), false, Kind::Tools));
+        assert!(t.contains("› Read  src/db.rs   ↳ Read 1 line"), "{t}");
+        let t = plain(&rows(&evs, 80, &HashSet::new(), false, Kind::Agent));
         assert!(
-            t.contains("⌄ Read  src/db.rs") && t.contains("limit: 20"),
+            t.contains("⌄ Read  src/db.rs") && t.contains("limit  20"),
             "{t}"
         );
         assert!(t.contains("Edit src/a.rs +1 -1"), "{t}");
@@ -551,7 +758,7 @@ mod tests {
             .hits
             .borrow()
             .iter()
-            .find(|(_, h)| matches!(h, Hit::ViewFold(_)))
+            .rfind(|(_, h)| matches!(h, Hit::ViewFold(_)))
             .map(|(r, _)| Position::new(r.x + 2, r.y))
             .expect("a fold row");
         a.click(at);
@@ -572,7 +779,9 @@ mod tests {
         a.open_output(None);
         let screen = text(&draw(&mut a, 100, 30));
         assert!(
-            screen.contains("Tools · turn 1") && screen.contains("e:unfold all"),
+            screen.contains("Tools  · turn 1")
+                && screen.contains("1 call")
+                && screen.contains("e:unfold all"),
             "{screen}"
         );
         assert!(
@@ -580,7 +789,7 @@ mod tests {
             "{screen}"
         );
         assert!(
-            !screen.contains("line 30") && screen.contains("⋯ 22 more lines"),
+            !screen.contains("line 30") && screen.contains("⋯ 27 more lines"),
             "{screen}"
         );
         click_fold(&mut a);

@@ -32,14 +32,10 @@ fn tour_plays_headless_and_dumps_its_frames() {
     assert!(all.contains("why is the build slow"), "{all}");
     assert!(all.contains("[Copy]"), "{all}");
     // The turn's whole life is in the frames, though the run is fast: the thought band (step 4
-    // waits for it), the toast of the copy next to the hints, and under the answer the summary
+    // waits for it), the toast of the copy under the prompt, and under the answer the summary
     // line with the usage the scripted agent reported (model, time, rate).
     assert!(frames[3].contains("Thought for"), "{}", frames[3]);
-    assert!(
-        frames[5].contains("✓ Copied 2 lines") && frames[5].contains("Ctrl+t:expand tools"),
-        "{}",
-        frames[5]
-    );
+    assert!(frames[5].contains("✓ Copied 2 lines"), "{}", frames[5]);
     let last = read("final.txt");
     assert!(last.contains("Explored"), "{last}");
     assert!(last.contains("Done. The index"), "{last}");

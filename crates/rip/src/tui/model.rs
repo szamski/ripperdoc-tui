@@ -4,16 +4,16 @@
 
 use super::{
     Hit,
-    layout::{self, pad_x},
-    settings, theme as th,
-    ui::{clip, hints, short_path, wrap},
+    layout::{RowState, selectable},
+    modal, settings, theme as th,
+    ui::{clip, short_path, wrap},
 };
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent},
     layout::Rect,
-    style::{Modifier, Style},
-    text::Line,
+    style::Style,
+    text::{Line, Span},
     widgets::Paragraph,
 };
 use rip_proto::{
@@ -23,7 +23,7 @@ use std::cell::RefCell;
 
 const DEFAULT: &str = "default";
 const OFF_ON: [&str; 2] = ["off", "on"];
-const WIDE: u16 = 60;
+const WIDE: u16 = 72;
 
 /// What a row of the layer sets.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +82,8 @@ pub struct Pick {
     dir: usize,
     /// More than one machine: the Host row, and the folders of each (`dirs` is the picked one's).
     hosts: Option<Hosts>,
+    /// The options of the row, listed under it: the one the list is on.
+    open: Option<usize>,
 }
 
 pub enum Act {
@@ -138,6 +140,7 @@ impl Pick {
             dirs: vec![],
             dir: 0,
             hosts: None,
+            open: None,
         }
     }
 
@@ -192,6 +195,7 @@ impl Pick {
             dirs,
             dir,
             hosts: None,
+            open: None,
         }
     }
 
@@ -334,6 +338,7 @@ impl Pick {
 
     pub fn set(&mut self, row: usize, i: usize) {
         self.row = row;
+        self.open = None;
         if i >= self.options(row).len() {
             return;
         }
@@ -361,7 +366,30 @@ impl Pick {
     pub fn key(&mut self, k: KeyEvent) -> Act {
         let step = |i: usize, n: usize, d: isize| (i as isize + d).rem_euclid(n as isize) as usize;
         let rows = self.rows();
+        // The list of options is open: it takes the keys, Esc only closes it.
+        if let Some(at) = self.open {
+            let n = self.options(self.row).len();
+            match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.open = None,
+                KeyCode::Enter | KeyCode::Char(' ') => self.set(self.row, at),
+                KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
+                    self.open = Some(at.saturating_sub(1))
+                }
+                KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+                    self.open = Some((at + 1).min(n.saturating_sub(1)))
+                }
+                KeyCode::Home => self.open = Some(0),
+                KeyCode::End => self.open = Some(n.saturating_sub(1)),
+                _ => {}
+            }
+            return Act::Stay;
+        }
         match k.code {
+            // Space lists the options of a row (a choice of two just flips).
+            KeyCode::Char(' ') if self.options(self.row).len() > 2 => {
+                self.open = Some(self.at(self.row));
+            }
+            KeyCode::Char(' ') => self.set(self.row, self.step_to(self.row, 1)),
             KeyCode::Esc | KeyCode::Char('q') => return Act::Close,
             KeyCode::Enter => return Act::Apply,
             KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
@@ -428,10 +456,7 @@ impl Pick {
                 .as_ref()
                 .filter(|h| h.at > 0)
                 .map_or(String::new(), |h| format!(" On {}.", h.list[h.at].0));
-            return (
-                format!("{text}{on}"),
-                th::MUTED.fg().add_modifier(Modifier::ITALIC),
-            );
+            return (format!("{text}{on}"), th::SECONDARY.fg());
         }
         if busy {
             return (
@@ -445,7 +470,93 @@ impl Pick {
             (false, false) => "grok uses its own default model.",
             _ => "New session; the conversation goes along as context.",
         };
-        (text.into(), th::MUTED.fg().add_modifier(Modifier::ITALIC))
+        (text.into(), th::SECONDARY.fg())
+    }
+}
+
+/// What a row says at its right: what the value is, or what the choices are.
+fn hint(p: &Pick, row: usize) -> String {
+    let (opts, cur) = (p.options(row), p.at(row));
+    match p.kind(row) {
+        Kind::Agent => match opts.get(cur).map(String::as_str) {
+            Some("claude") => "Claude Code".into(),
+            Some("grok") => "Grok Build".into(),
+            _ => String::new(),
+        },
+        Kind::Model if p.claude() && cur > 0 => opts[cur].clone(),
+        Kind::Model => "the agent decides".into(),
+        Kind::Effort if p.claude() => opts[1..].join(" · "),
+        Kind::Effort => "the agent decides".into(),
+        Kind::Mode => opts
+            .get(cur)
+            .map_or("", |m| modal::mode_means(m, p.claude()))
+            .into(),
+        Kind::Worktree => "each thread in its own worktree".into(),
+        Kind::Host => "where new threads run".into(),
+        Kind::Dir => "the project folder".into(),
+    }
+}
+
+/// What an option of `row` is called in the list, and what it says at its right.
+fn choice(p: &Pick, row: usize, o: &str) -> (String, String) {
+    match p.kind(row) {
+        Kind::Model if o == DEFAULT => (DEFAULT.into(), "the agent decides".into()),
+        Kind::Model => (claude_model_label(o).into(), o.into()),
+        Kind::Dir => (short_path(o, 28), String::new()),
+        Kind::Mode => (o.into(), modal::mode_means(o, p.claude()).into()),
+        _ => (o.into(), String::new()),
+    }
+}
+
+/// The list of the options of the picked row, under it: the one it is on lifted, the one the row
+/// has now ticked.
+fn dropdown(f: &mut Frame, p: &Pick, at: usize, (x, y): (u16, u16), hits: &mut Vec<(Rect, Hit)>) {
+    let screen = f.area();
+    let opts: Vec<(String, String)> = p
+        .options(p.row)
+        .iter()
+        .map(|o| choice(p, p.row, o))
+        .collect();
+    let want = opts
+        .iter()
+        .map(|(a, b)| 3 + a.chars().count() + 2 + b.chars().count() + 4)
+        .max()
+        .unwrap_or(20)
+        .max(36);
+    let w = (want as u16)
+        .min(screen.right().saturating_sub(x + 1))
+        .max(10);
+    let room = screen.bottom().saturating_sub(y + 3) as usize;
+    let shown = opts.len().min(room.max(1));
+    let first = (at + 1).saturating_sub(shown);
+    let layer = Rect::new(x, y, w, shown as u16 + 2);
+    let inside = modal::pane(f, layer);
+    let now = p.at(p.row);
+    for (i, (label, what)) in opts.iter().enumerate().skip(first).take(shown) {
+        let on = i == at;
+        let row = Rect::new(inside.x, inside.y + (i - first) as u16, inside.width, 1);
+        let left = vec![Span::styled(
+            label.clone(),
+            if on {
+                th::MARK.fg().bold()
+            } else {
+                th::TEXT.fg()
+            },
+        )];
+        let mut right = vec![Span::styled(what.clone(), th::MUTED.fg())];
+        if i == now {
+            right.push(Span::styled("  ✓", th::TEXT.fg()));
+        }
+        let state = if on {
+            RowState::Selected
+        } else {
+            RowState::Rest
+        };
+        f.render_widget(
+            selectable(left, right, inside.width as usize, 0, state),
+            row,
+        );
+        hits.push((row, Hit::ModelOpt(p.row, i)));
     }
 }
 
@@ -459,39 +570,51 @@ pub fn draw(
     hits: &RefCell<Vec<(Rect, Hit)>>,
 ) {
     let screen = f.area();
-    th::fade(f.buffer_mut(), screen, 0.55);
-    // Border, a blank row, the rows, a gap, the button, two lines of note, the hint.
     let n = p.rows();
-    let w = screen.width.min(WIDE);
-    let h = screen.height.min(8 + n as u16);
-    let layer = Rect::new(
-        screen.x + (screen.width - w) / 2,
-        screen.y + (screen.height - h) / 2,
-        w,
-        h,
-    );
-    let layout::Card { frame, inner } = layout::card(
-        f,
-        layer,
-        if p.next {
-            "New threads"
-        } else {
-            "Agent & model"
-        },
-        true,
-    );
+    let iw = modal::inner_w(screen.width, WIDE);
+    // What the layer is for: the design's words for the next thread, what a switch does for one.
+    let (text, style) = if p.next {
+        (
+            format!(
+                "Who answers, how hard it thinks and what it may do, for threads you start from \
+                 Home. A thread can change its own with Ctrl+p.{}",
+                // A thread on another machine says so.
+                p.hosts
+                    .as_ref()
+                    .filter(|h| h.at > 0)
+                    .map_or(String::new(), |h| format!(" On {}.", h.list[h.at].0)),
+            ),
+            th::SECONDARY.fg(),
+        )
+    } else {
+        p.note(t, busy)
+    };
+    let mut note = vec![];
+    wrap(&mut note, &text, iw.saturating_sub(1), style, "");
+    note.truncate(3);
+    // The title, the note and a blank, the rows, a blank, the keys; the border around.
+    let want = note.len() + n + 6;
+    let (title, sub) = if p.next {
+        ("New threads", "defaults")
+    } else {
+        ("Agent & model", "")
+    };
+    let card = modal::shell(f, hits, title, sub, WIDE, want as u16);
+    let inner = card.inner;
     let mut hit = hits.borrow_mut();
-    hit.push((
-        Rect::new(layer.right().saturating_sub(6), layer.y, 5, 1),
-        Hit::SettingsClose,
-    ));
-    let iw = inner.width as usize;
+    let nw = 10;
+    f.render_widget(
+        Paragraph::new(note.clone()),
+        Rect::new(inner.x, inner.y, inner.width, note.len() as u16),
+    );
+    let top = inner.y + note.len() as u16 + 1;
 
-    // `Label ········ value ‹ ›`: ←→ changes it, a tap on the arrow does, a tap on the rest goes on.
-    let mut y = inner.y;
+    // `Label   ‹ value ›    what it is`: ←→ changes it, a tap on the arrow does, a tap on the rest
+    // goes on.
+    let mut open_at = None;
     for row in 0..n {
+        let y = top + row as u16;
         let kind = p.kind(row);
-        let label = kind.label();
         let dim = matches!(kind, Kind::Model | Kind::Effort) && !p.claude();
         let (opts, cur) = (p.options(row), p.at(row));
         let value = opts.get(cur).map_or(String::new(), |o| match kind {
@@ -499,63 +622,64 @@ pub fn draw(
             Kind::Model => claude_model_label(o).to_string(),
             _ => o.clone(),
         });
-        let at = Rect::new(frame.x, y, frame.width, 1);
+        let at = Rect::new(inner.x, y, inner.width, 1);
+        // What the row is comes after the value, as far as there is room; the label is never cut.
+        let room = (inner.width as usize).saturating_sub(2 + nw + 4 + value.chars().count() + 2);
+        let what = hint(p, row);
+        let what = if room >= 8 {
+            clip(&what, room)
+        } else {
+            String::new()
+        };
         f.render_widget(
-            settings::line(
-                label,
+            settings::field(
+                (kind.label(), th::MUTED),
+                nw,
                 &value,
                 (p.row == row, dim),
-                frame.width as usize,
-                " ‹ ›",
+                inner.width as usize,
+                &what,
             ),
             at,
         );
         let (prev, next) = (p.step_to(row, -1), p.step_to(row, 1));
-        // The row is tapped across the frame's width: `‹` goes back, anywhere else forward.
+        hit.push((at, Hit::ModelOpt(row, next)));
         hit.push((
-            Rect::new(frame.x, y, frame.width, 1),
-            Hit::ModelOpt(row, next),
+            Rect::new(inner.x + 2 + nw as u16, y, 2, 1),
+            Hit::ModelOpt(row, prev),
         ));
-        let back = Rect::new(
-            frame.right().saturating_sub(pad_x(frame.width) + 3),
-            y,
-            2,
-            1,
-        );
-        hit.push((back, Hit::ModelOpt(row, prev)));
-        y += 1;
+        if row == p.row {
+            // The list opens under the value.
+            open_at = Some((inner.x + 2 + nw as u16 + 2, y + 1));
+        }
     }
+    let foot = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
     // The button for those who do not press Enter.
-    let (btn, by) = (if p.next { "[ Save ]" } else { "[ Switch ]" }, y + 1);
-    if by < inner.bottom() && iw > btn.len() + 1 {
-        let r = Rect::new(inner.x + 2, by, btn.len() as u16, 1);
-        f.render_widget(Line::styled(btn, th::ACCENT.fg().bold()), r);
+    let btn = if p.next { "[ Save ]" } else { "[ Switch ]" };
+    let bw = btn.chars().count() as u16;
+    if inner.width > bw + 1 {
+        let r = Rect::new(inner.right() - bw, foot.y, bw, 1);
+        f.render_widget(Line::styled(btn, th::MARK.fg().bold()), r);
         hit.push((r, Hit::ModelApply));
     }
-    drop(hit);
-
-    let (text, style) = p.note(t, busy);
-    let mut note = vec![];
-    wrap(&mut note, &text, iw.saturating_sub(1), style, "");
-    note.truncate(2);
-    let note_a = Rect::new(inner.x, by + 1, inner.width, 2);
-    f.render_widget(Paragraph::new(note), note_a.intersection(inner));
-
-    let foot = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+    let keys_w = inner.width.saturating_sub(bw + 2) as usize;
     f.render_widget(
         if status.is_empty() {
-            hints(
+            modal::hint(
                 &[
-                    ("←→", "change"),
-                    ("↑↓", "row"),
                     ("Enter", if p.next { "save" } else { "switch" }),
+                    ("Space", "list"),
+                    ("←→", "change"),
                     ("Esc", "close"),
                 ],
-                iw,
+                keys_w,
             )
         } else {
-            Line::styled(clip(status, iw), th::ERROR.fg())
+            Line::styled(clip(status, keys_w), th::ERROR.fg())
         },
         foot,
     );
+    if let (Some(at), Some(xy)) = (p.open, open_at) {
+        dropdown(f, p, at, xy, &mut hit);
+    }
 }

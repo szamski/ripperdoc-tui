@@ -146,25 +146,35 @@ pub(super) fn meter(pct: f64, w: usize, fill: th::Role) -> Vec<Span<'static>> {
     let on = ((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as usize;
     vec![
         Span::styled("█".repeat(on.min(w)), fill.fg()),
-        Span::styled("░".repeat(w - on.min(w)), th::DIM.fg()),
+        Span::styled("░".repeat(w - on.min(w)), th::BORDER_FOCUS.fg()),
     ]
 }
 
-/// `rows` as lines of `w` columns: `label ██████░░░░ text`, the labels and the texts aligned. A
-/// bar is scaled to `max` (a percentage: 100), or to the biggest row.
-pub(super) fn rows(rows: &[Row], w: usize, max: Option<u64>) -> Vec<Line<'static>> {
-    let lw = rows.iter().map(|r| r.label.width()).max().unwrap_or(0);
+/// `rows` as lines of `w` columns: `label ██████░░░░  text`, the labels and the texts aligned. A
+/// bar is scaled to `max` (a percentage: 100), or to the biggest row. The label column is `label_w`
+/// at least.
+pub(super) fn rows(rows: &[Row], w: usize, max: Option<u64>, label_w: usize) -> Vec<Line<'static>> {
+    let lw = rows
+        .iter()
+        .map(|r| r.label.width())
+        .max()
+        .unwrap_or(0)
+        .max(label_w);
     let tw = rows.iter().map(|r| r.text.width()).max().unwrap_or(0);
     let top = max.unwrap_or_else(|| rows.iter().map(|r| r.value).max().unwrap_or(1).max(1));
-    // Label, blank, bar, blank, text.
-    let bar = w.saturating_sub(lw + tw + 2).clamp(4, BAR);
+    // Label, blank, bar, two blanks, text.
+    let bar = w.saturating_sub(lw + tw + 3).clamp(4, BAR);
     rows.iter()
         .map(|r| {
             let fill = match r.kind {
-                Kind::Used => th::ACCENT,
+                Kind::Used | Kind::Tokens => th::ACCENT,
                 Kind::Ahead => th::WARNING,
-                Kind::Time => th::MUTED,
-                Kind::Tokens => th::SECONDARY,
+                Kind::Time => th::SECONDARY,
+            };
+            // The use of a window says in its own colour how it stands.
+            let text = match r.kind {
+                Kind::Used | Kind::Ahead => fill,
+                _ => th::SECONDARY,
             };
             let mut spans = vec![Span::styled(format!("{:<lw$} ", r.label), th::MUTED.fg())];
             // A quiet day (a kind that is never 0 otherwise) has no bar, only its dash.
@@ -173,10 +183,40 @@ pub(super) fn rows(rows: &[Row], w: usize, max: Option<u64>) -> Vec<Line<'static
             } else {
                 spans.extend(meter(r.value as f64 * 100.0 / top as f64, bar, fill));
             }
-            spans.push(Span::styled(format!(" {:>tw$}", r.text), th::TEXT.fg()));
+            spans.push(Span::styled(format!("  {:>tw$}", r.text), text.fg()));
             Line::from(spans)
         })
         .collect()
+}
+
+/// `opus-5.5` for `claude-opus-5-5`: the id without the vendor, the version dotted.
+pub(super) fn short_model(id: &str) -> String {
+    let id = id.strip_prefix("claude-").unwrap_or(id);
+    let b: Vec<char> = id.chars().collect();
+    b.iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let digits = i > 0 && i + 1 < b.len() && b[i - 1].is_ascii_digit();
+            if *c == '-' && digits && b[i + 1].is_ascii_digit() {
+                '.'
+            } else {
+                *c
+            }
+        })
+        .collect()
+}
+
+/// When a window that ends at `at` resets, as `now` sees it: the time of day within a day, else
+/// the weekday (`14:20`, `Mon`), in the zone `tz` seconds east of UTC.
+pub(super) fn reset_at(at: i64, now: i64, tz: i32) -> String {
+    let local = at + i64::from(tz);
+    if at - now < 86400 {
+        let s = local.rem_euclid(86400);
+        format!("{:02}:{:02}", s / 3600, s % 3600 / 60)
+    } else {
+        const WEEK: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+        WEEK[civil(at, tz).0].into()
+    }
 }
 
 // ---- history ------------------------------------------------------------------------------------
@@ -305,6 +345,88 @@ pub(super) fn hour_cells(h: &History, now: i64, tz: i32) -> (Vec<Option<f64>>, u
         })
         .collect();
     (cells, total)
+}
+
+/// `Last 14 days`, a bar two cells wide for each day (today's in the accent of keys) and the
+/// initial of its weekday under it; the cache of those days is returned with the lines.
+pub(super) fn day_chart(h: &History, now: i64, tz: i32) -> (Vec<Line<'static>>, (u64, u64)) {
+    let (days, cache) = day_rows(h, now, tz);
+    let today = (now + i64::from(tz)).div_euclid(86400);
+    let max = days.iter().map(|r| r.value).max().unwrap_or(0) as f64;
+    let (mut bars, mut names) = (vec![Span::raw("  ")], vec![Span::raw("  ")]);
+    for (k, r) in days.iter().enumerate() {
+        let last = k as i64 == DAYS - 1;
+        let fill = if last { th::MARK } else { th::ACCENT };
+        for s in spark(&[Some(r.value as f64)], max, fill) {
+            bars.push(Span::styled(s.content.repeat(2), s.style));
+        }
+        let wd = civil((today - (DAYS - 1 - k as i64)) * 86400, 0).0;
+        let initial = ["S", "M", "T", "W", "T", "F", "S"][wd];
+        names.push(Span::styled(
+            format!("{initial} "),
+            if last { th::MARK } else { th::MUTED }.fg(),
+        ));
+    }
+    let head = Line::styled(format!("  Last {DAYS} days"), th::MUTED.fg());
+    (vec![head, Line::from(bars), Line::from(names)], cache)
+}
+
+/// `Last 24 hours · 31K tokens`, a bar for each hour and the hour of the day under every sixth.
+pub(super) fn hour_chart(h: &History, now: i64, tz: i32) -> Vec<Line<'static>> {
+    let (cells, total) = hour_cells(h, now, tz);
+    let max = cells.iter().flatten().fold(0.0, |m: f64, v| m.max(*v));
+    let this = (now + i64::from(tz)).div_euclid(3600);
+    let mut axis = vec![' '; HOURS + 1];
+    for k in 0..HOURS - 1 {
+        let hour = (this - (HOURS - 1 - k) as i64).rem_euclid(24);
+        if hour % 6 == 0 {
+            for (i, c) in format!("{hour:02}").chars().enumerate() {
+                axis[k + i] = c;
+            }
+        }
+    }
+    vec![
+        Line::styled(
+            format!("Last 24 hours · {} tokens", fmt_tokens(total)),
+            th::MUTED.fg(),
+        ),
+        Line::from(spark(&cells, max, th::ACCENT)),
+        Line::styled(axis.into_iter().collect::<String>(), th::MUTED.fg()),
+    ]
+}
+
+/// `by model  opus-5.5 ██████████ 72%   sonnet-5.5 ███ 21%`: each model's share of the input and
+/// output, its bar scaled to the biggest, as many as fit in `w`.
+pub(super) fn model_line(h: &History, w: usize) -> Option<Line<'static>> {
+    let all: Vec<_> = h.models.iter().filter(|m| io(&m.spend) > 0).collect();
+    let (total, top) = (
+        all.iter().map(|m| io(&m.spend)).sum::<u64>(),
+        all.iter().map(|m| io(&m.spend)).max()?,
+    );
+    let series = [th::ACCENT, th::ATTENTION, th::MARK, th::OK, th::SECONDARY];
+    let mut spans = vec![Span::styled("  by model  ", th::MUTED.fg())];
+    let mut used = spans[0].width();
+    for (i, m) in all.iter().take(MODELS).enumerate() {
+        let n = io(&m.spend);
+        let cells = ((n * 10 + top / 2) / top).clamp(1, 10) as usize;
+        let (name, pct) = (
+            clip(&short_model(&m.model), 18),
+            format!(" {}%", (n * 100 + total / 2) / total),
+        );
+        let gap = if i > 0 { "   " } else { "" };
+        let need = gap.width() + name.width() + 1 + cells + pct.width();
+        if used + need > w {
+            break;
+        }
+        used += need;
+        spans.push(Span::raw(format!("{gap}{name} ")));
+        spans.push(Span::styled(
+            "█".repeat(cells),
+            series[i % series.len()].fg(),
+        ));
+        spans.push(Span::styled(pct, th::SECONDARY.fg()));
+    }
+    (spans.len() > 1).then(|| Line::from(spans))
 }
 
 /// A bar for each of the biggest models by input and output, and how many more there are.
@@ -447,6 +569,7 @@ mod tests {
             }],
             40,
             Some(100),
+            0,
         );
         let t = text(&r[0]);
         assert_eq!(t.matches('█').count(), t.matches('░').count(), "{t}");
@@ -461,6 +584,7 @@ mod tests {
             }],
             24,
             Some(100),
+            0,
         );
         assert!(text(&r[0]).width() <= 24, "{}", text(&r[0]));
     }

@@ -1,6 +1,5 @@
-//! `/usage` as a modal: what this thread used and the limit windows of the account, in sections
-//! (`layout::section_title`), the limits as bars of their use and of the time gone by and a line of
-//! their use over the period, then the history ripd keeps: a bar per day, the last 24 hours, a bar
+//! `/usage` as a modal: what this thread used and the limit windows of the account, in sections, the limits as bars of their use and of the time gone by and a line
+//! of their use over the period, then the history ripd keeps: a bar per day, the last 24 hours, a bar
 //! per model (`chart`). The history is asked off the UI thread when the card opens. It scrolls
 //! where the screen is short and reads at 40 columns.
 //!
@@ -11,9 +10,8 @@
 use super::{
     App, Hit, Msg, chart,
     icons::{Icon, icon},
-    layout::section_title,
     modal, theme as th,
-    ui::{clip, fmt_tokens, fmt_wh, hints, reset_in, unix_secs},
+    ui::{clip, fmt_tokens, fmt_wh, reset_in, unix_secs},
 };
 use ratatui::{
     Frame,
@@ -27,6 +25,8 @@ use unicode_width::UnicodeWidthStr;
 
 /// The widest the card gets.
 const WIDE: u16 = 84;
+/// From this many columns of text the limits are a table and the history two charts side by side.
+const WIDE_AT: usize = 64;
 /// Width of the label column of a `label  value` row.
 const LABEL: usize = 9;
 /// Width of the label of the rows under a limit (`elapsed`).
@@ -79,7 +79,12 @@ impl Usage {
         Self {
             thread,
             history: Hist::Loading,
-            tz: 0,
+            // (The tests run in UTC; the real zone is asked of the system.)
+            tz: if cfg!(test) {
+                0
+            } else {
+                tz_offset(unix_secs())
+            },
             limits,
             eco,
             top: 0,
@@ -95,24 +100,28 @@ impl Usage {
         self.history = h.map_or(Hist::Missing, |h| Hist::Ready(Box::new(h)));
     }
 
-    /// The content in `w` columns, the windows that have not ended at `now` (unix seconds).
+    /// The content in `w` columns, the windows that have not ended at `now` (unix seconds). From
+    /// `WIDE_AT` columns the limits are a table (name, `used` / `elapsed`, bar, when it resets) and
+    /// the history two charts side by side; narrower, each is stacked.
     pub fn lines(&self, w: usize, now: i64) -> Vec<Line<'static>> {
+        let wide = w >= WIDE_AT;
         let mut out: Vec<Line<'static>> = vec![];
         if let Some(u) = &self.thread {
-            out.push(section_title("This thread", w));
+            out.push(modal::section("This thread", w));
             if let Some(m) = &u.model {
-                out.push(kv("model", plain(m.clone())));
+                out.push(kv("model", plain(chart::short_model(m))));
             }
             if let Some(max) = u.context_window.filter(|m| *m > 0) {
                 let pct = u.context_used as f64 * 100.0 / max as f64;
-                let text = format!(
-                    " {} / {}  {pct:.0}%",
-                    fmt_tokens(u.context_used),
-                    fmt_tokens(max)
-                );
-                let bar = w.saturating_sub(2 + LABEL + text.width()).clamp(4, 30);
-                let mut v = chart::meter(pct, bar, th::context(pct as f32));
-                v.push(Span::styled(text, th::TEXT.fg()));
+                let role = th::context(pct as f32);
+                let text = format!("  {} / {}  ", fmt_tokens(u.context_used), fmt_tokens(max));
+                let shown = format!("{pct:.0}%");
+                let bar = w
+                    .saturating_sub(2 + LABEL + text.width() + shown.width())
+                    .clamp(4, 30);
+                let mut v = chart::meter(pct, bar, role);
+                v.push(Span::styled(text, th::SECONDARY.fg()));
+                v.push(Span::styled(shown, role.fg()));
                 out.push(kv("context", v));
             }
             if u.cost_usd > 0.0 {
@@ -142,60 +151,41 @@ impl Usage {
                 out.push(kv("energy", v));
             }
             out.push(Line::default());
-            out.push(section_title("Tokens", w));
+            out.push(modal::section("Tokens", w));
             let tokens = chart::token_rows(u);
             if tokens.is_empty() {
                 out.push(Line::styled("  not reported by this agent", th::MUTED.fg()));
             } else {
-                out.extend(indent(chart::rows(&tokens, w.saturating_sub(2), None)));
+                out.extend(indent(chart::rows(&tokens, w.saturating_sub(2), None, 12)));
             }
             out.push(Line::default());
         }
-        out.push(section_title("Limits", w));
+        out.push(modal::section("Limits", w));
         let live: Vec<&Limit> = self.limits.iter().filter(|l| l.resets_at > now).collect();
         if live.is_empty() {
             out.push(Line::styled("  none reported", th::MUTED.fg()));
         }
         // The provider is named only where there is more than one.
         let many = live.iter().any(|l| l.provider != live[0].provider);
-        for (n, l) in live.iter().enumerate() {
-            if n > 0 {
+        let names: Vec<String> = live
+            .iter()
+            .map(|l| {
+                if many {
+                    format!("{} · {}", l.provider, chart::short(&l.window))
+                } else {
+                    chart::short(&l.window)
+                }
+            })
+            .collect();
+        let nw = names.iter().map(|n| n.width()).max().unwrap_or(0) + 3;
+        for (n, (l, name)) in live.iter().zip(&names).enumerate() {
+            if n > 0 && !wide {
                 out.push(Line::default());
             }
-            let name = if many {
-                format!("{} · {}", l.provider, chart::short(&l.window))
+            if wide {
+                self.window_table(&mut out, l, name, (nw, w), now);
             } else {
-                chart::short(&l.window)
-            };
-            // `resets in 1h12m`, or `in 1h12m` where the name leaves no room for more.
-            let left = reset_in(l.resets_at - now);
-            let resets = [format!("resets in {left}"), format!("in {left}")]
-                .into_iter()
-                .find(|r| 2 + name.width() + 1 + r.width() <= w)
-                .unwrap_or_else(|| format!("in {left}"));
-            let name = clip(&name, w.saturating_sub(3 + resets.width()));
-            let gap = w.saturating_sub(2 + name.width() + resets.width()).max(1);
-            out.push(Line::from(vec![
-                Span::styled(format!("  {name}"), th::TEXT.fg().bold()),
-                Span::raw(" ".repeat(gap)),
-                Span::styled(resets, th::MUTED.fg()),
-            ]));
-            out.extend(indent(chart::rows(
-                &chart::window_rows(l, now),
-                w.saturating_sub(2),
-                Some(100),
-            )));
-            // How the use grew over the period.
-            if let Hist::Ready(h) = &self.history {
-                let cells = w.saturating_sub(2 + TREND + 4 + 2).clamp(4, 30);
-                if let Some(t) = chart::trend(l, &h.limits, now, cells) {
-                    let mut v = vec![Span::styled(
-                        format!("  {:<TREND$} ", "trend"),
-                        th::MUTED.fg(),
-                    )];
-                    v.extend(chart::spark(&t, 100.0, th::ACCENT));
-                    out.push(Line::from(v));
-                }
+                self.window_stack(&mut out, l, name, w, now);
             }
             // Nothing to say while the window allows the use; else what the provider says.
             let (word, tone) = match l.status.as_str() {
@@ -212,17 +202,119 @@ impl Usage {
                 status.push_str("using usage credit");
             }
             if !status.is_empty() {
-                out.push(Line::styled(format!("  {status}"), tone.fg()));
+                let at = if wide { 2 + nw } else { 2 };
+                out.push(Line::styled(
+                    format!("{}{status}", " ".repeat(at)),
+                    tone.fg(),
+                ));
             }
         }
         self.history_lines(&mut out, w, now);
         out
     }
 
+    /// A window as the design's table: `Session (5h)  used     ████░░  18%   resets 14:20`, and
+    /// under it `elapsed`, with the trend of its use where ripd has samples.
+    fn window_table(
+        &self,
+        out: &mut Vec<Line<'static>>,
+        l: &Limit,
+        name: &str,
+        (nw, w): (usize, usize),
+        now: i64,
+    ) {
+        let rows = chart::window_rows(l, now);
+        let resets = format!("   resets {}", chart::reset_at(l.resets_at, now, self.tz));
+        let bar = w
+            .saturating_sub(2 + nw + TREND + 2 + 5 + resets.width())
+            .clamp(4, 24);
+        for (k, r) in rows.iter().enumerate() {
+            let lead = if k == 0 {
+                format!("  {:<nw$}", clip(name, nw - 1))
+            } else {
+                " ".repeat(2 + nw)
+            };
+            let fill = match r.kind {
+                chart::Kind::Ahead => th::WARNING,
+                chart::Kind::Time => th::SECONDARY,
+                _ => th::ACCENT,
+            };
+            let text = if r.kind == chart::Kind::Time {
+                th::SECONDARY
+            } else {
+                fill
+            };
+            let mut v = vec![
+                Span::styled(lead, th::MUTED.fg()),
+                Span::styled(format!("{:<TREND$}  ", r.label), th::MUTED.fg()),
+            ];
+            v.extend(chart::meter(r.value as f64, bar, fill));
+            v.push(Span::styled(format!("  {:>3}", r.text), text.fg()));
+            if k == 0 {
+                v.push(Span::styled(resets.clone(), th::MUTED.fg()));
+            }
+            out.push(Line::from(v));
+        }
+        self.trend_line(out, l, 2 + nw, bar, now);
+    }
+
+    /// A window stacked, for a narrow card: its name and when it resets, then the bars.
+    fn window_stack(
+        &self,
+        out: &mut Vec<Line<'static>>,
+        l: &Limit,
+        name: &str,
+        w: usize,
+        now: i64,
+    ) {
+        // `resets in 1h12m`, or `in 1h12m` where the name leaves no room for more.
+        let left = reset_in(l.resets_at - now);
+        let resets = [format!("resets in {left}"), format!("in {left}")]
+            .into_iter()
+            .find(|r| 2 + name.width() + 1 + r.width() <= w)
+            .unwrap_or_else(|| format!("in {left}"));
+        let name = clip(name, w.saturating_sub(3 + resets.width()));
+        let gap = w.saturating_sub(2 + name.width() + resets.width()).max(1);
+        out.push(Line::from(vec![
+            Span::styled(format!("  {name}"), th::TEXT.fg().bold()),
+            Span::raw(" ".repeat(gap)),
+            Span::styled(resets, th::MUTED.fg()),
+        ]));
+        out.extend(indent(chart::rows(
+            &chart::window_rows(l, now),
+            w.saturating_sub(2),
+            Some(100),
+            0,
+        )));
+        let cells = w.saturating_sub(2 + TREND + 4 + 2).clamp(4, 30);
+        self.trend_line(out, l, 2, cells, now);
+    }
+
+    /// How the use grew over the period: `trend` and a sparkline, `at` columns in.
+    fn trend_line(
+        &self,
+        out: &mut Vec<Line<'static>>,
+        l: &Limit,
+        at: usize,
+        cells: usize,
+        now: i64,
+    ) {
+        if let Hist::Ready(h) = &self.history
+            && let Some(t) = chart::trend(l, &h.limits, now, cells)
+        {
+            let mut v = vec![Span::styled(
+                format!("{}{:<TREND$}  ", " ".repeat(at), "trend"),
+                th::MUTED.fg(),
+            )];
+            v.extend(chart::spark(&t, 100.0, th::ACCENT));
+            out.push(Line::from(v));
+        }
+    }
+
     /// The days, the last 24 hours and the models.
     fn history_lines(&self, out: &mut Vec<Line<'static>>, w: usize, now: i64) {
         out.push(Line::default());
-        out.push(section_title("History", w));
+        out.push(modal::section("History", w));
         let h = match &self.history {
             Hist::Loading => return out.push(Line::styled("  loading…", th::MUTED.fg())),
             Hist::Missing => {
@@ -236,12 +328,35 @@ impl Usage {
             }
             Hist::Ready(h) => h,
         };
-        let (days, (read, written)) = chart::day_rows(h, now, self.tz);
-        out.push(Line::styled(
-            format!("  Last {} days", chart::DAYS),
-            th::TEXT.fg().bold(),
-        ));
-        out.extend(indent(chart::rows(&days, w.saturating_sub(2), None)));
+        let (days, (read, written)) = chart::day_chart(h, now, self.tz);
+        let hours = chart::hour_chart(h, now, self.tz);
+        if w >= WIDE_AT {
+            // Side by side: the hours start where the days end.
+            const LEFT: usize = 32;
+            for (mut d, hr) in days.into_iter().zip(hours) {
+                let pad = LEFT.saturating_sub(d.width());
+                d.spans.push(Span::raw(" ".repeat(pad)));
+                d.spans.extend(hr.spans);
+                out.push(d);
+            }
+        } else {
+            out.extend(days);
+            out.push(Line::default());
+            out.extend(indent(hours));
+        }
+        if let Some(line) = chart::model_line(h, w).filter(|_| w >= WIDE_AT) {
+            out.push(line);
+        } else {
+            let (models, more) = chart::model_rows(h);
+            if !models.is_empty() {
+                out.push(Line::default());
+                out.push(Line::styled("  By model", th::MUTED.fg()));
+                out.extend(indent(chart::rows(&models, w.saturating_sub(2), None, 0)));
+                if more > 0 {
+                    out.push(Line::styled(format!("  +{more} more"), th::MUTED.fg()));
+                }
+            }
+        }
         if read + written > 0 {
             out.push(Line::styled(
                 format!(
@@ -251,30 +366,6 @@ impl Usage {
                 ),
                 th::MUTED.fg(),
             ));
-        }
-        let (cells, total) = chart::hour_cells(h, now, self.tz);
-        out.push(Line::default());
-        out.push(Line::styled(
-            format!("  Last 24 hours · {} tokens", fmt_tokens(total)),
-            th::TEXT.fg().bold(),
-        ));
-        let max = cells.iter().flatten().fold(0.0, |m: f64, v| m.max(*v));
-        let mut v = vec![Span::raw("  ")];
-        v.extend(chart::spark(&cells, max, th::SECONDARY));
-        out.push(Line::from(v));
-        let gap = chart::HOURS.saturating_sub("-24h".len() + "now".len());
-        out.push(Line::styled(
-            format!("  -24h{}now", " ".repeat(gap)),
-            th::MUTED.fg(),
-        ));
-        let (models, more) = chart::model_rows(h);
-        if !models.is_empty() {
-            out.push(Line::default());
-            out.push(Line::styled("  By model", th::TEXT.fg().bold()));
-            out.extend(indent(chart::rows(&models, w.saturating_sub(2), None)));
-            if more > 0 {
-                out.push(Line::styled(format!("  +{more} more"), th::MUTED.fg()));
-            }
         }
     }
 
@@ -383,14 +474,14 @@ fn indent(lines: Vec<Line<'static>>) -> Vec<Line<'static>> {
 pub fn draw(f: &mut Frame, u: &mut Usage, hits: &RefCell<Vec<(Rect, Hit)>>) {
     let iw = modal::inner_w(f.area().width, WIDE);
     let lines = u.lines(iw, unix_secs());
-    // Border, padding, the lines, a blank row, the keys, the border.
-    let card = modal::shell(f, hits, "Usage", WIDE, lines.len() as u16 + 5);
+    // The title, the lines and the keys, with the border around.
+    let card = modal::shell(f, hits, "Usage", "", WIDE, lines.len() as u16 + 4);
     let inner = card.inner;
     let list = Rect::new(
         inner.x,
         inner.y,
         inner.width,
-        inner.height.saturating_sub(2),
+        inner.height.saturating_sub(1),
     );
     (u.total, u.h) = (lines.len(), usize::from(list.height));
     u.top = u.top.min(u.max());
@@ -407,7 +498,7 @@ pub fn draw(f: &mut Frame, u: &mut Usage, hits: &RefCell<Vec<(Rect, Hit)>>) {
             } else {
                 &[("y", "copy"), ("Esc", "close")]
             };
-            hints(keys, w)
+            modal::hint(keys, w)
         } else {
             Line::styled(clip(&u.note, w), th::OK.fg())
         },
@@ -540,35 +631,23 @@ mod tests {
             "\
 Limits ─────────────────────────
   Session (5h)   resets in 2h00m
-  used    ██████████░░░░░░░░ 55%
-  elapsed ███████████░░░░░░░ 60%
-  trend    ▂▂▂▂▂▄▄▄▅▅
+  used    █████████░░░░░░░░  55%
+  elapsed ██████████░░░░░░░  60%
+  trend     ▂▂▂▂▂▄▄▄▅▅
 
 History ────────────────────────
   Last 14 days
-  Wed 25 ██████████████████  40K
-  Thu 26                       –
-  Fri 27                       –
-  Sat 28                       –
-  Sun 29                       –
-  Mon 30                       –
-  Tue  1                       –
-  Wed  2                       –
-  Thu  3                       –
-  Fri  4                       –
-  Sat  5                       –
-  Sun  6 █░░░░░░░░░░░░░░░░░ 2.0K
-  Mon  7                       –
-  today  ██████░░░░░░░░░░░░  14K
-  cache 4.0M read · 100K written
+  ██▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▂▁▁▃▃
+  W T F S S M T W T F S S M T
 
   Last 24 hours · 14K tokens
   ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▁▁█
-  -24h                 now
+       18    00    06
 
   By model
-  claude-opus-4-7   ███████  54K
-  claude-sonnet-4-6 ░░░░░░░ 2.0K"
+  claude-opus-4-7   ██████   54K
+  claude-sonnet-4-6 ░░░░░░  2.0K
+  cache 4.0M read · 100K written"
         );
         // 40 columns: the card's text is 32 wide, and nothing is longer.
         for l in card(Some(history())).lines(32, NOW) {

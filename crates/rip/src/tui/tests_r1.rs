@@ -177,7 +177,9 @@ fn the_prompt_box_shows_wide_text_whole_and_grows_by_display_rows() {
         assert_eq!(seen, 13, "{w}: every character is drawn\n{text}");
         assert!(text.lines().all(|l| l.width() <= w as usize), "{text}");
     }
-    assert_eq!(a.input_h(45), 4, "two rows of text plus the border");
+    // In a thread the model and the mode take the end of the first row: the text wraps sooner,
+    // 10 wide characters to a row at 45 columns.
+    assert_eq!(a.input_h(45), 6, "four rows of text plus the border");
     assert_eq!(a.input_h(120), 3);
 }
 

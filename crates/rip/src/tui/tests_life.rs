@@ -343,7 +343,7 @@ fn a_thread_an_agent_made_says_who_made_it() {
     let wide = render(&mut a, 120, 24);
     assert!(wide.contains("from parent job"), "{wide}");
 
-    // The open thread names its creator in the header.
+    // The open thread: the header is the design's (brand and counts), the creator is the picker's.
     a.sub = Some(Sub {
         thread: "cccc0001-1".into(),
         epoch: 1,
@@ -354,5 +354,5 @@ fn a_thread_an_agent_made_says_who_made_it() {
     });
     a.open_thread("cccc0001-1".into());
     let text = render(&mut a, 120, 24);
-    assert!(text.contains("↳ from parent job"), "{text}");
+    assert!(!text.contains("from parent job"), "{text}");
 }

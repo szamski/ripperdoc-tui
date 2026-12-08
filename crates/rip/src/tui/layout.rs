@@ -1,17 +1,18 @@
 //! Spacing and the primitives screens are built from (stage B builds on these, not on `Style`s).
 //!
 //! # Scale
-//! `PAD_X` (2 columns left and right of content), `PAD_Y` (1 row above and below a block). Below 60
+//! `PAD_X` (2 columns left and right of content), `PAD_Y` (1 row above and below a popup's content). Below 60
 //! columns (`NARROW`) the horizontal padding is 1 (`pad_x`), so a 40-45
 //! column phone terminal keeps its margins without losing the text. Grok Build uses the same numbers (`xai-grok-pager-render/src/appearance/config.rs`: `outer_hpad` 2, `block_pad` 2,
 //! `outer_vpad` 1).
 //!
 //! # The grid
-//! One left rail (`pad_x(w)` columns in: header, prompt, footer, the `┃` of a message, cards,
-//! layers), one content column (`INDENT` columns after it: message text, the chevron of a band,
-//! the bar of a thought, prose) and one right rail (`pad_x(w)` columns from the edge: boxes, the
-//! header's chips). Text inside a block on a surface keeps `PAD_RIGHT` before the surface's
-//! edge. The test `the_screens_share_one_grid` (tests_grid.rs) holds the screens to it.
+//! The header sits on the page margin (`pad_x(w)` columns in, its chips on the same margin at the
+//! right). The conversation of a thread sits 3 columns in from the sidebar's rule (`margin`,
+//! narrower on a phone) and has one left edge: the `▍` of a message, the chevron of a band, the
+//! answer, the prompt box and its right edge, which is the right rail. Text inside a block on a
+//! surface keeps `PAD_RIGHT` before the surface's edge. The tests `the_screens_share_one_grid`
+//! (tests_grid.rs) hold the screens to it.
 //!
 //! # Colours
 //! Only through `theme` roles. Surfaces (`RAISED`, `BAND`, `HILITE`, `HOVER`) are fills in the RGB
@@ -22,8 +23,7 @@
 //! # Primitives (and where Grok Build does the same)
 //! - `selectable`: a row of a list or menu, full width, selected / hover / rest
 //!   (`views/modal_list.rs` `fill_highlight`, `views/welcome/menu.rs` `render_menu`).
-//! - `section_title`: `Title ────` (`modal_list.rs` `render_section_header`).
-//! - `raised_block`: a full-width block on the raised surface with padding and a right-aligned meta
+//! - `raised_block`: a full-width block on the raised surface with padding left and right
 //!   (`scrollback/blocks/user.rs` `prompt_band_color_for`: the `bg_light` band behind a prompt).
 //! - `left_bar_block`: a dim `┃` bar and indented content (`scrollback/blocks/thinking.rs`
 //!   `body_rail_span`; `glyphs::accent_bar`).
@@ -39,10 +39,10 @@ use super::{
 use ratatui::{
     Frame,
     layout::Rect,
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, BorderType, Clear},
 };
-use unicode_width::UnicodeWidthStr;
 
 /// Columns of padding left and right of content.
 pub const PAD_X: u16 = 2;
@@ -52,11 +52,6 @@ pub const PAD_Y: u16 = 1;
 pub const NARROW: u16 = 60;
 /// Blank columns between the text of a block on a surface and the surface's right edge.
 pub const PAD_RIGHT: u16 = 1;
-/// Where content starts, counted from the chrome's left rail (`pad_x`): the prompt, the footer
-/// and the header sit on the rail; messages, bands and prose are set in by this much, so the
-/// chevron of a band, the bar of a thought and the text of a message share one column.
-pub const INDENT: u16 = 3;
-
 /// Columns of padding left and right at width `w`.
 pub fn pad_x(w: u16) -> u16 {
     if w >= NARROW { PAD_X } else { 1 }
@@ -71,7 +66,7 @@ fn width(spans: &[Span]) -> usize {
 }
 
 /// `spans` cut to `max` columns, `…` where it was cut.
-fn cut(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
+pub fn cut(spans: Vec<Span<'static>>, max: usize) -> Vec<Span<'static>> {
     if width(&spans) <= max {
         return spans;
     }
@@ -135,98 +130,34 @@ pub fn selectable(
     }
 }
 
-/// A row as Grok's dashboard draws it (`xai-grok-pager/src/views/dashboard/render.rs`, Apache-2.0):
-/// `pad` blank, a bar (`┃`, the marker colour) when the row is selected, else a blank, `left`, the gap,
-/// `right` flush against the end, `pad` blank. A row of two lines is barred on both, so the lift is
-/// one block with a rule down its side.
-pub fn barred(
-    left: Vec<Span<'static>>,
-    right: Vec<Span<'static>>,
-    w: usize,
-    pad: usize,
-    state: RowState,
-) -> Line<'static> {
-    let bar = if state == RowState::Selected {
-        Span::styled(icon(Icon::Rail), th::MARK.fg().bold())
-    } else {
-        blanks(1)
-    };
-    let room = w.saturating_sub(pad * 2 + 1);
-    let rw = width(&right);
-    let left = cut(left, room.saturating_sub(rw + usize::from(rw > 0)));
-    let gap = room.saturating_sub(width(&left) + rw);
-    let mut spans = vec![blanks(pad), bar];
-    spans.extend(left);
-    spans.push(blanks(gap));
-    spans.extend(right);
-    spans.push(blanks(pad));
-    let line = Line::from(spans);
-    match state {
-        RowState::Selected => th::lift(line),
-        RowState::Hover => th::hover(line),
-        RowState::Rest => line,
-    }
-}
-
-/// `Title ─────────` in `w` columns: the title bold and muted, a dim rule to the end.
-pub fn section_title(title: &str, w: usize) -> Line<'static> {
-    let rule = w.saturating_sub(title.width() + 1);
-    Line::from(vec![
-        Span::styled(title.to_string(), th::MUTED.fg().bold()),
-        Span::styled(format!(" {}", "─".repeat(rule)), th::BORDER.fg()),
-    ])
-}
-
 /// The lead of a raised block: padding, and in a theme without surfaces the bar that tells the block.
 fn lead(pad: usize) -> Vec<Span<'static>> {
     if th::theme().has_surfaces() {
         vec![blanks(pad)]
     } else {
         vec![
-            Span::styled(icon(Icon::Rail), th::BAR.fg()),
+            Span::styled(icon(Icon::Mark), th::BAR.fg()),
             blanks(pad.saturating_sub(1)),
         ]
     }
 }
 
-/// `body` as a block on the raised surface, `w` columns wide: a blank row above and below
-/// (`PAD_Y`), `pad` columns left and right, `meta` (a time) flush right on the first row. Without
-/// surfaces (`terminal`) a dim `┃` takes the place of the left padding's first column.
-pub fn raised_block(
-    body: Vec<Line<'static>>,
-    w: usize,
-    pad: usize,
-    meta: Option<&str>,
-) -> Vec<Line<'static>> {
-    let blank = || {
-        let mut spans = lead(pad);
-        spans.push(blanks(w.saturating_sub(pad)));
-        Line::from(spans)
-    };
+/// `body` as a block on the raised surface, `w` columns wide: `pad` columns left and right and no
+/// rows of padding above or below (the design's block is one text row on the surface). Without
+/// surfaces (`terminal`) a dim `▍` takes the place of the left padding's first column.
+pub fn raised_block(body: Vec<Line<'static>>, w: usize, pad: usize) -> Vec<Line<'static>> {
     let right = pad.min(PAD_RIGHT as usize);
     let room = w.saturating_sub(pad + right);
-    let mut out = vec![blank()];
-    for (i, line) in body.into_iter().enumerate() {
-        let mut spans = lead(pad);
-        let mut content = cut(line.spans, room);
-        let meta = meta.filter(|_| i == 0).map(|m| {
-            let m = m.to_string();
-            Span::styled(m, th::MUTED.fg())
-        });
-        let mw = meta.as_ref().map_or(0, Span::width);
-        let fits = mw > 0 && width(&content) + mw < room;
-        let used = width(&content) + if fits { mw } else { 0 };
-        spans.append(&mut content);
-        spans.push(blanks(room.saturating_sub(used)));
-        if let (true, Some(m)) = (fits, meta) {
-            spans.push(m);
-        }
-        spans.push(blanks(right));
-        out.push(Line::from(spans));
-    }
-    out.push(blank());
-    out.into_iter()
-        .map(|l| l.style(th::RAISED.bg_style()))
+    body.into_iter()
+        .map(|line| {
+            let mut spans = lead(pad);
+            let mut content = cut(line.spans, room);
+            let used = width(&content);
+            spans.append(&mut content);
+            spans.push(blanks(room.saturating_sub(used)));
+            spans.push(blanks(right));
+            Line::from(spans).style(th::RAISED.bg_style())
+        })
         .collect()
 }
 
@@ -241,7 +172,13 @@ pub fn left_bar_block(
     body.into_iter()
         .map(|line| {
             let mut spans = vec![Span::styled(icon(Icon::Rail), bar.fg()), blanks(1)];
-            spans.extend(cut(line.spans, w.saturating_sub(2)));
+            // The style of the line goes into its spans (a `Line::styled` row would lose it).
+            let content = line
+                .spans
+                .into_iter()
+                .map(|s| Span::styled(s.content, line.style.patch(s.style)))
+                .collect();
+            spans.extend(cut(content, w.saturating_sub(2)));
             Line::from(spans)
         })
         .collect()
@@ -305,4 +242,88 @@ pub fn card(f: &mut Frame, layer: Rect, title: &str, close: bool) -> Card {
 /// The spinner frame for `tick`, in the running colour: the one spinner of the TUI.
 pub fn spinner_span(tick: u64) -> Span<'static> {
     Span::styled(icons::spinner(tick), th::RUNNING.fg())
+}
+
+/// The border and the ground of the selected row of a list (the sidebar's, Orchestrate's) in the
+/// colour family `color` of its state (`None`: a quiet row, the strong line colour on the raised ground). The design's own card is the colour at
+/// half strength for the border on a tenth of it for the ground; the cursor takes the full colour
+/// and a fifth. The terminal theme has no fill, its cursor border is bold instead.
+pub fn card_tones(color: Option<th::Role>, strong: bool) -> (Style, Style) {
+    let flat = th::theme() == th::Theme::Terminal;
+    let (edge, fill) = match color {
+        Some(c) => (
+            if strong {
+                c.fg()
+            } else {
+                c.blend(th::BG, 0.5).fg()
+            },
+            if flat {
+                Style::new()
+            } else {
+                c.blend(th::BG, if strong { 0.8 } else { 0.9 }).bg_style()
+            },
+        ),
+        None => (
+            if flat { th::BORDER } else { th::BORDER_FOCUS }.fg(),
+            if strong { th::HILITE } else { th::RAISED }.bg_style(),
+        ),
+    };
+    let edge = if strong {
+        edge.add_modifier(Modifier::BOLD)
+    } else {
+        edge
+    };
+    (edge, fill)
+}
+
+/// The box of a thread row: `lead` blank columns (the indent), a border column, `inner` columns, a
+/// border column and one blank. Without `edge` the row is no card and the border columns are blank;
+/// `fill` is the ground of the box (the card's tint, the pointer's lift, or none).
+pub struct Cell {
+    pub lead: usize,
+    pub inner: usize,
+    pub edge: Option<Style>,
+    pub fill: Style,
+}
+
+impl Cell {
+    pub fn new(depth: usize, w: usize, edge: Option<Style>, fill: Style) -> Cell {
+        let lead = 1 + depth * 2;
+        Cell {
+            lead,
+            inner: w.saturating_sub(lead + 3).max(6),
+            edge,
+            fill,
+        }
+    }
+
+    /// The top (`╭─╮`) or bottom (`╰─╯`) edge of a card.
+    pub fn rule(&self, l: char, r: char) -> Line<'static> {
+        let edge = self.edge.unwrap_or_default().patch(self.fill);
+        Line::from(vec![
+            Span::raw(" ".repeat(self.lead)),
+            Span::styled(format!("{l}{}{r}", "─".repeat(self.inner)), edge),
+        ])
+    }
+
+    /// One line of the row: `body` on the ground, between the sides of the box.
+    pub fn row(&self, body: Vec<Span<'static>>) -> Line<'static> {
+        let used: usize = body.iter().map(Span::width).sum();
+        let side = || match self.edge {
+            Some(e) => Span::styled("│", e.patch(self.fill)),
+            None => Span::styled(" ", self.fill),
+        };
+        let mut spans = vec![Span::raw(" ".repeat(self.lead)), side()];
+        spans.extend(body.into_iter().map(|mut s| {
+            s.style = self.fill.patch(s.style);
+            s
+        }));
+        spans.push(Span::styled(
+            " ".repeat(self.inner.saturating_sub(used)),
+            self.fill,
+        ));
+        spans.push(side());
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    }
 }

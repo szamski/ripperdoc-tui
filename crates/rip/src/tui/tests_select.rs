@@ -100,17 +100,17 @@ fn a_drag_over_two_partial_rows_copies_them_without_the_gutter() {
     assert_eq!(lit(&mut a, 45, 20), ["line of the answer", "second"]);
 
     // Starting on the message's row from its first cell: the bar and the padding are not copied
-    // (the padding row under it and the gap before the reply are two blank rows).
+    // (the gap before the reply is the one blank row under it).
     let (_, yu) = find(&screen, "hello there");
     a.emit.clear();
     down(&mut a, 1, yu);
     drag(&mut a, x1 + 5, y1);
     up(&mut a, x1 + 5, y1);
-    let want = "hello there\n\n\nfirst line of the answer\n\nsecond";
+    let want = "hello there\n\nfirst line of the answer\n\nsecond";
     assert_eq!(a.emit, [osc(want)]);
     assert_eq!(
         a.toast.as_ref().map(|t| t.0.as_str()),
-        Some("Copied 6 lines")
+        Some("Copied 5 lines")
     );
 }
 
@@ -315,10 +315,10 @@ fn the_external_tool_is_for_a_local_session_that_did_not_opt_out() {
 #[test]
 fn the_text_of_rows_keeps_what_a_row_holds_after_its_gutter() {
     let rows: Vec<String> = [
-        " ❯ question here",
-        "   │ fn main() {",
-        "   │     body();",
-        "     • item",
+        "▍ question here",
+        "│ fn main() {",
+        "│     body();",
+        "  • item",
     ]
     .map(String::from)
     .to_vec();

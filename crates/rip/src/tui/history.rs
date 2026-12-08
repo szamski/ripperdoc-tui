@@ -144,8 +144,9 @@ impl App {
         self.ed.typing = letter.is_some();
     }
 
-    /// Everything a thread's own messages and then those sent elsewhere, newest first, each once.
-    pub(super) fn history_list(&self) -> Vec<String> {
+    /// Everything a thread's own messages and then those sent elsewhere, newest first, each once,
+    /// with where it was sent (`this thread · 10:39`; the history file does not say for the rest).
+    pub(super) fn history_list(&self) -> Vec<(String, String)> {
         let mine = self
             .current
             .as_ref()
@@ -154,12 +155,20 @@ impl App {
             .flatten()
             .rev()
             .filter(|e| e.kind == EventKind::UserMsg)
-            .filter_map(|e| e.payload["text"].as_str().map(String::from));
+            .filter_map(|e| {
+                let text = e.payload["text"].as_str()?.to_string();
+                let at = super::chat::clock(e.ts).map_or(String::new(), |c| format!(" · {c}"));
+                Some((text, format!("this thread{at}")))
+            });
         let mut seen = HashSet::new();
-        mine.chain(read_file(&self.home))
-            .filter(|t| !t.trim().is_empty() && seen.insert(t.clone()))
-            .take(KEEP)
-            .collect()
+        mine.chain(
+            read_file(&self.home)
+                .into_iter()
+                .map(|t| (t, String::new())),
+        )
+        .filter(|(t, _)| !t.trim().is_empty() && seen.insert(t.clone()))
+        .take(KEEP)
+        .collect()
     }
 
     /// A message went out: the history file keeps it for the next session, any thread.

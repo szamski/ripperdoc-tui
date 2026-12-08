@@ -185,8 +185,8 @@ fn blocks_keep_their_width_and_say_what_they_are_in_every_theme() {
     for t in [th::Theme::Terminal, th::Theme::Cyberpunk] {
         th::scoped(t, || {
             let body = vec![Line::from("hello"), Line::from("second row")];
-            let rows = layout::raised_block(body.clone(), 40, 2, Some("12:30"));
-            assert_eq!(rows.len(), 4, "a blank row above and below");
+            let rows = layout::raised_block(body.clone(), 40, 2);
+            assert_eq!(rows.len(), 2, "the body's rows, no padding rows");
             for r in &rows {
                 assert_eq!(r.width(), 40, "{t:?}");
             }
@@ -194,9 +194,9 @@ fn blocks_keep_their_width_and_say_what_they_are_in_every_theme() {
                 .iter()
                 .map(|r| r.spans.iter().map(|s| s.content.as_ref()).collect())
                 .collect();
-            assert!(flat[1].trim_end().ends_with("12:30") && flat[1].contains("hello"));
-            // Without surfaces the block is told by a `┃`; with them by the fill.
-            assert_eq!(flat[1].starts_with('┃'), !t.has_surfaces(), "{t:?}");
+            assert!(flat[0].contains("hello"));
+            // Without surfaces the block is told by a `▍`; with them by the fill.
+            assert_eq!(flat[0].starts_with('▍'), !t.has_surfaces(), "{t:?}");
             let bar = layout::left_bar_block(body, None, 40);
             assert!(bar.iter().all(|l| l.spans[0].content.starts_with('┃')));
             let band = layout::band_line(vec![Span::raw("Read 3 files")], 40, 2, false);

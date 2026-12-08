@@ -59,6 +59,8 @@ mod tests_cmd;
 #[cfg(test)]
 mod tests_complete;
 #[cfg(test)]
+mod tests_conv;
+#[cfg(test)]
 mod tests_design;
 #[cfg(test)]
 mod tests_diff;
@@ -66,6 +68,8 @@ mod tests_diff;
 mod tests_edits;
 #[cfg(test)]
 mod tests_feel;
+#[cfg(test)]
+mod tests_fig;
 #[cfg(test)]
 mod tests_fx;
 #[cfg(test)]
@@ -80,6 +84,8 @@ mod tests_life;
 mod tests_look;
 #[cfg(test)]
 mod tests_md;
+#[cfg(test)]
+mod tests_modals;
 #[cfg(test)]
 mod tests_orch;
 #[cfg(test)]
@@ -227,6 +233,8 @@ fn init(mouse: bool) -> DefaultTerminal {
     // In raw mode and before the input is read by anyone else: the background the surfaces of the
     // `terminal` theme are derived from.
     theme::detect_ground();
+    LIVE.store(true, Ordering::Relaxed);
+    cursor_colour();
     // Keep the title the terminal had (pushed on its title stack) to put it back at the end.
     print_now("\x1b[22;0t");
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableFocusChange);
@@ -253,6 +261,20 @@ fn init(mouse: bool) -> DefaultTerminal {
     term
 }
 
+/// The screen is the terminal's (`init` ran): escapes may be written to it.
+static LIVE: AtomicBool = AtomicBool::new(false);
+
+/// The cursor of the design is a block in the accent: OSC 12 sets its colour where the terminal
+/// takes one (the others ignore it, and the prompt draws a block of its own while it is empty);
+/// `restore_modes` gives the terminal's own back. Only the themes with colours of their own.
+fn cursor_colour() {
+    if LIVE.load(Ordering::Relaxed)
+        && let ratatui::style::Color::Rgb(r, g, b) = theme::ACCENT.color()
+    {
+        print_now(&format!("\x1b]12;#{r:02x}{g:02x}{b:02x}\x07"));
+    }
+}
+
 /// The keyboard flags `init` pushed are still on the terminal's stack.
 static ENHANCED: AtomicBool = AtomicBool::new(false);
 
@@ -273,6 +295,9 @@ fn restore_modes() {
         DisableFocusChange
     );
     print_now("\x1b[23;0t\x1b]7501;state=clear\x1b\\");
+    if LIVE.swap(false, Ordering::Relaxed) {
+        print_now("\x1b]112\x07");
+    }
     print_now(&feel::reset());
 }
 
@@ -887,6 +912,8 @@ struct App {
     edit_req: bool,
     /// Tool groups and subagent blocks are shown in full; `ctrl+t` in a thread, kept in the config.
     tools_open: bool,
+    /// The row of the line under the header of a thread (where the sidebar's rule meets it).
+    rule_row: Option<u16>,
     /// Local clock minus ripd's, from the last `activity` (0 on one machine).
     skew: i64,
     /// A fixed clock (unix ms) for tests.
@@ -1026,6 +1053,7 @@ impl App {
             tally: Default::default(),
             edit_req: false,
             tools_open: false,
+            rule_row: None,
             skew: 0,
             now_ms: None,
             default_model: None,
@@ -2898,10 +2926,13 @@ impl App {
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(h),
             KeyCode::End if self.input.is_empty() => self.scroll = 0,
             KeyCode::Home if self.input.is_empty() => self.scroll = TOP,
-            KeyCode::Up | KeyCode::Down if waiting && self.input.is_empty() && !alt => {
+            // The options are in one row: ← → walk them like ↑ ↓ (`[` `]` pick the request).
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right
+                if waiting && self.input.is_empty() && !alt =>
+            {
                 let last = self.opts().len() - 1;
                 let at = self.opt.min(last);
-                self.opt = if k.code == KeyCode::Up {
+                self.opt = if matches!(k.code, KeyCode::Up | KeyCode::Left) {
                     at.saturating_sub(1)
                 } else {
                     (at + 1).min(last)
@@ -2939,12 +2970,10 @@ impl App {
                 self.opt = i;
                 self.run_opt(self.opts()[i]);
             }
-            KeyCode::Char('[' | ']') | KeyCode::Left | KeyCode::Right
-                if self.input.is_empty() && !self.pending().is_empty() =>
-            {
+            KeyCode::Char('[' | ']') if self.input.is_empty() && !self.pending().is_empty() => {
                 let last = self.pending().len() - 1;
                 let at = self.req.min(last);
-                self.req = if matches!(k.code, KeyCode::Char('[') | KeyCode::Left) {
+                self.req = if k.code == KeyCode::Char('[') {
                     at.saturating_sub(1)
                 } else {
                     (at + 1).min(last)
@@ -3299,9 +3328,16 @@ impl App {
     fn set_field(&mut self, key: &str, v: &str) {
         match key {
             "tools" => self.tools_open = v == "open",
+            "agent_card" => self.panel.hidden = v == "hidden",
             "anim" => self.anim = v == "on" && !no_anim(),
-            "theme" => theme::set_theme(v),
-            "color" => theme::set_mode(v),
+            "theme" => {
+                theme::set_theme(v);
+                cursor_colour();
+            }
+            "color" => {
+                theme::set_mode(v);
+                cursor_colour();
+            }
             "icons" => icons::choose(v),
             "mouse" => {
                 self.mouse_sync |= self.mouse != (v == "on");

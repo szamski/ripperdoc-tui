@@ -297,6 +297,11 @@ fn each_setting_acts_and_is_kept_in_the_config() {
     press(&mut a, KeyCode::Down);
     assert!(saved(&a, "icons").is_none());
 
+    // The agent card: hidden at once, and kept.
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Enter);
+    assert!(a.panel.hidden && saved(&a, "agent_card").as_deref() == Some("hidden"));
+
     press(&mut a, KeyCode::Down);
     a.mouse_sync = false;
     press(&mut a, KeyCode::Enter);
@@ -424,135 +429,63 @@ fn every_tip_fits_two_lines_at_45_columns() {
 }
 
 #[test]
-fn layer_over_a_thread_at_100x32() {
+fn layer_over_a_thread_at_100x43() {
     let (mut a, _) = app();
     a.screen = Screen::Thread;
     a.current = Some("thread-0001".into());
     a.threads = vec![thread(State::Idle, Some("Fix the build"))];
     goto(&mut a, "mouse");
-    let out = render(&mut a, 100, 42);
-    // The thread stays visible above and below the layer, which is centred and 76 wide.
+    let out = render(&mut a, 100, 43);
+    // The thread stays visible beside the layer, which is centred and 76 wide, near the top.
     assert!(out[0].starts_with("  ▍rip"), "{out:#?}");
-    assert!(out.iter().any(|r| r.contains("│ ❯")), "{out:#?}");
-    let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
-    let pad = " ".repeat(12);
-    let want = [
-        "╭ Settings ─────────────────────────────────────────────────────────── [x] ╮",
-        "│                                                                          │",
-        "│  / to search                                                       6/24  │",
-        "│  ──────────────────────────────────────────────────────────────────────  │",
-        "│  Appearance ───────────────────────────────────────────────────────────  │",
-        "│    Tool call density                                        collapsed ›  │",
-        "│    Animated logo                                                   on ›  │",
-        "│    Color mode                                                    auto ›  │",
-        "│    Theme                                                    ripperdoc ›  │",
-        "│    Icons                                                      unicode ›  │",
-        "│                                                                          │",
-        "│  Mouse ────────────────────────────────────────────────────────────────  │",
-        "│  ❯ Capture mouse                                                   on ›  │",
-        "│    Scroll lines                                                     3 ›  │",
-        "│                                                                          │",
-        "│  Editor & Input ───────────────────────────────────────────────────────  │",
-        "│    Follow-up while working                                      steer ›  │",
-        "│    Permission mode (new)                                         auto ›  │",
-        "│    Agent (new threads)                                         claude ›  │",
-        "│                                                                          │",
-        "│  Threads ──────────────────────────────────────────────────────────────  │",
-        "│    Auto title                                                     off ›  │",
-        "│    Resume after limit                                              on ›  │",
-        "│    Snapshots                                                       on ›  │",
-        "│    Auto-archive (days)                                              7 ›  │",
-        "│    Worktree cleanup (days)                                          8 ›  │",
-        "│    Close agent windows after                                       10 ›  │",
-        "│    Run commands in Rex                                             on ›  │",
-        "│                                                                          │",
-        "│  Notifications ────────────────────────────────────────────────────────  │",
-        "│    Notifications                                                   on ›  │",
-        "│    Sound                                                           on ›  │",
-        "│    When it needs you                                               on ›  │",
-        "│    When a turn ends                                                on ›  │",
-        "│    When it fails                                                   on ›  │",
-        "│                                                                          │",
-        "│  Usage ───────────────────────────────────────────────────────────────▼  │",
-        "│                                                                          │",
-        "│  Wheel scrolls the transcript. Off lets you select text freely. Also     │",
-        "│  Ctrl+g.                                                                 │",
-        "│  ↑↓:nav │ Esc:close │ Space:toggle │ Enter:edit │ /:search │ d:reset     │",
-        "╰──────────────────────────────────────────────────────────────────────────╯",
-    ];
-    for (i, line) in want.iter().enumerate() {
-        // (The thread's own text may show beside the layer, the prompt below its last row.)
-        let got: String = out[top + i].chars().skip(pad.len()).collect();
-        assert!(got.starts_with(line), "row {i}: {got:?}");
+    let top = out.iter().position(|r| r.contains("╭───")).unwrap();
+    assert!(top <= 3, "{out:#?}");
+    let rows = out.join("\n");
+    for want in [
+        "│  Settings  /settings · F2",
+        "[x]  │",
+        "  Appearance ───",
+        "    Tool call density           ‹ collapsed ›",
+        "  ❯ Capture mouse               ‹ on ›",
+        "    Scroll lines                ‹ 3 ›",
+        "  Editor & Input ───",
+        "  Usage ───",
+        "    Eco estimate                ‹ on ›",
+        "  Threads ───",
+        "Capture mouse  Wheel scrolls the transcript. Off lets you select",
+        "↑↓:move │ ←→:change │ Space:toggle │ /:search │ d:reset │ Esc:close",
+    ] {
+        assert!(rows.contains(want), "{want}\n{rows}");
     }
+    // The long list is cut by the screen: an arrow says there is more.
+    assert!(rows.contains('▼'), "{rows}");
 }
 
 #[test]
-fn layer_on_home_at_45x24_and_scrolls_at_45x12() {
+fn layer_on_home_at_45_takes_the_width_and_scrolls_when_short() {
     let (mut a, _) = app();
     goto(&mut a, "agent");
-    // 45 columns: the layer takes the whole width, the long names and values still fit.
-    let out = render(&mut a, 45, 38);
-    let top = out.iter().position(|r| r.contains("╭ Settings")).unwrap();
-    let want = [
-        "╭ Settings ──────────────────────────── [x] ╮",
-        "│                                           │",
-        "│ / to search                         10/24 │",
-        "│ ───────────────────────────────────────── │",
-        "│ Appearance ────────────────────────────── │",
-        "│   Tool call density           collapsed › │",
-        "│   Animated logo                      on › │",
-        "│   Color mode                       auto › │",
-        "│   Theme                       ripperdoc › │",
-        "│   Icons                         unicode › │",
-        "│                                           │",
-        "│ Mouse ─────────────────────────────────── │",
-        "│   Capture mouse                      on › │",
-        "│   Scroll lines                        3 › │",
-        "│                                           │",
-        "│ Editor & Input ────────────────────────── │",
-        "│   Follow-up while working         steer › │",
-        "│   Permission mode (new)            auto › │",
-        "│ ❯ Agent (new threads)            claude › │",
-        "│                                           │",
-        "│ Threads ───────────────────────────────── │",
-        "│   Auto title                        off › │",
-        "│   Resume after limit                 on › │",
-        "│   Snapshots                          on › │",
-        "│   Auto-archive (days)                 7 › │",
-        "│   Worktree cleanup (days)             8 › │",
-        "│   Close agent windows after          10 › │",
-        "│   Run commands in Rex                on › │",
-        "│                                           │",
-        "│ Notifications ─────────────────────────── │",
-        "│   Notifications                      on › │",
-        "│   Sound                              on ▼ │",
-        "│                                           │",
-        "│ Who answers in a new thread. Ctrl+p on    │",
-        "│ Home picks one for this session only.     │",
-        "│                                           │",
-        "│ ↑↓:nav │ Esc:close │ Space:toggle         │",
-        "╰───────────────────────────────────────────╯",
-    ];
-    for (i, line) in want.iter().enumerate() {
-        assert_eq!(out[top + i], *line, "row {i}");
+    // 45 columns: the layer takes the whole width, the long names and the values still fit and the
+    // tip has the width of the layer under its name.
+    let out = render(&mut a, 45, 39);
+    let rows = out.join("\n");
+    for want in [
+        "│ Settings  /settings · F2            [x] │",
+        "│ Appearance ──",
+        "│   Tool call density       ‹ collapsed › │",
+        "│   Theme                   ‹ ripperdoc › │",
+        "│   Follow-up while working ‹ steer ›",
+        "│ ❯ Agent (new threads)     ‹ claude ›",
+        "│  Agent (new threads)",
+        "│  Who answers in a new thread. Ctrl+p on │",
+        "│ ↑↓:move │ ←→:change │ Space:toggle      │",
+    ] {
+        assert!(rows.contains(want), "{want}\n{rows}");
     }
-    // Twelve rows: the list scrolls to keep the selected row, and the search line shows where.
-    let want = [
-        "╭ Settings ──────────────────────────── [x] ╮",
-        "│                                           │",
-        "│ / to search                         10/24 │",
-        "│ ───────────────────────────────────────── │",
-        "│   Permission mode (new)            auto ▲ │",
-        "│ ❯ Agent (new threads)            claude ▼ │",
-        "│                                           │",
-        "│ Who answers in a new thread. Ctrl+p on    │",
-        "│ Home picks one for this session only.     │",
-        "│                                           │",
-        "│ ↑↓:nav │ Esc:close │ Space:toggle         │",
-        "╰───────────────────────────────────────────╯",
-    ];
-    assert_eq!(render(&mut a, 45, 12), want);
+    // Twelve rows: the band keeps to the tip, the list scrolls to keep the selected row.
+    let out = render(&mut a, 45, 12).join("\n");
+    assert!(out.contains("❯ Agent (new threads)"), "{out}");
+    assert!(out.contains('▲') && out.contains('▼'), "{out}");
 }
 
 #[test]
@@ -603,10 +536,10 @@ fn the_tip_of_every_row_is_whole_on_a_phone() {
 fn the_notification_details_recede_while_notifications_are_off() {
     let (mut a, _s) = app();
     let fg_of = |a: &mut App, word: &str| {
-        let mut term = Terminal::new(TestBackend::new(45, 48)).unwrap();
+        let mut term = Terminal::new(TestBackend::new(45, 60)).unwrap();
         term.draw(|f| a.draw(f)).unwrap();
         let buf = term.backend().buffer();
-        (0..48)
+        (0..60)
             .find_map(|y| {
                 let row: Vec<&str> = (0..45).map(|x| buf[(x, y)].symbol()).collect();
                 let at = row.join("").find(word)?;

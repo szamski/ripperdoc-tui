@@ -1,6 +1,8 @@
-//! The approval card: what the agent wants to do and the ways to answer, one per row, where the
-//! status row would be. Every option row is tapped whole (`Hit::Allow`, `Always`, `Deny`, `Why`,
-//! and `Confirm` / `Cancel` while a rule or a reason is in the making). The picked row is `opt`.
+//! The approval card of the Figma design: what the agent wants to do, and under it the ways to
+//! answer on one row, `1 Yes   2 Always in this project   3 No   4 Tell it what to do` (the row
+//! wraps when the card is narrow). Every option is tapped on its own (`Hit::Allow`, `Always`,
+//! `Deny`, `Why`, and `Confirm` / `Cancel` while a rule or a reason is in the making). The picked
+//! option is `opt` (←→ ↑↓ move it, Enter answers); it is lifted off the card.
 
 use super::{
     Choice, Hit,
@@ -28,24 +30,14 @@ pub struct Req<'a> {
 
 /// `(label, what a tap does)` of the options of a card in its state.
 fn options(r: &Req) -> Vec<(String, Hit)> {
-    let rule = r.rule.clone().unwrap_or_default();
     match r.choice {
         None if r.rich => vec![
-            ("Allow once".into(), Hit::Allow),
-            (
-                format!(
-                    "Always allow {} in this project",
-                    rip_proto::rules::describe(&rule)
-                ),
-                Hit::Always,
-            ),
-            ("Deny".into(), Hit::Deny),
-            ("Deny with reason".into(), Hit::Why),
+            ("Yes".into(), Hit::Allow),
+            ("Always in this project".into(), Hit::Always),
+            ("No".into(), Hit::Deny),
+            ("Tell it what to do".into(), Hit::Why),
         ],
-        None => vec![
-            ("Allow once".into(), Hit::Allow),
-            ("Deny".into(), Hit::Deny),
-        ],
+        None => vec![("Yes".into(), Hit::Allow), ("No".into(), Hit::Deny)],
         Some(Choice::Always) => vec![
             ("Save rule".into(), Hit::Confirm),
             ("Cancel".into(), Hit::Cancel),
@@ -220,15 +212,47 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
         lines.push(card::row(color, vec![]));
     }
 
-    // The options: full-width rows, the first one picked unless the cursor moved.
+    // The options: on one row, the picked one lifted; what does not fit goes on the next row.
     let opts = options(r);
     let picked = r.opt.min(opts.len() - 1);
+    let avail = w.saturating_sub(3);
+    let mut row: Vec<Span<'static>> = vec![];
+    // The column (from the card's left edge) where the row's next option begins.
+    let mut x = 1;
     for (i, (label, hit)) in opts.iter().enumerate() {
-        let label = clip(label, cw.saturating_sub(2));
-        let parts = [(label, if i == picked { th::TEXT } else { th::SECONDARY })];
-        hits.push((0, lines.len() as u16, w as u16, *hit));
-        lines.push(card::option(color, i == picked, &key(r, i), &parts, w));
+        let k = key(r, i);
+        let label = clip(label, avail.saturating_sub(k.width() + 3).max(1));
+        // ` 1 Yes `: a blank each side, so the lifted option has room.
+        let cell = k.width() + label.width() + 3;
+        if !row.is_empty() && x - 1 + cell > avail {
+            lines.push(card::row_flush(color, std::mem::take(&mut row)));
+            x = 1;
+        }
+        let (on, ink) = if i == picked {
+            (th::TINT_HILITE, th::TEXT)
+        } else {
+            (th::TINT, th::SECONDARY)
+        };
+        hits.push((x as u16, lines.len() as u16, cell as u16, *hit));
+        let plain = |t: String, st: ratatui::style::Style| Span::styled(t, st);
+        row.extend([
+            plain(" ".into(), th::TEXT.on(on)),
+            plain(k, th::MARK.on(on).bold()),
+            plain(" ".into(), th::TEXT.on(on)),
+            plain(
+                label,
+                if i == picked {
+                    ink.on(on).bold()
+                } else {
+                    ink.on(on)
+                },
+            ),
+            plain(" ".into(), th::TEXT.on(on)),
+        ]);
+        x += cell + 1;
+        row.push(Span::raw(" "));
     }
+    lines.push(card::row_flush(color, row));
     View {
         lines: card::frame(lines, w, color),
         hits,

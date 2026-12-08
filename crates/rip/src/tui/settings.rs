@@ -6,15 +6,15 @@
 
 use super::{
     Hit,
-    layout::{self, RowState, pad_x, section_title, selectable},
-    theme as th,
-    ui::{clip, hints, wrap},
+    layout::{RowState, selectable},
+    modal, theme as th,
+    ui::{clip, wrap},
 };
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
-    layout::{Constraint, Layout, Rect},
-    style::{Modifier, Style},
+    layout::Rect,
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -49,7 +49,7 @@ impl Row {
 
 const ON_OFF: &[&str] = &["on", "off"];
 
-pub const ROWS: [Row; 24] = [
+pub const ROWS: [Row; 25] = [
     Row {
         section: "Appearance",
         key: "tools",
@@ -91,6 +91,14 @@ pub const ROWS: [Row; 24] = [
         tip: "nerd needs a Nerd Font; ascii for plain terminals. RIP_ICONS overrides.",
     },
     Row {
+        section: "Appearance",
+        key: "agent_card",
+        name: "Agent card",
+        kind: Kind::Choice(&["shown", "hidden"]),
+        default: "shown",
+        tip: "Card with the agents at the right of a thread. Alt+a, or × on it.",
+    },
+    Row {
         section: "Mouse",
         key: "mouse",
         name: "Capture mouse",
@@ -129,6 +137,22 @@ pub const ROWS: [Row; 24] = [
         kind: Kind::Choice(&["claude", "grok"]),
         default: "claude",
         tip: "Who answers in a new thread. Ctrl+p on Home picks one for this session only.",
+    },
+    Row {
+        section: "Usage",
+        key: "eco",
+        name: "Eco estimate",
+        kind: Kind::Choice(ON_OFF),
+        default: "on",
+        tip: "Energy estimate (↯ 3 Wh) in the header, where the model is known.",
+    },
+    Row {
+        section: "Usage",
+        key: "eco_mix",
+        name: "Electricity mix",
+        kind: Kind::Choice(&["auto", "USA", "WOR", "POL"]),
+        default: "auto",
+        tip: "Grid the estimate assumes: the provider's own, USA, world average or Poland.",
     },
     Row {
         section: "Threads",
@@ -225,22 +249,6 @@ pub const ROWS: [Row; 24] = [
         kind: Kind::Choice(ON_OFF),
         default: "on",
         tip: "The turn ended with an error.",
-    },
-    Row {
-        section: "Usage",
-        key: "eco",
-        name: "Eco estimate",
-        kind: Kind::Choice(ON_OFF),
-        default: "on",
-        tip: "Energy estimate (↯ 3 Wh) in the header, where the model is known.",
-    },
-    Row {
-        section: "Usage",
-        key: "eco_mix",
-        name: "Electricity mix",
-        kind: Kind::Choice(&["auto", "USA", "WOR", "POL"]),
-        default: "auto",
-        tip: "Grid the estimate assumes: the provider's own, USA, world average or Poland.",
     },
 ];
 
@@ -388,68 +396,103 @@ impl Settings {
 #[cfg(test)]
 mod tests;
 
-/// The widest the layer gets; on a narrower terminal it takes the whole width.
+/// The widest the layer gets in one column; on a narrower terminal it takes the whole width.
 const WIDE: u16 = 76;
+/// With this many columns of text the settings are in two columns (the design's).
+const TWO_AT: usize = 100;
+/// Columns between the two.
+const GAP: usize = 4;
 
-/// `❯ Name            value ›` in `w` columns, full width (`layout::selectable`); the name gives
-/// way when the line is too short. The picked row is lifted off the list and its value is in the
-/// accent. `arrows` close the row (` ›`, ` ‹ ›`).
-pub fn line(
-    name: &str,
+/// `❯ Name         ‹ value ›    hint`: the name in a column of `nw`, the value between its arrows
+/// (the picked row's in the accent of keys, bold), `hint` flush right in muted. `name` is the
+/// colour of the name; a row that does nothing (`dim`) recedes.
+pub fn field(
+    name: (&str, th::Role),
+    nw: usize,
     value: &str,
     (on, dim): (bool, bool),
     w: usize,
-    arrows: &str,
+    hint: &str,
 ) -> Line<'static> {
-    let tail = value.chars().count() + arrows.chars().count();
-    let pad = pad_x(w as u16) as usize;
-    let name = clip(name, w.saturating_sub(2 * pad + 2 + tail + 1).max(1));
-    let text = if dim { th::MUTED } else { th::TEXT };
-    let left = vec![Span::styled(
-        name,
-        if on { text.fg().bold() } else { text.fg() },
-    )];
-    let right = vec![
+    let (label, role) = name;
+    let role = if dim { th::MUTED } else { role };
+    let left = vec![
+        Span::styled(
+            format!("{:<nw$}", clip(label, nw.saturating_sub(1))),
+            if on { th::TEXT.fg().bold() } else { role.fg() },
+        ),
+        Span::styled("‹ ", th::MUTED.fg()),
         Span::styled(
             value.to_string(),
             match (on, dim) {
-                (true, _) => th::ACCENT.fg().bold(),
+                (true, _) => th::MARK.fg().bold(),
                 (_, true) => th::MUTED.fg(),
                 _ => th::TEXT.fg(),
             },
         ),
-        Span::styled(arrows.to_string(), th::MUTED.fg()),
+        Span::styled(" ›", th::MUTED.fg()),
     ];
+    let right = vec![Span::styled(hint.to_string(), th::MUTED.fg())];
     let state = if on {
         RowState::Selected
     } else {
         RowState::Rest
     };
-    selectable(left, right, w, pad, state)
+    selectable(
+        left,
+        if hint.is_empty() { vec![] } else { right },
+        w,
+        0,
+        state,
+    )
 }
 
-/// `  Appearance ──────────`: the section's name, then a rule to the edge, inside the padding.
-fn heading(name: &str, w: usize, pad: usize) -> Line<'static> {
-    let mut spans = vec![Span::raw(" ".repeat(pad))];
-    spans.extend(section_title(name, w.saturating_sub(2 * pad)).spans);
-    Line::from(spans)
+/// Whether a section is in the right column of two.
+fn right(section: &str) -> bool {
+    matches!(section, "Threads" | "Notifications")
 }
 
-fn row_line(r: &Row, value: &str, state: (bool, bool), w: usize) -> Line<'static> {
-    line(r.name, value, state, w, " ›")
-}
-
-/// Draws the layer over what the frame already shows (dimmed). Tall enough for every row, so it
-/// does not jump while filtering; on a short terminal the list scrolls.
+/// Draws the layer over what the frame already shows (dimmed): two columns of sections where the
+/// terminal is wide, one (scrolling) where it is not. Tall enough for every row, so it does not
+/// jump while filtering.
 pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect, Hit)>>) {
     let screen = f.area();
-    th::fade(f.buffer_mut(), screen, 0.55);
-    let sections = ROWS.iter().fold((0, ""), |(n, last), r| {
-        (n + usize::from(r.section != last), r.section)
+    let two = modal::inner_w(screen.width, 120) >= TWO_AT;
+    let want_w = if two { 120 } else { WIDE };
+    let iw = modal::inner_w(screen.width, want_w);
+    let colw = if two { (iw - GAP) / 2 } else { iw };
+    let col_of = |section: &str| usize::from(two && right(section));
+    // The name column of each column of rows: the longest name and three blanks, no wider than
+    // leaves room for the longest value (the marker takes two columns, the arrows four).
+    let name_w = [0, 1].map(|c| {
+        let rows = || ROWS.iter().filter(|r| col_of(r.section) == c);
+        let names = rows().map(|r| r.name.chars().count()).max().unwrap_or(0) + 3;
+        let value = ROWS
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| col_of(r.section) == c)
+            .map(|(i, _)| s.values[i].chars().count())
+            .max()
+            .unwrap_or(0);
+        names.min(colw.saturating_sub(2 + 4 + value))
     });
-    // The tip of the row is whole: two rows, three where the longest one needs them at this width
-    // (the same for every row, so the layer does not jump while moving).
-    let w = screen.width.min(WIDE);
+    // Lines of each column with every row and a title per section, a blank between sections.
+    let size = [0, 1].map(|c| {
+        let (mut n, mut last) = (0, "");
+        for r in ROWS.iter().filter(|r| col_of(r.section) == c) {
+            if r.section != last {
+                n += if n > 0 { 2 } else { 1 };
+                last = r.section;
+            }
+            n += 1;
+        }
+        n
+    });
+    // The tip of the row is whole: one row, more where the longest one needs them at this width
+    // (the same for every row, so the layer does not jump while moving). On a narrow layer the
+    // name takes a row of its own above the text.
+    let stack = iw < 60;
+    let lead = |name: &str| if stack { 1 } else { name.chars().count() + 4 };
     let tip_rows = ROWS
         .iter()
         .map(|r| {
@@ -457,87 +500,61 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
             wrap(
                 &mut rows,
                 r.tip,
-                (w as usize).saturating_sub(2 + 2 * pad_x(w) as usize + 1),
+                iw.saturating_sub(lead(r.name)).max(8),
                 Style::new(),
                 "",
             );
-            rows.len()
+            rows.len() + usize::from(stack)
         })
         .max()
-        .unwrap_or(2)
-        .clamp(2, 3);
-    // Border, a blank row, search and its rule, a heading and a row for each setting with a blank
-    // between sections, a gap, the tip and the hint.
-    let list_h = ROWS.len() + 2 * sections.0 - 1;
-    let want = (2 + 1 + 2 + list_h + 1 + tip_rows + 1) as u16;
-    let h = screen.height.min(want);
-    let layer = Rect::new(
-        screen.x + (screen.width - w) / 2,
-        screen.y + (screen.height - h) / 2,
-        w,
-        h,
-    );
-    let layout::Card { frame, inner } = layout::card(f, layer, "Settings", true);
-    // The ` [x] ` in the top border (right-aligned inside the corner).
+        .unwrap_or(1)
+        .clamp(1, 4);
+    // The title, the search row, the lists, a blank, the tip, a blank, the keys; the border around.
+    let want = size[0].max(size[1]) + tip_rows + 7;
+    let card = modal::shell(f, hits, "Settings", "/settings · F2", want_w, want as u16);
+    let inner = card.inner;
     let mut hit = hits.borrow_mut();
-    hit.push((
-        Rect::new(layer.right().saturating_sub(6), layer.y, 5, 1),
-        Hit::SettingsClose,
-    ));
-    let iw = inner.width as usize;
-    let [search_a, rule_a, list_a, tip_a, hint_a] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(1 + tip_rows as u16),
-        Constraint::Length(1),
-    ])
-    .areas(inner);
+    // On a short terminal the band gives way (the list keeps a few rows).
+    let tip_n = tip_rows.min(usize::from(inner.height.saturating_sub(7)).max(1));
+    let hint_a = Rect::new(inner.x, inner.bottom().saturating_sub(1), inner.width, 1);
+    let tip_a = Rect::new(
+        inner.x,
+        hint_a.y.saturating_sub(1 + tip_n as u16),
+        inner.width,
+        tip_n as u16,
+    );
+    let search_a = Rect::new(inner.x, inner.y, inner.width, 1);
+    let list_y = inner.y + 1;
+    let list_h = tip_a.y.saturating_sub(1 + list_y);
 
     let vis = s.visible();
     let sel = s.sel.min(vis.len().saturating_sub(1));
-    // Search line: the hint to type, or the filter and how far down the list the row is.
-    let count = if vis.is_empty() {
-        String::new()
-    } else {
-        format!("{}/{}", sel + 1, vis.len())
-    };
-    let room = iw.saturating_sub(2 + count.chars().count());
-    let n = s.filter.chars().count();
-    let shown: String = s.filter.chars().skip(n.saturating_sub(room)).collect();
-    let field = if s.filter.is_empty() && !s.typing {
-        Span::styled(" to search", th::MUTED.fg())
-    } else {
-        Span::raw(format!(" {shown}"))
-    };
-    let used = 1 + field.width();
-    f.render_widget(
-        Line::from(vec![
-            Span::styled(
-                "/",
-                if s.typing {
-                    th::ACCENT.fg().bold()
-                } else {
-                    th::MUTED.fg()
-                },
-            ),
-            field,
-            Span::raw(" ".repeat(iw.saturating_sub(used + count.chars().count()))),
-            Span::styled(count, th::MUTED.fg()),
-        ]),
-        search_a,
-    );
-    f.render_widget(Line::styled("─".repeat(iw), th::BORDER.fg()), rule_a);
-    if s.typing {
-        f.set_cursor_position((search_a.x + 2 + shown.chars().count() as u16, search_a.y));
+    // Search line, there while typing or filtered: the filter and how far down the list the row is.
+    if s.typing || !s.filter.is_empty() {
+        let count = if vis.is_empty() {
+            String::new()
+        } else {
+            format!("{}/{}", sel + 1, vis.len())
+        };
+        let room = iw.saturating_sub(4 + count.chars().count());
+        let n = s.filter.chars().count();
+        let shown: String = s.filter.chars().skip(n.saturating_sub(room)).collect();
+        let used = 2 + shown.chars().count() + 1;
+        f.render_widget(
+            Line::from(vec![
+                Span::styled("/ ", th::MARK.fg()),
+                Span::styled(shown.clone(), th::TEXT.fg()),
+                Span::styled(if s.typing { "▌" } else { " " }, th::ACCENT.fg()),
+                Span::raw(" ".repeat(iw.saturating_sub(used + count.chars().count()))),
+                Span::styled(count, th::MUTED.fg()),
+            ]),
+            search_a,
+        );
     }
 
-    // The list: a heading before the first row of each section, a blank row between sections. The
-    // rows span the frame (the highlight reaches both edges, the text keeps its padding).
-    let pad = pad_x(frame.width) as usize;
-    let fw = frame.width as usize;
-    let list_full = Rect::new(frame.x, list_a.y, frame.width, list_a.height);
-    let (mut lines, mut at, mut head_before, mut last) = (vec![], 0, false, "");
+    // The columns: a title before the first row of each section, a blank row between sections.
+    let (mut lines, mut last) = ([vec![], vec![]], ["", ""]);
+    let (mut at, mut head_before) = ((0, 0), false);
     let mut row_at = vec![];
     let notify_off = ROWS
         .iter()
@@ -545,92 +562,115 @@ pub fn draw(f: &mut Frame, s: &Settings, status: &str, hits: &RefCell<Vec<(Rect,
         .is_some_and(|i| s.values[i] == "off");
     for (pos, &i) in vis.iter().enumerate() {
         let r = &ROWS[i];
-        let new = r.section != last;
+        let c = col_of(r.section);
+        let new = r.section != last[c];
         if new {
-            if !lines.is_empty() {
-                lines.push(Line::default());
+            if !lines[c].is_empty() {
+                lines[c].push(Line::default());
             }
-            lines.push(heading(r.section, fw, pad));
-            last = r.section;
+            lines[c].push(modal::section(r.section, colw));
+            last[c] = r.section;
         }
         if pos == sel {
-            (at, head_before) = (lines.len(), new);
+            (at, head_before) = ((c, lines[c].len()), new);
         }
-        row_at.push(lines.len());
+        row_at.push((c, lines[c].len()));
         // With notifications off their details do nothing: they recede.
         let dim = r.section == "Notifications" && r.key != "notify" && notify_off;
-        lines.push(row_line(r, &s.values[i], (pos == sel, dim), fw));
-    }
-    if lines.is_empty() {
-        lines.push(Line::styled(
-            format!("{}no matching settings", " ".repeat(pad)),
-            th::MUTED.fg(),
+        lines[c].push(field(
+            (r.name, th::SECONDARY),
+            name_w[c],
+            &s.values[i],
+            (pos == sel, dim),
+            colw,
+            "",
         ));
     }
-    let rows = list_a.height as usize;
-    let mut first = (at + 1).saturating_sub(rows);
-    if head_before && first == at && first > 0 && rows > 1 {
+    if vis.is_empty() {
+        lines[0].push(Line::styled("no matching settings", th::MUTED.fg()));
+    }
+    let rows = list_h as usize;
+    let mut first = (at.1 + 1).saturating_sub(rows);
+    if head_before && first == at.1 && first > 0 && rows > 1 {
         first -= 1;
     }
-    let total = lines.len();
-    f.render_widget(
-        Paragraph::new(lines.into_iter().skip(first).take(rows).collect::<Vec<_>>()),
-        list_full,
-    );
+    let total = lines[0].len().max(lines[1].len());
+    for (c, col) in lines.into_iter().enumerate() {
+        let x = inner.x + (c * (colw + GAP)) as u16;
+        f.render_widget(
+            Paragraph::new(col.into_iter().skip(first).take(rows).collect::<Vec<_>>()),
+            Rect::new(x, list_y, colw as u16, list_h),
+        );
+    }
     // More rows above or below than fit: an arrow in the last cell of the first / last row.
-    let edge = list_full.right().saturating_sub(pad as u16 + 1);
-    if first > 0 && list_a.height > 0 {
+    let edge = inner.right().saturating_sub(1);
+    if first > 0 && list_h > 0 {
         f.render_widget(
             Line::styled("▲", th::MUTED.fg()),
-            Rect::new(edge, list_a.y, 1, 1),
+            Rect::new(edge, list_y, 1, 1),
         );
     }
-    if first + rows < total && list_a.height > 0 {
+    if first + rows < total && list_h > 0 {
         f.render_widget(
             Line::styled("▼", th::MUTED.fg()),
-            Rect::new(edge, list_a.bottom() - 1, 1, 1),
+            Rect::new(edge, list_y + list_h - 1, 1, 1),
         );
     }
-    // A row is tapped across the whole width of the frame, padding included.
-    for (pos, &line) in row_at.iter().enumerate() {
+    for (pos, &(c, line)) in row_at.iter().enumerate() {
         if (first..first + rows).contains(&line) {
-            let y = list_a.y + (line - first) as u16;
-            hit.push((Rect::new(frame.x, y, frame.width, 1), Hit::SettingsRow(pos)));
+            let x = inner.x + (c * (colw + GAP)) as u16;
+            let y = list_y + (line - first) as u16;
+            hit.push((Rect::new(x, y, colw as u16, 1), Hit::SettingsRow(pos)));
         }
     }
     drop(hit);
 
+    // The tip of the picked row, on a band across the layer: its name bold, then what it does.
     if let Some(&i) = vis.get(sel) {
+        let r = &ROWS[i];
+        let lead = lead(r.name);
         let mut tip = vec![];
-        let style = th::MUTED.fg().add_modifier(Modifier::ITALIC);
-        wrap(&mut tip, ROWS[i].tip, iw.saturating_sub(1), style, "");
-        tip.truncate(tip_rows);
-        f.render_widget(
-            Paragraph::new(tip),
-            Rect {
-                y: tip_a.y + 1,
-                height: tip_a.height.saturating_sub(1),
-                ..tip_a
-            },
+        wrap(
+            &mut tip,
+            r.tip,
+            iw.saturating_sub(lead).max(8),
+            th::SECONDARY.fg(),
+            "",
         );
+        let name = Span::styled(format!(" {}  ", r.name), th::TEXT.fg().bold());
+        let mut band: Vec<Line> = vec![];
+        if stack && tip_n == tip_rows {
+            band.push(Line::from(name.clone()).style(th::BAND.bg_style()));
+        }
+        band.extend(tip.into_iter().enumerate().map(|(n, mut l)| {
+            let head = if n == 0 && !stack {
+                name.clone()
+            } else {
+                Span::raw(" ".repeat(lead.max(1)))
+            };
+            l.spans.insert(0, head);
+            l.style(th::BAND.bg_style())
+        }));
+        band.truncate(tip_n);
+        f.render_widget(Paragraph::new(band).style(th::BAND.bg_style()), tip_a);
     }
     let keys: &[(&str, &str)] = if s.typing {
         &[("type", "filter"), ("Enter", "done"), ("Esc", "clear")]
     } else {
         &[
-            ("↑↓", "nav"),
-            ("Esc", "close"),
+            ("↑↓", "move"),
+            ("←→", "change"),
             ("Space", "toggle"),
-            ("Enter", "edit"),
             ("/", "search"),
             ("d", "reset"),
+            ("Esc", "close"),
         ]
     };
     f.render_widget(
         if status.is_empty() && !s.note.is_empty() {
             Line::styled(clip(&s.note, iw), th::WARNING.fg().bold())
         } else if status.is_empty() {
-            hints(keys, iw)
+            modal::hint(keys, iw)
         } else {
             Line::styled(clip(status, iw), th::ERROR.fg())
         },

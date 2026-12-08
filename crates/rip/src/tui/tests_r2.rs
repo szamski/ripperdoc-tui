@@ -79,7 +79,7 @@ fn press(a: &mut App, code: KeyCode) {
 /// What is on the screen, without spacing, borders or rails: wrapped text reads as it was written.
 fn squeezed(text: &str) -> String {
     text.chars()
-        .filter(|c| !c.is_whitespace() && !"┃│▏▌".contains(*c))
+        .filter(|c| !c.is_whitespace() && !"┃│▏▕▌▁▔".contains(*c))
         .collect()
 }
 
@@ -314,7 +314,7 @@ fn every_option_of_the_agent_layer_is_in_view_at_40_columns() {
         for row in ["Agent", "Model", "Effort", "Mode", "Worktree", "Dir"] {
             let l = screen.lines().find(|l| l.contains(row));
             assert!(
-                l.is_some_and(|l| l.contains("‹ ›")),
+                l.is_some_and(|l| l.contains('‹') && l.contains('›')),
                 "{w} cols: {row}\n{screen}"
             );
         }

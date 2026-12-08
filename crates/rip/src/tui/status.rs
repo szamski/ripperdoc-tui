@@ -1,17 +1,17 @@
 //! The row above the prompt while a turn runs, and what a turn leaves behind for the line under its
 //! answer (model, tokens).
 //!
-//! The row: spinner, what the agent does, how long on the left; the time, `⇣` the tokens the turn
-//! has added and a clickable `[stop]` on the right.
+//! The row: spinner, what the agent does, how long on the left; `↓ 3.2k tok`, the tokens the turn
+//! has added, and a clickable `[esc] stop` on the right (as the Figma design has it).
 //! Ported from grok-build `xai-grok-pager/src/views/turn_status.rs` (Apache-2.0): the spinner row
 //! with the turn timer and `⇣Nk`.
 
 use super::{
     App, Hit,
-    chat::{clock, duration},
+    chat::duration,
     icons::{Icon, icon},
     layout::spinner_span,
-    local_ms, theme as th,
+    theme as th,
     ui::{clip, fmt_tokens_short, unix_secs},
 };
 use ratatui::text::{Line, Span};
@@ -54,6 +54,9 @@ impl Tally {
         self.fresh.remove(id);
     }
 }
+
+/// The end of the row; a click on it stops the turn.
+pub(super) const STOP: &str = "[esc] stop";
 
 impl App {
     /// A turn of `id` began.
@@ -118,7 +121,7 @@ impl App {
         Some(now.saturating_sub(base)).filter(|n| *n > 0)
     }
 
-    /// `⠸ Running cargo test… 1m20s` (or `⠸ Waiting for approval · 14s`) left, `15:42 ⇣12.3k [stop]` right: the row above the prompt
+    /// `⠸ Running cargo test · 1m20s` (or `⠸ Waiting for approval · 14s`) left, `15:42 ⇣12.3k [stop]` right: the row above the prompt
     /// while a turn runs. The second value says the row ends in a `[stop]` button (`Hit::Stop`).
     pub(super) fn activity_line(&self, w: usize) -> Option<(Line<'static>, bool)> {
         let id = self.current.as_ref()?;
@@ -143,15 +146,14 @@ impl App {
             act.map(|a| a.start.elapsed())
                 .or_else(|| self.sent.get(id).map(|s| s.at.elapsed()))
         };
-        let elapsed = since.map_or(String::new(), |d| {
-            format!("{}{}", if waiting { " · " } else { " " }, duration(d))
-        });
+        let elapsed = since.map_or(String::new(), |d| format!(" · {}", duration(d)));
         let tokens = self.turn_tokens(id).map_or(String::new(), |n| {
-            format!("{} {} ", icon(Icon::Tokens), fmt_tokens_short(n))
+            format!("{} {} tok   ", icon(Icon::Tokens), fmt_tokens_short(n))
         });
-        let time = clock(local_ms()).map_or(String::new(), |c| format!("{c} "));
-        let stop = "[stop]";
-        // The time goes first when the row is short, then the tokens.
+        // The tokens go first when the row is short.
+        let fits = |right: &str, label: &str| {
+            label.width() + elapsed.width() + 4 + right.width() + STOP.len() <= w
+        };
         let label = if waiting {
             if self
                 .pending()
@@ -163,44 +165,33 @@ impl App {
                 "Waiting for approval".to_string()
             }
         } else {
-            format!("{}…", self.doing_now(id))
+            self.doing_now(id)
         };
-        let mut right = format!("{time}{tokens}");
-        let fits =
-            |right: &str| 2 + label.width() + elapsed.width() + 2 + right.width() + stop.len() <= w;
-        for shorter in [&tokens, &String::new()] {
-            if fits(&right) {
-                break;
-            }
-            right.clone_from(shorter);
-        }
+        let right = if fits(&tokens, &label) {
+            tokens
+        } else {
+            String::new()
+        };
         let label = clip(
             &label,
-            w.saturating_sub(2 + elapsed.width() + right.width() + stop.len() + 1),
+            w.saturating_sub(2 + elapsed.width() + right.width() + STOP.len() + 1),
         );
         let used = 2 + label.width() + elapsed.width();
-        let gap = w.saturating_sub(used + right.width() + stop.len());
+        let gap = w.saturating_sub(used + right.width() + STOP.len());
         let stop_style = if self.hover == Some(Hit::Stop) {
             th::ERROR.fg().bold()
         } else {
-            th::MUTED.fg().bold()
-        };
-        // The command or file of a tool in its own colour, the verb secondary.
-        let tool = !waiting && act.is_some_and(|a| a.status == "tool");
-        let (verb, arg) = match label.split_once(' ') {
-            Some((v, a)) if tool => (format!("{v} "), a.to_string()),
-            _ => (label.clone(), String::new()),
+            th::MUTED.fg()
         };
         Some((
             Line::from(vec![
                 spinner_span(self.tick),
                 Span::raw(" "),
-                Span::styled(verb, th::SECONDARY.fg()),
-                Span::styled(arg, th::PATH.fg()),
-                Span::styled(elapsed, th::MUTED.fg()),
+                Span::styled(label, th::SECONDARY.fg()),
+                Span::styled(elapsed, th::SECONDARY.fg()),
                 Span::raw(" ".repeat(gap)),
                 Span::styled(right, th::MUTED.fg()),
-                Span::styled(stop, stop_style),
+                Span::styled(STOP, stop_style),
             ]),
             true,
         ))

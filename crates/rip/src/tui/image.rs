@@ -16,7 +16,7 @@ use ratatui::{
     buffer::Buffer,
     layout::{Rect, Size},
     text::{Line, Span},
-    widgets::Widget,
+    widgets::{Block, BorderType, Clear, Widget},
 };
 use ratatui_image::{
     protocol::kitty::Kitty,
@@ -574,11 +574,11 @@ pub(super) fn zoom(area: Rect, img: (u32, u32), font: (u16, u16), hint_w: u16) -
     (pic, Rect::new(hx, pic.bottom(), hw, 1))
 }
 
-/// The picture of `path` as large as the screen allows, centred in the window, with the way out
-/// centred directly under it.
+/// The picture of `path` as large as the screen allows, in a frame of the modals (the title in it:
+/// `image · name  1280×720`) centred in the window, with the way out centred directly under the frame.
 pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
     with(|s| {
-        let keys = super::ui::hints(&[("Esc", "close")], area.width as usize);
+        let keys = super::modal::hint(&[("Esc", "close")], area.width as usize);
         let kw = keys.width() as u16;
         let Some(d) = s.dims(path, false) else {
             let note = "[image: cannot be shown]";
@@ -596,7 +596,37 @@ pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
             );
             return;
         };
-        let (at, hint) = zoom(area, d, font(), kw);
+        // The picture and the line under it fit in what the frame leaves: its border and a title
+        // row above, its border below.
+        let room = Rect::new(
+            area.x + 1,
+            area.y + 2,
+            area.width.saturating_sub(2),
+            area.height.saturating_sub(3),
+        );
+        let (at, _) = zoom(room, d, font(), kw);
+        let frame = Rect::new(
+            at.x.saturating_sub(1),
+            at.y.saturating_sub(2),
+            at.width + 2,
+            at.height + 3,
+        );
+        Clear.render(frame, buf);
+        th::wash(buf, frame);
+        Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(th::BORDER_FOCUS.fg())
+            .render(frame, buf);
+        let name = path
+            .file_name()
+            .map_or(String::new(), |n| n.to_string_lossy().into_owned());
+        let title = Line::from(vec![
+            Span::styled("image · ", th::MUTED.fg()),
+            Span::styled(name, th::TEXT.fg().bold()),
+            Span::styled(format!("  {}×{}", d.0, d.1), th::MUTED.fg()),
+        ]);
+        let tw = (title.width() as u16).min(frame.width.saturating_sub(2));
+        buf.set_line(frame.x + (frame.width - tw) / 2, frame.y + 1, &title, tw);
         if let Some(pr) = s.proto(path, at.width, at.height) {
             SlicedImage::new(&pr.sliced, SignedPosition::from((0, 0))).render(at, buf);
         } else {
@@ -604,6 +634,15 @@ pub(super) fn view(buf: &mut Buffer, area: Rect, path: &Path) {
             let x = at.x + at.width.saturating_sub(note.width() as u16) / 2;
             buf.set_stringn(x, at.y, note, area.width as usize, th::MUTED.fg());
         }
+        let hint = Rect::new(
+            (i32::from(frame.x) + i32::from(frame.width) / 2 - i32::from(kw) / 2).clamp(
+                i32::from(area.x),
+                i32::from(area.right().saturating_sub(kw)),
+            ) as u16,
+            frame.bottom(),
+            kw.min(area.width),
+            1,
+        );
         if hint.bottom() <= area.bottom() {
             buf.set_line(hint.x, hint.y, &keys, hint.width);
         }

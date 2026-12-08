@@ -14,7 +14,8 @@
 
 use super::{
     Hit, Overlay, Screen, theme as th,
-    ui::{clip, hints, wrap},
+    ui::{clip, wrap},
+    viewer::{key_hints, margin},
 };
 use crate::find::restore_notes;
 use ratatui::{
@@ -40,6 +41,8 @@ pub enum Act {
     No,
     /// The header of file `n`: selects it and folds or unfolds it.
     File(usize),
+    /// `⋯ N more lines` under the first lines of file `n`: shows all of it.
+    More(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +65,16 @@ struct File {
     lines: Vec<Row>,
     /// Where the next line of the new file is, and of the old one (the counters of the walk).
     next: (usize, usize),
+}
+
+/// A new file shows this many lines before `⋯ N more lines`.
+const PREVIEW: usize = 5;
+
+impl File {
+    /// A new file with more lines than its preview shows.
+    fn long(&self) -> bool {
+        self.status == 'A' && self.lines.len() > PREVIEW + 1
+    }
 }
 
 /// A line of a file's diff. `num` is the line number the gutter shows: the new file's, the old
@@ -103,14 +116,20 @@ pub struct Diff {
     cursor: usize,
     jump: bool,
     folded: HashSet<usize>,
+    /// The new files shown in full; the others show their first lines (`PREVIEW`).
+    full: HashSet<usize>,
     ask: Option<Ask>,
     /// What the last restore said, below the diff.
     note: Vec<String>,
     /// Height of the body at the last draw, for paging.
     view_h: usize,
     /// The rows at one width, until a fold or a new page changes them.
-    rows: Option<(usize, Vec<Line<'static>>, Vec<usize>)>,
+    rows: Option<Built>,
 }
+
+/// The rows of a page at one width, the row of each file's header, and the `⋯ N more lines` rows
+/// with their file.
+type Built = (usize, Vec<Line<'static>>, Vec<usize>, Vec<(usize, usize)>);
 
 impl Diff {
     fn new(thread: String, entries: &[SnapshotEntry]) -> Self {
@@ -130,6 +149,7 @@ impl Diff {
             cursor: 0,
             jump: false,
             folded: HashSet::new(),
+            full: HashSet::new(),
             ask: None,
             note: vec![],
             view_h: 10,
@@ -362,7 +382,7 @@ fn header(f: &File, i: usize, d: &Diff, w: usize) -> Line<'static> {
     let mut spans = vec![
         Span::styled(
             format!(" {} ", if d.folded.contains(&i) { "▸" } else { "▾" }),
-            th::ACCENT.fg(),
+            th::MUTED.fg(),
         ),
         Span::styled(format!("{} ", f.status), status_color(f.status).fg().bold()),
         Span::styled(
@@ -370,20 +390,29 @@ fn header(f: &File, i: usize, d: &Diff, w: usize) -> Line<'static> {
             if on {
                 th::ACCENT.fg().bold()
             } else {
-                th::PATH.fg().bold()
+                th::TEXT.fg()
             },
         ),
     ];
     let used: usize = spans.iter().map(Span::width).sum();
     spans.push(Span::raw(
-        " ".repeat(w.saturating_sub(used + counts.width())),
+        " ".repeat(w.saturating_sub(used + counts.width() + 1)),
     ));
+    // A count of nothing is quiet.
     if !counts.is_empty() {
-        spans.push(Span::styled(format!(" +{}", f.add), th::OK.fg()));
-        spans.push(Span::styled(format!(" -{}", f.del), th::ERROR.fg()));
+        let quiet = |n: usize, hot: th::Role| if n == 0 { th::MUTED } else { hot };
+        spans.push(Span::styled(
+            format!(" +{}", f.add),
+            quiet(f.add, th::OK).fg(),
+        ));
+        spans.push(Span::styled(
+            format!(" -{}", f.del),
+            quiet(f.del, th::ERROR).fg(),
+        ));
     }
+    spans.push(Span::raw(" "));
     // A strip across the width, a notch lighter under the cursor.
-    let line = Line::from(spans).style(th::BAND.bg_style());
+    let line = Line::from(spans).style(th::RAISED.bg_style());
     if on { th::lift(line) } else { line }
 }
 
@@ -391,11 +420,17 @@ fn header(f: &File, i: usize, d: &Diff, w: usize) -> Line<'static> {
 /// continuation) and the text, a changed line tinted from the sign to the edge. No number where the
 /// file has none (a diff built from a tool call that does not know where it is).
 fn body_rows(f: &File, w: usize, rows: &mut Vec<Line<'static>>) {
+    body_rows_n(f, w, rows, usize::MAX);
+}
+
+/// `body_rows` of the first `limit` lines of the file, and under them `⋯ N more lines` when there
+/// are more (`true`: the last row is that one).
+fn body_rows_n(f: &File, w: usize, rows: &mut Vec<Line<'static>>, limit: usize) -> bool {
     let most = f.lines.iter().map(|r| r.num).max().unwrap_or(0);
     let nw = if most == 0 { 0 } else { most.to_string().len() };
     // ` 12 + `: the number, the sign and a space; the text takes the rest.
     let room = w.saturating_sub(nw + 4).max(1);
-    for r in &f.lines {
+    for r in f.lines.iter().take(limit) {
         if r.kind == Kind::Hunk {
             let n = r.num;
             // Without a count (a diff of a tool call: where the hunks lie is not known).
@@ -410,19 +445,19 @@ fn body_rows(f: &File, w: usize, rows: &mut Vec<Line<'static>>) {
             };
             rows.push(Line::from(vec![
                 Span::raw(" ".repeat(nw + 2)),
-                Span::styled(
-                    clip(&text, w.saturating_sub(nw + 3)),
-                    th::FAINT.fg().italic(),
-                ),
+                Span::styled(clip(&text, w.saturating_sub(nw + 3)), th::MUTED.fg()),
             ]));
             continue;
         }
-        let (sign, num_style, line_style) = match r.kind {
+        // The design: grey numbers, the sign in the colour of the change, the text in the text
+        // colour (context too), and the tint across the whole row of a change.
+        let (sign, sign_style, line_style) = match r.kind {
             Kind::Add => ("+", th::OK.fg(), th::diff_line(true)),
             Kind::Del => ("-", th::ERROR.fg(), th::diff_line(false)),
             Kind::Meta => (" ", th::MUTED.fg(), th::MUTED.fg().italic()),
-            _ => (" ", th::FAINT.fg(), th::MUTED.fg()),
+            _ => (" ", th::MUTED.fg(), th::TEXT.fg()),
         };
+        let num_style = line_style.patch(th::MUTED.fg());
         let num = if r.num > 0 {
             format!(" {:>nw$} ", r.num)
         } else {
@@ -440,7 +475,7 @@ fn body_rows(f: &File, w: usize, rows: &mut Vec<Line<'static>>) {
                 Span::styled(
                     mark,
                     if n == 0 {
-                        line_style.patch(num_style)
+                        line_style.patch(sign_style)
                     } else {
                         line_style.fg(th::DIM.color())
                     },
@@ -449,25 +484,40 @@ fn body_rows(f: &File, w: usize, rows: &mut Vec<Line<'static>>) {
             ]));
         }
     }
+    let more = f.lines.len().saturating_sub(limit);
+    if more > 0 {
+        rows.push(Line::from(vec![
+            Span::raw(" ".repeat(nw + 2)),
+            Span::styled(
+                format!("⋯ {more} more line{}", if more == 1 { "" } else { "s" }),
+                th::MUTED.fg(),
+            ),
+        ]));
+    }
+    more > 0
 }
 
 /// Every row of the page at width `w`, and the row of each file's header. A row is the gutter (the
 /// line number, then the sign; `↳` on a continuation) and the text; a changed line is tinted from
 /// the sign to the edge. The last column stays free for the scroll arrows.
-fn build(d: &Diff, w: usize) -> (Vec<Line<'static>>, Vec<usize>) {
-    let (mut rows, mut heads) = (vec![], vec![]);
+fn build(d: &Diff, w: usize) -> (Vec<Line<'static>>, Vec<usize>, Vec<(usize, usize)>) {
+    let (mut rows, mut heads, mut mores) = (vec![], vec![], vec![]);
     for (i, f) in d.page.files.iter().enumerate() {
-        if i > 0 {
-            rows.push(Line::default());
-        }
         heads.push(rows.len());
         rows.push(header(f, i, d, w));
         if d.folded.contains(&i) {
             continue;
         }
-        body_rows(f, w, &mut rows);
+        let limit = if f.long() && !d.full.contains(&i) {
+            PREVIEW
+        } else {
+            usize::MAX
+        };
+        if body_rows_n(f, w, &mut rows, limit) {
+            mores.push((rows.len() - 1, i));
+        }
     }
-    (rows, heads)
+    (rows, heads, mores)
 }
 
 /// What `rip view diff` shows: the rows of a diff at width `w`, every file open, no cursor, and
@@ -483,7 +533,8 @@ pub(crate) fn render(d: &SnapshotDiff, w: usize) -> Shown {
     let mut view = Diff::new(String::new(), &[]);
     view.page = parse(d);
     view.cursor = usize::MAX;
-    let (rows, _) = build(&view, w);
+    view.full = (0..view.page.files.len()).collect();
+    let (rows, ..) = build(&view, w);
     let (add, del) = view
         .page
         .files
@@ -643,8 +694,21 @@ pub(super) fn inline(hunks: &[(String, String)], start: Option<usize>, w: usize)
 
 // ---- drawing ---------------------------------------------------------------------------------
 
-pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec<(Rect, Hit)>>) {
-    let area = f.area();
+pub(super) fn draw(
+    f: &mut Frame,
+    d: &mut Diff,
+    full: Rect,
+    status: &str,
+    hits: &RefCell<Vec<(Rect, Hit)>>,
+) {
+    // The margin of the design on both sides; the header of the thread (if any) is above `full`.
+    let m = margin(full.width);
+    let area = Rect::new(
+        full.x + m,
+        full.y,
+        full.width.saturating_sub(2 * m),
+        full.height,
+    );
     let w = area.width as usize;
     let mut hit = hits.borrow_mut();
     hit.clear();
@@ -652,7 +716,7 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
     // The footer: what the last restore said or the question, then the keys (or the buttons).
     let mut foot: Vec<Line<'static>> = vec![];
     let say = |foot: &mut Vec<Line<'static>>, text: &str, style: Style| {
-        wrap(foot, &clean(text), w.saturating_sub(1).max(1), style, " ");
+        wrap(foot, &clean(text), w.max(1), style, "");
     };
     if let Some(ask) = &d.ask {
         for n in &d.note {
@@ -679,9 +743,9 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
     ];
     let last = if d.ask.is_some() {
         let yes = if d.ask.as_ref().is_some_and(|a| a.force) {
-            " [ y  Overwrite ] "
+            "[ y  Overwrite ] "
         } else {
-            " [ y  Restore ] "
+            "[ y  Restore ] "
         };
         let no = " [ n  Cancel ]";
         let y = area.bottom().saturating_sub(1);
@@ -698,17 +762,13 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
             Span::styled(no, th::MUTED.fg()),
         ])
     } else {
-        Line::from(
-            [Span::raw(" ")]
-                .into_iter()
-                .chain(hints(keys, w.saturating_sub(1)).spans)
-                .collect::<Vec<_>>(),
-        )
+        key_hints(keys, w)
     };
     foot.push(last);
-    let foot_h = (foot.len() as u16).min(area.height.saturating_sub(2));
+    let foot_h = (foot.len() as u16).min(area.height.saturating_sub(3));
     let skip = foot.len() - foot_h as usize;
-    let [bar, body, foot_a] = Layout::vertical([
+    let [bar, rule, body, foot_a] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(foot_h),
@@ -717,7 +777,7 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
     // A footer that does not fit loses its first rows, never the keys.
     f.render_widget(Paragraph::new(foot.split_off(skip)), foot_a);
 
-    // The bar: ‹ turn › on the left, the totals and the close on the right.
+    // The title row: `Diff  ‹ all turns ›` on the left, the totals and the close on the right.
     let (adds, dels): (usize, usize) = d
         .page
         .files
@@ -728,35 +788,43 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
         Some(last) => format!("turn {}/{last}", d.turn()),
         None => String::new(),
     };
-    let stats = format!(
-        "{} file{} +{adds} -{dels} ",
-        d.page.files.len(),
-        if d.page.files.len() == 1 { "" } else { "s" }
-    );
-    let (prev, next, close) = (" ‹ ", " › ", " ✕ ");
-    let left = prev.width() + label.width() + next.width();
+    let nfiles = d.page.files.len();
+    let files = format!("{nfiles} file{} ", if nfiles == 1 { "" } else { "s" });
+    let (plus, minus) = (format!("+{adds}"), format!(" -{dels}"));
+    let close = "   [×]";
+    let lead = "Diff  ";
+    let left = lead.width() + 2 + label.width() + 2;
+    let stats = files.width() + plus.width() + minus.width();
     let mut spans = vec![
-        Span::styled(prev, th::ACCENT.fg().bold()),
-        Span::styled(label, th::TEXT.fg().bold()),
-        Span::styled(next, th::ACCENT.fg().bold()),
+        Span::styled("Diff", th::MARK.fg().bold()),
+        Span::raw("  "),
+        Span::styled(format!("‹ {label} ›"), th::SECONDARY.fg()),
     ];
-    let right = if left + stats.width() + close.width() <= w {
-        stats.width() + close.width()
+    let both = left + stats + close.width() <= w;
+    let right = if both {
+        stats + close.width()
     } else {
         close.width()
     };
     spans.push(Span::raw(" ".repeat(w.saturating_sub(left + right))));
-    if right > close.width() {
-        spans.push(Span::styled(stats, th::MUTED.fg()));
+    if both {
+        spans.push(Span::styled(files, th::MUTED.fg()));
+        spans.push(Span::styled(plus, th::OK.fg()));
+        spans.push(Span::styled(minus, th::ERROR.fg()));
     }
-    spans.push(Span::styled(close, th::MUTED.fg()));
+    spans.push(Span::styled("   ", th::MUTED.fg()));
+    spans.push(Span::styled("[×]", th::SECONDARY.fg()));
+    f.render_widget(Paragraph::new(Line::from(spans)), bar);
     f.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::new().bg(th::BAND.bg_color())),
-        bar,
+        Line::styled("─".repeat(rule.width as usize), th::BORDER.fg()),
+        rule,
     );
-    hit.push((Rect::new(bar.x, bar.y, 3, 1), Hit::Diff(Act::Prev)));
     hit.push((
-        Rect::new(bar.x + (left - next.width()) as u16, bar.y, 3, 1),
+        Rect::new(bar.x + lead.width() as u16, bar.y, 2, 1),
+        Hit::Diff(Act::Prev),
+    ));
+    hit.push((
+        Rect::new(bar.x + (left - 2) as u16, bar.y, 2, 1),
         Hit::Diff(Act::Next),
     ));
     hit.push((
@@ -765,11 +833,14 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
     ));
 
     // The body.
-    if d.rows.as_ref().is_none_or(|(rw, ..)| *rw != w) {
-        let (rows, heads) = build(d, w);
-        d.rows = Some((w, rows, heads));
+    if d.rows
+        .as_ref()
+        .is_none_or(|(rw, ..)| *rw != body.width as usize)
+    {
+        let (rows, heads, mores) = build(d, body.width as usize);
+        d.rows = Some((body.width as usize, rows, heads, mores));
     }
-    let Some((_, rows, heads)) = &d.rows else {
+    let Some((_, rows, heads, mores)) = &d.rows else {
         return;
     };
     let h = body.height as usize;
@@ -784,9 +855,9 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
         wrap(
             &mut msg,
             &d.page.empty,
-            w.saturating_sub(1).max(1),
+            body.width.max(1) as usize,
             th::MUTED.fg(),
-            " ",
+            "",
         );
         f.render_widget(Paragraph::new(msg), body);
         return;
@@ -806,6 +877,14 @@ pub(super) fn draw(f: &mut Frame, d: &mut Diff, status: &str, hits: &RefCell<Vec
             hit.push((
                 Rect::new(body.x, body.y + (row - d.scroll) as u16, body.width, 1),
                 Hit::Diff(Act::File(i)),
+            ));
+        }
+    }
+    for &(row, i) in mores {
+        if (d.scroll..d.scroll + h).contains(&row) {
+            hit.push((
+                Rect::new(body.x, body.y + (row - d.scroll) as u16, body.width, 1),
+                Hit::Diff(Act::More(i)),
             ));
         }
     }
@@ -885,6 +964,7 @@ impl super::App {
         };
         (d.scroll, d.cursor, d.jump, d.rows) = (0, 0, false, None);
         d.folded.clear();
+        d.full.clear();
     }
 
     pub(super) fn diff_key(&mut self, mut d: Diff, k: KeyEvent) -> Option<Diff> {
@@ -931,7 +1011,10 @@ impl super::App {
             }
             KeyCode::Enter | KeyCode::Char(' ') if files > 0 => {
                 let c = d.cursor.min(files - 1);
-                if !d.folded.remove(&c) {
+                // A new file shows its first lines: the first press shows the rest, the next fold it.
+                if d.page.files[c].long() && !d.folded.contains(&c) && !d.full.contains(&c) {
+                    d.full.insert(c);
+                } else if !d.folded.remove(&c) {
                     d.folded.insert(c);
                 }
                 (d.cursor, d.rows) = (c, None);
@@ -1006,6 +1089,11 @@ impl super::App {
             Act::Yes => KeyCode::Char('y'),
             Act::No => KeyCode::Char('n'),
             Act::File(i) => {
+                d.cursor = i;
+                KeyCode::Enter
+            }
+            // The preview's `⋯ N more lines`: the rest of the file, never a fold.
+            Act::More(i) => {
                 d.cursor = i;
                 KeyCode::Enter
             }

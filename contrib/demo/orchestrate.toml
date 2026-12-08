@@ -32,7 +32,7 @@ goal = "Run every example and report what fails"
 
 [[agents.coordinator.scene.step]]
 delegate = "changelog"
-goal = "Check that the changelog names every change since the last tag"
+goal = "Check that the changelog names every change"
 
 [[agents.coordinator.scene.step]]
 orch = "gate_park"
@@ -66,10 +66,10 @@ say = "All three workers reported. The release waits for your answer at the ship
 [[agents.worker-docs.scene]]
 
 [[agents.worker-docs.scene.step]]
-run = "echo 'docs: 31 links checked' && sleep 2"
+run = "echo 'docs: 34 pages checked' && sleep 2"
 
 [[agents.worker-docs.scene.step]]
-say = "DOCS: no broken links in 31 checked.\n"
+say = "DOCS: no broken links in 34 pages.\n"
 
 [agents.worker-examples]
 
@@ -79,7 +79,7 @@ say = "DOCS: no broken links in 31 checked.\n"
 run = "echo 'examples: 3 run' && sleep 4"
 
 [[agents.worker-examples.scene.step]]
-say = "EXAMPLES: all three run; the second needs a network and was skipped.\n"
+say = "EXAMPLES: all three run; the CLI one is slow (41s).\n"
 
 [agents.worker-changelog]
 
@@ -89,7 +89,7 @@ say = "EXAMPLES: all three run; the second needs a network and was skipped.\n"
 run = "echo 'changelog: 12 commits since the last tag' && sleep 6"
 
 [[agents.worker-changelog.scene.step]]
-say = "CHANGELOG: one change is missing from the list: the rate limiter.\n"
+say = "CHANGELOG: one change is missing (#212 health checks).\n"
 
 [[person]]
 caption = "Home: Orchestrate starts a program, a coordinator that splits a task between workers"

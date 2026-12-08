@@ -166,8 +166,8 @@ fn a_click_on_the_mode_opens_the_list_and_enter_or_a_tap_picks_one() {
     let (mut a, _l) = app();
     assert_eq!(a.mode, "default");
     let t = render(&mut a, 100, 30);
-    let (x, y) = at(&t, "claude · default");
-    click(&mut a, x + 20, y);
+    let (x, y) = at(&t, "default · default");
+    click(&mut a, x + 12, y);
     assert_eq!(list(&a).kind, Kind::Mode);
     let t = render(&mut a, 100, 30);
     for m in ["default", "acceptEdits", "auto", "plan", "full-access"] {
@@ -216,7 +216,7 @@ fn in_a_thread_the_mode_list_switches_the_thread_and_grok_has_two() {
     open(&mut a, id, State::Idle);
     let t = render(&mut a, 100, 30);
     // The mode is the last part of the caption, the agent and model the rest.
-    let (_, y) = at(&t, "claude · ");
+    let (_, y) = at(&t, "default · default");
     let line = t.lines().nth(y as usize).unwrap();
     let x = line[..line.rfind("default").unwrap()].chars().count();
     click(&mut a, x as u16 + 2, y);
@@ -228,12 +228,6 @@ fn in_a_thread_the_mode_list_switches_the_thread_and_grok_has_two() {
         (&p["thread"], &p["permission_mode"]),
         (&json!(id), &json!("plan"))
     );
-    // The footer hint opens it too.
-    let t = render(&mut a, 100, 30);
-    let (x, y) = at(&t, "Shift+Tab:mode");
-    click(&mut a, x + 2, y);
-    assert_eq!(list(&a).kind, Kind::Mode);
-    press(&mut a, KeyCode::Esc);
     // Grok: asking about everything, or full access.
     a.upsert(Thread {
         provider: Provider::Acp {
@@ -397,19 +391,16 @@ fn usage_opened_from_the_slash_popup_closes_it_covers_the_transcript_and_shows_r
     let t = render(&mut a, 120, 30);
     // The popup and its footer are gone with the prompt's line they completed.
     assert!(!t.contains("commands") && !t.contains("Tab:accept"), "{t}");
-    // The card has a ground of its own: nothing of the transcript shows around it.
-    assert!(!t.contains("BLEEDWORD") && !t.contains("hello"), "{t}");
-    let card = t.lines().find(|l| l.contains("Usage")).unwrap();
-    let (x0, x1) = (card.find('╭').unwrap(), card.rfind('╮').unwrap());
-    for (row, l) in t.lines().enumerate() {
-        let cells: Vec<char> = l.chars().collect();
-        let outside = cells
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i < x0 || *i > x1 + 2)
-            .all(|(_, c)| *c == ' ');
-        assert!(outside, "row {row} has cells outside the card\n{t}");
-    }
+    // The screen stays under the card, dimmed (the design's), and the card has a ground of its own:
+    // the transcript does not show through it.
+    assert!(t.contains("hello"), "{t}");
+    let top = t.lines().find(|l| l.contains('╭')).unwrap();
+    let (x0, x1) = (top.find('╭').unwrap(), top.rfind('╮').unwrap());
+    let inside = t
+        .lines()
+        .filter(|l| l.contains("model") || l.contains("context"))
+        .all(|l| !l.get(x0..x1).unwrap_or("").contains("BLEEDWORD"));
+    assert!(inside, "{t}");
     // Real numbers, and only the kinds that were reported (cache write was 0: no empty bar).
     for want in [
         "61K / 200K",
@@ -447,7 +438,6 @@ fn usage_opened_from_the_slash_popup_closes_it_covers_the_transcript_and_shows_r
 
 #[test]
 fn home_has_the_logo_and_tagline_centred_on_top_and_two_columns_under_them() {
-    use ratatui::layout::Position;
     let (mut a, _l) = app();
     a.t3 = vec![];
     for n in 1..=3 {
@@ -460,19 +450,21 @@ fn home_has_the_logo_and_tagline_centred_on_top_and_two_columns_under_them() {
         a.upsert(t);
     }
     let centre = |r: ratatui::layout::Rect| 2 * r.x + r.width;
-    let wide = a.home_geo(ratatui::layout::Rect::new(0, 0, 120, 40));
+    let wide = a.home_geo(ratatui::layout::Rect::new(0, 2, 120, 38));
     let (m0, m1) = (wide.menu[0], wide.menu[1]);
-    // Logo, tagline, menu: top to bottom, the first two on the card's centre line.
+    // Logo, tagline, menu: top to bottom, the first two on the prompt's centre line.
     assert!(wide.tagline.y >= wide.logo.bottom() && m0.y > wide.tagline.y);
-    assert!(centre(wide.logo).abs_diff(centre(wide.card)) <= 1);
-    assert!(centre(wide.tagline).abs_diff(centre(wide.card)) <= 1);
-    // The recent threads are the right column, from the menu's first row.
+    assert!(centre(wide.logo).abs_diff(centre(wide.input)) <= 1);
+    assert!(centre(wide.tagline).abs_diff(centre(wide.input)) <= 1);
+    // The recent threads are the right column: its title is level with START, the menu rows
+    // start under that label, and the threads take two rows each.
     assert_eq!((m1.x, m1.y), (m0.x, m0.y + 1));
-    assert_eq!(wide.recent_title.y, m0.y);
-    assert!(wide.recent_title.x >= m0.right() && wide.recent[0].y == m0.y + 1);
-    assert!(wide.card.contains(Position::new(m0.x, m0.y)));
-    // The card is high on the screen: more room under it than over it.
-    assert!(wide.card.y - 1 < 40 - wide.card.bottom() - 6);
+    assert_eq!(wide.recent_title.y + 1, m0.y);
+    assert_eq!(wide.menu_title.y, wide.recent_title.y);
+    assert!(wide.two_row && wide.recent_title.x >= m0.right() && wide.recent[0].height == 2);
+    assert!(wide.recent[0].y > wide.recent_title.y);
+    // The logo is high on the screen, the prompt at the bottom.
+    assert!(wide.logo.y <= 10 && wide.input.bottom() == 40);
     let t = render(&mut a, 120, 40);
     assert!(t.contains("New thread") && t.contains(logo::TAGLINE), "{t}");
     // A click on a row of the box does what the row does.
@@ -480,7 +472,7 @@ fn home_has_the_logo_and_tagline_centred_on_top_and_two_columns_under_them() {
     click(&mut a, x, y);
     assert!(a.quit);
     // Under 68 columns of content the columns stack: the recent threads under the menu.
-    let narrow = a.home_geo(ratatui::layout::Rect::new(0, 0, 70, 40));
+    let narrow = a.home_geo(ratatui::layout::Rect::new(0, 2, 70, 38));
     assert!(narrow.menu[0].y >= narrow.tagline.bottom());
     assert!(
         narrow
@@ -489,7 +481,7 @@ fn home_has_the_logo_and_tagline_centred_on_top_and_two_columns_under_them() {
             .is_none_or(|r| r.y > narrow.menu[3].y && r.x == narrow.menu[0].x)
     );
     // A short screen drops the big logo for the one-row mark, then for nothing at all.
-    let short = a.home_geo(ratatui::layout::Rect::new(0, 0, 120, 16));
+    let short = a.home_geo(ratatui::layout::Rect::new(0, 2, 120, 10));
     assert!(short.logo.height <= 1 && short.menu.len() == 4);
     assert!(short.menu[3].bottom() <= short.tip.y);
 }

@@ -46,12 +46,10 @@ fn the_caption_bar_takes_the_last_row_and_hides_no_footer() {
         let shown = render(&mut a, 120, 40);
         let (p, s): (Vec<_>, Vec<_>) = (plain.lines().collect(), shown.lines().collect());
         assert!(s.last().unwrap().contains("step 1/"), "{shown}");
-        // The row the screen ends with (its footer) is still there, just above the bar.
+        // The row the screen ends with (Home has no footer: the prompt's box) is still there,
+        // just above the bar.
         let foot = s[s.len() - 2];
-        assert!(
-            foot.contains("Ctrl+q:quit") && foot.contains("connected"),
-            "{shown}"
-        );
-        assert!(p[p.len() - 1].contains("Ctrl+q:quit"), "{plain}");
+        assert!(foot.contains('╯'), "{shown}");
+        assert!(p[p.len() - 1].contains('╯'), "{plain}");
     });
 }

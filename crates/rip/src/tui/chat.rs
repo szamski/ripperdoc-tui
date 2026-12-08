@@ -9,7 +9,7 @@ use super::{
     edits::{self, EDIT_KEY, Edit},
     icons::{self, Icon, icon},
     layout::{band_line, spinner_span},
-    local_ms, md,
+    md,
     status::TurnStat,
     theme as th,
     tools::{self, Status, Subs, is_agent_call, summary_in},
@@ -35,10 +35,6 @@ fn call_mark() -> String {
 fn sub_mark() -> String {
     format!("{} ", icon(Icon::Subagent))
 }
-/// What agent work is set in under the user's message: the column the user's text, the agent's
-/// and the cards' content all start at.
-pub(super) const IND: usize = super::layout::INDENT as usize;
-
 /// The most of a thought that is kept to be opened (bytes).
 const STORY: usize = 12_000;
 
@@ -53,7 +49,7 @@ pub(super) struct Live {
     /// When the thinking that is going on began; `None` once something else follows it.
     since: Option<Instant>,
     /// Time spent thinking so far, not counting what is going on now.
-    spent: Duration,
+    pub(super) spent: Duration,
 }
 
 impl Live {
@@ -589,8 +585,10 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
                 }
                 c.marks.borrow_mut().exts.push((from, out.len() - from));
             } else if let Some(card) = card_of(e) {
+                out.push(Line::default());
                 card_rows(out, e.seq, card, c);
             } else if let Some(ed) = edit_of(e) {
+                out.push(Line::default());
                 edit_rows(out, e.seq, ed, c);
             } else if result_of_card(e) || result_of_edit(e) {
             } else if regular(e)
@@ -615,12 +613,14 @@ fn group(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, g
             c.marks.borrow_mut().exts.push((out.len(), 1));
             out.push(sub_line(s, c.w, c.now));
         }
-        // What runs, and what failed, stays in view under the band; a success is in its count. An
-        // edit shows what it changed.
+        // What runs, and what failed, stays in view under the band (a success is in its count),
+        // and an edit shows what it changed, each a block apart, also once the turn is over.
         for e in evs {
             if let Some(card) = card_of(e).filter(|cd| cd.run != Run::Ok) {
+                out.push(Line::default());
                 card_rows(out, e.seq, card, c);
             } else if let Some(ed) = edit_of(e) {
+                out.push(Line::default());
                 edit_rows(out, e.seq, ed, c);
             }
         }
@@ -688,13 +688,22 @@ fn group_band(
             })
     });
     let running = growing && (c.live.is_some() || c.waiting || (c.busy && unfinished));
-    let lead = if running { 2 } else { 0 };
+    // A command that runs has its own card with the spinner: the sentence stays what was done and
+    // the band only says what is going on (`now: cargo clippy`).
+    let carded = evs.iter().any(|e| {
+        e.payload["id"]
+            .as_str()
+            .and_then(|id| c.cards.get(id))
+            .is_some_and(|k| k.run == Run::Running)
+    });
+    let spin = running && !carded;
+    let lead = if spin { 2 } else { 0 };
     // The band's own width: padding, the chevron and a blank.
     let room = c.w.saturating_sub(4 + lead + failure.width());
-    let text = clip(&summary_in(names, running), room);
+    let text = clip(&summary_in(names, spin), room);
     let (verb, rest) = text.split_once(' ').unwrap_or((&text, ""));
     let mut spans = vec![];
-    if running {
+    if spin {
         spans.push(spinner_span(c.tick));
         spans.push(Span::raw(" "));
     }
@@ -707,9 +716,14 @@ fn group_band(
     let detail = if running && c.waiting {
         Some(" · Waiting for approval".to_string())
     } else {
-        c.live
-            .filter(|_| running)
-            .map(|now| format!(" · now: {}", now.replacen(": ", " ", 1)))
+        c.live.filter(|_| running).map(|now| {
+            format!(
+                " · now: {}",
+                now.strip_prefix("Bash: ")
+                    .unwrap_or(now)
+                    .replacen(": ", " ", 1)
+            )
+        })
     };
     if let Some(d) = detail {
         let used: usize = spans.iter().map(Span::width).sum();
@@ -721,24 +735,11 @@ fn group_band(
     band_line(spans, c.w, 0, open)
 }
 
-/// Rows of agent work are set in under the message of the user.
-fn indent(out: &mut [Line<'static>], from: usize) {
-    for l in &mut out[from..] {
-        if !l.spans.is_empty() {
-            l.spans.insert(0, Span::raw(" ".repeat(IND)));
-        }
-    }
-}
-
 /// A thought as a band (its click target is noted in `marks`), with its body when opened.
 fn thought_rows(out: &mut Vec<Line<'static>>, t: &Thought, c: &Ctx) {
     let key = THOUGHT_KEY | t.at;
     let from = out.len();
-    out.extend(blocks::thought(
-        t,
-        c.unfolded.contains(&key),
-        c.w.saturating_sub(IND),
-    ));
+    out.extend(blocks::thought(t, c.unfolded.contains(&key), c.w));
     let mut m = c.marks.borrow_mut();
     m.folds.push((from, key));
     m.exts.push((from, out.len() - from));
@@ -748,9 +749,7 @@ fn thought_rows(out: &mut Vec<Line<'static>>, t: &Thought, c: &Ctx) {
 fn thoughts(out: &mut Vec<Line<'static>>, last: &mut Blk, c: &Ctx, first: u64, end: u64) {
     for t in c.thoughts.iter().filter(|t| (first..=end).contains(&t.at)) {
         sep(out, last, Blk::Note);
-        let from = out.len();
         thought_rows(out, t, c);
-        indent(out, from);
     }
 }
 
@@ -783,13 +782,11 @@ fn worked(out: &mut Vec<Line<'static>>, last: &mut Blk, e: &Event, c: &Ctx) {
         .or(c.model)
         .map(tools::short_model);
     sep(out, last, Blk::Note);
-    let from = out.len();
     out.push(blocks::turn_summary(
         model.as_deref(),
         secs as u64,
         stat.and_then(|s| s.tokens),
     ));
-    indent(out, from);
 }
 
 /// A message of the user: the block, and the pictures under it a few columns in.
@@ -816,17 +813,13 @@ fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
         c.w,
         p["steer"] == true,
         delivery,
-        clock(ev.ts),
     ));
-    // The first row of text, under the padding.
     let mut m = c.marks.borrow_mut();
-    m.users.push(from + 1);
-    m.msgs.push(from + 1);
+    m.users.push(from);
+    m.msgs.push(from);
     drop(m);
     for (path, name) in pics {
-        let from = out.len();
-        out.extend(super::image::block(&path, &name, c.w.saturating_sub(IND)));
-        indent(out, from);
+        out.extend(super::image::block(&path, &name, c.w));
     }
     c.marks.borrow_mut().exts.push((from, out.len() - from));
 }
@@ -847,8 +840,11 @@ fn report_run(evs: &[Event]) -> usize {
 /// `REPORTS_MAX` one row that opens into them. They are not the person's: no bar, no surface.
 fn reports(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx) {
     sep(out, last, Blk::Note);
-    let from = out.len();
-    let w = c.w.saturating_sub(IND);
+    // They are blocks of their own, a blank row from the notes (the turn's summary) before them.
+    if out.last().is_some_and(|l| l.width() > 0) {
+        out.push(Line::default());
+    }
+    let w = c.w;
     let key = REPORTS_KEY | evs[0].seq;
     let grouped = evs.len() > REPORTS_MAX;
     let open = c.unfolded.contains(&key);
@@ -875,7 +871,6 @@ fn reports(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx)
         }
     }
     drop(m);
-    indent(out, from);
 }
 
 /// A message ripd wrote (a notice, a brief): a muted line, or a band that opens on a click. It is
@@ -886,10 +881,9 @@ fn system(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     let from = out.len();
     out.extend(blocks::system_block(
         text,
-        c.w.saturating_sub(IND),
+        c.w,
         c.unfolded.contains(&ev.seq),
     ));
-    indent(out, from);
     if blocks::system_fold(text) {
         let mut m = c.marks.borrow_mut();
         m.folds.push((from, ev.seq));
@@ -901,9 +895,8 @@ fn system(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
 fn agent(out: &mut Vec<Line<'static>>, last: &mut Blk, text: &str, c: &Ctx) {
     sep(out, last, Blk::Agent);
     let from = out.len();
-    let (lines, copies) = md::render_blocks(text, c.w.saturating_sub(IND));
+    let (lines, copies) = md::render_blocks(text, c.w);
     out.extend(lines);
-    indent(out, from);
     let mut m = c.marks.borrow_mut();
     m.msgs.push(from);
     m.exts.push((from, out.len() - from));
@@ -916,10 +909,7 @@ fn agent(out: &mut Vec<Line<'static>>, last: &mut Blk, text: &str, c: &Ctx) {
 /// transcript does, so its last group may still be growing.
 fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tail: bool) {
     // Everything but the user's own messages and errors is agent work.
-    let ci = Ctx {
-        w: c.w.saturating_sub(IND),
-        ..*c
-    };
+    let ci = Ctx { w: c.w, ..*c };
     let mut i = 0;
     while i < evs.len() {
         match evs[i].kind {
@@ -951,7 +941,6 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                     })
                     .count();
                 thoughts(out, last, c, evs[i].seq, evs[j - 1].seq);
-                let from = out.len();
                 // The last group still grows, an approval request after it or not.
                 let growing = tail
                     && evs[j..].iter().all(|e| {
@@ -963,7 +952,6 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
                 for (path, name) in evs[i..j].iter().flat_map(super::image::files) {
                     out.extend(super::image::block(&path, &name, ci.w));
                 }
-                indent(out, from);
                 for e in &evs[i..j] {
                     worked(out, last, e, c);
                 }
@@ -975,9 +963,7 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
             }
             EventKind::ApprovalRequest => {
                 thoughts(out, last, c, evs[i].seq, evs[i].seq);
-                let from = out.len();
                 approval(out, last, &evs[i], &ci);
-                indent(out, from);
                 i += 1;
             }
             EventKind::UserMsg => {
@@ -993,16 +979,12 @@ fn run(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx, tai
             }
             kind => {
                 thoughts(out, last, c, evs[i].seq, evs[i].seq);
-                let from = out.len();
                 event(
                     out,
                     last,
                     &evs[i],
                     if kind == EventKind::Error { c.w } else { ci.w },
                 );
-                if kind != EventKind::Error {
-                    indent(out, from);
-                }
                 i += 1;
             }
         }
@@ -1288,41 +1270,32 @@ impl App {
         run(&mut tail, &mut last, &evs[cut..], &ctx, true);
         if let Some(s) = self.sent.get(&id) {
             sep(&mut tail, &mut last, Blk::User);
-            let at = tail.len() + 1;
+            let at = tail.len();
             tail.extend(blocks::user_block(
                 &s.text,
                 &s.chips,
                 w,
                 false,
                 Delivery::Sent,
-                clock(local_ms()),
             ));
             let mut m = gmarks.borrow_mut();
             m.users.push(at);
             m.msgs.push(at);
-            m.exts.push((at - 1, tail.len() - (at - 1)));
+            m.exts.push((at, tail.len() - at));
         }
         if let Some(l) = self.live.get(&id) {
             let at = evs.len() as u64 + 1;
             if let Some(t) = l.thought_at(at).filter(|_| l.since.is_none()) {
                 sep(&mut tail, &mut last, Blk::Note);
-                let from = tail.len();
                 thought_rows(&mut tail, &t, &ctx);
-                indent(&mut tail, from);
             }
             if !l.text.trim().is_empty() {
                 agent(&mut tail, &mut last, &l.text, &ctx);
             } else if l.since.is_some() && !l.think.trim().is_empty() {
                 // The last words of what it thinks, dim, behind a thin bar.
                 sep(&mut tail, &mut last, Blk::Note);
-                let from = tail.len();
                 let spent = l.thought().unwrap_or_default();
-                tail.extend(blocks::thinking_live(
-                    &l.think,
-                    w.saturating_sub(IND),
-                    spent,
-                ));
-                indent(&mut tail, from);
+                tail.extend(blocks::thinking_live(&l.think, w, spent));
             }
         }
         // The messages that wait in the queue, as they will look when they are sent: under the
@@ -1340,7 +1313,6 @@ impl App {
                 .count();
             if run > 0 {
                 sep(&mut tail, &mut last, Blk::Note);
-                let w = w.saturating_sub(IND);
                 let from = tail.len();
                 if run > REPORTS_MAX {
                     let failed = items[i..i + run]
@@ -1358,7 +1330,6 @@ impl App {
                         tail.extend(blocks::report_rows(&r, w, false, true));
                     }
                 }
-                indent(&mut tail, from);
                 i += run;
                 continue;
             }
@@ -1374,7 +1345,7 @@ impl App {
                     )
                 })
                 .collect();
-            let block = blocks::user_block(&q.text, &chips, w, false, Delivery::Queued, None);
+            let block = blocks::user_block(&q.text, &chips, w, false, Delivery::Queued);
             queued.push((tail.len(), block.len(), i));
             tail.extend(block);
             i += 1;

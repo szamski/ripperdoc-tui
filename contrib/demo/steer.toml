@@ -147,11 +147,11 @@ wait = 1500
 
 [[person]]
 caption = "The queued message runs next; the agent asks before running the tests"
-when = "Allow"
+when = "wants to run"
 wait = 1200
 
 [[person]]
-caption = "Allow once: a click on the card's Allow"
+caption = "Yes: a click on the first option of the card"
 click = "allow"
 until = "All three tests pass"
 

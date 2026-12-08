@@ -4,7 +4,7 @@
 //! `RIP_DUMP_DIR` makes `dump_orchestrate` write the screens to look at.
 
 use super::{
-    orch::{Orch, Snap, View},
+    orch::{Form, Orch, Snap, View},
     tests_design::ansi,
     tests_feel::{app, call, ctrl, press, quiet, render, serving, thread, typed},
     tests_look::draw,
@@ -458,7 +458,6 @@ fn every_row_has_one_state_and_unread_is_counted_on_the_inbox_only() {
         assert!(text.contains("its turn ended without a report"), "{text}");
         assert!(text.contains("U2: all green."), "{text}");
         // The coordinator waits, and says for what; the inbox carries the only count of unread.
-        assert!(row("coordinator").contains("waiting"), "{text}");
         assert!(
             text.contains("waiting for your answer at gate ship"),
             "{text}"
@@ -511,8 +510,9 @@ fn glyph_and_colour_say_the_same_thing_in_every_section() {
     };
     th::scoped(t, || {
         let color = |r: th::Role| r.fg().fg.unwrap();
-        // Idle is muted, never green; done is green; what needs the person is the warning colour.
-        assert_eq!(fg("coordinator", 2), ("●".into(), color(th::MUTED)));
+        // Idle is muted, never green; done is green; the coordinator that waits is the accent; what
+        // needs the person is the attention colour.
+        assert_eq!(fg("coordinator", 2), ("●".into(), color(th::ACCENT)));
         assert_eq!(fg("u1 ", 2), ("✓".into(), color(th::OK)));
         assert_eq!(fg("u3 ", 2), ("●".into(), color(th::MUTED)));
         assert_eq!(fg("ship  Ship", 2), ("◆".into(), color(th::ATTENTION)));
@@ -615,7 +615,7 @@ fn a_narrow_screen_shows_every_action_whole() {
     let text = render(&mut a, 80, 30);
     let foot = text.lines().rev().find(|l| l.contains("Enter:")).unwrap();
     assert!(
-        foot.contains("Enter:answer") && foot.contains("Esc:programs"),
+        foot.contains("Enter:answer") && foot.contains("Esc:back"),
         "{text}"
     );
     // The choices fit a phone as well.
@@ -644,8 +644,201 @@ fn a_program_is_drawn_in_every_theme_with_the_same_text() {
     }
 }
 
-/// The form and the program view at 100 and 60 columns, as text and with ANSI colours, in
-/// `$RIP_DUMP_DIR` (run with `COLORTERM=truecolor`); nothing without the variable.
+/// The Figma frame 15a: the form with a name, grok, a task being typed and a folder.
+fn figma_form() -> App {
+    let (mut a, l) = app();
+    drop(l);
+    a.cwd = format!(
+        "{}/Work/acme-api",
+        std::env::var("HOME").unwrap_or_default()
+    );
+    let mut f = Form::new(false);
+    f.slug = "release-checks".into();
+    f.prompt = "Check the docs, the examples and the changelog before the release".into();
+    f.field = 2;
+    a.overlay = Some(Overlay::Orch(Orch::Form(f)));
+    a
+}
+
+/// The Figma frame 15b: a grok coordinator waiting at the gate `ship`, three workers that reported,
+/// their three reports unread, the gate selected.
+fn figma_program() -> App {
+    let (mut a, l) = app();
+    drop(l);
+    let now = 1_795_000_000_000 + 600_000;
+    a.now_ms = Some(now);
+    let grok = Provider::Acp {
+        command: vec!["grok".into()],
+    };
+    a.upsert(Thread {
+        provider: grok,
+        updated_at: now - 60_000,
+        ..coordinator("release-checks", State::Idle)
+    });
+    let mut v = View::new("release-checks");
+    let mut units = vec![];
+    let mut inbox = vec![];
+    for (i, (name, goal, report, ago)) in [
+        (
+            "docs",
+            "Check every link in the docs",
+            "DOCS: no broken links in 34 pages",
+            120_000,
+        ),
+        (
+            "examples",
+            "Run every example and report what fails",
+            "EXAMPLES: all three run; the CLI one is slow (41s)",
+            60_000,
+        ),
+        (
+            "changelog",
+            "Check that the changelog names every change",
+            "CHANGELOG: one change is missing (#212 health checks)",
+            0,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("w0000000-{}", i + 1);
+        a.upsert(Thread {
+            updated_at: now - ago,
+            ..worker(&id, "release-checks", name, State::Idle)
+        });
+        v.goals.insert(name.into(), goal.into());
+        units.push(unit(name, "in-flight", "", ""));
+        inbox.push(InboxRow {
+            pointer: InboxPointer {
+                ts: "2026-12-07T10:00:00.000Z".into(),
+                agent: id,
+                unit: name.into(),
+                status: "done".into(),
+                report: format!("/r/{name}.md"),
+            },
+            text: Some(report.into()),
+        });
+    }
+    v.snap = Snap {
+        units,
+        inbox,
+        gates: vec![Gate::Open {
+            id: "ship".into(),
+            question: "All checks are in. Ship the release?".into(),
+            options: "yes|no".into(),
+            default_answer: "no".into(),
+        }],
+        ok: true,
+    };
+    v.sel = 7;
+    a.overlay = Some(Overlay::Orch(Orch::Program(v)));
+    a
+}
+
+#[test]
+fn the_form_is_boxed_fields_after_the_design() {
+    let mut a = figma_form();
+    let text = render(&mut a, 120, 34);
+    for want in [
+        "Orchestrate  new program",
+        "[×]",
+        "A coordinator splits your task into units and starts a worker for each. Workers report",
+        "to its inbox; gates wait for you before anything ships.",
+        "╭",
+        "│ release-checks",
+        "Agent",
+        "‹ grok ›   claude · grok",
+        "❯ Task",
+        "│ Check the docs, the examples and the changelog before the release",
+        "What the program should get done, in plain words; the coordinator splits it up.",
+        "│ ~/Work/acme-api",
+        "[ Start program ]",
+        "Enter:start │ Tab:next │ ←→:agent │ Esc:back",
+    ] {
+        assert!(text.contains(want), "lacks {want:?}\n{text}");
+    }
+    // Only the field with the focus has the yellow frame and its help.
+    let buf = draw(&mut a, 120, 34);
+    let y = |needle: &str| {
+        tests_look::text(&buf)
+            .lines()
+            .position(|l| l.contains(needle))
+            .unwrap() as u16
+    };
+    let edge = |y: u16| buf[(12, y)].fg;
+    let yellow = th::MARK.fg().fg;
+    let task = y("Check the docs, the examples");
+    assert_eq!(Some(edge(task)), yellow);
+    assert_ne!(Some(edge(y("release-checks"))), yellow);
+    // A phone gets the short sentence, not the paragraph cut in the middle.
+    let text = render(&mut a, 40, 26);
+    assert!(text.contains("A task, split between workers."), "{text}");
+    assert!(!text.contains("gates wait"), "{text}");
+    // A short screen drops the boxes, not the fields.
+    let text = render(&mut a, 100, 16);
+    for want in ["Name", "Agent", "Task", "Folder", "Start program"] {
+        assert!(text.contains(want), "{text}");
+    }
+}
+
+#[test]
+fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
+    let mut a = figma_program();
+    let text = render(&mut a, 120, 34);
+    for want in [
+        "Orchestrate  release-checks  · 0 working · needs you: 1 gate",
+        "[×]",
+        "Coordinator ──",
+        "● coordinator  grok",
+        "waiting for your answer at gate ship",
+        "Workers · 3 ──",
+        "✓ docs       Check every link in the docs",
+        "reported · 2m",
+        "reported · 1m",
+        "reported · now",
+        "Inbox · 3 unread ──",
+        "● docs → coordinator",
+        "DOCS: no broken links in 34 pages",
+        "Gates · 1 ──",
+        "◆ ship  All checks are in. Ship the release?",
+        "needs you",
+        "yes / no · default no",
+    ] {
+        assert!(text.contains(want), "lacks {want:?}\n{text}");
+    }
+    // The selected row is a rounded card in the colour of its state, the rows around it stay put.
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().position(|l| l.contains("◆ ship")).unwrap();
+    assert!(
+        lines[at - 1].contains('╭') && lines[at + 2].contains('╰'),
+        "{text}"
+    );
+    let moved = {
+        press(&mut a, KeyCode::Up);
+        render(&mut a, 120, 34)
+    };
+    let again = moved.lines().position(|l| l.contains("◆ ship")).unwrap();
+    assert_eq!(
+        again,
+        at - 1 + 1,
+        "the gate moved when the card left it\n{moved}"
+    );
+    // The card is magenta, as what needs the person is everywhere.
+    let mut b = figma_program();
+    let buf = draw(&mut b, 120, 34);
+    assert_eq!(buf[(2, at as u16 - 1)].symbol(), "╭");
+    let magenta = th::ATTENTION.blend(th::BG, 0.8).fg().fg;
+    assert_eq!(Some(buf[(2, at as u16 - 1)].fg), magenta);
+    // A tight screen lifts the row instead of drawing the card.
+    let (mut b, _l) = running_program();
+    let text = render(&mut b, 100, 22);
+    assert!(text.contains("Gates · 2") && !text.contains('╭'), "{text}");
+}
+
+/// The form and the program view as text and with ANSI colours in `$RIP_DUMP_DIR` (run with
+/// `COLORTERM=truecolor`; `RIP_DUMP_THEME` picks the theme, `ripperdoc` by default): the Figma
+/// frames 15a and 15b at 120x34, and the older scenes at 100 and 60 columns; nothing without the
+/// variable.
 #[test]
 fn dump_orchestrate() {
     let Ok(dir) = std::env::var("RIP_DUMP_DIR") else {
@@ -653,7 +846,23 @@ fn dump_orchestrate() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     let t =
-        th::Theme::by_name(&std::env::var("RIP_DUMP_THEME").unwrap_or("terminal".into())).unwrap();
+        th::Theme::by_name(&std::env::var("RIP_DUMP_THEME").unwrap_or("ripperdoc".into())).unwrap();
+    let write = |name: &str, buf: &ratatui::buffer::Buffer| {
+        std::fs::write(
+            Path::new(&dir).join(format!("{name}.txt")),
+            tests_look::text(buf),
+        )
+        .unwrap();
+        std::fs::write(Path::new(&dir).join(format!("{name}.ansi.txt")), ansi(buf)).unwrap();
+    };
+    for (name, mut a, h) in [
+        ("15a", figma_form(), 34),
+        ("15b", figma_program(), 34),
+        ("15b-tight", figma_program(), 24),
+        ("15a-tight", figma_form(), 16),
+    ] {
+        write(name, &th::scoped(t, || draw(&mut a, 120, h)));
+    }
     for (name, size) in [("100", (100, 30)), ("60", (60, 24))] {
         let (mut f, _l) = app();
         form(&mut f);
@@ -666,17 +875,10 @@ fn dump_orchestrate() {
             ("form-errors", &mut e),
             ("program", &mut p),
         ] {
-            let buf = th::scoped(t, || draw(a, size.0, size.1));
-            std::fs::write(
-                Path::new(&dir).join(format!("orch-{what}-{name}.txt")),
-                tests_look::text(&buf),
-            )
-            .unwrap();
-            std::fs::write(
-                Path::new(&dir).join(format!("orch-{what}-{name}.ansi.txt")),
-                ansi(&buf),
-            )
-            .unwrap();
+            write(
+                &format!("orch-{what}-{name}"),
+                &th::scoped(t, || draw(a, size.0, size.1)),
+            );
         }
     }
 }

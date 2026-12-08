@@ -1,6 +1,9 @@
-//! A modal list over the screen it was opened from: `/help` (grouped, filtered by typing) and the
-//! permission-mode dropdown. One card, one row style (`layout::selectable`: `❯` and bold on the
-//! picked row, the accent under the pointer), like the agent layer (`model.rs`).
+//! The look every modal shares (`shell`, `frame_at`, `pane`, `hint`, `section`): the screen under it
+//! dimmed (once, in `dim`), a rounded `line/strong` frame on the ground colour, the title in the
+//! first row inside it (bold, then what it is for in muted) and a `[x]` at the right, one muted line
+//! of keys at the bottom. On it, a modal list over the screen it was opened from: `/help` (grouped in
+//! two columns where they fit, filtered by typing) and the permission-mode dropdown. One row style
+//! (`layout::selectable`: `❯` and the lifted row), like the agent layer (`model.rs`).
 //!
 //! Ported from grok-build `xai-grok-pager/src/views/{shortcuts_help,modal_list,modal_window}.rs`
 //! (Apache-2.0): the search row over a rule, section headers (`render_section_header`), the picked
@@ -8,15 +11,17 @@
 
 use super::{
     App, Hit, Overlay, Screen,
-    layout::{self, RowState, pad_x, section_title, selectable},
+    layout::{self, RowState, pad_x, selectable},
     state, theme as th,
-    ui::{fold, hints},
+    ui::fold,
 };
 use ratatui::{
     Frame,
+    buffer::Buffer,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::Rect,
     text::{Line, Span},
+    widgets::{Block, BorderType, Clear},
 };
 use rip_proto::Provider;
 use serde_json::json;
@@ -53,6 +58,8 @@ pub enum Act {
 pub struct List {
     pub kind: Kind,
     pub title: &'static str,
+    /// What the list is for, after the title.
+    pub sub: &'static str,
     pub entries: Vec<Entry>,
     /// What was typed (help only).
     pub query: String,
@@ -78,7 +85,7 @@ impl List {
                 tone: None,
             });
         }
-        Self::new(Kind::Help, "Keys and commands", entries, 0)
+        Self::new(Kind::Help, "Help", "keys and commands", entries, 0)
     }
 
     /// `modes`: (name, what it means, tone); `now` is the current one.
@@ -93,13 +100,20 @@ impl List {
             })
             .collect();
         let sel = modes.iter().position(|(n, ..)| *n == now).unwrap_or(0);
-        Self::new(Kind::Mode, "Permission mode", entries, sel)
+        Self::new(Kind::Mode, "Permission mode", "", entries, sel)
     }
 
-    fn new(kind: Kind, title: &'static str, entries: Vec<Entry>, sel: usize) -> Self {
+    fn new(
+        kind: Kind,
+        title: &'static str,
+        sub: &'static str,
+        entries: Vec<Entry>,
+        sel: usize,
+    ) -> Self {
         let mut l = Self {
             kind,
             title,
+            sub,
             entries,
             query: String::new(),
             sel,
@@ -216,6 +230,14 @@ const MEANS: [(&str, &str); 5] = [
     ("plan", "plans, changes nothing"),
     (rip_proto::FULL_ACCESS, "never asks"),
 ];
+
+/// What the permission mode `name` means (Grok's `default` asks about everything).
+pub fn mode_means(name: &str, claude: bool) -> &'static str {
+    match name {
+        "default" if !claude => "asks about everything",
+        _ => mode_of(name).1,
+    }
+}
 
 /// A mode the list offers: its name, what it means, and its colour (the one that never asks is red).
 type Mode = (&'static str, &'static str, Option<th::Role>);
@@ -336,6 +358,16 @@ impl App {
     }
 }
 
+/// How much of the screen under a modal is taken away (the design draws it at 30% opacity).
+const DIM: f32 = 0.70;
+/// Columns between the two columns of a modal.
+const GAP: usize = 4;
+
+/// The screen under a modal, dimmed: the one place that does it.
+pub fn dim(buf: &mut Buffer, area: Rect) {
+    th::fade(buf, area, DIM);
+}
+
 /// Columns of a card on a screen `screen` wide: `want` at most, a column free each side.
 fn card_w(screen: u16, want: u16) -> u16 {
     screen.saturating_sub(2).min(want).max(1)
@@ -347,45 +379,119 @@ pub fn inner_w(screen: u16, want: u16) -> usize {
     usize::from(frame.saturating_sub(2 * pad_x(frame)))
 }
 
-/// The card of a modal: `want_w` columns at most, `want_h` rows at most, centred, over the screen
-/// that is already drawn (faded); the `[x]` closes it. Returns the card.
+/// The frame of every modal at `layer`, over the screen that is already drawn (dimmed here): a
+/// rounded `line/strong` border on the ground colour, the title bold in the first row inside it,
+/// `sub` after it in muted, and a `[x]` at the right that closes. `inner` is what is left under the
+/// title row, padded at the sides.
+pub fn frame_at(
+    f: &mut Frame,
+    hits: &RefCell<Vec<(Rect, Hit)>>,
+    layer: Rect,
+    title: &str,
+    sub: &str,
+) -> layout::Card {
+    let screen = f.area();
+    dim(f.buffer_mut(), screen);
+    f.render_widget(Clear, layer);
+    th::wash(f.buffer_mut(), layer);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(th::BORDER_FOCUS.fg());
+    let frame = block.inner(layer);
+    f.render_widget(block, layer);
+    let p = pad_x(frame.width);
+    let inner = Rect::new(
+        frame.x + p,
+        frame.y + 1,
+        frame.width.saturating_sub(2 * p),
+        frame.height.saturating_sub(1),
+    );
+    let mut head = vec![Span::styled(title.to_string(), th::TEXT.fg().bold())];
+    if !sub.is_empty() {
+        head.push(Span::styled(format!("  {sub}"), th::MUTED.fg()));
+    }
+    f.render_widget(
+        Line::from(head),
+        Rect::new(inner.x, frame.y, inner.width.saturating_sub(4), 1),
+    );
+    let x = inner.right().saturating_sub(3);
+    f.render_widget(
+        Line::styled("[x]", th::SECONDARY.fg()),
+        Rect::new(x, frame.y, 3.min(inner.width), 1),
+    );
+    hits.borrow_mut().push((
+        Rect::new(x.saturating_sub(1), frame.y, 5, 1),
+        Hit::SettingsClose,
+    ));
+    layout::Card { frame, inner }
+}
+
+/// The frame of a modal near the top of the screen, centred across: `want_w` columns at most, `want_h` rows at most.
 pub fn shell(
     f: &mut Frame,
     hits: &RefCell<Vec<(Rect, Hit)>>,
     title: &str,
+    sub: &str,
     want_w: u16,
     want_h: u16,
 ) -> layout::Card {
     let screen = f.area();
-    th::fade(f.buffer_mut(), screen, 0.55);
     let w = card_w(screen.width, want_w);
     let h = screen.height.saturating_sub(2).min(want_h).max(1);
     let layer = Rect::new(
         screen.x + (screen.width - w) / 2,
-        screen.y + (screen.height - h) / 2,
+        // The design puts a modal near the top (3 rows down); a tall one is centred.
+        screen.y + ((screen.height - h) / 2).min(3),
         w,
         h,
     );
-    let card = layout::card(f, layer, title, true);
-    hits.borrow_mut().push((
-        Rect::new(layer.right().saturating_sub(6), layer.y, 5.min(w), 1),
-        Hit::SettingsClose,
-    ));
-    card
+    frame_at(f, hits, layer, title, sub)
 }
 
-/// The rows of `l` as lines of `w` columns, each with the entry it belongs to, and the lines the
-/// picked row takes, its group title included when it is the first of the group (a picked row whose
-/// text does not fit opens under itself).
-fn lines(
-    l: &List,
-    w: usize,
-    pad: usize,
-    hover: Option<usize>,
-) -> (Vec<(Line<'static>, usize)>, (usize, usize)) {
-    let vis = l.visible();
-    let keys = l
-        .entries
+/// A pane over a modal (a dropdown): raised, in the same border, no title. Returns the inside.
+pub fn pane(f: &mut Frame, layer: Rect) -> Rect {
+    f.render_widget(Clear, layer);
+    f.buffer_mut().set_style(layer, th::RAISED.bg_style());
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(th::BORDER_FOCUS.fg());
+    let inside = block.inner(layer);
+    f.render_widget(block, layer);
+    inside
+}
+
+/// The keys line of a modal: `Enter:open │ ←→:change`, the keys in the accent of keys, the rest
+/// muted, as many leading items as fit in `w`.
+pub fn hint(items: &[(&str, &str)], w: usize) -> Line<'static> {
+    let (mut spans, mut used) = (vec![], 0);
+    for (i, (k, d)) in items.iter().enumerate() {
+        let sep = if i > 0 { " │ " } else { "" };
+        let need = sep.width() + k.width() + 1 + d.width();
+        if used + need > w {
+            break;
+        }
+        if i > 0 {
+            spans.push(Span::styled(sep, th::MUTED.fg()));
+        }
+        spans.push(Span::styled(k.to_string(), th::MARK.fg()));
+        spans.push(Span::styled(format!(":{d}"), th::MUTED.fg()));
+        used += need;
+    }
+    Line::from(spans)
+}
+
+/// `Tokens ─────────` in `w` columns: the title bold, a rule to the end.
+pub fn section(title: &str, w: usize) -> Line<'static> {
+    let rule = w.saturating_sub(title.width() + 1);
+    Line::from(vec![
+        Span::styled(title.to_string(), th::SECONDARY.fg().bold()),
+        Span::styled(format!(" {}", "─".repeat(rule)), th::BORDER.fg()),
+    ])
+}
+
+/// Width of the key column: the longest key, up to what a column can spare.
+fn key_w(l: &List) -> usize {
+    l.entries
         .iter()
         .filter_map(|e| match e {
             Entry::Row { key, .. } => Some(key.width()),
@@ -393,9 +499,36 @@ fn lines(
         })
         .max()
         .unwrap_or(0)
-        .min(if l.kind == Kind::Help { 14 } else { 20 });
-    // Padding, the marker and a blank in front of the left spans; the padding after the right ones.
-    let room = w.saturating_sub(2 * pad + 2);
+        .min(if l.kind == Kind::Help { 14 } else { 20 })
+}
+
+/// `vis` cut at a group boundary into two columns as even as the order allows.
+fn halves(l: &List, vis: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let starts = vis
+        .iter()
+        .enumerate()
+        .filter(|(_, i)| matches!(l.entries[**i], Entry::Head(_)))
+        .map(|(n, _)| n)
+        .skip(1);
+    let cut = starts
+        .min_by_key(|n| (*n).max(vis.len() - *n))
+        .unwrap_or(vis.len());
+    (vis[..cut].to_vec(), vis[cut..].to_vec())
+}
+
+/// The entries `vis` as lines of `w` columns, each with the entry it belongs to, and the lines the
+/// picked row takes, its group title included when it is the first of the group (a picked row whose
+/// text does not fit opens under itself).
+fn lines(
+    l: &List,
+    vis: &[usize],
+    w: usize,
+    keys: usize,
+    hover: Option<usize>,
+) -> (Vec<(Line<'static>, usize)>, (usize, usize)) {
+    // The marker and a blank in front of the left spans.
+    let room = w.saturating_sub(2);
+    let help = l.kind == Kind::Help;
     let mut out: Vec<(Line<'static>, usize)> = vec![];
     let mut picked = (0, 0);
     // The line of the group title, until its first row has been drawn.
@@ -407,9 +540,7 @@ fn lines(
                     out.push((Line::default(), *i));
                 }
                 head = Some(out.len());
-                let mut title = section_title(g, w.saturating_sub(2 * pad));
-                title.spans.insert(0, Span::raw(" ".repeat(pad)));
-                out.push((title, *i));
+                out.push((section(g, w), *i));
             }
             Entry::Row {
                 key,
@@ -426,20 +557,26 @@ fn lines(
                 } else {
                     RowState::Rest
                 };
-                let key_style = match (tone, on) {
-                    (Some(t), true) => t.fg().bold(),
-                    (Some(t), false) => t.fg(),
-                    (None, true) => th::TEXT.fg().bold(),
-                    (None, false) => th::SECONDARY.fg(),
+                let key_style = match (tone, on, help) {
+                    (Some(t), true, _) => t.fg().bold(),
+                    (Some(t), false, _) => t.fg(),
+                    (None, true, true) => th::MARK.fg().bold(),
+                    (None, false, true) => th::MARK.fg(),
+                    (None, true, false) => th::TEXT.fg().bold(),
+                    (None, false, false) => th::SECONDARY.fg(),
                 };
-                let what_style = if on { th::TEXT.fg() } else { th::MUTED.fg() };
+                let what_style = match (on, help) {
+                    (true, _) => th::TEXT.fg(),
+                    (false, true) => th::SECONDARY.fg(),
+                    (false, false) => th::MUTED.fg(),
+                };
                 let mut left = vec![Span::styled(
                     format!("{key:<keys$}", key = clip_to(key, keys)),
                     key_style,
                 )];
                 // The text after the key; the picked row of the help opens its whole text under it.
                 let desc = room.saturating_sub(keys + 2).max(8);
-                let rows = if on && l.kind == Kind::Help && what.width() > desc {
+                let rows = if on && help && what.width() > desc {
                     fold(what, desc)
                 } else {
                     vec![what.clone()]
@@ -454,13 +591,13 @@ fn lines(
                     vec![]
                 };
                 let start = out.len();
-                out.push((selectable(left, right, w, pad, state), *i));
+                out.push((selectable(left, right, w, 0, state), *i));
                 for more in rows.iter().skip(1) {
-                    let used = 2 * pad + 2 + keys + 2 + more.width();
+                    let used = 2 + keys + 2 + more.width();
                     let line = Line::from(vec![
-                        Span::raw(" ".repeat(pad + 2 + keys + 2)),
+                        Span::raw(" ".repeat(2 + keys + 2)),
                         Span::styled(more.clone(), what_style),
-                        Span::raw(" ".repeat(w.saturating_sub(used) + pad)),
+                        Span::raw(" ".repeat(w.saturating_sub(used))),
                     ]);
                     out.push((th::lift(line), *i));
                 }
@@ -477,7 +614,43 @@ fn clip_to(s: &str, w: usize) -> String {
     super::ui::clip(s, w)
 }
 
-/// Draws the list in its card and records the clickable parts.
+/// The filter box of the help: `/ ▌ type to filter…` in a rounded frame, how many rows match at
+/// the right.
+fn search(f: &mut Frame, at: Rect, l: &List) {
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(th::BORDER_FOCUS.fg());
+    let inside = block.inner(at);
+    f.render_widget(block, at);
+    let iw = inside.width as usize;
+    let mut spans = vec![Span::styled(" / ", th::MARK.fg())];
+    if l.query.is_empty() {
+        spans.push(Span::styled("▌", th::ACCENT.fg()));
+        spans.push(Span::styled(
+            " type to filter: a key, a word, a /command",
+            th::MUTED.fg(),
+        ));
+    } else {
+        spans.push(Span::styled(l.query.clone(), th::TEXT.fg()));
+        spans.push(Span::styled("▌", th::ACCENT.fg()));
+    }
+    let shown = l.rows().len();
+    let total = l
+        .entries
+        .iter()
+        .filter(|e| matches!(e, Entry::Row { .. }))
+        .count();
+    let count = format!("{shown}/{total} ");
+    let used = spans.iter().map(Span::width).sum::<usize>();
+    spans.push(Span::raw(
+        " ".repeat(iw.saturating_sub(used + count.width())),
+    ));
+    spans.push(Span::styled(count, th::MUTED.fg()));
+    f.render_widget(Line::from(spans), inside);
+}
+
+/// Draws the list in its modal and records the clickable parts. The help is two columns of groups
+/// where the modal is wide enough, one column (scrolling) where it is not.
 pub fn draw(
     f: &mut Frame,
     l: &mut List,
@@ -486,75 +659,87 @@ pub fn draw(
     hits: &RefCell<Vec<(Rect, Hit)>>,
 ) {
     let help = l.kind == Kind::Help;
-    let want_h = if help { 40 } else { l.entries.len() as u16 + 5 };
-    let card = shell(f, hits, l.title, if help { 84 } else { 64 }, want_h);
-    let (frame, inner) = (card.frame, card.inner);
-    let iw = inner.width as usize;
+    let want_w = if help { 120 } else { 64 };
+    let iw = inner_w(f.area().width, want_w);
+    let two = help && iw >= 100;
+    let colw = if two { (iw - GAP) / 2 } else { iw };
+    let kw = key_w(l);
+    let cols = |vis: Vec<usize>| -> Vec<Vec<usize>> {
+        if two {
+            let (a, b) = halves(l, &vis);
+            vec![a, b]
+        } else {
+            vec![vis]
+        }
+    };
+    // As tall as the whole list needs, so it does not jump while filtering.
+    let body = cols((0..l.entries.len()).collect())
+        .iter()
+        .map(|c| lines(l, c, colw, kw, None).0.len())
+        .max()
+        .unwrap_or(0);
+    // Title, the filter box and a blank (help), the list, a blank, the keys; the border around.
+    let want_h = body + if help { 4 } else { 0 } + 3 + 2;
+    let card = shell(f, hits, l.title, l.sub, want_w, want_h as u16);
+    let inner = card.inner;
     let mut y = inner.y;
     if help {
-        let shown = l.rows().len();
-        let total = l
-            .entries
-            .iter()
-            .filter(|e| matches!(e, Entry::Row { .. }))
-            .count();
-        let mut spans = vec![Span::styled("/ ", th::ACCENT.fg())];
-        if l.query.is_empty() {
-            spans.push(Span::styled("type to filter", th::MUTED.fg()));
-        } else {
-            spans.push(Span::styled(l.query.clone(), th::TEXT.fg()));
-            spans.push(Span::styled("▏", th::ACCENT.fg()));
-        }
-        let count = format!("{shown}/{total}");
-        let used = spans.iter().map(Span::width).sum::<usize>();
-        spans.push(Span::raw(
-            " ".repeat(iw.saturating_sub(used + count.width())),
-        ));
-        spans.push(Span::styled(count, th::MUTED.fg()));
-        f.render_widget(Line::from(spans), Rect::new(inner.x, y, inner.width, 1));
-        y += 2;
+        search(f, Rect::new(inner.x, y, inner.width, 3), l);
+        y += 4;
     }
     let foot_y = inner.bottom().saturating_sub(1);
-    let list = Rect::new(frame.x, y, frame.width, foot_y.saturating_sub(y + 1));
+    let h = usize::from(foot_y.saturating_sub(y + 1));
     let hov = match hover {
         Some(Hit::ModalRow(i)) => Some(i),
         _ => None,
     };
-    let (all, picked) = lines(l, frame.width as usize, pad_x(frame.width) as usize, hov);
-    if all.is_empty() {
+    let shown: Vec<_> = cols(l.visible())
+        .iter()
+        .map(|c| lines(l, c, colw, kw, hov))
+        .collect();
+    if shown.iter().all(|(all, _)| all.is_empty()) {
         f.render_widget(
             Line::styled("no key matches", th::MUTED.fg()),
             Rect::new(inner.x, y, inner.width, 1),
         );
     }
     // The picked row stays in view, with its group title above it when it is the first of the group.
-    let h = list.height as usize;
+    let picked = shown
+        .iter()
+        .find(|(all, _)| all.iter().any(|(_, e)| *e == l.sel))
+        .map_or((0, 0), |(_, p)| *p);
     if picked.0 < l.top {
         l.top = picked.0;
     }
     if picked.1 > l.top + h {
         l.top = picked.1.saturating_sub(h);
     }
-    l.top = l.top.min(all.len().saturating_sub(h));
-    for (row, (line, entry)) in all.into_iter().skip(l.top).take(h).enumerate() {
-        let r = Rect::new(list.x, list.y + row as u16, list.width, 1);
-        f.render_widget(line, r);
-        if matches!(l.entries[entry], Entry::Row { .. }) {
-            hits.borrow_mut().push((r, Hit::ModalRow(entry)));
+    let tallest = shown.iter().map(|(all, _)| all.len()).max().unwrap_or(0);
+    l.top = l.top.min(tallest.saturating_sub(h));
+    for (c, (all, _)) in shown.into_iter().enumerate() {
+        let x = inner.x + (c * (colw + GAP)) as u16;
+        for (row, (line, entry)) in all.into_iter().skip(l.top).take(h).enumerate() {
+            let r = Rect::new(x, y + row as u16, colw as u16, 1);
+            f.render_widget(line, r);
+            if matches!(l.entries[entry], Entry::Row { .. }) {
+                hits.borrow_mut().push((r, Hit::ModalRow(entry)));
+            }
         }
     }
-    let foot = Rect::new(inner.x, foot_y, inner.width, 1);
     let keys: &[(&str, &str)] = match (l.kind, l.query.is_empty()) {
-        (Kind::Help, true) => &[("↑↓", "move"), ("type", "filter"), ("Esc", "close")],
-        (Kind::Help, false) => &[("↑↓", "move"), ("Esc", "clear"), ("Enter", "close")],
+        (Kind::Help, true) => &[("↑↓", "scroll"), ("type", "filter"), ("Esc", "close")],
+        (Kind::Help, false) => &[("↑↓", "scroll"), ("Esc", "clear"), ("Enter", "close")],
         (Kind::Mode, _) => &[("↑↓", "move"), ("Enter", "select"), ("Esc", "close")],
     };
     f.render_widget(
         if status.is_empty() {
-            hints(keys, iw)
+            hint(keys, inner.width as usize)
         } else {
-            Line::styled(super::ui::clip(status, iw), th::ERROR.fg())
+            Line::styled(
+                super::ui::clip(status, inner.width as usize),
+                th::ERROR.fg(),
+            )
         },
-        foot,
+        Rect::new(inner.x, foot_y, inner.width, 1),
     );
 }

@@ -106,7 +106,7 @@ type = "Fix the failing billing test"
 [[person]]
 caption = "Enter starts the thread; the agent reads, then asks before running the tests"
 key = "enter"
-until = "Allow once"
+until = "wants to run"
 within = 60
 
 [[person]]

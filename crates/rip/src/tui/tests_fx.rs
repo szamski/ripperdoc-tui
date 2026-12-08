@@ -53,51 +53,29 @@ fn row_of(text: &str, needle: &str) -> (u16, u16) {
 }
 
 #[test]
-fn a_click_on_a_footer_hint_does_what_its_key_does() {
-    let (mut a, _l) = app();
-    let id = "fx00aa11-1";
-    open(&mut a, id, State::Running);
-    a.input = "now".into();
-    let text = render(&mut a, 120, 24);
-    // Ctrl+s is the other follow-up: with Enter steering, it queues.
-    let (x, y) = row_of(&text, "Ctrl+s:queue");
-    click(&mut a, x + 2, y);
-    assert_eq!(a.job.take().expect("a job").mode, "queue");
-    // `?:help` opens the key list, `Ctrl+t:expand tools` flips the tool groups.
-    let (x, y) = row_of(&text, "?:help");
-    click(&mut a, x, y);
-    assert!(matches!(a.overlay, Some(Overlay::List(_))));
-    a.overlay = None;
-    let before = a.tools_open;
-    let (x, y) = row_of(&render(&mut a, 120, 24), "Ctrl+t:expand tools");
-    click(&mut a, x + 1, y);
-    assert_ne!(a.tools_open, before);
-    // Hints that are not actions of their own (`Esc Esc` while idle is stop: not clickable then).
-    let (x, y) = row_of(&render(&mut a, 120, 24), "Shift+Tab:mode");
-    assert!(a.hit_at(Position::new(x, y)).is_some());
-}
-
-#[test]
-fn hover_lifts_what_a_click_would_hit_and_sets_the_pointer() {
+fn a_click_on_the_stop_control_does_what_esc_esc_does_and_the_prompt_is_text() {
     let (mut a, _l) = app();
     a.mouse = true;
     a.fx.caps.pointer = true;
-    open(&mut a, "fx00aa11-2", State::Idle);
+    let id = "fx00aa11-1";
+    open(&mut a, id, State::Running);
     let text = render(&mut a, 100, 24);
-    let (x, y) = row_of(&text, "?:help");
+    // The stop control of the status row is the one control of the thread screen that is a hint.
+    let (x, y) = row_of(&text, "[esc] stop");
+    assert_eq!(a.hit_at(Position::new(x + 1, y)), Some(Hit::Stop));
     let plain = frame(&mut a, 100, 24);
-    mouse(&mut a, MouseEventKind::Moved, x, y);
+    mouse(&mut a, MouseEventKind::Moved, x + 1, y);
     assert_eq!(a.pointer_shape(), "pointer");
     let lifted = frame(&mut a, 100, 24);
     assert_ne!(
-        plain[(x, y)].style(),
-        lifted[(x, y)].style(),
-        "the hint is lifted"
+        plain[(x + 1, y)].style(),
+        lifted[(x + 1, y)].style(),
+        "the control is lifted"
     );
     assert_eq!(
-        plain[(x + 20, y)].style(),
-        lifted[(x + 20, y)].style(),
-        "only the hint"
+        plain[(x - 8, y)].style(),
+        lifted[(x - 8, y)].style(),
+        "only the control"
     );
     // The prompt and the transcript select text; the rest is the arrow.
     let (px, py) = row_of(&text, "❯");
@@ -163,14 +141,6 @@ fn the_pointer_shows_a_chip_as_a_pill_a_button_as_a_link_and_a_row_as_a_lifted_r
             assert!(l.modifier.contains(Modifier::UNDERLINED), "{x}");
         }
     }
-    // A row of a list keeps the lift across its width (a footer hint is a button: no block).
-    let (lit, r) = th::scoped(groknight, || {
-        let r = a.hit_named("key:help").expect("a footer hint").0;
-        mouse(&mut a, MouseEventKind::Moved, r.x, r.y);
-        (frame(&mut a, 100, 24), r)
-    });
-    assert!(lit[(r.x, r.y)].modifier.contains(Modifier::UNDERLINED));
-    assert_ne!(lit[(r.x, r.y)].bg, bg);
 }
 
 fn long_thread(a: &mut App, id: &str, n: u64) {
@@ -369,12 +339,12 @@ fn the_header_always_shows_the_limits_the_estimate_and_the_context() {
     ]));
     let h = head(&mut a, 120);
     assert!(
-        h.contains("5h 12%") && h.contains("week 3%") && h.contains("eco 414 Wh"),
+        h.contains("5h 12%") && !h.contains("week") && h.contains("eco 414 Wh"),
         "{h}"
     );
     let h = head(&mut a, 80);
     assert!(
-        h.contains("5h 12% ↻") && h.contains("week 3%") && h.contains("ctx ▰▱▱▱▱ 23%"),
+        h.contains("5h 12%") && !h.contains("week") && h.contains("ctx ▰▱▱▱▱ 23%"),
         "{h}"
     );
     // At a phone's width the context and the 5-hour percentage still fit.

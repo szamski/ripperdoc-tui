@@ -38,6 +38,8 @@ pub enum Icon {
     ToolGroup,
     Bullet,
     Rail,
+    /// The bar at the left of the user's message: a thick left edge (`▍`).
+    Mark,
     File,
     Dir,
     Check,
@@ -59,7 +61,7 @@ pub enum Icon {
 }
 
 #[cfg(test)]
-const ALL: [Icon; 23] = [
+const ALL: [Icon; 24] = [
     Icon::Prompt,
     Icon::Branch,
     Icon::Agent,
@@ -68,6 +70,7 @@ const ALL: [Icon; 23] = [
     Icon::ToolGroup,
     Icon::Bullet,
     Icon::Rail,
+    Icon::Mark,
     Icon::File,
     Icon::Dir,
     Icon::Check,
@@ -97,6 +100,7 @@ fn def(i: Icon) -> (&'static str, &'static str, &'static str, usize) {
         Icon::ToolGroup => ("\u{f085}", "◈", "+", 1),
         Icon::Bullet => ("\u{f111}", "◆", "*", 1),
         Icon::Rail => ("┃", "┃", "|", 1),
+        Icon::Mark => ("▍", "▍", "|", 1),
         Icon::File => ("\u{f15b}", "▤", "f", 1),
         Icon::Dir => ("\u{f07b}", "▣", "d", 1),
         Icon::Check => ("\u{f00c}", "✓", "v", 1),
@@ -105,7 +109,7 @@ fn def(i: Icon) -> (&'static str, &'static str, &'static str, usize) {
         Icon::Running => ("\u{f192}", "◉", "*", 1),
         Icon::Approval => ("\u{f071}", "◆", "!", 1),
         Icon::Failed => ("\u{f00d}", "✕", "x", 1),
-        Icon::Tokens => ("\u{f063}", "⇣", "v", 1),
+        Icon::Tokens => ("\u{f063}", "↓", "v", 1),
         Icon::Queue => ("\u{f0c9}", "≡", "=", 1),
         Icon::Paused => ("\u{f04c}", "‖", "=", 1),
         Icon::Select => ("❯", "❯", ">", 1),

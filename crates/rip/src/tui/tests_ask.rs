@@ -203,9 +203,9 @@ fn the_card_renders_at_120_and_45_columns() {
         !text.contains("approvals") && !text.contains("✓ allow"),
         "{text}"
     );
-    // The card is the surface in a rounded frame, a column of │ down its rows.
+    // The card is the surface in a rounded frame, a column of ▏ down its rows.
     assert!(
-        text.lines().filter(|l| l.contains('│')).count() >= 8,
+        text.lines().filter(|l| l.contains('▏')).count() >= 8,
         "{text}"
     );
 

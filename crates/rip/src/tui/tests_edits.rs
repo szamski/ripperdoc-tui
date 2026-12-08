@@ -9,6 +9,8 @@ use serde_json::json;
 
 const ID: &str = "e1000001-1";
 
+/// The call and its result are the last of the turn: the group still grows, so the diff is shown
+/// (a finished turn is its band alone).
 fn thread(a: &mut App, call: Value, result: &str) {
     open(a, ID, State::Idle);
     a.events.insert(
@@ -22,7 +24,6 @@ fn thread(a: &mut App, call: Value, result: &str) {
                 EventKind::ToolResult,
                 json!({"id": "t1", "content": result, "is_error": false}),
             ),
-            ev(ID, 4, EventKind::AgentText, json!({"text": "done"})),
         ],
     );
 }

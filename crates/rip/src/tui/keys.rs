@@ -254,7 +254,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "panel",
                 "Alt+a",
                 "agents",
-                "the card at the right of a thread (wide terminals): host, branch, changes, agents; Alt+a again moves the keys to it (↑↓ Enter opens an agent live, Esc back), once more hides it",
+                "the card at the right of a thread (wide terminals): host, branch, changes, agents; Alt+a again moves the keys to it (↑↓ Enter opens an agent live, Esc back), once more hides it (× on the card too; Settings has it as Agent card)",
             ),
         ],
     ),
@@ -347,7 +347,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind(
                 "appr_move",
-                "↑↓ Enter",
+                "↑↓ ←→ Enter",
                 "choose",
                 "move to an option and answer it",
             ),
@@ -355,7 +355,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "appr_pick",
                 "[ ]",
                 "pick",
-                "another request, when several wait (also ← →)",
+                "another request, when several wait",
             ),
             Bind(
                 "appr_why",

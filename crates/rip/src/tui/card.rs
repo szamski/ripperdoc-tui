@@ -1,6 +1,7 @@
-//! What the approval card and the question card share: a rounded frame in the colour of the card,
-//! two blank columns, then the content (so it starts at column 3), and rows that are tapped whole.
-//! The surface is a band in the themes with surfaces (the approval's, `TINT`, is a tint of its
+//! What the approval card and the question card share: a frame in the colour of the card,
+//! a blank column, then the content (so it starts at column 2, as the prompt's `❯` does), and rows that are tapped whole.
+//! The frame is a thin line along the edge of the tinted rows (one-eighth blocks), so a card of one
+//! request is two rows inside its border, as in the design. The surface is a band in the themes with surfaces (the approval's, `TINT`, is a tint of its
 //! colour where a theme has one); the terminal theme has none, and its picked row is bold (its
 //! marker and the key tell the rest). A card is built with `pad` on top, `row`s and `option`s, and
 //! closed by `frame`.
@@ -8,8 +9,8 @@
 use super::{Hit, theme as th};
 use ratatui::text::{Line, Span};
 
-/// Columns before the content: the rail and two blanks.
-pub const LEAD: usize = 3;
+/// Columns before the content: the rail and a blank.
+pub const LEAD: usize = 2;
 
 /// The card as lines, and what a click on each part does: (x, row, width, hit) with the row
 /// counted from the card's top.
@@ -41,8 +42,10 @@ fn lifted(color: th::Role) -> th::Role {
     }
 }
 
+/// The left edge of a row: a one-eighth bar in the card's colour at the very edge of the cell, so the
+/// frame hugs the surface (the design's 1 px border) instead of sitting in the middle of a cell.
 fn rail(color: th::Role) -> Span<'static> {
-    Span::styled("│", color.on(ground(color)))
+    Span::styled("▏", color.on(ground(color)))
 }
 
 /// The empty row on top of a card (`frame` makes it the top edge).
@@ -56,6 +59,17 @@ pub fn row(color: th::Role, spans: Vec<Span<'static>>) -> Line<'static> {
     Line::from(
         [rail(color), lead]
             .into_iter()
+            .chain(spans)
+            .collect::<Vec<_>>(),
+    )
+    .style(th::TEXT.on(ground(color)))
+}
+
+/// A row of content that starts right behind the rail and brings its own blanks (the options of
+/// the approval, each with a blank on both sides).
+pub fn row_flush(color: th::Role, spans: Vec<Span<'static>>) -> Line<'static> {
+    Line::from(
+        std::iter::once(rail(color))
             .chain(spans)
             .collect::<Vec<_>>(),
     )
@@ -98,21 +112,19 @@ pub fn option(
 /// right edge, and a bottom edge ends it.
 pub fn frame(lines: Vec<Line<'static>>, w: usize, color: th::Role) -> Vec<Line<'static>> {
     let (ground, w) = (ground(color), w.max(2));
-    let edge = |l: &str, m: &str, r: &str| {
-        Line::from(Span::styled(
-            format!("{l}{}{r}", m.repeat(w - 2)),
-            color.on(ground),
-        ))
-        .style(th::TEXT.on(ground))
+    // The top and bottom edges are a thin line at the bottom / top of their cell on the ground of
+    // the screen, so what is tinted is the content rows and nothing else.
+    let edge = |m: &str| {
+        Line::from(Span::styled(m.repeat(w), color.on(th::BG))).style(th::TEXT.on(th::BG))
     };
-    let mut out = vec![edge("╭", "─", "╮")];
+    let mut out = vec![edge("▁")];
     for mut l in lines.into_iter().skip(1) {
         let gap = (w - 1).saturating_sub(l.width());
         l.spans
             .push(Span::styled(" ".repeat(gap), th::TEXT.on(ground)));
-        l.spans.push(rail(color));
+        l.spans.push(Span::styled("▕", color.on(ground)));
         out.push(l);
     }
-    out.push(edge("╰", "─", "╯"));
+    out.push(edge("▔"));
     out
 }

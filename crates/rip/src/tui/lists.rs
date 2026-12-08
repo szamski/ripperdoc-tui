@@ -5,17 +5,17 @@
 
 use super::{
     App, Hit, Overlay,
-    layout::{RowState, pad_x, selectable},
-    theme as th,
-    ui::{clip, foot_hints},
-    viewer::head_row,
+    layout::{RowState, selectable},
+    modal, theme as th,
+    ui::clip,
 };
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::Rect,
+    style::Style,
     text::{Line, Span},
-    widgets::Paragraph,
+    widgets::{Block, BorderType},
 };
 use rip_proto::Queued;
 use serde_json::json;
@@ -37,6 +37,8 @@ pub(super) struct Item {
     /// The queue id of the message, or the number of the turn.
     pub id: u64,
     pub thread: String,
+    /// Where it comes from, at the right of the row.
+    pub meta: String,
 }
 
 pub(super) struct Rows {
@@ -47,7 +49,7 @@ pub(super) struct Rows {
     /// `History`: what is typed, and every message it filters (newest first; an item's `id` is
     /// its index here).
     pub query: String,
-    pub pool: Vec<String>,
+    pub pool: Vec<(String, String)>,
 }
 
 impl Rows {
@@ -62,21 +64,30 @@ impl Rows {
         }
     }
 
+    /// The finder over `pool` (newest first), nothing typed yet.
+    pub(super) fn finder(pool: Vec<(String, String)>) -> Self {
+        let mut r = Self::new(Kind::History, "History", vec![]);
+        r.pool = pool;
+        r.refilter();
+        r
+    }
+
     /// `History`: the messages that match the query, the best first (the newest first among equals).
-    fn refilter(&mut self) {
+    pub(super) fn refilter(&mut self) {
         let mut hits: Vec<(i32, usize)> = self
             .pool
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| Some((super::complete::score(&self.query, t)?, i)))
+            .filter_map(|(i, (t, _))| Some((super::complete::score(&self.query, t)?, i)))
             .collect();
         hits.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
         self.items = hits
             .into_iter()
             .map(|(_, i)| Item {
-                label: one_line(&self.pool[i]),
+                label: one_line(&self.pool[i].0),
                 id: i as u64,
                 thread: String::new(),
+                meta: self.pool[i].1.clone(),
             })
             .collect();
         self.sel = 0;
@@ -100,6 +111,7 @@ impl App {
                     label: format!("{}  {}", i + 1, one_line(&m.text)),
                     id: m.id,
                     thread: id.clone(),
+                    meta: String::new(),
                 })
                 .collect()
         })
@@ -139,6 +151,7 @@ impl App {
                 ),
                 id: h.seq,
                 thread: h.thread_id,
+                meta: String::new(),
             })
             .collect();
         self.overlay = Some(Overlay::Rows(Rows::new(
@@ -156,10 +169,7 @@ impl App {
             self.status = "no earlier messages yet".into();
             return;
         }
-        let mut r = Rows::new(Kind::History, "History", vec![]);
-        r.pool = pool;
-        r.refilter();
-        self.overlay = Some(Overlay::Rows(r));
+        self.overlay = Some(Overlay::Rows(Rows::finder(pool)));
     }
 
     /// A key of the history finder: letters go to the query, the arrows move.
@@ -171,7 +181,11 @@ impl App {
         match k.code {
             KeyCode::Esc => return None,
             KeyCode::Enter => {
-                if let Some(text) = r.items.get(r.sel).map(|it| r.pool[it.id as usize].clone()) {
+                if let Some(text) = r
+                    .items
+                    .get(r.sel)
+                    .map(|it| r.pool[it.id as usize].0.clone())
+                {
                     self.checkpoint();
                     self.set_input(text);
                     self.block_at = None;
@@ -318,115 +332,173 @@ impl App {
     }
 }
 
-/// Draws the layer; the queue is read again (a message may have gone out meanwhile).
-pub(super) fn draw(
-    app: &mut App,
-    f: &mut Frame,
-    mut r: Rows,
-    head: Rect,
-    body: Rect,
-    foot: Rect,
-) -> Rows {
+/// `text` as spans with what `query` matches in the accent of keys, bold: the whole of it where it
+/// is a substring, else the letters the fuzzy match took, in order.
+fn marked(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let low = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let (t, q): (Vec<char>, Vec<char>) = (
+        chars.iter().map(|c| low(*c)).collect(),
+        query.chars().map(low).collect(),
+    );
+    let mut on = vec![false; chars.len()];
+    if !q.is_empty() {
+        if let Some(i) = t.windows(q.len()).position(|w| w == q.as_slice()) {
+            on[i..i + q.len()].fill(true);
+        } else {
+            let mut at = 0;
+            for qc in &q {
+                if let Some(p) = t[at..].iter().position(|c| c == qc) {
+                    on[at + p] = true;
+                    at += p + 1;
+                }
+            }
+        }
+    }
+    let mut out: Vec<Span<'static>> = vec![];
+    for (c, m) in chars.into_iter().zip(on) {
+        let style = if m { th::MARK.fg().bold() } else { base };
+        match out.last_mut() {
+            Some(last) if last.style == style => last.content.to_mut().push(c),
+            _ => out.push(Span::styled(c.to_string(), style)),
+        }
+    }
+    out
+}
+
+/// What a layer without a window around it calls for: the layer of rows as a modal. Where the
+/// prompt is known (`prompt`) it sits right above it, as wide, else it is centred.
+pub(super) fn modal(app: &mut App, f: &mut Frame, mut r: Rows, prompt: Option<Rect>) -> Rows {
     if r.kind == Kind::Queue {
         r.items = app.queue_items();
     }
-    let w = body.width as usize;
-    let count = format!(
-        "{} {}",
-        r.items.len(),
-        match r.kind {
-            Kind::Queue => "queued",
-            Kind::Search => "threads",
-            Kind::History if r.items.len() == 1 => "message",
-            Kind::History => "messages",
-        }
-    );
-    head_row(f, app, head, &r.title, &count);
+    let finder = r.kind == Kind::History;
     r.sel = r.sel.min(r.items.len().saturating_sub(1));
-    // The finder: a search row and its rule above the list, the cursor in the query.
-    let body = if r.kind == Kind::History {
-        let [filter, rule, list] = ratatui::layout::Layout::vertical([
-            ratatui::layout::Constraint::Length(1),
-            ratatui::layout::Constraint::Length(1),
-            ratatui::layout::Constraint::Fill(1),
-        ])
-        .areas(body);
-        let field = if r.query.is_empty() {
-            Span::styled(" type to filter", th::MUTED.fg())
+    let sub = match r.kind {
+        Kind::Queue => format!("{} queued", r.items.len()),
+        Kind::Search => format!("{} threads", r.items.len()),
+        Kind::History => format!(
+            "{} message{} · this thread first",
+            r.pool.len(),
+            if r.pool.len() == 1 { "" } else { "s" }
+        ),
+    };
+    let screen = f.area();
+    // The title, the filter box (the finder), the rows, a blank, the keys; the border around.
+    let fixed: usize = if finder { 4 } else { 1 } + 3;
+    let above = prompt.map_or(screen.height, |p| p.y).saturating_sub(2) as usize;
+    let h = r
+        .items
+        .len()
+        .clamp(1, 10)
+        .min(above.saturating_sub(fixed).max(1));
+    let want_h = (h + fixed + 2) as u16;
+    let (x, w) = prompt.map_or(
+        (screen.x + 1, screen.width.saturating_sub(2).min(100)),
+        |p| (p.x, p.width),
+    );
+    let layer = match prompt {
+        Some(p) => Rect::new(x, p.y.saturating_sub(want_h), w, want_h.min(p.y)),
+        None => Rect::new(
+            screen.x + screen.width.saturating_sub(w) / 2,
+            screen.y + screen.height.saturating_sub(want_h) / 2,
+            w,
+            want_h,
+        ),
+    };
+    let card = modal::frame_at(f, &app.hits, layer, &r.title, &sub);
+    let inner = card.inner;
+    let mut y = inner.y;
+    if finder {
+        let b = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(th::BORDER_FOCUS.fg());
+        let at = Rect::new(inner.x, y, inner.width, 3);
+        let inside = b.inner(at);
+        f.render_widget(b, at);
+        let count = format!("{} of {} ", r.items.len(), r.pool.len());
+        let mut spans = vec![Span::styled(" / ", th::MARK.fg())];
+        if r.query.is_empty() {
+            spans.push(Span::styled("▌", th::ACCENT.fg()));
+            spans.push(Span::styled(" type to filter", th::MUTED.fg()));
         } else {
-            Span::raw(format!(" {}", r.query))
+            spans.push(Span::styled(r.query.clone(), th::TEXT.fg()));
+            spans.push(Span::styled("▌", th::ACCENT.fg()));
+        }
+        let used = spans.iter().map(Span::width).sum::<usize>();
+        spans.push(Span::raw(" ".repeat(
+            (inside.width as usize).saturating_sub(used + count.len()),
+        )));
+        spans.push(Span::styled(count, th::MUTED.fg()));
+        f.render_widget(Line::from(spans), inside);
+        y += 3;
+    }
+    let foot_y = inner.bottom().saturating_sub(1);
+    let rows = usize::from(foot_y.saturating_sub(y + 1)).max(1);
+    app.view_h = rows;
+    if r.items.is_empty() {
+        let none = if finder {
+            "no matching message"
+        } else {
+            "nothing left"
         };
         f.render_widget(
-            Line::from(vec![Span::styled(" /", th::MUTED.fg()), field]),
-            filter,
+            Line::styled(none, th::MUTED.fg()),
+            Rect::new(inner.x, y, inner.width, 1),
         );
-        f.render_widget(Line::styled("─".repeat(w), th::BORDER.fg()), rule);
-        let at = 3 + r.query.chars().count() as u16;
-        f.set_cursor_position((filter.x + at.min(filter.width.saturating_sub(1)), filter.y));
-        list
-    } else {
-        body
-    };
-    if r.items.is_empty() {
-        let none = if r.kind == Kind::History {
-            " no matching message"
-        } else {
-            " nothing left"
-        };
-        f.render_widget(Line::styled(none, th::MUTED.fg()), body);
     }
-    let h = body.height as usize;
-    let first = (r.sel + 1).saturating_sub(h);
-    let lines: Vec<Line> = r
-        .items
-        .iter()
-        .enumerate()
-        .skip(first)
-        .take(h)
-        .map(|(i, it)| {
-            let on = i == r.sel;
-            let y = body.y + (i - first) as u16;
-            app.hits
-                .borrow_mut()
-                .push((Rect::new(body.x, y, body.width, 1), Hit::Row(i)));
-            let pad = pad_x(body.width) as usize;
-            let state = match (on, app.hover == Some(Hit::Row(i))) {
-                (true, _) => RowState::Selected,
-                (_, true) => RowState::Hover,
-                _ => RowState::Rest,
-            };
-            selectable(
-                vec![Span::styled(
-                    clip(&it.label, w.saturating_sub(2 * pad + 2)),
-                    th::TEXT.fg(),
-                )],
-                vec![],
-                w,
-                pad,
-                state,
-            )
-        })
-        .collect();
-    f.render_widget(Paragraph::new(lines), body);
+    let first = (r.sel + 1).saturating_sub(rows);
+    let w = inner.width as usize;
+    for (i, it) in r.items.iter().enumerate().skip(first).take(rows) {
+        let on = i == r.sel;
+        let at = Rect::new(inner.x, y + (i - first) as u16, inner.width, 1);
+        app.hits.borrow_mut().push((at, Hit::Row(i)));
+        let state = match (on, app.hover == Some(Hit::Row(i))) {
+            (true, _) => RowState::Selected,
+            (_, true) => RowState::Hover,
+            _ => RowState::Rest,
+        };
+        let meta = clip(&it.meta, w / 3);
+        let label = clip(&it.label, w.saturating_sub(2 + meta.chars().count() + 3));
+        let base = if on {
+            th::TEXT.fg().bold()
+        } else {
+            th::TEXT.fg()
+        };
+        let left = if finder {
+            marked(&label, &r.query, base)
+        } else {
+            vec![Span::styled(label, base)]
+        };
+        let right = vec![Span::styled(meta, th::MUTED.fg())];
+        f.render_widget(selectable(left, right, w, 0, state), at);
+    }
     let line = if !app.status.is_empty() {
-        Line::styled(
-            format!(" {}", clip(&app.status, w.saturating_sub(1))),
-            th::ERROR.fg(),
-        )
+        Line::styled(clip(&app.status, w), th::ERROR.fg())
     } else {
         let items: &[(&str, &str)] = match r.kind {
             Kind::Queue => &[
                 ("Enter", "steer now"),
-                ("Esc", "close"),
                 ("↑↓", "select"),
                 ("e", "edit"),
                 ("x", "remove"),
+                ("Esc", "close"),
             ],
-            Kind::Search => &[("Enter", "open"), ("Esc", "close"), ("↑↓", "select")],
-            Kind::History => &[("Enter", "use"), ("Esc", "close"), ("↑↓", "select")],
+            Kind::Search => &[("Enter", "open"), ("↑↓", "select"), ("Esc", "close")],
+            Kind::History => &[
+                ("Enter", "put it in the prompt"),
+                ("↑↓", "select"),
+                ("Esc", "close"),
+            ],
         };
-        foot_hints(items, w)
+        modal::hint(items, w)
     };
-    f.render_widget(line, foot);
+    f.render_widget(line, Rect::new(inner.x, foot_y, inner.width, 1));
     r
+}
+
+/// The layer drawn as the pane of a window (nothing reaches it: `draw_screen` draws rows as a
+/// modal); kept for the one call that names it.
+pub(super) fn draw(app: &mut App, f: &mut Frame, r: Rows, _: Rect, _: Rect, _: Rect) -> Rows {
+    modal(app, f, r, None)
 }

@@ -164,20 +164,26 @@ fn added_and_removed_lines_are_signed_and_coloured() {
         let _rx = ripd(l, diff_text, vec![]);
         open(&mut a);
         let buf = frame(&mut a, 45, 24);
-        // The gutter is ` 2 `: the number, then the sign, then the text.
+        // A column of margin, then the gutter ` 2 `: the number, then the sign, then the text.
         let sign_row = |sign: &str| {
             (0..24)
-                .find(|&y| buf[(3, y)].symbol() == sign && buf[(5, y)].symbol() != " ")
+                .find(|&y| buf[(4, y)].symbol() == sign && buf[(6, y)].symbol() != " ")
                 .unwrap_or_else(|| panic!("no {sign} row"))
         };
         let (add, del) = (sign_row("+"), sign_row("-"));
-        assert_eq!(buf[(3, add)].fg, theme::OK.color());
-        assert_eq!(buf[(1, add)].fg, theme::OK.color(), "the number too");
-        assert_eq!(buf[(3, del)].fg, theme::ERROR.color());
-        assert_eq!(buf[(5, add)].bg, theme::diff_bg(true).bg_color());
-        assert_eq!(buf[(5, del)].bg, theme::diff_bg(false).bg_color());
-        assert_ne!(buf[(5, add)].bg, buf[(5, 23)].bg, "tinted");
-        assert_ne!(buf[(1, add)].bg, buf[(5, add)].bg, "the gutter is not");
+        assert_eq!(buf[(4, add)].fg, theme::OK.color());
+        assert_eq!(
+            buf[(2, add)].fg,
+            theme::MUTED.color(),
+            "the number is muted"
+        );
+        assert_eq!(buf[(4, del)].fg, theme::ERROR.color());
+        assert_eq!(buf[(6, add)].bg, theme::diff_bg(true).bg_color());
+        assert_eq!(buf[(6, del)].bg, theme::diff_bg(false).bg_color());
+        assert_ne!(buf[(6, add)].bg, buf[(6, 23)].bg, "tinted");
+        // The tint runs under the number as well, and stops at the margin.
+        assert_eq!(buf[(2, add)].bg, buf[(6, add)].bg, "the gutter is tinted");
+        assert_ne!(buf[(0, add)].bg, buf[(6, add)].bg, "the margin is not");
     });
 }
 
@@ -236,14 +242,15 @@ fn a_tap_on_the_arrows_and_a_header_does_what_the_keys_do() {
     let _rx = ripd(l, diff_text, vec![]);
     open(&mut a);
     render(&mut a, 45, 24);
-    a.click(Position::new(44 - 1, 0));
+    // Under the header of the thread (two rows) the title row has the arrows and the cross.
+    a.click(Position::new(44 - 2, 2));
     assert!(a.overlay.is_none(), "the cross closes it");
     open(&mut a);
     render(&mut a, 45, 24);
-    a.click(Position::new(1, 0));
+    a.click(Position::new(7, 2));
     assert!(render(&mut a, 45, 24).contains("turn 2/2"));
     // A tap on a file header folds it.
-    a.click(Position::new(1, 1));
+    a.click(Position::new(3, 4));
     let text = render(&mut a, 45, 24);
     assert!(text.contains("▸") && !text.contains("+ new line"), "{text}");
 }
@@ -440,4 +447,47 @@ fn a_thread_without_snapshots_and_the_home_screen_say_so() {
     // Esc closes it.
     press(&mut a, KeyCode::Esc);
     assert!(a.overlay.is_none());
+}
+
+/// The design's diff as a colour dump (`RIP_DUMP_DIR=… cargo test dump_the_diff`).
+#[test]
+fn the_diff_view_matches_the_design() {
+    let dir = std::env::var("RIP_DUMP_DIR").ok();
+    let health = [
+        "const express = require(\"express\");",
+        "const router = express.Router();",
+        "",
+        "// Liveness: the process is up. Readiness: the index answers.",
+        "router.get(\"/healthz\", (_req, res) => res.json({ ok: true }));",
+    ]
+    .iter()
+    .map(|l| format!("+{l}\n"))
+    .chain((6..=16).map(|i| format!("+router.use(\"/check{i}\");\n")))
+    .collect::<String>();
+    let diff = format!(
+        "diff --git a/src/routes/health.js b/src/routes/health.js\nnew file mode 100644\n--- /dev/null\n+++ b/src/routes/health.js\n@@ -0,0 +1,16 @@\n{health}\
+diff --git a/src/routes/users.js b/src/routes/users.js\n--- a/src/routes/users.js\n+++ b/src/routes/users.js\n@@ -4,7 +4,9 @@ export const users = Router();\n const db = new Map();\n \n users.post(\"/\", (req, res) => {{\n+  const {{ email, name }} = req.body;\n+  if (!email) return res.status(400).json({{ error: \"email is required\" }});\n   const id = String(db.size + 1);\n-  db.set(id, {{ id, ...req.body }});\n+  db.set(id, {{ id, email, name }});\n   res.status(201).json(db.get(id));\n }});\n"
+    );
+    let (mut a, l) = app();
+    super::tests_look::open(&mut a, "tttt1234-1", rip_proto::State::Idle);
+    let _rx = ripd(l, move |_| diff.clone(), vec![]);
+    open(&mut a);
+    let buf = theme::scoped(theme::Theme::Ripperdoc, || frame(&mut a, 150, 32));
+    let shown = render(&mut a, 150, 32);
+    for want in [
+        "Diff  ‹ all turns ›",
+        "2 files +19 -1",
+        "⋯ 11 more lines",
+        "[×]",
+    ] {
+        assert!(shown.contains(want), "08 {want}\n{shown}");
+    }
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join("08-diff.ansi.txt"),
+            super::tests_design::ansi(&buf),
+        )
+        .unwrap();
+    }
 }

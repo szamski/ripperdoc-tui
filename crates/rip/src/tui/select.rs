@@ -2,7 +2,7 @@
 //! highlight. The selection is kept in rows of the whole transcript (as wrapped for the width of
 //! the frame) and cells, not in screen cells, so it stays on its text when the view scrolls.
 
-use super::{App, Screen, chat::IND, theme as th};
+use super::{App, Screen, theme as th};
 use ratatui::{
     buffer::Buffer,
     crossterm::event::MouseEvent,
@@ -49,23 +49,23 @@ fn cells(a: Pt, b: Pt, row: usize) -> Option<(usize, usize)> {
 }
 
 /// What a row carries on its left besides the content, in cells: the indent of the transcript
-/// (`IND`), or a gutter mark (`❯ ┃ │`) and the space after it. After the bar of a message (`┃`) the
+/// (none: the margin is outside the rows), or a gutter mark (`❯ ┃ │`) and the space after it. After the bar of a message (`┃`) the
 /// whole padding of the block goes (as far as the indent); the `│` of a code block takes one space,
 /// the rest is the code's own indentation.
 fn gutter(row: &str) -> usize {
     let lead = row.len() - row.trim_start_matches(' ').len();
     let rest = &row[lead..];
-    let mark = rest.chars().next().is_some_and(|c| "❯┃│".contains(c));
+    let mark = rest.chars().next().is_some_and(|c| "❯┃▍│".contains(c));
     if mark && rest.chars().nth(1) == Some(' ') {
         let blanks = rest.chars().skip(1).take_while(|c| *c == ' ').count();
-        let pad = if rest.starts_with('┃') {
-            blanks.min(IND - 1)
+        let pad = if rest.starts_with(['┃', '▍']) {
+            blanks.min(1)
         } else {
             1
         };
         lead + 1 + pad
     } else {
-        lead.min(IND)
+        0
     }
 }
 

@@ -15,11 +15,17 @@
 //!
 //! One state per row, from one fact each ([`Look`]): a thread's state and, for a worker, what
 //! ripd's unit and inbox say about it. Glyph and colour say the same thing everywhere:
-//! `⠋` working (running), `◆` needs you (warning: a gate or an approval), `✕` failed (error),
-//! `✓` done or reported (ok), `●` idle, waiting, pending (muted). Green never means "idle". The
-//! words are `working`, `needs you`, `failed`, `done`, `reported` (a worker that ended its turn and
-//! whose report sits in the inbox), `idle`, `waiting` (the coordinator, for workers or for you).
-//! The unread inbox is counted on the inbox section only; its rows carry a plain dot.
+//! `⠋` working (running), `◆` needs you (attention: a gate or an approval), `✕` failed (error),
+//! `✓` done or reported (ok), `●` in the accent for a coordinator that waits, `●` muted for idle.
+//! Green never means "idle". The words are `working`, `needs you`, `failed`, `done`, `reported` (a
+//! worker that ended its turn and whose report sits in the inbox), `idle`, `waiting` (the
+//! coordinator, for workers or for you). The unread inbox is counted on the inbox section only; its
+//! rows carry a plain yellow dot.
+//!
+//! The rows are the sidebar's: a glyph, a name, one dim line under it, and the selected row a
+//! rounded card in the colour of its state (`layout::Cell`). The card's edges are the blank rows
+//! between two rows, so selecting does not move anything; a screen too short for them draws the
+//! rows tight and lifts the selected one (`❯`). Workers and the inbox are columns.
 //!
 //! The view reads `unit_list`, `inbox_drain{peek}` and `gate_list` every two seconds; none of them
 //! changes anything (`status` would: it moves the "changed since last status" mark the coordinator
@@ -37,14 +43,15 @@ use super::{
     App, Hit, Overlay,
     chat::duration,
     icons::{Icon, icon},
-    layout::{self, RowState, card, pad_x, section_title, selectable},
+    layout::{self, RowState, card, pad_x, selectable},
     theme as th,
-    ui::{bar, clip, fit, fold, plural, short_path, tail},
+    ui::{clip, fold, plural, provider_name, short_path, tail},
 };
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::Rect,
+    style::Style,
     text::{Line, Span},
     widgets::Paragraph,
 };
@@ -244,6 +251,8 @@ enum Look {
     NeedsYou,
     Failed,
     Done,
+    /// The coordinator, waiting for its workers or for you.
+    Waiting,
     Idle,
 }
 
@@ -263,7 +272,24 @@ impl Look {
             Look::NeedsYou => th::ATTENTION,
             Look::Failed => th::ERROR,
             Look::Done => th::OK,
+            Look::Waiting => th::ACCENT,
             Look::Idle => th::MUTED,
+        }
+    }
+
+    /// The colour of the card the row is when it is selected (a quiet row has none).
+    fn tone(self) -> Option<th::Role> {
+        match self {
+            Look::Waiting | Look::Idle => None,
+            l => Some(l.role()),
+        }
+    }
+
+    /// The state word's colour: only what asks for something is loud.
+    fn word_role(self) -> th::Role {
+        match self {
+            Look::Done | Look::Waiting | Look::Idle => th::MUTED,
+            l => l.role(),
         }
     }
 
@@ -273,6 +299,7 @@ impl Look {
             Look::NeedsYou => Span::styled(icon(Icon::Approval), th::ATTENTION.fg().bold()),
             Look::Failed => Span::styled(icon(Icon::Failed), th::ERROR.fg().bold()),
             Look::Done => Span::styled(icon(Icon::Check), th::OK.fg()),
+            Look::Waiting => Span::styled(icon(Icon::Idle), th::ACCENT.fg()),
             Look::Idle => Span::styled(icon(Icon::Idle), th::MUTED.fg()),
         }
     }
@@ -287,7 +314,7 @@ enum Act {
     Gate(String),
 }
 
-/// A row of the program view.
+/// A row of the program view: a glyph, a name, what it is for, and under them one dim line.
 struct Row {
     dot: Span<'static>,
     name: String,
@@ -295,15 +322,81 @@ struct Row {
     /// The state in a word, and its colour.
     word: (String, th::Role),
     time: String,
-    sub: String,
+    sub: Vec<Span<'static>>,
     act: Option<Act>,
+    /// The colour of its card while it is selected.
+    tone: Option<th::Role>,
+}
+
+impl Row {
+    /// `reported · 2m`: the state in its colour, the time after it.
+    fn state_line(&self) -> Vec<Span<'static>> {
+        let mut out = vec![];
+        if !self.word.0.is_empty() {
+            out.push(Span::styled(self.word.0.clone(), self.word.1.fg()));
+        }
+        if !self.time.is_empty() {
+            let sep = if out.is_empty() { "" } else { " · " };
+            out.push(Span::styled(format!("{sep}{}", self.time), th::MUTED.fg()));
+        }
+        out
+    }
+
+    fn time_line(&self) -> Vec<Span<'static>> {
+        dim(self.time.clone())
+            .into_iter()
+            .filter(|s| !s.content.is_empty())
+            .collect()
+    }
+}
+
+/// Blank columns between a row's text and its state.
+const WORD_GAP: usize = 4;
+
+/// The widths of the columns of a section: the name, what it is for, the state.
+struct Cols {
+    name: usize,
+    text: usize,
+    word: usize,
+}
+
+impl Cols {
+    /// The widest of each, the text giving way so that the state stays whole; `avail` is the row
+    /// after its glyph.
+    fn of(s: &Section, avail: usize) -> Self {
+        let max = |f: &dyn Fn(&Row) -> usize| s.rows.iter().map(f).max().unwrap_or(0);
+        let word = max(&|r| r.state_line().iter().map(Span::width).sum::<usize>());
+        let name = (max(&|r| r.name.width()) + 2).min(avail * 2 / 5);
+        let gap = if word > 0 { WORD_GAP } else { 0 };
+        let text = max(&|r| r.text.width()).min(avail.saturating_sub(name + word + gap));
+        Cols { name, text, word }
+    }
+}
+
+/// How a section sets its rows (see `row_lines`).
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    /// The coordinator: name, its agent, the time at the right.
+    Lead,
+    /// Columns: name, what it is for, then the state and its time.
+    Workers,
+    /// Columns: where from, what it said.
+    Inbox,
+    /// Name, the question, `needs you` at the right.
+    Gates,
 }
 
 struct Section {
     title: String,
+    kind: Kind,
     /// What an empty section says.
     empty: &'static str,
     rows: Vec<Row>,
+}
+
+/// One dim line.
+fn dim(s: impl Into<String>) -> Vec<Span<'static>> {
+    vec![Span::styled(s.into(), th::MUTED.fg())]
 }
 
 /// `Name`, a row's lines and which row they answer to.
@@ -320,6 +413,16 @@ fn ago(ms: i64) -> String {
         s @ 60..3600 => format!("{}m ago", s / 60),
         s @ 3600..86400 => format!("{}h ago", s / 3600),
         s => format!("{}d ago", s / 86400),
+    }
+}
+
+/// `now`, `5m`, `3h`, `2d` since `ms`: the short age of a row.
+fn age(ms: i64) -> String {
+    match (ms / 1000).max(0) {
+        0..60 => "now".into(),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
     }
 }
 
@@ -791,12 +894,12 @@ impl App {
         Look::of(state).dot(self.tick)
     }
 
-    /// How long a thread has been at its turn, or since it last did anything (`· 5m ago`).
+    /// How long a thread has been at its turn, or since it last did anything (`12s`, `5m`).
     fn since(&self, t: &Thread) -> String {
         match (t.state, self.act.get(&t.id)) {
             (State::Running | State::AwaitingApproval, Some(a)) => duration(a.start.elapsed()),
             (State::Running | State::AwaitingApproval, None) => String::new(),
-            _ if t.updated_at > 0 => format!("· {}", ago(self.ripd_now() - t.updated_at)),
+            _ if t.updated_at > 0 => age(self.ripd_now() - t.updated_at),
             _ => String::new(),
         }
     }
@@ -805,18 +908,24 @@ impl App {
         let ws = self.workers_of(&v.program);
         let snap = &v.snap;
         let tick = self.tick;
-        let row =
-            |look: Look, name: String, text: String, word: &str, time: String, sub: String, act| {
-                Row {
-                    dot: look.dot(tick),
-                    name,
-                    text,
-                    word: (word.into(), look.role()),
-                    time,
-                    sub,
-                    act,
-                }
-            };
+        let row = |look: Look,
+                   name: String,
+                   text: String,
+                   word: &str,
+                   time: String,
+                   sub: Vec<Span<'static>>,
+                   act| Row {
+            dot: look.dot(tick),
+            name,
+            text,
+            word: (word.into(), look.word_role()),
+            time,
+            sub,
+            act,
+            tone: look.tone(),
+        };
+        // The line of a row that waits for an approval: the attention colour, as in the sidebar.
+        let asks = |s: &str| vec![Span::styled(s.to_string(), th::ATTENTION.fg())];
         let open_gates: Vec<&str> = snap
             .gates
             .iter()
@@ -838,45 +947,51 @@ impl App {
                         .iter()
                         .all(|u| matches!(u.state.as_str(), "done" | "abandoned"));
                 let (look, word, sub) = match t.state {
-                    State::Running => (Look::Working, "working", self.doing_now(&t.id)),
+                    State::Running => (Look::Working, "working", dim(self.doing_now(&t.id))),
                     State::AwaitingApproval => (
                         Look::NeedsYou,
                         "needs you",
-                        "asks to run a tool: open its thread to allow or deny".into(),
+                        asks("asks to run a tool: open its thread to allow or deny"),
                     ),
                     State::Failed => (
                         Look::Failed,
                         "failed",
-                        "its last turn failed: open its thread to see why".into(),
+                        dim("its last turn failed: open its thread to see why"),
                     ),
                     State::Idle if working > 0 => (
-                        Look::Idle,
+                        Look::Waiting,
                         "waiting",
-                        format!("waiting for {}", plural(working, "worker")),
+                        dim(format!("waiting for {}", plural(working, "worker"))),
                     ),
                     State::Idle if !open_gates.is_empty() => (
-                        Look::Idle,
+                        Look::Waiting,
                         "waiting",
                         match open_gates.as_slice() {
-                            [g] => format!("waiting for your answer at gate {g}"),
-                            g => format!("waiting for your answer at {}", plural(g.len(), "gate")),
+                            [g] => vec![
+                                Span::styled("waiting for your answer at gate ", th::MUTED.fg()),
+                                Span::styled(g.to_string(), th::ATTENTION.fg()),
+                            ],
+                            g => dim(format!(
+                                "waiting for your answer at {}",
+                                plural(g.len(), "gate")
+                            )),
                         },
                     ),
                     State::Idle if finished => (
                         Look::Done,
                         "done",
-                        format!("all {} done", plural(snap.units.len(), "unit")),
+                        dim(format!("all {} done", plural(snap.units.len(), "unit"))),
                     ),
                     State::Idle => (
                         Look::Idle,
                         "idle",
-                        "idle until a worker reports or you write to it".into(),
+                        dim("idle until a worker reports or you write to it"),
                     ),
                 };
                 vec![row(
                     look,
                     "coordinator".into(),
-                    String::new(),
+                    provider_name(&t.provider),
                     word,
                     self.since(t),
                     sub,
@@ -918,21 +1033,22 @@ impl App {
                     .filter(|p| !p.is_empty())
                     .map(|p| format!("PR #{p}")),
             );
+            // The report is in the inbox below: a reported worker needs no second line.
             let sub = match (t, word) {
-                (Some(t), "working") => self.doing_now(&t.id),
+                (Some(t), "working") => dim(self.doing_now(&t.id)),
                 (Some(_), "needs you") => {
-                    "asks to run a tool: open its thread to allow or deny".into()
+                    asks("asks to run a tool: open its thread to allow or deny")
                 }
-                (_, "reported") => "its report is in the inbox".into(),
+                (_, "reported") => vec![],
                 (Some(_), "idle") => {
                     facts.insert(0, "its turn ended without a report".into());
-                    facts.join(" · ")
+                    dim(facts.join(" · "))
                 }
                 (None, _) => {
                     facts.insert(0, "no thread here".into());
-                    facts.join(" · ")
+                    dim(facts.join(" · "))
                 }
-                _ => facts.join(" · "),
+                _ => dim(facts.join(" · ")),
             };
             workers.push(row(
                 look,
@@ -963,11 +1079,11 @@ impl App {
                 String::new(),
                 word,
                 self.since(t),
-                if t.state == State::Running {
+                dim(if t.state == State::Running {
                     self.doing_now(&t.id)
                 } else {
                     "not in the coordinator's unit list yet".into()
-                },
+                }),
                 Some(Act::Thread(t.id.clone())),
             ));
         }
@@ -989,17 +1105,15 @@ impl App {
                     dot: if failed {
                         Look::Failed.dot(tick)
                     } else {
-                        Span::styled(icon(Icon::Idle), th::SECONDARY.fg())
+                        Span::styled(icon(Icon::Idle), th::WARNING.fg())
                     },
                     name: format!("{} → coordinator", p.unit),
-                    text: String::new(),
-                    word: (
-                        p.status.as_str().to_string(),
-                        if failed { th::ERROR } else { th::MUTED },
-                    ),
+                    text: report_line(r),
+                    word: (String::new(), th::MUTED),
                     time: String::new(),
-                    sub: report_line(r),
+                    sub: vec![],
                     act,
+                    tone: failed.then_some(th::ERROR),
                 }
             })
             .collect();
@@ -1023,11 +1137,13 @@ impl App {
                         question.clone(),
                         "needs you",
                         String::new(),
-                        format!(
-                            "{} · default {}",
-                            p.options.join(" / "),
-                            p.options[p.default]
-                        ),
+                        vec![
+                            Span::styled(
+                                format!("{} · default ", p.options.join(" / ")),
+                                th::MUTED.fg(),
+                            ),
+                            Span::styled(p.options[p.default].clone(), th::SECONDARY.fg()),
+                        ],
                         Some(Act::Gate(id.clone())),
                     ))
                 }
@@ -1052,7 +1168,7 @@ impl App {
                 "asks to run a tool".into(),
                 "needs you",
                 self.since(t),
-                "open its thread to allow or deny".into(),
+                dim("open its thread to allow or deny"),
                 Some(Act::Thread(t.id.clone())),
             ));
         }
@@ -1060,11 +1176,13 @@ impl App {
         vec![
             Section {
                 title: "Coordinator".into(),
+                kind: Kind::Lead,
                 empty: "its thread is gone (archived or deleted)",
                 rows: coord,
             },
             Section {
                 title: format!("Workers · {}", workers.len()),
+                kind: Kind::Workers,
                 empty: "none yet: the coordinator has not delegated anything",
                 rows: workers,
             },
@@ -1074,11 +1192,13 @@ impl App {
                 } else {
                     format!("Inbox · {} unread", inbox.len())
                 },
+                kind: Kind::Inbox,
                 empty: "no reports waiting",
                 rows: inbox,
             },
             Section {
                 title: format!("Gates · {}", gates.len()),
+                kind: Kind::Gates,
                 empty: "nothing waits for you",
                 rows: gates,
             },
@@ -1102,6 +1222,57 @@ impl App {
         }
     }
 
+    /// The header row of the layer: `Orchestrate  name  meta` (the first of `metas` that fits) and
+    /// `[×]` at the right, which closes it. The rule under it is `rule`, the first row of the body.
+    fn draw_head(&self, f: &mut Frame, head: Rect, name: &str, metas: &[Vec<Span<'static>>]) {
+        let (w, px) = (head.width as usize, pad_x(head.width) as usize);
+        let close = "[×]";
+        let mut spans = vec![
+            blanks(px),
+            Span::styled("Orchestrate", th::MARK.fg().bold()),
+        ];
+        if !name.is_empty() {
+            spans.push(Span::styled(format!("  {name}"), th::TEXT.fg()));
+        }
+        let used: usize = spans.iter().map(Span::width).sum();
+        let room = w.saturating_sub(used + close.width() + px + 1);
+        let meta = metas
+            .iter()
+            .find(|m| m.iter().map(Span::width).sum::<usize>() <= room)
+            .or(metas.last())
+            .cloned()
+            .unwrap_or_default();
+        let meta = layout::cut(meta, room);
+        let used = used + meta.iter().map(Span::width).sum::<usize>();
+        spans.extend(meta);
+        spans.push(blanks(w.saturating_sub(used + close.width() + px)));
+        spans.push(Span::styled(close, th::SECONDARY.fg()));
+        f.render_widget(Line::from(spans), head);
+        let at = head.right().saturating_sub((px + close.width()) as u16);
+        self.hit(
+            Rect::new(at, head.y, close.width() as u16, 1),
+            Hit::SettingsClose,
+        );
+    }
+
+    /// The rule under the header, the width of the content.
+    fn head_rule(w: usize, px: usize) -> Line<'static> {
+        Line::from(vec![
+            blanks(px),
+            Span::styled("─".repeat(w.saturating_sub(2 * px)), th::BORDER.fg()),
+        ])
+    }
+
+    /// `Workers · 3 ─────`: the title in the secondary colour, a dim rule to the margin.
+    fn title_line(title: &str, w: usize, px: usize) -> Line<'static> {
+        let rule = w.saturating_sub(2 * px + title.width() + 1);
+        Line::from(vec![
+            blanks(px),
+            Span::styled(title.to_string(), th::SECONDARY.fg().bold()),
+            Span::styled(format!(" {}", "─".repeat(rule)), th::BORDER.fg()),
+        ])
+    }
+
     fn draw_list(
         &self,
         f: &mut Frame,
@@ -1111,12 +1282,11 @@ impl App {
     ) -> &'static [(&'static str, &'static str)] {
         let (w, px) = (body.width as usize, pad_x(body.width) as usize);
         let progs = self.programs();
-        f.render_widget(bar("Orchestrate", &plural(progs.len(), "program"), w), head);
+        self.draw_head(f, head, &plural(progs.len(), "program"), &[vec![]]);
         let sel = sel.min(progs.len());
-        let mut blocks: Vec<Block> = vec![(None, vec![Line::default()])];
-        let mut title = vec![blanks(px)];
-        title.extend(section_title("Programs", w.saturating_sub(2 * px)).spans);
-        blocks.push((None, vec![Line::from(title)]));
+        let mut blocks: Vec<Block> = vec![(None, vec![Self::head_rule(w, px)])];
+        blocks.push((None, vec![Line::default()]));
+        blocks.push((None, vec![Self::title_line("Programs", w, px)]));
         for (i, p) in progs.iter().enumerate() {
             let mut facts = vec![plural(p.workers, "worker")];
             if p.working > 0 {
@@ -1182,10 +1352,77 @@ impl App {
         f.render_widget(Paragraph::new(lines), body);
         &[
             ("Enter", "open"),
-            ("Esc", "close"),
-            ("↑↓", "select"),
             ("n", "new program"),
+            ("↑↓", "select"),
+            ("Esc", "close"),
         ]
+    }
+
+    /// A row of the program view as lines inside `cell` (the card it is when selected): a glyph, the
+    /// name, what it is for and the state, then one dim line. `cols` are the widths of the columns
+    /// of the section.
+    fn row_lines(r: &Row, kind: Kind, cols: &Cols, cell: &layout::Cell) -> Vec<Line<'static>> {
+        let avail = cell.inner.saturating_sub(3);
+        let name_style = match kind {
+            Kind::Inbox => th::SECONDARY.fg(),
+            _ => th::TEXT.fg().bold(),
+        };
+        let text_style = match kind {
+            Kind::Lead => th::MUTED.fg(),
+            Kind::Workers => th::SECONDARY.fg(),
+            Kind::Inbox | Kind::Gates => th::TEXT.fg(),
+        };
+        let word = r.state_line();
+        let mut body = vec![blanks(1), r.dot.clone(), blanks(1)];
+        match kind {
+            Kind::Workers | Kind::Inbox => {
+                let name = clip(&r.name, cols.name.saturating_sub(2));
+                body.push(Span::styled(
+                    format!(
+                        "{name}{}",
+                        " ".repeat(cols.name.saturating_sub(name.width()))
+                    ),
+                    name_style,
+                ));
+                let text = clip(&r.text, cols.text);
+                body.push(Span::styled(
+                    format!(
+                        "{text}{}",
+                        " ".repeat(cols.text.saturating_sub(text.width()))
+                    ),
+                    text_style,
+                ));
+                if cols.word > 0 {
+                    body.push(blanks(WORD_GAP));
+                    body.extend(word);
+                }
+            }
+            Kind::Lead | Kind::Gates => {
+                let right: Vec<Span<'static>> = if kind == Kind::Gates {
+                    word
+                } else {
+                    r.time_line()
+                };
+                let rw: usize = right.iter().map(Span::width).sum();
+                let room = avail.saturating_sub(rw + if rw > 0 { 2 } else { 0 });
+                let mut left = vec![Span::styled(r.name.clone(), name_style)];
+                if !r.text.is_empty() {
+                    left.push(Span::styled(format!("  {}", r.text), text_style));
+                }
+                let left = layout::cut(left, room);
+                let lw: usize = left.iter().map(Span::width).sum();
+                body.extend(left);
+                body.push(blanks(avail.saturating_sub(lw + rw + 1)));
+                body.extend(right);
+            }
+        }
+        let mut lines = vec![cell.row(body)];
+        if !r.sub.is_empty() {
+            let mut sub = vec![blanks(3)];
+            sub.extend(layout::cut(r.sub.clone(), avail));
+            lines.push(cell.row(sub));
+        }
+        lines
     }
 
     fn draw_program(
@@ -1214,80 +1451,98 @@ impl App {
         if approvals > 0 {
             asks.push(plural(approvals, "approval"));
         }
-        let mut cuts = vec![format!("{} · {working} working", v.program)];
+        let none = if v.snap.ok {
+            ""
+        } else {
+            " · ripd gave no program data"
+        };
+        let mut metas = vec![vec![Span::styled(
+            format!("  · {working} working{none}"),
+            th::MUTED.fg(),
+        )]];
         if !asks.is_empty() {
             // The names of what waits, or at least how many when the bar is narrow.
-            cuts = [asks.join(", "), (gates + approvals).to_string()]
-                .map(|a| format!("{} · {working} working · needs you: {a}", v.program))
+            metas = [asks.join(", "), (gates + approvals).to_string()]
+                .map(|a| {
+                    vec![
+                        Span::styled(format!("  · {working} working{none} · "), th::MUTED.fg()),
+                        Span::styled(format!("needs you: {a}"), th::ATTENTION.fg()),
+                    ]
+                })
                 .into();
+            // On a phone only what waits for the person.
+            metas.push(vec![Span::styled(
+                format!("  needs you: {}", gates + approvals),
+                th::ATTENTION.fg(),
+            )]);
         }
-        if !v.snap.ok {
-            cuts.iter_mut()
-                .for_each(|c| c.push_str(" · ripd gave no program data"));
-        }
-        f.render_widget(
-            bar(
-                "Orchestrate",
-                &fit(&cuts, w.saturating_sub("Orchestrate".width() + 3)),
-                w,
-            ),
-            head,
-        );
-        let mut blocks: Vec<Block> = vec![(None, vec![Line::default()])];
-        let mut at = 0;
-        for s in &secs {
-            let mut title = vec![blanks(px)];
-            title.extend(section_title(&s.title, w.saturating_sub(2 * px)).spans);
-            blocks.push((None, vec![Line::from(title)]));
-            if s.rows.is_empty() {
-                blocks.push((
-                    None,
-                    vec![Line::styled(
-                        format!(
-                            "{}{}",
-                            " ".repeat(px + 2),
-                            clip(s.empty, w.saturating_sub(2 * px + 2))
-                        ),
-                        th::FAINT.fg(),
-                    )],
-                ));
-            }
-            for r in &s.rows {
-                let state = if at == sel {
-                    RowState::Selected
-                } else {
-                    RowState::Rest
-                };
-                let mut left = vec![
-                    r.dot.clone(),
-                    blanks(1),
-                    Span::styled(r.name.clone(), th::TEXT.fg().bold()),
-                ];
-                if !r.text.is_empty() {
-                    left.push(Span::styled(format!("  {}", r.text), th::SECONDARY.fg()));
-                }
-                let mut right = vec![Span::styled(r.word.0.clone(), r.word.1.fg())];
-                if !r.time.is_empty() {
-                    right.push(Span::styled(format!(" {}", r.time), th::MUTED.fg()));
-                }
-                let mut lines = vec![selectable(left, right, w, px, state)];
-                if !r.sub.is_empty() {
-                    let room = w.saturating_sub(2 * px + 4);
-                    let sub = Line::from(vec![
-                        blanks(px + 4),
-                        Span::styled(clip(&r.sub, room), th::MUTED.fg()),
-                        blanks(room.saturating_sub(r.sub.width().min(room)) + px),
-                    ]);
-                    lines.push(if state == RowState::Selected {
-                        th::lift(sub)
-                    } else {
-                        sub
-                    });
-                }
-                blocks.push((Some(at), lines));
-                at += 1;
-            }
+        self.draw_head(f, head, &v.program, &metas);
+        // Airy: the border of a selected row's card is the blank row between two rows. When the
+        // screen is too short for that, the rows are tight and the selected one is lifted.
+        let build = |airy: bool| {
+            let mut blocks: Vec<Block> = vec![(None, vec![Self::head_rule(w, px)])];
             blocks.push((None, vec![Line::default()]));
+            let mut at = 0;
+            for s in &secs {
+                blocks.push((None, vec![Self::title_line(&s.title, w, px)]));
+                if s.rows.is_empty() {
+                    blocks.push((
+                        None,
+                        vec![Line::styled(
+                            format!(
+                                "{}{}",
+                                " ".repeat(px + 2),
+                                clip(s.empty, w.saturating_sub(2 * px + 2))
+                            ),
+                            th::FAINT.fg(),
+                        )],
+                    ));
+                    blocks.push((None, vec![Line::default()]));
+                    continue;
+                }
+                let inner = w.saturating_sub(2 * px + 2).max(6);
+                let cols = Cols::of(s, inner.saturating_sub(3));
+                let mut after_sel = false;
+                for r in &s.rows {
+                    let selected = at == sel;
+                    let (e, fill) = layout::card_tones(r.tone, true);
+                    let edge = (selected && airy).then_some(e);
+                    let fill = if selected { fill } else { Style::new() };
+                    let cell = layout::Cell {
+                        lead: px,
+                        inner,
+                        edge,
+                        fill,
+                    };
+                    let mut lines = vec![];
+                    if airy && selected {
+                        lines.push(cell.rule('╭', '╮'));
+                    } else if airy && !after_sel {
+                        lines.push(Line::default());
+                    }
+                    let mut body = Self::row_lines(r, s.kind, &cols, &cell);
+                    if selected && !airy {
+                        // The marker takes the place of the border column.
+                        body[0].spans[1] =
+                            Span::styled(icon(Icon::Select), th::ACCENT.fg().bold().patch(fill));
+                    }
+                    lines.extend(body);
+                    if airy && selected {
+                        lines.push(cell.rule('╰', '╯'));
+                    }
+                    after_sel = selected;
+                    blocks.push((Some(at), lines));
+                    at += 1;
+                }
+                if !(airy && after_sel) {
+                    blocks.push((None, vec![Line::default()]));
+                }
+            }
+            blocks
+        };
+        let mut blocks = build(true);
+        if blocks.iter().map(|b| b.1.len()).sum::<usize>() > body.height as usize {
+            blocks = build(false);
         }
         let (lines, hits) = window(blocks, sel, body.height as usize);
         // While the choices of a gate are open, the rows drawn are theirs (`orch_click`).
@@ -1304,14 +1559,14 @@ impl App {
             self.draw_pick(f, p, body);
             return &[
                 ("Enter", "answer"),
-                ("Esc", "cancel"),
                 ("↑↓", "choose"),
                 ("1-9", "answer"),
+                ("Esc", "cancel"),
             ];
         }
         match self.act_of(v) {
-            Some(Act::Gate(_)) => &[("Enter", "answer"), ("Esc", "programs"), ("↑↓", "select")],
-            _ => &[("Enter", "open"), ("Esc", "programs"), ("↑↓", "select")],
+            Some(Act::Gate(_)) => &[("Enter", "answer"), ("↑↓", "select"), ("Esc", "back")],
+            _ => &[("Enter", "open"), ("↑↓", "select"), ("Esc", "back")],
         }
     }
 
@@ -1385,13 +1640,20 @@ impl App {
         body: Rect,
     ) -> &'static [(&'static str, &'static str)] {
         let (w, px) = (body.width as usize, pad_x(body.width) as usize);
-        f.render_widget(bar("Orchestrate", "new program", w), head);
+        self.draw_head(f, head, "new program", &[vec![]]);
         let running: Vec<String> = self.programs().into_iter().map(|p| p.slug).collect();
         let probs = x.problems(&running);
-        let h = body.height as usize;
-        // From the roomiest to the tightest: the intro, the blank rows.
+        let h = body.height.saturating_sub(1) as usize;
+        // From the roomiest to the tightest: boxes and the intro, then plain rows.
         let mut built = None;
-        for cfg in [(true, true), (false, true), (false, false)] {
+        for cfg in [
+            (true, 2, false),
+            (true, 1, false),
+            (true, 0, false),
+            (false, 1, true),
+            (false, 0, true),
+            (false, 0, false),
+        ] {
             let b = self.form_lines(x, w, px, cfg, &probs);
             let fits = b.lines.len() <= h;
             built = Some(b);
@@ -1400,13 +1662,24 @@ impl App {
             }
         }
         let b = built.unwrap();
+        // The rule under the header is the first row of the body.
+        let area = Rect::new(
+            body.x,
+            body.y + 1,
+            body.width,
+            body.height.saturating_sub(1),
+        );
+        f.render_widget(
+            Self::head_rule(w, px),
+            Rect::new(body.x, body.y, body.width, 1),
+        );
         for (y, n, i) in &b.hits {
             if *y < h {
                 self.hit(
                     Rect::new(
-                        body.x,
-                        body.y + *y as u16,
-                        body.width,
+                        area.x,
+                        area.y + *y as u16,
+                        area.width,
                         (*n).min(h - *y) as u16,
                     ),
                     Hit::Orch(*i),
@@ -1415,32 +1688,36 @@ impl App {
         }
         if let Some((y, col)) = b.cursor.filter(|(y, _)| *y < h) {
             f.set_cursor_position((
-                (body.x + col.min(w.saturating_sub(1)) as u16).min(body.right().saturating_sub(1)),
-                body.y + y as u16,
+                (area.x + col.min(w.saturating_sub(1)) as u16).min(area.right().saturating_sub(1)),
+                area.y + y as u16,
             ));
         }
         let mut lines = b.lines;
         lines.truncate(h);
-        f.render_widget(Paragraph::new(lines), body);
+        f.render_widget(Paragraph::new(lines), area);
         &[
             ("Enter", "start"),
-            ("Esc", "back"),
             ("Tab", "next"),
             ("←→", "agent"),
+            ("Esc", "back"),
         ]
     }
 
-    /// The form as lines: (first line, line count, stop) per clickable area, and the cursor. A
-    /// field is its label and its value; the one with the focus has one line of help under it.
+    /// The form as lines: (first line, line count, stop) per clickable area, and the cursor.
+    /// `(boxed, intro, gaps)`: a field is a box (else one row) beside its label; `intro` 0 says
+    /// nothing, 1 a line, 2 the whole paragraph; `gaps` are the blank rows between plain rows. The
+    /// field with the focus has one line of help under it.
     fn form_lines(
         &self,
         x: &Form,
         w: usize,
         px: usize,
-        (intro, gaps): (bool, bool),
+        (boxed, intro, gaps): (bool, u8, bool),
         probs: &[Option<String>; 3],
     ) -> Built {
         let text_col = px + 2;
+        // The column of the boxes: the marker, the label and a blank after them.
+        let box_x = px + 2 + LABEL;
         let room = w.saturating_sub(text_col + px);
         let agent = |claude: bool| if claude { "claude" } else { "grok" };
         let mut b = Built::default();
@@ -1449,27 +1726,55 @@ impl App {
                 b.lines.push(Line::default());
             }
         };
-        // One dim line, the first of `tiers` that fits (the last one is clipped).
-        let note = |b: &mut Built, tiers: &[&str], role: th::Role| {
+        // One dim line at `col`, the first of `tiers` that fits (the last one is clipped).
+        let note = |b: &mut Built, col: usize, tiers: &[&str], role: th::Role| {
+            let room = w.saturating_sub(col + px);
             let tier = tiers
                 .iter()
                 .find(|t| t.width() <= room)
                 .unwrap_or(&tiers[tiers.len() - 1]);
             b.lines.push(Line::styled(
-                format!("{}{}", " ".repeat(text_col), clip(tier, room)),
+                format!("{}{}", " ".repeat(col), clip(tier, room)),
                 role.fg(),
             ));
         };
-        if intro {
-            note(
-                &mut b,
-                &[
-                    "A coordinator splits your task into units and starts a worker for each.",
-                    "A coordinator splits your task between workers.",
-                ],
-                th::SECONDARY,
-            );
-            b.lines.push(Line::default());
+        let whole = "A coordinator splits your task into units and starts a worker for each. \
+                     Workers report to its inbox; gates wait for you before anything ships.";
+        // The whole paragraph when it is at most three rows, else the first sentence's line.
+        // A readable measure: the paragraph stops at 88 columns however wide the screen.
+        let para = fold(whole, w.saturating_sub(2 * px).min(88));
+        let intro = if intro == 2 && para.len() > 3 {
+            1
+        } else {
+            intro
+        };
+        match intro {
+            2 => {
+                for l in fold(whole, w.saturating_sub(2 * px).min(88))
+                    .into_iter()
+                    .take(3)
+                {
+                    b.lines.push(Line::styled(
+                        format!("{}{l}", " ".repeat(px)),
+                        th::SECONDARY.fg(),
+                    ));
+                }
+                b.lines.push(Line::default());
+            }
+            1 => {
+                note(
+                    &mut b,
+                    px,
+                    &[
+                        "A coordinator splits your task into units and starts a worker for each.",
+                        "A coordinator splits your task between workers.",
+                        "A task, split between workers.",
+                    ],
+                    th::SECONDARY,
+                );
+                b.lines.push(Line::default());
+            }
+            _ => {}
         }
         type Field<'a> = (usize, &'a str, String, Option<&'a str>, [&'a str; 2]);
         let fields: [Field; 3] = [
@@ -1504,22 +1809,145 @@ impl App {
                 ],
             ),
         ];
-        for (i, label, value, placeholder, help) in fields {
+        // The marker and the label of a row of the form.
+        let label = |name: &str, on: bool, strong: bool| -> Vec<Span<'static>> {
+            let mark = if on {
+                Span::styled(icon(Icon::Select), th::ACCENT.fg().bold())
+            } else {
+                blanks(1)
+            };
+            let style = match (on, strong) {
+                (true, _) => th::TEXT.fg().bold(),
+                (false, true) => th::SECONDARY.fg().bold(),
+                (false, false) => th::MUTED.fg(),
+            };
+            vec![
+                blanks(px),
+                mark,
+                blanks(1),
+                Span::styled(format!("{name:<LABEL$}"), style),
+            ]
+        };
+        let problem = |b: &mut Built, col: usize, e: &str| {
+            let room = w.saturating_sub(col + px);
+            b.lines.push(Line::styled(
+                format!(
+                    "{}{} {}",
+                    " ".repeat(col),
+                    icon(Icon::Cross),
+                    clip(e, room.saturating_sub(2))
+                ),
+                th::ERROR.fg(),
+            ));
+        };
+        for (i, name, value, placeholder, help) in fields {
             let on = x.field == i;
             let start = b.lines.len();
-            let vroom = room.saturating_sub(LABEL);
-            let shown = tail(&value, vroom);
-            let val = match (value.is_empty(), placeholder) {
-                (true, Some(p)) => Span::styled(clip(p, vroom), th::FAINT.fg()),
-                _ => Span::styled(shown.clone(), th::TEXT.fg()),
-            };
-            let label_style = if on {
-                th::TEXT.fg().bold()
+            if boxed {
+                let bw = w.saturating_sub(box_x + px).max(6);
+                let vroom = bw.saturating_sub(4);
+                let shown = tail(&value, vroom);
+                let val: Vec<Span<'static>> = if i == 1 {
+                    // The choices: the one this program has between chevrons, the others dim.
+                    vec![
+                        Span::styled("‹ ", th::MUTED.fg()),
+                        Span::styled(agent(x.claude), th::TEXT.fg().bold()),
+                        Span::styled(" ›", th::MUTED.fg()),
+                        Span::styled("   claude · grok", th::MUTED.fg()),
+                    ]
+                } else if value.is_empty() {
+                    vec![Span::styled(
+                        clip(placeholder.unwrap_or_default(), vroom),
+                        th::FAINT.fg(),
+                    )]
+                } else {
+                    vec![Span::styled(shown.clone(), th::TEXT.fg())]
+                };
+                let edge = if on { th::MARK } else { th::BORDER_FOCUS }.fg();
+                self.boxed_field(&mut b, label(name, on, false), box_x, bw, edge, val);
+                if on && i != 1 {
+                    b.cursor = Some((start + 1, box_x + 2 + shown.width()));
+                }
             } else {
-                th::SECONDARY.fg().bold()
+                let vroom = room.saturating_sub(LABEL);
+                let shown = tail(&value, vroom);
+                let val = match (value.is_empty(), placeholder) {
+                    (true, Some(p)) => Span::styled(clip(p, vroom), th::FAINT.fg()),
+                    _ => Span::styled(shown.clone(), th::TEXT.fg()),
+                };
+                let label_style = if on {
+                    th::TEXT.fg().bold()
+                } else {
+                    th::SECONDARY.fg().bold()
+                };
+                b.lines.push(selectable(
+                    vec![Span::styled(format!("{name:<LABEL$}"), label_style), val],
+                    vec![],
+                    w,
+                    px,
+                    if on {
+                        RowState::Selected
+                    } else {
+                        RowState::Rest
+                    },
+                ));
+                if on && i != 1 {
+                    b.cursor = Some((start, text_col + LABEL + shown.width()));
+                }
+            }
+            let col = if boxed { box_x } else { text_col };
+            if on {
+                note(&mut b, col, &help, th::MUTED);
+            }
+            if let Some(e) = &probs[i] {
+                problem(&mut b, col, e);
+            }
+            b.hits.push((start, b.lines.len() - start, i));
+            gap(&mut b);
+        }
+        let folder = short_path(&self.cwd, w.saturating_sub(box_x + px + 4).max(4));
+        if boxed {
+            let bw = w.saturating_sub(box_x + px).max(6);
+            self.boxed_field(
+                &mut b,
+                label("Folder", false, false),
+                box_x,
+                bw,
+                th::BORDER_FOCUS.fg(),
+                vec![Span::styled(folder, th::TEXT.fg())],
+            );
+        } else {
+            b.lines.push(Line::from(vec![
+                blanks(text_col),
+                Span::styled(format!("{:<LABEL$}", "Folder"), th::MUTED.fg().bold()),
+                Span::styled(
+                    short_path(&self.cwd, room.saturating_sub(LABEL)),
+                    th::PATH.fg(),
+                ),
+            ]));
+        }
+        gap(&mut b);
+        let start = b.lines.len();
+        let on = x.field == 3;
+        if boxed {
+            let mut spans = vec![blanks(px), blanks(1), blanks(1), blanks(LABEL)];
+            if on {
+                spans[1] = Span::styled(icon(Icon::Select), th::ACCENT.fg().bold());
+            }
+            let (br, name) = if on {
+                (th::MARK.fg().bold(), th::TEXT.fg().bold())
+            } else {
+                (th::SECONDARY.fg(), th::SECONDARY.fg().bold())
             };
+            spans.extend([
+                Span::styled("[ ", br),
+                Span::styled("Start program", name),
+                Span::styled(" ]", br),
+            ]);
+            b.lines.push(Line::from(spans));
+        } else {
             b.lines.push(selectable(
-                vec![Span::styled(format!("{label:<LABEL$}"), label_style), val],
+                vec![Span::styled("Start program", th::TEXT.fg().bold())],
                 vec![],
                 w,
                 px,
@@ -1529,50 +1957,12 @@ impl App {
                     RowState::Rest
                 },
             ));
-            if on && i != 1 {
-                b.cursor = Some((start, text_col + LABEL + shown.width()));
-            }
-            if on {
-                note(&mut b, &help, th::MUTED);
-            }
-            if let Some(e) = &probs[i] {
-                b.lines.push(Line::styled(
-                    format!(
-                        "{}{} {}",
-                        " ".repeat(text_col),
-                        icon(Icon::Cross),
-                        clip(e, room.saturating_sub(2))
-                    ),
-                    th::ERROR.fg(),
-                ));
-            }
-            b.hits.push((start, b.lines.len() - start, i));
-            gap(&mut b);
         }
-        b.lines.push(Line::from(vec![
-            blanks(text_col),
-            Span::styled(format!("{:<LABEL$}", "Folder"), th::MUTED.fg().bold()),
-            Span::styled(
-                short_path(&self.cwd, room.saturating_sub(LABEL)),
-                th::PATH.fg(),
-            ),
-        ]));
-        gap(&mut b);
-        let start = b.lines.len();
-        b.lines.push(selectable(
-            vec![Span::styled("Start program", th::TEXT.fg().bold())],
-            vec![],
-            w,
-            px,
-            if x.field == 3 {
-                RowState::Selected
-            } else {
-                RowState::Rest
-            },
-        ));
-        if x.field == 3 {
+        let col = if boxed { box_x } else { text_col };
+        if on {
             note(
                 &mut b,
+                col,
                 &[
                     "Starts the coordinator, then shows the program running here.",
                     "Starts the coordinator.",
@@ -1581,18 +1971,40 @@ impl App {
             );
         }
         if let Some(r) = &x.refused {
-            b.lines.push(Line::styled(
-                format!(
-                    "{}{} {}",
-                    " ".repeat(text_col),
-                    icon(Icon::Cross),
-                    clip(r, room.saturating_sub(2))
-                ),
-                th::ERROR.fg(),
-            ));
+            problem(&mut b, col, r);
         }
         b.hits.push((start, b.lines.len() - start, 3));
         b
+    }
+
+    /// An input box of the form, three rows: `label` on its middle row, the frame in `edge`, `val`
+    /// inside it with a blank each side.
+    fn boxed_field(
+        &self,
+        b: &mut Built,
+        label: Vec<Span<'static>>,
+        box_x: usize,
+        bw: usize,
+        edge: ratatui::style::Style,
+        val: Vec<Span<'static>>,
+    ) {
+        let inner = bw.saturating_sub(2);
+        let top = |l: char, r: char| {
+            Line::from(vec![
+                blanks(box_x),
+                Span::styled(format!("{l}{}{r}", "─".repeat(inner)), edge),
+            ])
+        };
+        b.lines.push(top('╭', '╮'));
+        let val = layout::cut(val, inner.saturating_sub(2));
+        let used: usize = val.iter().map(Span::width).sum();
+        let mut mid = label;
+        mid.push(Span::styled("│ ", edge));
+        mid.extend(val);
+        mid.push(blanks(inner.saturating_sub(used + 2)));
+        mid.push(Span::styled(" │", edge));
+        b.lines.push(Line::from(mid));
+        b.lines.push(top('╰', '╯'));
     }
 }
 

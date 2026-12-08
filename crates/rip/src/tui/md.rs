@@ -350,18 +350,17 @@ impl Renderer {
                 super::mermaid::Shown::Code(h) => hint = h,
             }
         }
-        // One column of margin on each side (the left one a `│ ` gutter where there is no band);
-        // the right one is the `↩` of a token that had to be cut; the `[Copy]` button stops before
-        // it (`PAD_RIGHT`, as the time of a message does), so it sits in the column of every
+        // Two columns of margin on the left, as the design has them (a `│ ` gutter where there is no
+        // band), one on the right: the `↩` of a token that had to be cut; the `[Copy]` button stops
+        // before it (`PAD_RIGHT`, as the time of a message does), so it sits in the column of every
         // other right edge on a surface.
-        let lead = if gutter() { 2 } else { 1 };
-        let inner = self.avail().saturating_sub(lead + 1).max(1);
+        let inner = self.avail().saturating_sub(3).max(1);
         let bg = th::RAISED.bg_style();
         let left = || {
             if gutter() {
                 Span::styled("│ ", th::DIM.fg())
             } else {
-                Span::styled(" ", bg)
+                Span::styled("  ", bg)
             }
         };
         let row = |spans: Vec<Span<'static>>, cut: bool| {
@@ -378,7 +377,11 @@ impl Renderer {
         };
         // The header row: the language left, `[Copy]` right (a click copies the code).
         let button = inner > COPY.len() + 2;
-        let room = (inner + 1).saturating_sub(if button { COPY.len() + 2 } else { 0 });
+        let room = if button {
+            inner - COPY.len() - 1
+        } else {
+            inner + 1
+        };
         let label = clip_to(&c.lang, room);
         let mut head = vec![
             left(),

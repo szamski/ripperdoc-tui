@@ -1,12 +1,18 @@
-//! The thread sidebar: a column on the left of Home and the thread, the threads of this client the
-//! way a GUI app lists them (laid out after the user's Figma design: a `THREADS` label, each thread
-//! a glyph, its title and `agent · state time` under it, a thread that needs you as a card).
-//! `Ctrl+b` opens it (and gives it the keys), `Ctrl+b` again hides it.
+//! The thread sidebar: a column on the left of Home and the thread, laid out 1:1 after the user's
+//! Figma design (node `4:28`, "thread sidebar"): a muted `THREADS` label, then every thread of this
+//! client as one flat list, newest first with what works or waits for the user before the rest and a
+//! child indented under its parent. A thread is a state glyph and two lines, the title and
+//! `agent · state time`, with a blank line between rows. `Ctrl+b` opens it (and gives it the keys),
+//! `Ctrl+b` again hides it.
 //!
-//! What it lists: the family of the open thread (its parent, siblings and children, each child
-//! under its parent) and the other threads that are working or wait for the user. A thread shows its
-//! state (the spinner while it works), title, the agent and the time it has been at it (or since it
-//! last did anything). A click or Enter opens the thread; the header row of an
+//! The row that is selected is a card, the shape of the one the design gives the thread that needs
+//! you: a rounded box with its border in the colour of the thread's state (magenta when it needs
+//! you, yellow while it works, green when it is done, the strong line colour when it is quiet) on a
+//! faint tint of it. The open thread is that card; the keyboard cursor, while the sidebar has the
+//! keys, is the card with a stronger tint; the row under the pointer has a faint raised ground and no
+//! border. A thread that needs you and is not selected has only the magenta glyph and second line.
+//! A card's border takes the line between it and the row above and below it, so the rows do not
+//! move when the selection does. A click or Enter opens the thread; the header row of an
 //! orchestrate program opens its program view (`orch`). The wheel scrolls it.
 //!
 //! The data is the thread list the TUI already follows (`threads.subscribe`) and the activity ripd
@@ -17,38 +23,36 @@
 //! only `Ctrl+b` shows it, down to `MIN` columns), and not again for a thread it was closed on by
 //! hand.
 //!
-//! Ported from Grok Build (Apache-2.0) `xai-grok-pager/src/views/dashboard/{row.rs, row_title.rs,
-//! row_activity.rs, render.rs}`: a header with the count, sections that fold (`▾ Active 3 ───`, a
-//! click or Enter on one folds it), rows that are a state glyph, the title, the muted age at the
-//! right and, under the title, one dim line of what the agent is doing (only for a row that has
-//! something to say); the selected row is lifted across the width with a bar down its side, the one
-//! under the pointer is lifted less. A section lists `CAP` threads and folds the quiet ones beyond
-//! them under `N more` (Grok's idle overflow row, `render_idle_overflow`); what works, waits for
-//! the user or is on the way to the open thread is never folded. The tree and the toggle follow
-//! T3 Code's thread sidebar (`apps/web/src/components/Sidebar.tsx`: threads grouped under their
-//! parent, a toggle that hides the column).
+//! The overflow row ported from Grok Build (Apache-2.0) `xai-grok-pager/src/views/dashboard/
+//! render.rs` (`render_idle_overflow`): the list shows `CAP` threads and folds the quiet ones beyond
+//! them under `+ N more`; what works, waits for the user or is on the way to the open thread is
+//! never folded. The tree and the toggle follow T3 Code's thread sidebar
+//! (`apps/web/src/components/Sidebar.tsx`: threads grouped under their parent, a toggle that hides
+//! the column).
 
 use super::{
     App, Hit,
     chat::duration,
     icons::{self, Icon, icon},
-    layout::{self, RowState},
-    theme as th,
+    layout, theme as th,
     ui::{clip, hints, provider_name},
 };
 use ratatui::{
     Frame,
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Position, Rect},
+    style::Style,
     text::{Line, Span},
 };
 use rip_proto::{Role, State, Thread};
-use std::collections::{HashMap, HashSet};
-use unicode_width::UnicodeWidthStr;
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+};
 
 /// The widest the column is, and what the terminal must have for it to open by itself and, at
 /// all, for `Ctrl+b` to show it.
-const WIDTH: u16 = 30;
+const WIDTH: u16 = 32;
 pub(super) const WIDE: u16 = 100;
 pub(super) const MIN: u16 = 60;
 /// Longest parent chain followed (ripd allows 3 deep; this only stops a cycle).
@@ -68,22 +72,14 @@ const DONE_MS: i64 = 10 * 60_000;
 pub(super) enum Target {
     Thread(String),
     Program(String),
-    /// A section's header: folds it.
-    Section(&'static str),
-    /// A section's `N more` row: lists the rest, or folds it again.
-    More(&'static str),
+    /// The `+ N more` row: lists the rest, or folds it again.
+    More,
 }
 
 enum Row {
-    /// The header of the column, with the number of threads in it.
-    Head(usize),
-    Section {
-        key: &'static str,
-        label: &'static str,
-        count: usize,
-    },
+    /// The `THREADS` label.
+    Head,
     More {
-        key: &'static str,
         hidden: usize,
         open: bool,
     },
@@ -125,11 +121,10 @@ pub(super) struct Side {
     pub(super) progs: HashSet<String>,
     /// The threads (`""`: Home) it was hidden on by hand: no automatic opening there.
     pub(super) declined: HashSet<String>,
-    /// Sections folded by hand, and sections that list every thread; the section whose `N more`
-    /// row the cursor goes back to at the next draw (it was folded again).
-    pub(super) collapsed: HashSet<&'static str>,
-    pub(super) expanded: HashSet<&'static str>,
-    reseat: Option<&'static str>,
+    /// The list shows every thread; `reseat`: the cursor goes back to the `+ N more` row at the
+    /// next draw (the list was folded again).
+    pub(super) expanded: bool,
+    reseat: bool,
 }
 
 fn parent_of(t: &Thread) -> Option<&str> {
@@ -169,63 +164,47 @@ fn hollow() -> &'static str {
     }
 }
 
-/// A thread that waits for the user, drawn as a card: a box in the attention colour on its tint
-/// (`TINT`, no fill in the terminal theme), the glyph and the title in it, and under it `sub` in the
-/// colour of the box. The cursor makes the box heavy (`┏━┓`), the pointer lifts the tint
-/// (`TINT_HILITE`).
-fn card(
-    depth: usize,
+/// What the keys, the open thread and the pointer make of a row.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Look {
+    Rest,
+    /// The row under the pointer: a faint raised ground, no border.
+    Hover,
+    /// The open thread: the card.
+    Open,
+    /// The keyboard cursor: the card with a stronger tint.
+    Cursor,
+}
+
+/// A thread row: its two lines, and for a card the edges above and below them (they are the blank
+/// lines between rows, see `draw_side`).
+struct Block {
+    top: Option<Line<'static>>,
+    body: Vec<Line<'static>>,
+    bottom: Option<Line<'static>>,
+}
+
+/// A row that is not a thread (`+ N more`, a program): `left`, `right` flush against the end.
+fn flat(
+    left: Vec<Span<'static>>,
+    right: Vec<Span<'static>>,
     w: usize,
-    state: RowState,
-    glyph: Span<'static>,
-    title: Span<'static>,
-    sub: String,
-) -> Vec<Line<'static>> {
-    let color = th::ATTENTION;
-    // `TINT` is a tint of the colour (the band in the themes with none, no fill in `terminal`);
-    // the pointer lifts it.
-    let tint = if state == RowState::Rest {
-        th::TINT.bg_style()
-    } else {
-        th::TINT_HILITE.bg_style()
-    };
-    let (tl, h, tr, v, bl, br) = if state == RowState::Selected {
-        ('┏', '━', '┓', '┃', '┗', '┛')
-    } else {
-        ('╭', '─', '╮', '│', '╰', '╯')
-    };
-    let inner = w.saturating_sub(2 + depth * 2).max(6) - 2;
-    let edge = color.fg().patch(tint);
-    let lead = || Span::raw(" ".repeat(1 + depth * 2));
-    let rule = |l: char, r: char| {
-        Line::from(vec![
-            lead(),
-            Span::styled(format!("{l}{}{r}", h.to_string().repeat(inner)), edge),
-        ])
-    };
-    let row = |body: Vec<Span<'static>>| {
-        let used: usize = body.iter().map(Span::width).sum();
-        let mut spans = vec![lead(), Span::styled(v.to_string(), edge)];
-        spans.extend(body.into_iter().map(|mut s| {
-            s.style = s.style.patch(tint);
-            s
-        }));
-        spans.push(Span::styled(" ".repeat(inner.saturating_sub(used)), tint));
-        spans.push(Span::styled(v.to_string(), edge));
-        Line::from(spans)
-    };
-    // The glyph and its gap come first; one column stays free before the right edge.
-    let room = inner.saturating_sub(3);
-    let title = Span::styled(clip(&title.content, room), title.style);
-    vec![
-        rule(tl, tr),
-        row(vec![glyph, Span::raw(" "), title]),
-        row(vec![
-            Span::raw("  "),
-            Span::styled(clip(&sub, room), color.fg()),
-        ]),
-        rule(bl, br),
-    ]
+    look: Look,
+) -> Line<'static> {
+    let (l, r): (usize, usize) = (
+        left.iter().map(Span::width).sum(),
+        right.iter().map(Span::width).sum(),
+    );
+    let mut spans = left;
+    spans.push(Span::raw(" ".repeat(w.saturating_sub(l + r + 1))));
+    spans.extend(right);
+    spans.push(Span::raw(" "));
+    let line = Line::from(spans);
+    match look {
+        Look::Cursor | Look::Open => th::lift(line),
+        Look::Hover => th::hover(line),
+        Look::Rest => line,
+    }
 }
 
 impl App {
@@ -247,9 +226,17 @@ impl App {
                 .any(|k| working(k) || self.active_below(k, depth + 1))
     }
 
-    /// `t` and what is under it; `all`: the quiet ones too, else only those that work and the
-    /// parents of those.
-    fn walk(&self, t: &Thread, depth: usize, all: bool, rows: &mut Vec<Row>) {
+    /// The order of the list: what works or waits for the user (or has something under it that
+    /// does) first, then the rest, each the newest first.
+    fn rank(&self, t: &Thread) -> (bool, Reverse<i64>) {
+        (
+            !(working(t) || self.active_below(t, 0)),
+            Reverse(t.updated_at),
+        )
+    }
+
+    /// `t` and what is under it, each child under its parent.
+    fn walk(&self, t: &Thread, depth: usize, rows: &mut Vec<Row>) {
         rows.push(Row::Thread {
             id: t.id.clone(),
             depth,
@@ -257,23 +244,11 @@ impl App {
         if depth >= DEPTH {
             return;
         }
-        for k in self.kids_of(&t.id) {
-            if all || working(k) || self.active_below(k, depth + 1) {
-                self.walk(k, depth + 1, all, rows);
-            }
+        let mut kids = self.kids_of(&t.id);
+        kids.sort_by_key(|k| self.rank(k));
+        for k in kids {
+            self.walk(k, depth + 1, rows);
         }
-    }
-
-    fn tree_rows(&self, root: &Thread, all: bool, rows: &mut Vec<Row>) {
-        if let Role::Coordinator { program } = &root.role {
-            let ws = self.workers_of(program);
-            rows.push(Row::Prog {
-                slug: program.clone(),
-                working: ws.iter().filter(|w| w.state == State::Running).count(),
-                total: ws.len(),
-            });
-        }
-        self.walk(root, 0, all, rows);
     }
 
     /// The threads between the open one and the top of its family (the open one included).
@@ -291,28 +266,10 @@ impl App {
         out
     }
 
-    /// `items` (thread rows in tree order) as a section: its header, then the rows, the quiet ones
-    /// past `CAP` folded under `N more` unless the section was opened. Nothing is hidden that works,
-    /// waits for the user or is on the way to the open thread.
-    fn section(
-        &self,
-        rows: &mut Vec<Row>,
-        key: &'static str,
-        label: &'static str,
-        items: Vec<Row>,
-    ) {
-        let threads = items
-            .iter()
-            .filter(|r| matches!(r, Row::Thread { .. }))
-            .count();
-        rows.push(Row::Section {
-            key,
-            label,
-            count: threads,
-        });
-        if self.side.collapsed.contains(key) {
-            return;
-        }
+    /// `items` (thread rows in tree order), the quiet ones past `CAP` folded under `+ N more`
+    /// unless the list was opened. Nothing is hidden that works, waits for the user or is on the
+    /// way to the open thread.
+    fn fold(&self, rows: &mut Vec<Row>, items: Vec<Row>) {
         let chain = self.chain();
         let quiet = |id: &str| {
             self.threads
@@ -320,7 +277,7 @@ impl App {
                 .find(|t| t.id == id)
                 .is_some_and(|t| !(working(t) || chain.contains(id) || self.active_below(t, 0)))
         };
-        // The rows that fold when the section is not opened: the quiet ones past the cap.
+        // The rows that fold when the list is not opened: the quiet ones past the cap.
         let mut at = 0;
         let folds: Vec<bool> = items
             .iter()
@@ -333,7 +290,7 @@ impl App {
             })
             .collect();
         let hidden = folds.iter().filter(|f| **f).count();
-        let open = self.side.expanded.contains(key);
+        let open = self.side.expanded;
         let fold = !open && hidden >= MIN_FOLD;
         for (row, hide) in items.into_iter().zip(folds) {
             if !(fold && hide) {
@@ -341,10 +298,12 @@ impl App {
             }
         }
         if fold || (open && hidden >= MIN_FOLD) {
-            rows.push(Row::More { key, hidden, open });
+            rows.push(Row::More { hidden, open });
         }
     }
 
+    /// Every thread of this client, flat: the tops of the families in `rank` order, children
+    /// nested under their parent.
     fn side_rows(&self) -> Vec<Row> {
         let live: Vec<&Thread> = self
             .threads
@@ -352,39 +311,26 @@ impl App {
             .filter(|t| t.archived_at.is_none())
             .collect();
         let known = |id: &str| live.iter().any(|t| t.id == id);
-        // The top of the open thread's family.
-        let mut root = self
-            .current
-            .as_deref()
-            .and_then(|id| live.iter().copied().find(|t| t.id == id));
-        for _ in 0..DEPTH {
-            let up = root
-                .and_then(parent_of)
-                .and_then(|p| live.iter().copied().find(|t| t.id == p));
-            match up {
-                Some(p) => root = Some(p),
-                None => break,
+        let mut tops: Vec<&Thread> = live
+            .iter()
+            .copied()
+            .filter(|t| parent_of(t).is_none_or(|p| !known(p)))
+            .collect();
+        tops.sort_by_key(|t| self.rank(t));
+        let mut items = vec![];
+        for t in tops {
+            if let Role::Coordinator { program } = &t.role {
+                let ws = self.workers_of(program);
+                items.push(Row::Prog {
+                    slug: program.clone(),
+                    working: ws.iter().filter(|w| w.state == State::Running).count(),
+                    total: ws.len(),
+                });
             }
+            self.walk(t, 0, &mut items);
         }
-        let mut family = vec![];
-        if let Some(r) = root {
-            self.tree_rows(r, true, &mut family);
-        }
-        let mut others = vec![];
-        for t in &live {
-            let top = parent_of(t).is_none_or(|p| !known(p));
-            if top && root.is_none_or(|r| r.id != t.id) && (working(t) || self.active_below(t, 0)) {
-                self.tree_rows(t, false, &mut others);
-            }
-        }
-        let count = |rows: &[Row]| {
-            rows.iter()
-                .filter(|r| matches!(r, Row::Thread { .. }))
-                .count()
-        };
-        let (nf, no) = (count(&family), count(&others));
-        let mut rows = vec![Row::Head(nf + no)];
-        if nf + no == 0 {
+        let mut rows = vec![Row::Head];
+        if !items.iter().any(|r| matches!(r, Row::Thread { .. })) {
             rows.extend(
                 [
                     "No threads yet.",
@@ -396,14 +342,7 @@ impl App {
             );
             return rows;
         }
-        if nf > 0 {
-            self.section(&mut rows, "family", "Current", family);
-        }
-        if no > 0 {
-            self.section(&mut rows, "active", "Active", others);
-        } else if nf <= 2 {
-            rows.push(Row::Note("Nothing else is running."));
-        }
+        self.fold(&mut rows, items);
         rows
     }
 
@@ -533,28 +472,15 @@ impl App {
     }
 
     fn side_go(&mut self, t: Target) {
-        // A section folds, a `N more` row opens or closes: the cursor stays in the column.
-        match t {
-            Target::Section(key) => {
-                let s = &mut self.side;
-                if !s.collapsed.remove(key) {
-                    s.collapsed.insert(key);
-                }
-                return;
-            }
-            Target::More(key) => {
-                let s = &mut self.side;
-                if !s.expanded.remove(key) {
-                    s.expanded.insert(key);
-                } else {
-                    s.reseat = Some(key);
-                }
-                return;
-            }
-            _ => {}
+        // `+ N more` lists the rest or folds it again: the cursor stays in the column.
+        let s = &mut self.side;
+        if t == Target::More {
+            s.expanded = !s.expanded;
+            s.reseat = !s.expanded;
+            return;
         }
-        self.side.focus = false;
-        self.side.free = false;
+        s.focus = false;
+        s.free = false;
         match t {
             Target::Thread(id) => {
                 if self.current.as_deref() != Some(&id) {
@@ -562,7 +488,7 @@ impl App {
                 }
             }
             Target::Program(slug) => self.open_program(&slug),
-            Target::Section(_) | Target::More(_) => {}
+            Target::More => {}
         }
     }
 
@@ -592,15 +518,10 @@ impl App {
 
     /// The lines of a thread row, after the Figma design: a state glyph, the title, and under it
     /// `agent · state time` (`claude · running 1m12s`, `grok · needs you`, `claude · done`,
-    /// `claude · idle 2h`, `claude · on mikrus`). A thread that waits for the user is a card (see
-    /// `card`), the rest are two lines; a selected row has its bar on both.
-    fn thread_lines(
-        &self,
-        t: &Thread,
-        depth: usize,
-        w: usize,
-        state: RowState,
-    ) -> Vec<Line<'static>> {
+    /// `claude · idle 2h`, `claude · on mikrus`). The selected row (`look`) is a card in the colour
+    /// of its state, the pointer's row has a faint ground; a thread that needs you has its second
+    /// line in the attention colour whatever the look.
+    fn thread_lines(&self, t: &Thread, depth: usize, w: usize, look: Look) -> Block {
         let here = self.current.as_deref() == Some(&t.id);
         let host = self.host_of(&t.id).map(|i| self.peers[i].name.as_str());
         let since = self.ripd_now() - t.updated_at;
@@ -609,22 +530,33 @@ impl App {
         } else {
             "idle".into()
         };
-        let (glyph, what) = match t.state {
+        let (glyph, what, tone) = match t.state {
             State::Running => {
                 let time = self.act.get(&t.id).map(|a| duration(a.start.elapsed()));
                 (
                     self.dot(t.state),
                     format!("running {}", time.unwrap_or_default()),
+                    Some(th::RUNNING),
                 )
             }
-            State::AwaitingApproval => (self.dot(t.state), "needs you".to_string()),
-            State::Failed => (self.dot(t.state), "failed".to_string()),
+            State::AwaitingApproval => (
+                self.dot(t.state),
+                "needs you".to_string(),
+                Some(th::ATTENTION),
+            ),
+            State::Failed => (self.dot(t.state), "failed".to_string(), Some(th::ERROR)),
             State::Idle => match host {
-                Some(h) => (Span::styled(remote(), th::ACCENT.fg()), format!("on {h}")),
-                None if t.updated_at > 0 && since < DONE_MS => {
-                    (Span::styled(icon(Icon::Check), th::OK.fg()), "done".into())
-                }
-                None => (Span::styled(hollow(), th::MUTED.fg()), idle_for),
+                Some(h) => (
+                    Span::styled(remote(), th::ACCENT.fg()),
+                    format!("on {h}"),
+                    None,
+                ),
+                None if t.updated_at > 0 && since < DONE_MS => (
+                    Span::styled(icon(Icon::Check), th::OK.fg()),
+                    "done".into(),
+                    Some(th::OK),
+                ),
+                None => (Span::styled(hollow(), th::MUTED.fg()), idle_for, None),
             },
         };
         // A remote thread that is not quiet names its machine after the agent.
@@ -633,84 +565,60 @@ impl App {
             _ => String::new(),
         };
         let sub = format!("{}{at} · {}", provider_name(&t.provider), what.trim_end());
-        let title = Span::styled(
-            self.label(t),
-            if here {
-                th::TEXT.fg().bold()
-            } else {
-                th::TEXT.fg()
-            },
-        );
-        if t.state == State::AwaitingApproval {
-            return card(depth, w, state, glyph, title, sub);
+        let card = matches!(look, Look::Open | Look::Cursor);
+        let (edge, fill) = match look {
+            Look::Open | Look::Cursor => {
+                let (e, f) = layout::card_tones(tone, look == Look::Cursor);
+                (Some(e), f)
+            }
+            Look::Hover => (None, th::HOVER.bg_style()),
+            Look::Rest => (None, Style::new()),
+        };
+        let cell = layout::Cell::new(depth, w, edge, fill);
+        // The glyph, its gap and a column that stays free.
+        let room = cell.inner.saturating_sub(4);
+        // The open thread is bold while the cursor is elsewhere; its card says it otherwise.
+        let title = if here && look != Look::Open {
+            th::TEXT.fg().bold()
+        } else {
+            th::TEXT.fg()
+        };
+        let sub_color = if t.state == State::AwaitingApproval {
+            th::ATTENTION.fg()
+        } else {
+            th::MUTED.fg()
+        };
+        Block {
+            top: card.then(|| cell.rule('╭', '╮')),
+            body: vec![
+                cell.row(vec![
+                    Span::raw(" "),
+                    glyph,
+                    Span::raw(" "),
+                    Span::styled(clip(&self.label(t), room), title),
+                ]),
+                cell.row(vec![
+                    Span::raw("   "),
+                    Span::styled(clip(&sub, room), sub_color),
+                ]),
+            ],
+            bottom: card.then(|| cell.rule('╰', '╯')),
         }
-        let indent = || Span::raw("  ".repeat(depth));
-        vec![
-            layout::barred(
-                vec![indent(), glyph, Span::raw(" "), title],
-                vec![],
-                w,
-                1,
-                state,
-            ),
-            layout::barred(
-                vec![indent(), Span::raw("  "), Span::styled(sub, th::MUTED.fg())],
-                vec![],
-                w,
-                1,
-                state,
-            ),
-        ]
     }
 
     /// The row's look: the cursor while the sidebar has the keys, else the open thread; the
     /// pointer's row under both.
-    fn side_state(&self, i: usize, here: bool, pointer: Hit) -> RowState {
+    fn side_look(&self, i: usize, here: bool, pointer: Hit) -> Look {
         let s = &self.side;
-        if s.focus && s.sel == i || !s.focus && here {
-            RowState::Selected
+        if s.focus && s.sel == i {
+            Look::Cursor
+        } else if !s.focus && here {
+            Look::Open
         } else if self.hover == Some(pointer) {
-            RowState::Hover
+            Look::Hover
         } else {
-            RowState::Rest
+            Look::Rest
         }
-    }
-
-    /// `▾ Active 3 ───────`: the chevron and the label muted and bold, the count fainter, a rule to
-    /// the end. The cursor makes the label the accent, the pointer the text colour.
-    fn section_head(
-        &self,
-        i: usize,
-        key: &str,
-        label: &str,
-        count: usize,
-        w: usize,
-    ) -> Line<'static> {
-        let chevron = if self.side.collapsed.contains(key) {
-            Icon::Chevron
-        } else {
-            Icon::ChevronDown
-        };
-        let on = self.side.focus && self.side.sel == i;
-        let name = if on {
-            th::ACCENT.fg().bold()
-        } else if self.hover == Some(Hit::SideHead(i)) {
-            th::TEXT.fg().bold()
-        } else {
-            th::MUTED.fg().bold()
-        };
-        let used = 3 + label.width() + 1 + count.to_string().width() + 1;
-        Line::from(vec![
-            Span::raw(" "),
-            Span::styled(icon(chevron), th::MUTED.fg()),
-            Span::raw(" "),
-            Span::styled(label.to_string(), name),
-            Span::styled(format!(" {count}"), th::FAINT.fg()),
-            Span::styled(
-                format!(" {}", "─".repeat(w.saturating_sub(used + 1))),
-                th::BORDER.fg(),
-            ),
-        ])
     }
 
     pub(super) fn draw_side(&mut self, f: &mut Frame, rect: Rect) {
@@ -718,55 +626,59 @@ impl App {
         let w = rect.width.saturating_sub(1) as usize;
         let room = rect.height.saturating_sub(1) as usize;
         let mut drawn = Vec::with_capacity(rows.len());
-        // Each line with the row it belongs to (`FILL`: none, a gap between sections).
+        // Each line with the row it belongs to (`FILL`: none, a gap between rows).
         const FILL: usize = usize::MAX;
         let mut lines: Vec<(usize, Line<'static>)> = vec![];
         let mut here = None;
+        // The bottom edge of the card above: it is drawn on the line between that row and the next,
+        // so a card does not move what is around it.
+        let mut closing: Option<(usize, Line<'static>)> = None;
+        // The line between two rows: the card's closing edge, else a blank.
+        let gap =
+            |lines: &mut Vec<(usize, Line<'static>)>,
+             closing: &mut Option<(usize, Line<'static>)>| match closing.take() {
+                Some(c) => lines.push(c),
+                None => lines.push((FILL, Line::default())),
+            };
         for (i, row) in rows.iter().enumerate() {
+            if !matches!(row, Row::Head | Row::Thread { .. } | Row::Note(_)) {
+                gap(&mut lines, &mut closing);
+            }
             match row {
-                Row::Head(n) => {
-                    // The label of the Figma design: capitals, muted; the count stays quiet.
-                    let right = n.to_string();
-                    let gap = w.saturating_sub(1 + "THREADS".len() + right.len() + 1);
+                Row::Head => {
+                    // The label of the Figma design: capitals, muted.
                     lines.push((
                         i,
                         Line::from(vec![
                             Span::raw(" "),
                             Span::styled("THREADS", th::MUTED.fg()),
-                            Span::raw(" ".repeat(gap)),
-                            Span::styled(right, th::FAINT.fg()),
-                            Span::raw(" "),
                         ]),
                     ));
-                    lines.push((FILL, Line::default()));
                     drawn.push(None);
                 }
-                Row::Section { key, label, count } => {
-                    if lines.last().is_some_and(|(r, _)| *r != FILL) {
-                        lines.push((FILL, Line::default()));
-                    }
-                    lines.push((i, self.section_head(i, key, label, *count, w)));
-                    drawn.push(Some(Target::Section(key)));
-                }
-                Row::More { key, hidden, open } => {
-                    let state = self.side_state(i, false, Hit::SideHead(i));
-                    let (sign, text) = if *open {
-                        ("-", "show fewer".to_string())
+                Row::More { hidden, open } => {
+                    let look = self.side_look(i, false, Hit::SideHead(i));
+                    let text = if *open {
+                        "show fewer".to_string()
                     } else {
-                        ("+", format!("{hidden} more"))
+                        format!("{hidden} more")
                     };
                     let left = vec![
                         Span::raw(" "),
-                        Span::styled(sign, th::FAINT.fg()),
+                        Span::styled(if *open { "-" } else { "+" }, th::FAINT.fg()),
                         Span::raw(" "),
                         Span::styled(text, th::MUTED.fg()),
                     ];
-                    lines.push((i, layout::barred(left, vec![], w, 1, state)));
-                    drawn.push(Some(Target::More(key)));
+                    lines.push((i, flat(left, vec![], w, look)));
+                    drawn.push(Some(Target::More));
                 }
                 Row::Note(n) => {
+                    // The first note leaves a line under the label.
+                    if i == 1 {
+                        lines.push((FILL, Line::default()));
+                    }
                     let text = format!(" {n}");
-                    lines.push((i, Line::styled(super::ui::clip(&text, w), th::MUTED.fg())));
+                    lines.push((i, Line::styled(clip(&text, w), th::MUTED.fg())));
                     drawn.push(None);
                 }
                 Row::Prog {
@@ -774,15 +686,15 @@ impl App {
                     working,
                     total,
                 } => {
-                    let state = self.side_state(i, false, Hit::SideProg(i));
+                    let look = self.side_look(i, false, Hit::SideProg(i));
                     let left = vec![
                         Span::raw(" "),
                         Span::styled(icon(Icon::Subagent), th::ACCENT.fg()),
                         Span::raw(" "),
-                        Span::styled(slug.clone(), th::TEXT.fg().bold()),
+                        Span::styled(clip(slug, w.saturating_sub(9)), th::TEXT.fg().bold()),
                     ];
                     let right = Span::styled(format!("{working}/{total}"), th::MUTED.fg());
-                    lines.push((i, layout::barred(left, vec![right], w, 1, state)));
+                    lines.push((i, flat(left, vec![right], w, look)));
                     drawn.push(Some(Target::Program(slug.clone())));
                 }
                 Row::Thread { id, depth } => {
@@ -794,19 +706,29 @@ impl App {
                     if is_here {
                         here = Some(i);
                     }
-                    let state = self.side_state(i, is_here, Hit::Side(i));
-                    for l in self.thread_lines(t, *depth, w, state) {
-                        lines.push((i, l));
+                    let look = self.side_look(i, is_here, Hit::Side(i));
+                    let block = self.thread_lines(t, *depth, w, look);
+                    // The card's top edge is the line above it (after the card above's edge).
+                    match (block.top, closing.take()) {
+                        (Some(top), above) => {
+                            lines.extend(above);
+                            lines.push((i, top));
+                        }
+                        (None, above) => {
+                            closing = above;
+                            gap(&mut lines, &mut closing);
+                        }
                     }
-                    // One blank line between rows.
-                    lines.push((FILL, Line::default()));
+                    lines.extend(block.body.into_iter().map(|l| (i, l)));
+                    closing = block.bottom.map(|b| (i, b));
                     drawn.push(Some(Target::Thread(id.clone())));
                 }
             }
         }
-        // A section folded again: the cursor goes with its `N more` row.
-        if let Some(key) = self.side.reseat.take()
-            && let Some(at) = drawn.iter().position(|t| *t == Some(Target::More(key)))
+        lines.extend(closing.take());
+        // The list folded again: the cursor goes with its `+ N more` row.
+        if std::mem::take(&mut self.side.reseat)
+            && let Some(at) = drawn.iter().position(|t| *t == Some(Target::More))
         {
             self.side.sel = at;
         }
@@ -857,21 +779,19 @@ impl App {
             match drawn.get(row) {
                 Some(Some(Target::Thread(_))) => self.hit(at, Hit::Side(row)),
                 Some(Some(Target::Program(_))) => self.hit(at, Hit::SideProg(row)),
-                Some(Some(Target::Section(_) | Target::More(_))) => {
-                    self.hit(at, Hit::SideHead(row))
-                }
+                Some(Some(Target::More)) => self.hit(at, Hit::SideHead(row)),
                 _ => {}
             }
         }
-        // The footer grammar of the rest of the screen; the arrows go first when the column is narrow.
-        let items: &[(&str, &str)] = if self.side.focus {
-            &[("Enter", "open"), ("Esc", "back"), ("↑↓", "move")]
-        } else {
-            &[("Ctrl+b", "hide")]
-        };
-        let mut foot = hints(items, w.saturating_sub(2));
-        foot.spans.insert(0, Span::raw(" "));
-        f.render_widget(foot, Rect::new(x, rect.bottom() - 1, w as u16, 1));
+        // The design has nothing under the list; only while the column has the keys does it say which.
+        if self.side.focus {
+            let mut foot = hints(
+                &[("Enter", "open"), ("Esc", "back"), ("↑↓", "move")],
+                w.saturating_sub(2),
+            );
+            foot.spans.insert(0, Span::raw(" "));
+            f.render_widget(foot, Rect::new(x, rect.bottom() - 1, w as u16, 1));
+        }
         for y in rect.top()..rect.bottom() {
             f.render_widget(
                 Line::styled("│", th::BORDER.fg()),

@@ -1,5 +1,5 @@
 //! The blocks of the conversation: the user's message on a raised surface behind an accent bar, the
-//! thinking (live behind a dim bar, then a `Thought for 3.2s` band that opens on a click) and the
+//! thinking (live behind a dim bar, then a `Thought for 3s` band that opens on a click) and the
 //! line under a finished answer. Pure functions of their input: `chat` decides where they go, and
 //! the colours and spacing come from `theme` and `layout`.
 //!
@@ -10,9 +10,9 @@
 
 use super::{
     cards::OPEN,
-    chat::{IND, duration},
+    chat::duration,
     icons::{Icon, icon},
-    layout::{band_line, left_bar_block, pad_x, raised_block},
+    layout::{band_line, left_bar_block, raised_block},
     theme as th,
     ui::{clip, wrap},
 };
@@ -91,8 +91,8 @@ pub(super) fn system_block(text: &str, w: usize, open: bool) -> Vec<Line<'static
 }
 
 /// The report of a thread that ended a turn (ripd's `[ripd] thread ID (TITLE) finished:` message to
-/// its creator) as one row: `↳ ✓ Check the config notes · finished`, with `[open]` at the right end
-/// (the thread). One with a report to read is a band (`›` for `↳`) that opens on a click, the text
+/// its creator) as one row: `↳ ✓ Check the config notes · finished · reported`, with `[open]` at the right end
+/// (the thread), on the raised surface. One with a report to read is a band (`›` for `↳`) that opens on a click, the text
 /// behind a dim bar. `queued`: it has not been delivered yet, and there is nothing to open or fold.
 pub(super) fn report_rows(
     r: &ThreadReport,
@@ -120,9 +120,10 @@ pub(super) fn report_rows(
         t => t.to_string(),
     };
     let button = if queued { "" } else { OPEN };
-    let tail = if queued { " · queued" } else { "" };
-    // The row is `› ` or `↳ `, the glyph, the title, the verb and the button, with the title cut.
-    let fixed = 2 + 2 + 3 + verb.width() + tail.width() + button.width() + 1;
+    let tail = if queued { " · queued" } else { " · reported" };
+    // The row is a blank, `› ` or `↳ `, the glyph, the title, the verb, the tail and the button, a
+    // blank, with the title cut.
+    let fixed = 1 + 2 + 2 + 3 + verb.width() + tail.width() + button.width() + 1;
     let title = clip(&title, w.saturating_sub(fixed).max(4));
     let mut spans = vec![
         Span::styled(icon(glyph), color.fg()),
@@ -131,17 +132,20 @@ pub(super) fn report_rows(
         Span::styled(format!(" · {verb}{tail}"), th::MUTED.fg()),
     ];
     let used: usize = spans.iter().map(Span::width).sum();
-    let room = w.saturating_sub(2);
+    let room = w.saturating_sub(4);
     if !button.is_empty() && room > used + button.width() {
         spans.push(Span::raw(" ".repeat(room - used - button.width())));
         spans.push(Span::styled(button, th::FAINT.fg()));
     }
-    let mut out = vec![if fold {
-        band_line(spans, w, 0, open)
+    // Not the person's message (no bar), but a row of the raised surface as in the design.
+    let row = if fold {
+        band_line(spans, w, 1, open)
     } else {
-        spans.insert(0, Span::styled("↳ ", th::MUTED.fg()));
-        Line::from(spans)
-    }];
+        let mut all = vec![Span::raw(" "), Span::styled("↳ ", th::MUTED.fg())];
+        all.extend(spans);
+        Line::from(all)
+    };
+    let mut out = vec![row.style(th::RAISED.bg_style())];
     if fold && open {
         out.extend(thinking_body(body, w, usize::MAX));
     }
@@ -163,7 +167,7 @@ pub(super) fn reports_group(n: usize, failed: usize, w: usize, open: bool) -> Li
     if failed > 0 {
         spans.push(Span::styled(format!(" · {failed} failed"), th::ERROR.fg()));
     }
-    band_line(spans, w, 0, open)
+    band_line(spans, w, 1, open).style(th::RAISED.bg_style())
 }
 
 /// Is `text` (see `system_block`) long enough to be a band that opens?
@@ -172,9 +176,9 @@ pub(super) fn system_fold(text: &str) -> bool {
     t.starts_with(COORDINATOR_PROMPT) || t.starts_with(WORKER_PROMPT) || t.contains('\n')
 }
 
-/// The `┃` in the lead of every row of `lines` (a `raised_block`) in the colour of `bar`.
+/// The `▍` in the lead of every row of `lines` (a `raised_block`) in the colour of `bar`.
 fn colour_bar(lines: &mut [Line<'static>], pad: usize, bar: th::Role) {
-    let rail = icon(Icon::Rail);
+    let rail = icon(Icon::Mark);
     for l in lines {
         match l.spans.first() {
             Some(s) if s.content == rail => l.spans[0] = Span::styled(rail.clone(), bar.fg()),
@@ -188,9 +192,9 @@ fn colour_bar(lines: &mut [Line<'static>], pad: usize, bar: th::Role) {
     }
 }
 
-/// The user's message, `w` columns: a raised block with an accent bar, padding all round, the time
-/// muted at the right end of the first row (wide screens only) and attachments as chips under the
-/// text. A message that is not delivered yet has a dim bar and says so on its last row. `steer`: it
+/// The user's message, `w` columns: a raised block with an accent bar, padding left and right (no
+/// rows above or below the text: the design's block is one row of text) and attachments as chips
+/// under the text. A message that is not delivered yet has a dim bar and says so on its last row. `steer`: it
 /// cut a turn short (`↪` in front).
 // Ported from grok-build xai-grok-pager/src/scrollback/blocks/user.rs (Apache-2.0).
 pub(super) fn user_block(
@@ -199,23 +203,15 @@ pub(super) fn user_block(
     w: usize,
     steer: bool,
     delivery: Delivery,
-    at: Option<String>,
 ) -> Vec<Line<'static>> {
-    let pad = (pad_x(w as u16) as usize + 1).min(IND);
+    // The bar, a blank, the text (the design: 16 px in).
+    let pad = 2;
     let room = w.saturating_sub(2 * pad).max(1);
     let pending = delivery != Delivery::Sent;
-    let time = at.filter(|_| w >= 66 && !pending);
-    let reserve = time.as_ref().map_or(0, |t| t.width() + 2);
     let ink = if pending { th::SECONDARY } else { th::TEXT };
     let lead = if steer { "↪ " } else { "" };
     let mut rows = vec![];
-    wrap(
-        &mut rows,
-        text,
-        room.saturating_sub(reserve).max(1),
-        Style::new(),
-        lead,
-    );
+    wrap(&mut rows, text, room, Style::new(), lead);
     let mut body: Vec<Line<'static>> = vec![];
     for (i, r) in rows.into_iter().enumerate() {
         let r = r.to_string();
@@ -258,7 +254,7 @@ pub(super) fn user_block(
     if let Some((t, style)) = tag {
         body.push(Line::styled(clip(t, room), style));
     }
-    let mut lines = raised_block(body, w, pad, time.as_deref());
+    let mut lines = raised_block(body, w, pad);
     let bar = if delivery == Delivery::Queued {
         th::BAR
     } else {
@@ -268,10 +264,10 @@ pub(super) fn user_block(
     lines
 }
 
-/// `12.3s`, `2m05s`.
+/// `12s`, `2m05s`.
 fn thought_time(d: Duration) -> String {
     if d.as_secs() < 60 {
-        format!("{:.1}s", d.as_secs_f32())
+        format!("{:.0}s", d.as_secs_f32())
     } else {
         duration(d)
     }
@@ -296,7 +292,7 @@ fn thinking_body(text: &str, w: usize, last: usize) -> Vec<Line<'static>> {
     left_bar_block(body, None, w)
 }
 
-/// A thought that is over: `› Thought for 12.3s`, or opened (`▾`) with what of it was seen under
+/// A thought that is over: `› Thought for 12s`, or opened (`▾`) with what of it was seen under
 /// it. The band is the click target.
 // Ported from grok-build xai-grok-pager/src/scrollback/blocks/thinking.rs (Apache-2.0): the
 // collapsed header and the rail body.
@@ -316,7 +312,7 @@ pub(super) fn thought(t: &Thought, open: bool, w: usize) -> Vec<Line<'static>> {
     out
 }
 
-/// The thinking that goes on: `Thinking… 3.2s` and the last words of it behind a bar (the spinner
+/// The thinking that goes on: `Thinking… 3s` and the last words of it behind a bar (the spinner
 /// is the status line's).
 pub(super) fn thinking_live(text: &str, w: usize, spent: Duration) -> Vec<Line<'static>> {
     let mut out = vec![Line::from(vec![

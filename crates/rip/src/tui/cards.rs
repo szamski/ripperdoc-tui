@@ -224,8 +224,12 @@ pub(super) fn render(
     }
     match (c.run, c.rc) {
         _ if c.gone => meta.push(Span::styled(" · window closed", th::MUTED.fg())),
-        (Run::Failed, Some(n)) => meta.push(Span::styled(format!(" · exit {n}"), th::ERROR.fg())),
-        (Run::Failed, None) => meta.push(Span::styled(" · failed", th::ERROR.fg())),
+        (Run::Failed, rc) => {
+            meta.push(Span::styled(" · failed", th::ERROR.fg()));
+            if let Some(n) = rc {
+                meta.push(Span::styled(format!(" · exit {n}"), th::MUTED.fg()));
+            }
+        }
         _ => {}
     }
     let button = shown.map(|s| if s { CLOSE } else { OPEN });
@@ -239,7 +243,7 @@ pub(super) fn render(
     let ink = if c.run == Run::Ok {
         th::MUTED.fg()
     } else {
-        th::SECONDARY.fg().bold()
+        th::TEXT.fg()
     };
     let mut spans = lead;
     spans.push(Span::styled(cmd, ink));
@@ -260,6 +264,12 @@ pub(super) fn render(
     }
     let mut out = vec![band_line(spans, w, 0, open)];
     if open && !c.tail.is_empty() {
+        // What a failed command printed is read (secondary), what a running one prints goes by (muted).
+        let text = if c.run == Run::Failed {
+            th::SECONDARY
+        } else {
+            th::MUTED
+        };
         let rows: Vec<Line<'static>> = c
             .tail
             .iter()
@@ -273,7 +283,7 @@ pub(super) fn render(
             .map(|r| {
                 Line::styled(
                     clip(r.trim_end(), w.saturating_sub(2 + PAD_RIGHT as usize)),
-                    th::MUTED.fg(),
+                    text.fg(),
                 )
             })
             .collect();

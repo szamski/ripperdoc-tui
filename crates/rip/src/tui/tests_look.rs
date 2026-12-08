@@ -340,37 +340,36 @@ fn the_approval_card_at_45_and_120_columns_has_whole_row_options_and_one_picked_
         assert!(t.lines().all(|l| l.chars().count() <= w as usize), "{t}");
         for want in [
             "Bash wants to run  rm -rf target",
-            "1 Allow once",
-            "2 Always allow rm -rf target",
-            "3 Deny",
-            "4 Deny with reason",
+            "1 Yes",
+            "2 Always in this project",
+            "3 No",
+            "4 Tell it what to do",
         ] {
             assert!(t.contains(want), "{w}: lacks {want:?}\n{t}");
         }
         // The card is in a frame of the attention colour, a column of │ down its rows.
-        assert!(t.lines().filter(|l| l.contains('│')).count() >= 8, "{t}");
+        assert!(t.lines().filter(|l| l.contains('│')).count() >= 4, "{t}");
         // The first option is the picked one: bold (no fill in this theme, and never reversed),
         // and the others are not.
         let bold = |s: &str| cell_of(&buf, s).modifier.contains(Modifier::BOLD);
-        assert!(bold("Allow once") && !bold("Deny with reason"), "{t}");
-        assert!(
-            !cell_of(&buf, "Allow once")
-                .modifier
-                .contains(Modifier::REVERSED)
-        );
-        // Every option is tapped across the card, not on its words alone.
+        assert!(bold("1 Yes") && !bold("Tell it what to do"), "{t}");
+        assert!(!cell_of(&buf, "1 Yes").modifier.contains(Modifier::REVERSED));
+        // Every option is a target of its own, as wide as its words (`1 Yes`), one row high.
         let hits = a.hits.borrow();
-        for (name, want) in [
-            ("Allow", Hit::Allow),
-            ("Always", Hit::Always),
-            ("Deny", Hit::Deny),
-            ("Why", Hit::Why),
+        for (name, want, label) in [
+            ("Allow", Hit::Allow, "1 Yes"),
+            ("Always", Hit::Always, "2 Always in this project"),
+            ("Deny", Hit::Deny, "3 No"),
+            ("Why", Hit::Why, "4 Tell it what to do"),
         ] {
             let (r, _) = hits
                 .iter()
                 .find(|(_, h)| *h == want)
                 .unwrap_or_else(|| panic!("no {name} area"));
-            assert!(r.width >= w - 6 && r.height == 1, "{name} {w}: {r:?}");
+            assert!(
+                r.width as usize >= label.chars().count() && r.height == 1 && r.width < w - 6,
+                "{name} {w}: {r:?}"
+            );
         }
     }
 }
@@ -483,27 +482,21 @@ fn the_header_drops_whole_chips_as_the_screen_narrows() {
         let t = text(&th::scoped(th::Theme::Terminal, || draw(&mut a, w, 24)));
         let head = t.lines().next().unwrap();
         assert!(head.chars().count() <= w as usize, "{w}: {head:?}");
-        // A chip is there whole or not at all.
-        for (part, whole) in [
-            ("ctx", "23%"),
-            ("week", "week 18%"),
-            ("5h", "5h"),
-            ("↻", "↻1h12m"),
-        ] {
+        // A chip is there whole or not at all; of the windows only the most pressing one is, with
+        // no reset time.
+        assert!(
+            !head.contains("week") && !head.contains('↻'),
+            "{w}: {head:?}"
+        );
+        for (part, whole) in [("ctx", "23%"), ("5h", "5h 75%")] {
             assert!(
                 !head.contains(part) || head.contains(whole),
                 "{w}: {part} without {whole}: {head:?}"
             );
         }
-        if head.contains("5h") {
-            assert!(head.contains("75%"), "{w}: {head:?}");
-        }
-        if head.contains("week") {
-            assert!(head.contains("5h"), "week is the first to go: {head:?}");
-        }
         widest = widest.max(head.matches("·").count());
     }
-    // At 45 columns the context and the 5-hour percentage are what is left, and at 140 everything.
+    // At 45 columns the context and the 5-hour percentage are what is left; at 140 the same.
     let narrow = text(&th::scoped(th::Theme::Terminal, || draw(&mut a, 45, 24)));
     let head = narrow.lines().next().unwrap();
     assert!(
@@ -513,7 +506,7 @@ fn the_header_drops_whole_chips_as_the_screen_narrows() {
     let wide = text(&th::scoped(th::Theme::Terminal, || draw(&mut a, 140, 24)));
     let head = wide.lines().next().unwrap();
     assert!(
-        head.contains("ctx ▰▰▱▱▱▱▱▱▱▱ 23%") && head.contains("week 18%"),
+        head.contains("ctx ▰▰▱▱▱▱▱▱▱▱ 23%") && head.contains("5h 75%") && !head.contains("week"),
         "{head:?}"
     );
     assert!(widest >= 1);
@@ -530,8 +523,8 @@ fn settings_over_a_thread_name_the_theme_and_fit_both_widths() {
             "[x]",
             "Appearance",
             "Theme",
-            "ripperdoc ›",
-            "/ to search",
+            "‹ ripperdoc ›",
+            "↑↓:move",
         ] {
             assert!(t.contains(want), "{w}: lacks {want:?}\n{t}");
         }
@@ -570,27 +563,26 @@ fn the_ripperdoc_theme_paints_the_header_the_approval_card_and_the_prompt_like_t
     );
     assert_eq!((cell("▍rip").fg, cell("▍rip").bg), (mark, raised));
     assert_eq!(cell("1 needs you").fg, attn);
-    // The card: a frame of the attention colour on its tint, `◆` and the yellow keys.
-    let top = t.lines().position(|l| l.contains('╭')).unwrap();
-    let (x, _) = t
-        .lines()
-        .nth(top)
-        .unwrap()
-        .char_indices()
-        .find(|(_, c)| *c == '╭')
-        .unwrap();
-    let corner = &buf[(x as u16, top as u16)];
-    assert_eq!((corner.fg, corner.bg), (attn, tint), "{t}");
+    // The card: the left rail in the attention colour on the tint (the edges above and below it are
+    // the thin lines of the same colour on the ground), `◆` and the yellow keys.
+    let row = t.lines().position(|l| l.contains("◆ Bash")).unwrap();
+    let rail = t.lines().nth(row).unwrap().find('▏').unwrap();
+    let rail = t.lines().nth(row).unwrap()[..rail].chars().count() as u16;
+    let rail = &buf[(rail, row as u16)];
+    assert_eq!((rail.fg, rail.bg), (attn, tint), "{t}");
+    let top = t.lines().nth(row - 1).unwrap();
+    assert!(top.contains("▁▁▁▁"), "{t}");
+    assert!(t.lines().nth(row + 2).unwrap().contains("▔▔▔▔"), "{t}");
     assert_eq!(cell("◆ Bash").fg, attn);
     assert_eq!(cell("wants to run").fg, secondary);
-    let key = cell("1 Allow once");
+    let key = cell("1 Yes");
     assert_eq!(
         (key.fg, key.modifier.contains(Modifier::BOLD)),
         (mark, true)
     );
     // The prompt's `❯` is the accent; the person's message has the yellow bar.
     assert_eq!(cell("❯").fg, accent);
-    assert_eq!(cell("┃").fg, mark);
+    assert_eq!(cell("▍ ").fg, mark);
 }
 
 /// A theme that has no tint, no marker colour of its own or no attention colour gets the
@@ -652,7 +644,7 @@ fn the_ripperdoc_header_colours_the_context_the_window_and_the_estimate() {
     let t = text(&buf);
     let head = t.lines().next().unwrap();
     assert!(
-        head.contains("ctx ▰▰▰▰▱▱▱▱▱▱ 41%  5h 18% ↻") && head.contains("eco 0.30 Wh"),
+        head.contains("ctx ▰▰▰▰▱▱▱▱▱▱ 41%   5h 18%   eco 0.3 Wh") && !head.contains('↻'),
         "{head}"
     );
     let cell = |s: &str| cell_of(&buf, s);
@@ -660,5 +652,5 @@ fn the_ripperdoc_header_colours_the_context_the_window_and_the_estimate() {
     assert_eq!((cell("▰").fg, cell("▱").fg), (accent, bar));
     assert_eq!(cell("41%").fg, accent);
     assert_eq!((cell("5h").fg, cell("18%").fg), (muted, secondary));
-    assert_eq!((cell("eco").fg, cell("0.30 Wh").fg), (muted, ok));
+    assert_eq!((cell("eco").fg, cell("0.3 Wh").fg), (muted, ok));
 }

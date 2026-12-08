@@ -256,22 +256,20 @@ fn without_the_claude_adapter_there_are_two_options_and_other_keys_are_text() {
 }
 
 #[test]
-fn a_tap_on_an_option_row_answers_like_its_digit() {
+fn a_tap_on_an_option_answers_like_its_digit() {
     let (mut a, l) = app();
     let rx = serving(l, |_, _| json!({}));
     let id = "f100aa11-3";
     open(&mut a, id, State::AwaitingApproval);
     requests(&mut a, id, &["ls"]);
     let text = render(&mut a, 80, 24);
-    assert!(
-        text.contains("1 Allow once") && text.contains("3 Deny") && text.contains("1-4:answer"),
-        "{text}"
-    );
-    // The whole row is the target: the far right end of it answers too.
-    let row = text.lines().position(|l| l.contains("3 Deny")).unwrap();
+    assert!(text.contains("1 Yes") && text.contains("3 No"), "{text}");
+    // Each option is a target of its own: the tap on `3 No` answers it.
+    let row = text.lines().position(|l| l.contains("3 No")).unwrap();
+    let col = text.lines().nth(row).unwrap().find("3 No").unwrap();
     a.mouse_event(MouseEvent {
         kind: MouseEventKind::Down(MouseButton::Left),
-        column: 70,
+        column: col as u16 + 1,
         row: row as u16,
         modifiers: KeyModifiers::NONE,
     });
@@ -294,18 +292,21 @@ fn esc_stops_nothing_while_an_approval_waits() {
 }
 
 #[test]
-fn the_first_esc_expires_and_the_footer_says_esc_esc() {
+fn the_first_esc_expires_and_the_row_under_the_prompt_says_esc_again() {
     let (mut a, l) = app();
     let rx = serving(l, |_, _| json!({}));
     let id = "f200aa11-2";
     open(&mut a, id, State::Running);
-    assert!(foot(&mut a, 45, 20).contains("Esc Esc:stop"));
+    // The stop control is in the status row; no hint row under the prompt.
+    let text = render(&mut a, 45, 20);
+    assert!(text.contains("[esc] stop"), "{text}");
+    assert!(foot(&mut a, 45, 20).trim_start().starts_with('╰'));
     press(&mut a, KeyCode::Esc);
     assert!(foot(&mut a, 45, 20).contains("esc again to stop"));
-    // Too late: it is as if it had not been pressed, and the footer goes back.
+    // Too late: it is as if it had not been pressed, and the row goes away.
     a.armed = Some(Instant::now() - Duration::from_secs(2));
     assert!(a.expire() && a.armed.is_none());
-    assert!(foot(&mut a, 45, 20).contains("Esc Esc:stop"));
+    assert!(foot(&mut a, 45, 20).trim_start().starts_with('╰'));
     a.armed = Some(Instant::now() - Duration::from_secs(2));
     press(&mut a, KeyCode::Esc);
     assert!(
@@ -324,15 +325,12 @@ fn esc_walks_the_ladder_prompt_then_conversation_then_home() {
     turns(&mut a, id, 2);
     let text = render(&mut a, 80, 16);
     // The prompt has the keys: Esc goes to Home from here only once the conversation had them.
-    assert!(!a.browsing() && text.contains("Esc:browse"), "{text}");
+    assert!(!a.browsing() && text.contains("❯"), "{text}");
     press(&mut a, KeyCode::Esc);
     assert!(a.screen == Screen::Thread && a.browsing());
     assert_eq!(a.block_at, a.blocks.last().copied());
     let text = render(&mut a, 80, 16);
-    assert!(
-        text.contains("Esc:home") && text.contains("❯ message"),
-        "{text}"
-    );
+    assert!(text.contains("❯ message"), "{text}");
     // The conversation has the keys: Esc is Home.
     press(&mut a, KeyCode::Esc);
     assert!(a.screen == Screen::Home && a.block_at.is_none());
@@ -340,7 +338,6 @@ fn esc_walks_the_ladder_prompt_then_conversation_then_home() {
     // Text in the prompt: Esc is Home at once (the draft is kept).
     a.open_thread(id.into());
     typed(&mut a, "half");
-    assert!(foot(&mut a, 80, 16).contains("Esc:home"));
     press(&mut a, KeyCode::Esc);
     assert!(a.screen == Screen::Home);
 
@@ -480,7 +477,7 @@ fn the_arrows_walk_the_conversation_and_alt_h_finds_an_earlier_message() {
     assert_eq!(a.input, "");
     // The prompt is dim and has no cursor, and says so with its placeholder.
     let text = render(&mut a, 45, 16);
-    assert!(text.contains("❯ message"), "{text}");
+    assert!(text.contains("❯"), "{text}");
     let at = a.block_at;
     press(&mut a, KeyCode::Up);
     assert_ne!(a.block_at, at);
@@ -705,7 +702,7 @@ fn a_question_mark_on_an_empty_prompt_and_slash_help_open_the_keys() {
     for (w, h) in [(40, 20), (45, 24), (100, 30)] {
         let text = render(&mut a, w, h);
         assert!(
-            text.contains("Keys and commands")
+            text.contains("keys and commands")
                 && text.contains("[x]")
                 && text.contains("Conversation"),
             "{w}\n{text}"
@@ -1093,7 +1090,7 @@ fn brackets_jump_between_the_users_messages() {
     // view, again and again; `]` goes forward.
     // (The selected block is framed: the frame is not part of the row.)
     let first_row = |a: &mut App| {
-        let row = render(a, 45, 16).lines().nth(1).unwrap().to_string();
+        let row = render(a, 45, 16).lines().nth(2).unwrap().to_string();
         row.trim_matches(|c: char| c.is_whitespace() || "│┆┌┐└┘[]".contains(c))
             .to_string()
     };
@@ -1102,7 +1099,7 @@ fn brackets_jump_between_the_users_messages() {
         typed(&mut a, "[");
         seen.push(first_row(&mut a));
     }
-    assert_eq!(seen, ["┃ q11", "answer 10", "┃ q10", "answer 9"]);
+    assert_eq!(seen, ["answer 10", "▍ q10", "answer 9", "▍ q9"]);
     typed(&mut a, "]");
     assert_eq!(first_row(&mut a), seen[2]);
     // Past the last block it ends at the bottom.
@@ -1136,7 +1133,7 @@ fn with_several_approvals_the_brackets_pick_the_request_not_the_turn() {
 // ---- I15: footer follows the key handler --------------------------------------------------
 
 #[test]
-fn the_footer_follows_what_the_keys_do_now() {
+fn the_row_under_the_prompt_shows_the_keys_of_an_open_list_and_nothing_else() {
     let (mut a, _l) = app();
     let id = "fd00aa11-1";
     open(&mut a, id, State::Idle);
@@ -1148,18 +1145,18 @@ fn the_footer_follows_what_the_keys_do_now() {
         "{text}"
     );
     press(&mut a, KeyCode::Esc);
-    assert!(foot(&mut a, 45, 20).contains("Esc:home"));
+    // The list closed with its hints; the row under the prompt goes with them.
+    assert!(foot(&mut a, 45, 20).trim_start().starts_with('╰'));
     a.input.clear();
-    // An approval: the digits, not the old letters.
+    // An approval: the answers are in its card, no hint row under the prompt.
     requests(&mut a, id, &["ls", "pwd"]);
     a.threads[0].state = State::AwaitingApproval;
-    let text = foot(&mut a, 45, 20);
+    let text = render(&mut a, 80, 24);
+    assert!(text.contains("1 Yes") && !text.contains("Esc:"), "{text}");
     assert!(
-        text.contains("1-4:answer") && !text.contains("Esc:"),
+        text.lines().last().unwrap().trim_start().starts_with('╰'),
         "{text}"
     );
-    let text = foot(&mut a, 80, 24);
-    assert!(text.contains("[ ]:pick"), "{text}");
     // Home with the popup.
     a.go_home();
     typed(&mut a, "/");

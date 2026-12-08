@@ -75,26 +75,26 @@ fn a_click_selects_a_block_and_a_second_one_opens_it() {
     let (w, h) = (60, 20);
     let text = render(&mut a, w, h);
     let (x, y) = find(&text, "Ran 2 commands");
-    assert!(a.block_at.is_none() && cell(&text, 1, y) == ' ', "{text}");
+    assert!(a.block_at.is_none() && cell(&text, 2, y) == ' ', "{text}");
 
     // The first click: the band is selected and framed (corners on the empty rows around it, the
     // sides on its own row, in the margins), and nothing opens.
     click(&mut a, x, y);
     let text = render(&mut a, w, h);
     assert!(a.block_at.is_some() && !text.contains("✓ ls"), "{text}");
-    let right = w as usize - 2;
+    let right = w as usize - 3;
     assert_eq!(
-        (cell(&text, 1, y), cell(&text, right, y)),
+        (cell(&text, 2, y), cell(&text, right, y)),
         ('│', '│'),
         "{text}"
     );
     assert_eq!(
-        (cell(&text, 1, y - 1), cell(&text, right, y - 1)),
+        (cell(&text, 2, y - 1), cell(&text, right, y - 1)),
         ('┌', '┐'),
         "{text}"
     );
     assert_eq!(
-        (cell(&text, 1, y + 1), cell(&text, right, y + 1)),
+        (cell(&text, 2, y + 1), cell(&text, right, y + 1)),
         ('└', '┘'),
         "{text}"
     );
@@ -135,8 +135,8 @@ fn a_click_on_text_selects_its_message_and_enter_opens_a_selected_tool_line() {
     click(&mut a, x, y);
     let text = render(&mut a, w, h);
     assert!(a.block_at.is_some() && a.sel.is_none(), "{text}");
-    assert_eq!(cell(&text, 1, y), '│', "{text}");
-    assert_eq!(cell(&text, 1, y - 1), '┌', "{text}");
+    assert_eq!(cell(&text, 2, y), '│', "{text}");
+    assert_eq!(cell(&text, 2, y - 1), '┌', "{text}");
 
     // Enter on a selected tool line opens the output of its turn.
     let (x, y) = find(&text, "Edited");
@@ -261,7 +261,7 @@ fn the_pill_above_the_prompt_is_small_clickable_and_the_prompt_is_unfocused_whil
 /// The frame of the block at `y` (`n` rows), as (left, right) glyphs of the margins per row.
 fn frame(text: &str, w: usize, y: usize, n: usize) -> Vec<(char, char)> {
     (y..y + n)
-        .map(|r| (cell(text, 1, r), cell(text, w - 2, r)))
+        .map(|r| (cell(text, 2, r), cell(text, w - 3, r)))
         .collect()
 }
 
@@ -276,12 +276,12 @@ fn an_opened_band_is_framed_with_the_rows_it_opened() {
     click(&mut a, x, y);
     let text = render(&mut a, w, h);
     assert!(text.contains("✓ ls"), "{text}");
-    // The band and its two commands are one block: sides on all three rows, a corner on each of the
-    // empty rows around it.
+    // The band and its two commands (a blank row before each) are one block: sides on all five
+    // rows, a corner on each of the empty rows around it.
     let w = w as usize;
-    assert_eq!(frame(&text, w, y, 3), [('│', '│'); 3], "{text}");
+    assert_eq!(frame(&text, w, y, 5), [('│', '│'); 5], "{text}");
     assert_eq!(frame(&text, w, y - 1, 1), [('┌', '┐')], "{text}");
-    assert_eq!(frame(&text, w, y + 3, 1), [('└', '┘')], "{text}");
+    assert_eq!(frame(&text, w, y + 5, 1), [('└', '┘')], "{text}");
 }
 
 #[test]

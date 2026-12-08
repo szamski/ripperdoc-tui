@@ -20,24 +20,21 @@ fn rows(a: &mut App, w: u16, h: u16) -> Vec<String> {
 }
 
 #[test]
-fn the_hint_replaces_only_the_tip_row_at_every_width() {
+fn the_hint_has_a_row_of_its_own_at_every_width_and_home_has_no_tip() {
     let (mut a, _l) = app();
     for (w, h) in [(45, 30), (80, 24), (120, 40)] {
         a.hint = false;
         let plain = rows(&mut a, w, h);
-        a.hint = true;
-        let hinted = rows(&mut a, w, h);
-        let tip = a.home_geo(ratatui::layout::Rect::new(0, 0, w, h)).tip.y as usize;
         assert!(
-            plain[tip].contains("Tip: "),
+            !plain.join("\n").contains("Tip: ") && !plain.join("\n").contains("rip doctor"),
             "{w}x{h}\n{}",
             plain.join("\n")
         );
-        for (y, (p, q)) in plain.iter().zip(&hinted).enumerate() {
-            if y != tip {
-                assert_eq!(p, q, "{w}x{h} row {y} changed");
-            }
-        }
+        a.hint = true;
+        let hinted = rows(&mut a, w, h);
+        let geo = a.home_geo(ratatui::layout::Rect::new(0, 2, w, h - 2));
+        assert_eq!(geo.tip.height, 1, "{w}x{h}");
+        let tip = geo.tip.y as usize;
         let line = &hinted[tip];
         assert!(!line.contains("Tip: "), "{w}x{h}: {line}");
         assert!(line.contains("rip setup skill"), "{w}x{h}: {line}");
@@ -53,7 +50,7 @@ fn the_longest_wording_that_fits_is_used() {
     let (mut a, _l) = app();
     a.hint = true;
     let tip = |a: &mut App, w, h| {
-        let t = a.home_geo(ratatui::layout::Rect::new(0, 0, w, h)).tip.y as usize;
+        let t = a.home_geo(ratatui::layout::Rect::new(0, 2, w, h - 2)).tip.y as usize;
         rows(a, w, h)[t].trim().to_string()
     };
     let wide = tip(&mut a, 120, 40);

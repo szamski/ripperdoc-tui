@@ -5,7 +5,7 @@ use super::tests_feel::{app, ev, open, render, thread};
 use super::{
     Hit, Screen,
     keys::{self, Ctx, Flags},
-    layout::{INDENT, PAD_RIGHT, pad_x},
+    layout::{PAD_RIGHT, pad_x},
     ui::short_path,
 };
 use ratatui::layout::Position;
@@ -93,32 +93,29 @@ fn the_thread_screen_shares_one_grid() {
         a.events.insert(id.into(), turn(id));
         let text = render(&mut a, w, h);
         let rows = rows(&text);
-        let m = pad_x(w) as usize;
-        let content = m + INDENT as usize;
+        // The conversation sits 3 columns in from the sidebar's rule; the header keeps the page
+        // margin. Everything in it shares that one left edge: the bar, the bands, the answer, the
+        // prompt box.
+        let m = 3;
         let right = w as usize - m - 1;
         let msg = format!("{w}x{h}\n{text}");
-        // Left rail: header, the bar of a message, the prompt box, the footer.
-        assert_eq!(span(rows[0]).unwrap().0, m, "header {msg}");
-        let user = row_with(&rows, "┃  fix it");
-        assert_eq!(col_of(user, "┃"), m, "{msg}");
-        // The content column: the text of the message, and the chevron of every band.
-        assert_eq!(col_of(user, "fix it"), content, "{msg}");
+        assert_eq!(span(rows[0]).unwrap().0, pad_x(w) as usize, "header {msg}");
+        let user = row_with(&rows, "▍ fix it");
+        assert_eq!(col_of(user, "▍"), m, "{msg}");
+        // The text of the message follows its bar; bands and the answer are flush with the bar.
+        assert_eq!(col_of(user, "fix it"), m + 2, "{msg}");
         for band in ["› Thought for", "› Ran 2 commands"] {
-            assert_eq!(col_of(row_with(&rows, band), "›"), content, "{band} {msg}");
+            assert_eq!(col_of(row_with(&rows, band), "›"), m, "{band} {msg}");
         }
-        assert_eq!(
-            col_of(row_with(&rows, "all done"), "all done"),
-            content,
-            "{msg}"
-        );
+        assert_eq!(col_of(row_with(&rows, "all done"), "all done"), m, "{msg}");
         // Right rail: the prompt box; the time in the message ends one column inside the fill.
         let top = rows.iter().rposition(|r| r.contains('╭')).unwrap();
         assert_eq!(box_edges(rows[top]), (m, right), "prompt box {msg}");
-        assert_eq!(span(rows[rows.len() - 1]).unwrap().0, m, "footer {msg}");
+        // No row of hints under the box: it is the last row of the screen.
         assert_eq!(
-            span(user).unwrap().1,
-            right - PAD_RIGHT as usize,
-            "time {msg}"
+            span(rows[rows.len() - 1]).unwrap(),
+            (m, right),
+            "box end {msg}"
         );
     }
 }
@@ -133,9 +130,9 @@ fn home_shares_one_grid_with_its_prompt() {
         let right = w as usize - m - 1;
         let msg = format!("{w}x{h}\n{text}");
         assert_eq!(span(rows[0]).unwrap().0, m, "header {msg}");
-        // The card and the prompt box below it are the same width.
+        // The prompt box is the only one (nothing is framed above it) and spans the grid.
         let tops: Vec<usize> = (0..rows.len()).filter(|i| rows[*i].contains('╭')).collect();
-        assert_eq!(tops.len(), 2, "{msg}");
+        assert_eq!(tops.len(), 1, "{msg}");
         for t in tops {
             assert_eq!(box_edges(rows[t]), (m, right), "row {t} {msg}");
         }
@@ -204,7 +201,7 @@ fn home_lists_the_recent_threads_finished_ones_too_and_a_click_opens_one() {
     a.upsert(old);
     for (w, h) in SIZES {
         let text = render(&mut a, w, h);
-        assert!(text.contains("Recent"), "{w}x{h}\n{text}");
+        assert!(text.contains("RECENT THREADS"), "{w}x{h}\n{text}");
         for n in 1..=3 {
             assert!(
                 text.contains(&format!("thread c003aa11-{n}")),
@@ -229,7 +226,7 @@ fn home_lists_the_recent_threads_finished_ones_too_and_a_click_opens_one() {
     a.go_home();
     let text = render(&mut a, 45, 20);
     assert!(
-        text.contains("New thread") && !text.contains("Recent"),
+        text.contains("New thread") && !text.contains("RECENT"),
         "{text}"
     );
 }
@@ -334,7 +331,7 @@ fn a_folder_is_written_one_way_at_every_width() {
 }
 
 #[test]
-fn the_header_says_where_and_what_not_the_prompt_twice() {
+fn the_header_says_neither_the_folder_nor_the_title_and_the_prompt_is_once() {
     let (mut a, _l) = app();
     a.branch = Some("main".into());
     let id = "c005aa11-1";
@@ -355,14 +352,16 @@ fn the_header_says_where_and_what_not_the_prompt_twice() {
     for (w, h) in SIZES {
         let text = render(&mut a, w, h);
         let rows = rows(&text);
-        // Once, in the message; the header has the folder and the branch.
+        // Once, in the message; the header has the brand and the counts, nothing of the thread.
         assert_eq!(
             text.matches("why is the build slow").count(),
             1,
             "{w}x{h}\n{text}"
         );
         assert!(
-            rows[0].contains("main") && rows[0].contains("ripperdoc-tui"),
+            rows[0].trim_start().starts_with("▍rip")
+                && !rows[0].contains("main")
+                && !rows[0].contains("ripperdoc-tui"),
             "{}",
             rows[0]
         );
@@ -388,35 +387,35 @@ fn command_cards_and_ripd_bands_sit_on_the_same_grid_as_the_other_bands() {
                 at(
                     id,
                     3,
-                    EventKind::ToolCall,
-                    json!({"id": "t3", "name": "Bash", "input": {"command": "cargo test"}}),
+                    EventKind::AgentText,
+                    json!({"text": "all done\n\n```rust\nlet x = 1;\n```"}),
                 ),
+                // The last group of the thread: it still grows, so the failed card is shown.
                 at(
                     id,
                     4,
-                    EventKind::ToolResult,
-                    json!({"id": "t3", "content": "Exit code 2\nboom", "is_error": true}),
+                    EventKind::ToolCall,
+                    json!({"id": "t4", "name": "Bash", "input": {"command": "cargo test"}}),
                 ),
                 at(
                     id,
                     5,
-                    EventKind::AgentText,
-                    json!({"text": "all done\n\n```rust\nlet x = 1;\n```"}),
+                    EventKind::ToolResult,
+                    json!({"id": "t4", "content": "Exit code 2\nboom", "is_error": true}),
                 ),
             ],
         );
         let text = render(&mut a, w, h);
         let rows = rows(&text);
-        let content = pad_x(w) as usize + INDENT as usize;
+        let content = 3;
         let msg = format!("{w}x{h}\n{text}");
         let first = |needle: &str, glyph: &str| col_of(row_with(&rows, needle), glyph);
         // The chevron of the band ripd wrote and of a command card are the column of every band.
         assert_eq!(first("ripd · inbox", "›"), content, "{msg}");
         assert_eq!(first("cargo test", "⌄"), content, "{msg}");
-        // [Copy] and the time of a message end in the same column: one inside the right rail.
-        let right = w as usize - pad_x(w) as usize - 1 - PAD_RIGHT as usize;
+        // [Copy] ends one column inside the right rail.
+        let right = w as usize - content - 1 - PAD_RIGHT as usize;
         assert_eq!(span(row_with(&rows, "[Copy]")).unwrap().1, right, "{msg}");
-        assert_eq!(span(row_with(&rows, "fix it")).unwrap().1, right, "{msg}");
         // The output of the failed command hangs from the same column on its bar.
         assert_eq!(col_of(row_with(&rows, "boom"), "┃"), content, "{msg}");
     }

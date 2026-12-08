@@ -329,7 +329,7 @@ fn the_host_row_sends_thread_create_to_the_chosen_machine() {
     press(&mut a, KeyCode::Right);
     let layer = render(&mut a, 100, 30);
     assert!(
-        layer.contains("mini") && layer.contains("Dir") && layer.contains("On mini"),
+        layer.contains("mini") && layer.contains("Dir") && layer.contains("mini."),
         "{layer}"
     );
     press(&mut a, KeyCode::Enter);

@@ -135,7 +135,7 @@ this text), then `wait` (hold, ms). `within` is the seconds `when` and `until` m
 - `key`: `enter`, `esc`, `tab`, `shift+tab`, `space`, `backspace`, arrows, `pgup`, `f2`, a
   character, with `ctrl+`, `alt+` or `shift+` (`ctrl+s`, `alt+o`).
 - `click`: a named target of the screen. `allow`, `deny`, `stop`, `copy`, `fold`, `menu`, `tool`,
-  `queued`, `row`, `orch`, `side`, `side-section` (a header or a `N more` row of the sidebar), `panel`, `key:ID` ... (see `target_name` in `crates/rip/src/tui/auto.rs`).
+  `queued`, `row`, `orch`, `side`, `side-section` (the `+ N more` row of the sidebar), `panel`, `key:ID` ... (see `target_name` in `crates/rip/src/tui/auto.rs`).
   `fold:1` is the second one from the top. The click is a real mouse event at a cell the hit
   test confirms; on a `fold` or `tool` it is a double click (the first selects the block, the
   second opens it).

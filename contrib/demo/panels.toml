@@ -267,24 +267,14 @@ until = "thread_create"
 within = 90
 
 [[person]]
-caption = "Eleven child threads: the sidebar opens by itself; the working ones stay, the done ones past eight fold under `N more`"
+caption = "Eleven child threads: the sidebar opens by itself, a flat list; the working ones stay, the done ones past eight fold under `+ N more`"
 when = "Check the docs notes"
 wait = 3000
 
 [[person]]
-caption = "A click on `N more` lists the rest (and `show fewer` folds them again)"
-click = "side-section:1"
+caption = "A click on `+ N more` lists the rest (and `show fewer` folds them again)"
+click = "side-section"
 wait = 1500
-
-[[person]]
-caption = "A click on the header of a section folds it"
-click = "side-section"
-wait = 1200
-
-[[person]]
-caption = "And again opens it"
-click = "side-section"
-wait = 800
 
 [[person]]
 caption = "The card at the right: the agent that runs comes first; the finished ones are a group under their header, folded while there are many"

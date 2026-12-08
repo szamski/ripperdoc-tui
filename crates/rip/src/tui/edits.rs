@@ -177,8 +177,8 @@ pub(super) fn render(e: &Edit, flip: bool, all: bool, w: usize) -> Vec<Line<'sta
         .saturating_sub(2 + PAD_RIGHT as usize + verb.width() + stat.width() + more.width())
         .max(1);
     let spans = vec![
-        Span::styled(verb, th::SECONDARY.fg().bold()),
-        Span::styled(clip_left(&e.path, room), th::PATH.fg()),
+        Span::styled(verb, th::SECONDARY.fg()),
+        Span::styled(clip_left(&e.path, room), th::TEXT.fg()),
         Span::styled(more, th::MUTED.fg()),
         Span::styled(format!(" +{}", shown.add), th::OK.fg()),
         Span::styled(format!(" -{}", shown.del), th::ERROR.fg()),
@@ -190,14 +190,14 @@ pub(super) fn render(e: &Edit, flip: bool, all: bool, w: usize) -> Vec<Line<'sta
     }
     if take < total {
         out.push(Line::from(vec![
-            Span::raw("  "),
+            Span::raw("       "),
             Span::styled(
                 format!(
                     "⋯ {} more line{}",
                     total - take,
                     if total - take == 1 { "" } else { "s" }
                 ),
-                th::FAINT.fg().italic(),
+                th::MUTED.fg(),
             ),
         ]));
     }

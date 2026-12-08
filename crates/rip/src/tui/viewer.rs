@@ -4,9 +4,9 @@
 //! layer that lists things to act on (`/queue`, `/undo`, `/search`) is `lists`.
 
 use super::{
-    App, Hit, Overlay, STEP, lists, theme as th,
-    toolview::{self, Rows},
-    ui::{bar, clip, foot_hints, wrap},
+    App, Hit, Overlay, STEP, Screen, layout, lists, md, theme as th,
+    toolview::{self, Kind, Rows},
+    ui::{HEAD_MIN, clip, wrap},
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ratatui::{
@@ -24,6 +24,7 @@ use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+use unicode_width::UnicodeWidthStr;
 
 /// What a layer keeps of a tool's output, and what a copy sends (terminals cap an OSC 52).
 const MAX_OUT: usize = 20_000;
@@ -41,6 +42,13 @@ pub(super) struct Viewer {
     /// What the layer draws instead of `text` (which is then what `y` copies): the events of an
     /// agent's work, laid out by `toolview`, with the rows kept for the width they were made for.
     pub src: Option<Vec<Event>>,
+    /// The title row of the design: the label in the accent (`Agent`, `Tools`), what follows it,
+    /// and a muted tail (a layer without a label shows `title` alone).
+    pub label: &'static str,
+    pub sub: String,
+    pub meta: String,
+    /// What the rows of `src` are: how a call and the prompt are laid out.
+    pub kind: Kind,
     rich: Option<(usize, Rows)>,
     /// The folds the person opened (`toolview` keys), and whether `e` opened all of them.
     open: HashSet<String>,
@@ -57,6 +65,10 @@ impl Viewer {
             h: 10,
             note: String::new(),
             src: None,
+            label: "",
+            sub: String::new(),
+            meta: String::new(),
+            kind: Kind::Tools,
             rich: None,
             open: HashSet::new(),
             all: false,
@@ -273,6 +285,12 @@ impl App {
             return;
         }
         let mut v = Viewer::new(&format!("Tools · turn {}", turn.max(1)), text);
+        let calls = evs[from..to]
+            .iter()
+            .filter(|e| e.kind == EventKind::ToolCall)
+            .count();
+        (v.label, v.sub) = ("Tools", format!("· turn {}", turn.max(1)));
+        v.meta = format!("{calls} call{}", if calls == 1 { "" } else { "s" });
         // What the layer draws: the calls and results of the turn (a subagent's keep their parent).
         v.src = Some(
             evs[from..to]
@@ -322,31 +340,72 @@ impl App {
         };
     }
 
+    /// Where a view of a thread is drawn: under the header of the design (the brand, the counts,
+    /// the context) when it was opened from a thread, else the whole of `area`.
+    pub(super) fn view_split(&self, area: Rect) -> (Option<Rect>, Rect) {
+        if self.screen == Screen::Thread && self.current.is_some() && area.height >= HEAD_MIN {
+            (
+                Some(Rect::new(area.x, area.y, area.width, 1)),
+                Rect::new(area.x, area.y + 2, area.width, area.height - 2),
+            )
+        } else {
+            (None, area)
+        }
+    }
+
+    /// The header row and its rule, as `draw_base` draws them over the thread.
+    pub(super) fn view_head(&mut self, f: &mut Frame, head: Rect) {
+        if th::theme().has_surfaces() {
+            f.buffer_mut().set_style(head, th::RAISED.bg_style());
+        }
+        let pad = 2.min(head.width / 8);
+        let inner = Rect::new(head.x + pad, head.y, head.width.saturating_sub(2 * pad), 1);
+        f.render_widget(self.header(inner), inner);
+        f.render_widget(
+            Line::styled("─".repeat(head.width as usize), th::BORDER.fg()),
+            Rect::new(head.x, head.y + 1, head.width, 1),
+        );
+    }
+
     /// Both text and list layers are full screens with a title bar and a row of hints.
     pub(super) fn draw_pane(&mut self, f: &mut Frame) {
-        let area = f.area();
-        f.render_widget(Clear, area);
-        th::wash(f.buffer_mut(), area);
+        let full = f.area();
+        f.render_widget(Clear, full);
+        th::wash(f.buffer_mut(), full);
         self.pop = None;
-        self.view_h = area.height.saturating_sub(4) as usize;
-        let [head, body, foot] = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Fill(1),
-            Constraint::Length(1),
-        ])
-        .areas(area);
-        let w = area.width as usize;
+        self.view_h = full.height.saturating_sub(4) as usize;
         match self.overlay.take() {
             Some(Overlay::Viewer(mut v)) => {
-                let inner = w.saturating_sub(2);
+                // The header of the thread on top, then the title row with its rule, the text and
+                // the keys at the bottom, all inside the margin of the design.
+                let (top, area) = self.view_split(full);
+                if let Some(t) = top {
+                    self.view_head(f, t);
+                }
+                let m = margin(area.width);
+                let inside = Rect::new(
+                    area.x + m,
+                    area.y,
+                    area.width.saturating_sub(2 * m),
+                    area.height,
+                );
+                let [head, rule, body, foot] = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Length(1),
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                ])
+                .areas(inside);
+                self.view_h = body.height as usize;
+                let inner = body.width as usize;
                 let shown: Vec<Line> = if let Some(src) = &v.src {
                     if v.rich.as_ref().is_none_or(|(rw, _)| *rw != inner) {
-                        v.rich = Some((inner, toolview::rows(src, inner, &v.open, v.all)));
+                        v.rich = Some((inner, toolview::rows(src, inner, &v.open, v.all, v.kind)));
                     }
                     let rows = v.rich.as_ref().map_or(&[][..], |(_, r)| &r.lines[..]);
                     (v.total, v.h) = (rows.len(), body.height as usize);
                     v.top = v.top.min(v.max());
-                    // The fold rows in view are buttons.
+                    // The fold rows in view are buttons, and so is each `[Copy]`.
                     for (r, _) in v.rich.iter().flat_map(|(_, r)| &r.folds) {
                         if (v.top..v.top + v.h).contains(r) {
                             let at = Rect::new(body.x, body.y + (r - v.top) as u16, body.width, 1);
@@ -354,14 +413,30 @@ impl App {
                         }
                     }
                     let rows = v.rich.as_ref().map_or(&[][..], |(_, r)| &r.lines[..]);
+                    for (r, _) in v.rich.iter().flat_map(|(_, r)| &r.copies) {
+                        if (v.top..v.top + v.h).contains(r)
+                            && let Some(l) = rows.get(*r)
+                        {
+                            let mut x = 0;
+                            for s in &l.spans {
+                                if s.content == md::COPY {
+                                    let at = Rect::new(
+                                        body.x + x as u16,
+                                        body.y + (r - v.top) as u16,
+                                        s.width() as u16,
+                                        1,
+                                    );
+                                    self.hit(at, Hit::ViewFold(*r));
+                                    break;
+                                }
+                                x += s.width();
+                            }
+                        }
+                    }
                     rows.iter()
                         .skip(v.top)
                         .take(v.h)
-                        .map(|l| {
-                            let mut spans = vec![Span::raw(" ")];
-                            spans.extend(l.spans.iter().cloned());
-                            Line::from(spans).style(l.style)
-                        })
+                        .map(|l| Line::from(l.spans.clone()).style(l.style))
                         .collect()
                 } else {
                     let rows = rows_of(&v.text, inner);
@@ -376,35 +451,47 @@ impl App {
                             } else {
                                 th::TEXT.fg()
                             };
-                            Line::from(vec![Span::raw(" "), Span::styled(t, st)])
+                            Line::from(vec![Span::styled(t, st)])
                         })
                         .collect()
                 };
                 let right = format!("{}/{}", (v.top + v.h).min(v.total), v.total);
-                head_row(f, self, head, &v.title, &right);
+                f.render_widget(title_row(&v, &right, head.width as usize), head);
+                let close = Rect::new(head.right().saturating_sub(3), head.y, 3.min(head.width), 1);
+                self.hit(close, Hit::SettingsClose);
+                f.render_widget(
+                    Line::styled("─".repeat(rule.width as usize), th::BORDER.fg()),
+                    rule,
+                );
                 f.render_widget(Paragraph::new(shown), body);
                 let line = if v.note.is_empty() && v.src.is_some() {
-                    foot_hints(
+                    key_hints(
                         &[
                             ("Esc", "close"),
                             ("↑↓", "scroll"),
                             ("e", "unfold all"),
                             ("y", "copy"),
                         ],
-                        w,
+                        foot.width as usize,
                     )
                 } else if v.note.is_empty() {
-                    foot_hints(&[("Esc", "close"), ("↑↓", "scroll"), ("y", "copy")], w)
-                } else {
-                    Line::styled(
-                        format!(" {}", clip(&v.note, w.saturating_sub(1))),
-                        th::OK.fg(),
+                    key_hints(
+                        &[("Esc", "close"), ("↑↓", "scroll"), ("y", "copy")],
+                        foot.width as usize,
                     )
+                } else {
+                    Line::styled(clip(&v.note, foot.width as usize), th::OK.fg())
                 };
                 f.render_widget(line, foot);
                 self.overlay = Some(Overlay::Viewer(v));
             }
             Some(Overlay::Rows(r)) => {
+                let [head, body, foot] = Layout::vertical([
+                    Constraint::Length(1),
+                    Constraint::Fill(1),
+                    Constraint::Length(1),
+                ])
+                .areas(full);
                 let r = lists::draw(self, f, r, head, body, foot);
                 self.overlay = Some(Overlay::Rows(r));
             }
@@ -414,7 +501,21 @@ impl App {
 
     /// A click on a fold row of the layer.
     pub(super) fn view_fold(&mut self, row: usize) {
-        if let Some(Overlay::Viewer(v)) = &mut self.overlay {
+        // The `[Copy]` of a code block copies its code; any other row folds or opens.
+        let code = match &self.overlay {
+            Some(Overlay::Viewer(v)) => v
+                .rich
+                .as_ref()
+                .and_then(|(_, r)| r.copies.iter().find(|(i, _)| *i == row))
+                .map(|(_, c)| c.clone()),
+            _ => None,
+        };
+        if let Some(code) = code {
+            let n = self.copy_out(&code);
+            if let Some(Overlay::Viewer(v)) = &mut self.overlay {
+                v.note = format!("copied {n} line{}", if n == 1 { "" } else { "s" });
+            }
+        } else if let Some(Overlay::Viewer(v)) = &mut self.overlay {
             v.flip(row);
         }
     }
@@ -425,19 +526,61 @@ impl App {
     }
 }
 
-/// The title bar of a layer, with a `[×]` that closes it (a phone has no Esc under the thumb).
-pub(super) fn head_row(f: &mut Frame, app: &App, head: Rect, title: &str, right: &str) {
-    let w = head.width as usize;
-    f.render_widget(bar(title, right, w), head);
-    let x = head.right().saturating_sub(4);
-    f.render_widget(
-        Line::styled("[×]", th::MUTED.fg()),
-        Rect::new(x, head.y, 3.min(head.width), 1),
-    );
-    app.hits.borrow_mut().push((
-        Rect::new(x, head.y, 3.min(head.width), 1),
-        Hit::SettingsClose,
+/// Columns of margin on each side of a view (the design: 24 px).
+pub(super) fn margin(w: u16) -> u16 {
+    if w >= layout::NARROW { 3 } else { 1 }
+}
+
+/// `Esc:close │ ↑↓:scroll`: the key in the accent of the keys, what it does muted; as many leading
+/// items as fit in `w`.
+pub(super) fn key_hints(items: &[(&str, &str)], w: usize) -> Line<'static> {
+    let mut spans = vec![];
+    let mut used = 0;
+    for (i, (k, d)) in items.iter().enumerate() {
+        let sep = if i > 0 { " │ " } else { "" };
+        let need = sep.width() + k.width() + 1 + d.width();
+        if used + need > w {
+            break;
+        }
+        if i > 0 {
+            spans.push(Span::styled(sep, th::MUTED.fg()));
+        }
+        spans.push(Span::styled(k.to_string(), th::MARK.fg()));
+        spans.push(Span::styled(format!(":{d}"), th::MUTED.fg()));
+        used += need;
+    }
+    Line::from(spans)
+}
+
+/// The title row of a view in `w` columns: `Agent  Write up the audit   running · 12s` on the left
+/// (the label bold in the mark's colour), `30/30   [×]` on the right.
+fn title_row(v: &Viewer, right: &str, w: usize) -> Line<'static> {
+    let tail = format!("{right}   ");
+    let room = w.saturating_sub(tail.width() + 3 + 1);
+    let mut left = if v.label.is_empty() {
+        vec![Span::styled(clip(&v.title, room), th::TEXT.fg().bold())]
+    } else {
+        let sub = format!("  {}", v.sub);
+        let meta = if v.meta.is_empty() {
+            String::new()
+        } else {
+            format!("   {}", v.meta)
+        };
+        let sub = clip(&sub, room.saturating_sub(v.label.width()));
+        let meta = clip(&meta, room.saturating_sub(v.label.width() + sub.width()));
+        vec![
+            Span::styled(v.label, th::MARK.fg().bold()),
+            Span::styled(sub, th::TEXT.fg()),
+            Span::styled(meta, th::MUTED.fg()),
+        ]
+    };
+    let used: usize = left.iter().map(Span::width).sum();
+    left.push(Span::raw(
+        " ".repeat(w.saturating_sub(used + tail.width() + 3)),
     ));
+    left.push(Span::styled(tail, th::MUTED.fg()));
+    left.push(Span::styled("[×]", th::SECONDARY.fg()));
+    Line::from(left)
 }
 
 /// `text` as rows of `w` columns; each says whether its line is a heading.
