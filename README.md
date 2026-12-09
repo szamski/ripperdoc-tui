@@ -120,6 +120,7 @@ Full index: [docs/index.md](docs/index.md).
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports should include `rip doctor --json`.
+Questions and ideas go to [Discussions](https://github.com/szamski/ripperdoc-tui/discussions).
 
 ## License
 

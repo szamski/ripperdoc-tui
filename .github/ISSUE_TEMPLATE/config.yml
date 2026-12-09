@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Question or help with setup
+    url: https://github.com/szamski/ripperdoc-tui/discussions/categories/q-a
+    about: Ask in Discussions (Q&A). Include `rip doctor --json` if something does not start.
+  - name: Idea to discuss
+    url: https://github.com/szamski/ripperdoc-tui/discussions/categories/ideas
+    about: Not sure it is a feature request yet? Start in Discussions (Ideas).
+  - name: Security vulnerability
+    url: https://github.com/szamski/ripperdoc-tui/security/advisories/new
+    about: Report privately, see SECURITY.md. Please do not open a public issue.
