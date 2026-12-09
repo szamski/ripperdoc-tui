@@ -1040,6 +1040,32 @@ fn the_open_threads_subagents_are_listed_under_it_and_a_click_or_enter_opens_the
 }
 
 #[test]
+fn the_pointer_on_a_subagent_lifts_the_box_of_a_card_not_the_whole_column() {
+    let (mut a, _l) = with_agents();
+    let t = th::Theme::by_name("ripperdoc").unwrap();
+    render(&mut a, 120, 30);
+    a.hover = a.hit_named("side:1").map(|(_, h)| h);
+    let (buf, hover, bg) = th::scoped(t, || {
+        (
+            draw(&mut a, 120, 30),
+            th::HOVER.bg_color(),
+            th::BG.bg_color(),
+        )
+    });
+    let (r, _) = a.hit_named("side:1").unwrap();
+    assert!(text(&buf).contains("Map the query paths"));
+    assert_eq!(r.height, 4, "its two lines and the edge rows: {r:?}");
+    for y in r.top()..r.bottom() {
+        for x in [3, 8, 29] {
+            assert_eq!(buf[(x, y)].bg, hover, "{x},{y}");
+        }
+        for x in [0, 1, 2, 30, 31] {
+            assert_eq!(buf[(x, y)].bg, bg, "outside the box: {x},{y}");
+        }
+    }
+}
+
+#[test]
 fn the_subagent_list_is_bounded_and_a_new_subagent_opens_the_sidebar_once() {
     let (mut a, _l) = with_agents();
     let evs = a.events.get_mut(P).unwrap();

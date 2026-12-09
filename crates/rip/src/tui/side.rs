@@ -786,21 +786,28 @@ impl App {
                     drawn.push(Some(Target::Program(slug.clone())));
                 }
                 Row::Agent { id, sub, depth } => {
-                    // Like a thread row without a card: a blank line (or the open card's edge)
-                    // above it, the lines of the card's agent row indented under the thread.
-                    gap(&mut lines, &mut closing, None);
-                    let lead = 2 + 2 * depth;
-                    let st = match self.side_look(i, false, Hit::Side(i)) {
-                        Look::Cursor => RowState::Selected,
-                        Look::Hover => RowState::Hover,
-                        _ => RowState::Rest,
+                    // Drawn like a thread row, indented under its thread: the cursor's card, or
+                    // the pointer's ground, is a box of the card's size, edges included.
+                    let look = self.side_look(i, false, Hit::Side(i));
+                    let (edge, fill) = match look {
+                        Look::Cursor | Look::Open => {
+                            let (e, f) = layout::card_tones(None, true);
+                            (Some(e), f)
+                        }
+                        Look::Hover => (None, th::HOVER.bg_style()),
+                        Look::Rest => (None, Style::new()),
                     };
-                    for mut l in
-                        self.agent_row(sub, self.ripd_now(), w.saturating_sub(lead + 1), st)
-                    {
-                        l.spans.insert(0, Span::raw(" ".repeat(lead)));
-                        lines.push((i, l));
+                    let cell = layout::Cell::new(*depth, w, edge, fill);
+                    let edges = look != Look::Rest;
+                    gap(
+                        &mut lines,
+                        &mut closing,
+                        edges.then(|| (i, cell.rule(true))),
+                    );
+                    for l in self.agent_row(sub, self.ripd_now(), cell.inner, RowState::Rest) {
+                        lines.push((i, cell.row(l.spans)));
                     }
+                    closing = edges.then(|| (i, cell.rule(false)));
                     drawn.push(Some(Target::Agent(id.clone())));
                 }
                 Row::AgentMore { n, depth } => {
