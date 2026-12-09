@@ -80,6 +80,7 @@ pub(super) fn thread(id: &str, state: State, title: &str, updated_at: i64) -> Th
         updated_at,
         archived_at: None,
         created_by: None,
+        agents_running: 0,
     }
 }
 
@@ -1307,7 +1308,20 @@ const fn shot(name: &'static str, build: Build) -> Shot {
 /// The 18 screens of the Figma file, in its order.
 const SHOTS: [Shot; 18] = [
     shot("01-home", home),
-    shot("02-thread", || with_side(idle_conversation(140))),
+    shot("02-thread", || {
+        let (mut a, l) = with_side(idle_conversation(140));
+        // A thread whose background subagents still run: waiting, not done.
+        a.upsert(Thread {
+            agents_running: 2,
+            ..thread(
+                "e0000000-2",
+                State::Idle,
+                "check the docs for dead links",
+                NOW + 3_600_000 - 90_000,
+            )
+        });
+        (a, l)
+    }),
     shot("03-approval", design),
     shot("04-cards", || with_side(commands())),
     shot("05-card", card),

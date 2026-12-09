@@ -598,7 +598,7 @@ fn target_name(h: &Hit) -> Option<String> {
             Hit::AskOpt(_) => "ask-option",
             Hit::AskNext => "ask-next",
             Hit::AskSkip => "ask-skip",
-            Hit::Orch(_) => "orch",
+            Hit::Orch(_) | Hit::OrchRow(_) => "orch",
             Hit::Side(_) => "side",
             Hit::SideProg(_) => "side-program",
             Hit::SideHead(_) => "side-section",

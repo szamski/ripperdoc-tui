@@ -29,7 +29,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | Key | Values | Default | Read by | Meaning |
 | --- | --- | --- | --- | --- |
 | `tools` | `collapsed`, `open` | `collapsed` | TUI | tool calls and subagents as one line each, or in full (`Ctrl+t`) |
-| `anim` | `on`, `off` | `on` | TUI | the Home logo animation |
+| `anim` | `on`, `off` | `on` | TUI | the Home logo animation and the pulse of an approval or question card |
 | `color` | `auto`, `truecolor`, `256`, `16` | `auto` | TUI | colour depth for the fixed themes (every theme but `terminal`); `auto` reads `COLORTERM` |
 | `theme` | `ripperdoc`, `terminal`, `groknight`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`, `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk` | `ripperdoc` | TUI | see [Themes](#themes) |
 | `icons` | `unicode`, `nerd`, `ascii` | `unicode` | TUI | `nerd` needs a Nerd Font; `RIP_ICONS` overrides |

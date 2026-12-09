@@ -712,6 +712,11 @@ impl Hub {
         routines::init(&db)?;
         remote::init(&db)?;
         usage::init(&db)?;
+        // No agent process outlives the daemon, so no subagent is running (`set_agents`).
+        db.execute(
+            "UPDATE threads SET data = json_set(data, '$.agents_running', 0) WHERE json_extract(data, '$.agents_running') > 0",
+            [],
+        )?;
         let (wake, mut woken) = mpsc::unbounded_channel::<String>();
         let (snap, mut snaps) = mpsc::unbounded_channel::<(String, u64)>();
         let search = search::Index::open(&path.with_file_name("search.db"), &db);
@@ -1241,6 +1246,21 @@ impl Hub {
             return Ok(());
         }
         t.model = Some(model.into());
+        save(&db, &t)?;
+        let _ = self.changes.send(t);
+        Ok(())
+    }
+
+    /// How many subagents of `id` are running (see `Thread::agents_running`); stored with the
+    /// thread, so the list and every `threads.subscribe` message carry it, and announced like any
+    /// other change when it moves.
+    pub fn set_agents(&self, id: &str, n: u32) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        let mut t = load(&db, id)?;
+        if t.agents_running == n {
+            return Ok(());
+        }
+        t.agents_running = n;
         save(&db, &t)?;
         let _ = self.changes.send(t);
         Ok(())
@@ -1796,6 +1816,7 @@ impl Hub {
             updated_at: 0,
             archived_at: None,
             created_by: created_by.or(p.parent.filter(|c| life::remote_depth(c).is_some())),
+            agents_running: 0,
         };
         self.insert(&self.db.lock().unwrap(), &t)?;
         // A thread an agent makes keeps working in the creator's session.
@@ -2806,6 +2827,7 @@ impl Hub {
             updated_at: 0,
             archived_at: None,
             created_by: None,
+            agents_running: 0,
         };
         let resumable = t.provider_session.is_some();
         // Dated like the conversation, so the thread list shows when it was last active, not when
@@ -2933,6 +2955,7 @@ impl Hub {
             updated_at: 0,
             archived_at: None,
             created_by: None,
+            agents_running: 0,
         };
         let prompt = {
             let db = self.db.lock().unwrap();
@@ -3079,6 +3102,7 @@ impl Hub {
                 updated_at: 0,
                 archived_at: None,
                 created_by: None,
+                agents_running: 0,
             };
             orch::unit_insert(
                 &db,

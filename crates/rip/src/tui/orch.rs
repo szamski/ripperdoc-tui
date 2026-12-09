@@ -23,9 +23,12 @@
 //! rows carry a plain yellow dot.
 //!
 //! The rows are the sidebar's: a glyph, a name, one dim line under it, and the selected row a
-//! flush card in the colour of its state (`layout::Cell`). The card's edges are the blank rows
-//! between two rows, so selecting does not move anything; a screen too short for them draws the
-//! rows tight and lifts the selected one (`❯`). Workers and the inbox are columns.
+//! flush card in the colour of its state (`layout::Cell`). Two blank rows lie between two
+//! rows (and between a section's title and its first row); the card's edges are the one next to its
+//! own row, so selecting does not move anything and a blank row is left between the card and the
+//! text around it. The pointer's ground is the card's own box (`Hit::OrchRow`), never the margins or a selected
+//! card's edges. A screen too short for the blank rows draws the rows tight and lifts the selected
+//! one (`❯`). Workers and the inbox are columns.
 //!
 //! The view reads `unit_list`, `inbox_drain{peek}` and `gate_list` every two seconds; none of them
 //! changes anything (`status` would: it moves the "changed since last status" mark the coordinator
@@ -1417,7 +1420,8 @@ impl App {
             }
         }
         let mut lines = vec![cell.row(body)];
-        if !r.sub.is_empty() {
+        // A line with no text (a unit with no branch yet) is no line.
+        if r.sub.iter().any(|s| !s.content.is_empty()) {
             let mut sub = vec![blanks(3)];
             sub.extend(layout::cut(r.sub.clone(), avail));
             lines.push(cell.row(sub));
@@ -1477,8 +1481,9 @@ impl App {
             )]);
         }
         self.draw_head(f, head, &v.program, &metas);
-        // Airy: the border of a selected row's card is the blank row between two rows. When the
-        // screen is too short for that, the rows are tight and the selected one is lifted.
+        // Airy: the border of a selected row's card is the blank row next to it (two lie between
+        // rows). When the screen is too short for that, the rows are tight and the selected one is
+        // lifted.
         let build = |airy: bool| {
             let mut blocks: Vec<Block> = vec![(None, vec![Self::head_rule(w, px)])];
             blocks.push((None, vec![Line::default()]));
@@ -1502,41 +1507,54 @@ impl App {
                 }
                 let inner = w.saturating_sub(2 * px + 2).max(6);
                 let cols = Cols::of(s, inner.saturating_sub(3));
-                let mut after_sel = false;
+                // Between two rows (and a title and a row) are two blank rows; the card's
+                // edge takes the one next to its own row.
+                if airy {
+                    blocks.push((None, vec![Line::default()]));
+                }
                 for r in &s.rows {
                     let selected = at == sel;
+                    let hovered = self.hover == Some(Hit::OrchRow(at));
                     let (e, fill) = layout::card_tones(r.tone, true);
                     let edge = (selected && airy).then_some(e);
-                    let fill = if selected { fill } else { Style::new() };
+                    // The pointer's ground is the card's own box, never more.
+                    let fill = if selected {
+                        fill
+                    } else if hovered {
+                        th::HOVER.bg_style()
+                    } else {
+                        Style::new()
+                    };
                     let cell = layout::Cell {
                         lead: px,
                         inner,
                         edge,
                         fill,
                     };
-                    let mut lines = vec![];
-                    if airy && selected {
-                        lines.push(cell.rule(true));
-                    } else if airy && !after_sel {
-                        lines.push(Line::default());
-                    }
                     let mut body = Self::row_lines(r, s.kind, &cols, &cell);
                     if selected && !airy {
                         // The marker takes the place of the border column.
                         body[0].spans[1] =
                             Span::styled(icon(Icon::Select), th::ACCENT.fg().bold().patch(fill));
                     }
-                    lines.extend(body);
+                    let blank = (None, vec![Line::default()]);
                     if airy && selected {
+                        let mut lines = vec![cell.rule(true)];
+                        lines.extend(body);
                         lines.push(cell.rule(false));
+                        blocks.push((Some(at), lines));
+                    } else {
+                        if airy {
+                            blocks.push(blank.clone());
+                        }
+                        blocks.push((Some(at), body));
+                        if airy {
+                            blocks.push(blank);
+                        }
                     }
-                    after_sel = selected;
-                    blocks.push((Some(at), lines));
                     at += 1;
                 }
-                if !(airy && after_sel) {
-                    blocks.push((None, vec![Line::default()]));
-                }
+                blocks.push((None, vec![Line::default()]));
             }
             blocks
         };
@@ -1547,10 +1565,15 @@ impl App {
         let (lines, hits) = window(blocks, sel, body.height as usize);
         // While the choices of a gate are open, the rows drawn are theirs (`orch_click`).
         if v.pick.is_none() {
+            // A row answers over its card's box (the page margins are no part of it).
+            let (x, cw) = (
+                body.x + px as u16,
+                (w.saturating_sub(2 * px).max(6) + 2) as u16,
+            );
             for (y, n, i) in hits {
                 self.hit(
-                    Rect::new(body.x, body.y + y as u16, body.width, n as u16),
-                    Hit::Orch(i),
+                    Rect::new(x, body.y + y as u16, cw.min(body.width), n as u16),
+                    Hit::OrchRow(i),
                 );
             }
         }

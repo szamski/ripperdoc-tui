@@ -49,6 +49,7 @@ fn thread(id: &str, project: &str, title: &str, updated_at: i64) -> Thread {
         updated_at,
         archived_at: None,
         created_by: None,
+        agents_running: 0,
     }
 }
 

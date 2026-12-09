@@ -49,6 +49,7 @@ fn thread(id: &str, state: State) -> Thread {
         updated_at: 0,
         archived_at: None,
         created_by: None,
+        agents_running: 0,
     }
 }
 
@@ -636,4 +637,64 @@ fn the_settings_layer_has_the_notification_rows() {
     let (mut a, _l) = app();
     a.apply_setting("notify_done", "off");
     assert!(!notify::Cfg::read(&a.home).done);
+}
+
+/// The design's approval screen, drawn `t` seconds into the animation.
+fn pulse_frame(anim: bool, theme: super::theme::Theme, t: f32) -> ratatui::buffer::Buffer {
+    super::theme::scoped(theme, || {
+        let mut a = super::screens::design().0;
+        a.anim = anim;
+        a.t = t;
+        super::tests_look::draw(&mut a, 120, 40)
+    })
+}
+
+#[test]
+fn the_approval_card_pulses_on_a_two_second_cycle_and_only_when_animated() {
+    let find = |b: &ratatui::buffer::Buffer, sym: &str| {
+        let a = b.area;
+        (0..a.height)
+            .flat_map(|y| (0..a.width).map(move |x| (x, y)))
+            .find(|p| p.0 > 32 && b[*p].symbol() == sym)
+            .unwrap()
+    };
+    let rd = super::theme::Theme::Ripperdoc;
+    let peak = pulse_frame(true, rd, 0.0);
+    let corner = find(&peak, "🭽");
+    let inside = (corner.0 + 1, corner.1 + 1);
+    let trough = pulse_frame(true, rd, 1.0);
+    // The frame is the full colour at the peak and faded half into the ground at the trough; the
+    // tint is a little brighter at the peak.
+    assert_ne!(peak[corner].fg, trough[corner].fg);
+    assert_ne!(peak[inside].bg, trough[inside].bg);
+    // Two seconds a cycle.
+    assert_eq!(peak, pulse_frame(true, rd, 2.0));
+    let half = pulse_frame(true, rd, 0.5);
+    assert_ne!(half[corner].fg, peak[corner].fg);
+    assert_ne!(half[corner].fg, trough[corner].fg);
+    // Animations off, or the terminal theme: the clock does not matter.
+    assert_eq!(pulse_frame(false, rd, 0.0), pulse_frame(false, rd, 1.0));
+    assert_eq!(
+        pulse_frame(true, super::theme::Theme::Terminal, 0.0),
+        pulse_frame(true, super::theme::Theme::Terminal, 1.0)
+    );
+}
+
+#[test]
+fn the_clock_ticks_for_the_pulse_only_while_a_card_is_shown() {
+    super::theme::scoped(super::theme::Theme::Ripperdoc, || {
+        let mut a = super::screens::design().0;
+        a.anim = true;
+        assert!(a.pulsing());
+        a.anim = false;
+        assert!(!a.pulsing());
+        // No approval waiting (and Home): nothing to pulse.
+        let mut b = super::screens::design().0;
+        b.anim = true;
+        b.screen = Screen::Home;
+        assert!(!b.pulsing());
+        let mut c = app().0;
+        c.anim = true;
+        assert!(!c.pulsing());
+    });
 }

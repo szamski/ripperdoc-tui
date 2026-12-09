@@ -1070,9 +1070,25 @@ impl App {
                 .any(|t| t.id == id && t.state == State::Running)
     }
 
+    /// An approval or a question card is on screen and its frame pulses (`theme::pulse_at`): the
+    /// clock must tick, and only then. Not with animations off or in the `terminal` theme.
+    pub(super) fn pulsing(&self) -> bool {
+        self.anim
+            && self.screen == Screen::Thread
+            && th::theme() != th::Theme::Terminal
+            && self
+                .cur()
+                .is_some_and(|t| t.state == State::AwaitingApproval)
+            && !self.pending().is_empty()
+    }
+
     /// Something on the screen counts time or turns: the clock must tick.
     pub(super) fn spinning(&self) -> bool {
-        let running = || self.threads.iter().any(|t| t.state == State::Running);
+        let running = || {
+            self.threads
+                .iter()
+                .any(|t| t.state == State::Running || super::side::waits(t))
+        };
         match (&self.overlay, self.screen) {
             (Some(super::Overlay::Picker(_) | super::Overlay::Orch(_)), _)
             | (None, Screen::Home) => running(),

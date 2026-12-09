@@ -32,7 +32,7 @@ const COL_MAX: u16 = 44;
 const MENU_W: u16 = 40;
 /// Rows the screen above the prompt needs for the recent threads to take two rows each (the title
 /// and `agent · state time`, as in the design); below it they are one row each.
-const TWO_ROW_MIN: u16 = 22;
+const TWO_ROW_MIN: u16 = 25;
 const COL_GAP: u16 = 4;
 /// The widest the logo gets (`logo::pick` makes 116 columns of it from 120).
 const LOGO_W: u16 = 120;
@@ -310,6 +310,7 @@ impl App {
     }
 
     pub(super) fn draw_screen(&mut self, f: &mut Frame) {
+        th::set_pulse(self.pulsing().then(|| th::pulse_at(self.t)));
         self.hits.borrow_mut().clear();
         let all = f.area();
         th::wash(f.buffer_mut(), all);
@@ -488,8 +489,9 @@ impl App {
         let flat = (44..=45).contains(&area.width);
         let content_w = if flat { area.width } else { inset.width };
         let side = !flat && content_w >= COLS_MIN;
-        // Side by side the threads take two rows each (title, `agent · state time`) and a blank
-        // row before each, which a thread that needs you has as the top edge of its card.
+        // Side by side the threads take two rows each (title, `agent · state time`) and two blank
+        // rows before each; a thread that needs you has the one next to it as the top edge of its
+        // card and the one under it as the bottom edge, so a card keeps a blank row from its neighbours.
         let two_row = side && !self.recent().is_empty() && avail >= TWO_ROW_MIN;
         let nrec_side = if two_row {
             self.recent().len()
@@ -497,7 +499,7 @@ impl App {
             self.recent().len().min(usize::from(n) - 1)
         };
         let cols_h = if side {
-            1 + if two_row { 3 * nrec_side as u16 + 1 } else { n }
+            1 + if two_row { 4 * nrec_side as u16 + 1 } else { n }
         } else {
             n
         };
@@ -645,6 +647,7 @@ impl App {
                 (format!("running {}", time.unwrap_or_default()), None)
             }
             State::Failed => ("failed".to_string(), Some(th::ERROR)),
+            State::Idle if super::side::waits(t) => (super::side::waiting_for(t), None),
             State::Idle if t.updated_at > 0 && since < 600_000 => {
                 (format!("done {}", home_age(since)), None)
             }
@@ -654,7 +657,11 @@ impl App {
         let card = t.state == State::AwaitingApproval;
         let room = (r.width as usize).saturating_sub(4);
         let head = vec![
-            self.dot(t.state),
+            self.dot(if super::side::waits(t) {
+                State::Running
+            } else {
+                t.state
+            }),
             Span::raw(" "),
             Span::styled(clip(&self.label(t), room), th::TEXT.fg()),
         ];
@@ -698,7 +705,7 @@ impl App {
         let running = self
             .threads
             .iter()
-            .filter(|t| t.state == State::Running)
+            .filter(|t| t.state == State::Running || super::side::waits(t))
             .count();
         let mut busy: Vec<Chip> = vec![];
         // `1 needs you`, `2 need you`: click it for the list of those threads.
@@ -852,8 +859,9 @@ impl App {
                     self.draw_recent_two(f, t, *r, hovered);
                     continue;
                 }
-                let (_, glyph, color) = state_style(t.state);
-                let glyph = if t.state == State::Running {
+                let waits = super::side::waits(t);
+                let (_, glyph, color) = state_style(if waits { State::Running } else { t.state });
+                let glyph = if t.state == State::Running || waits {
                     self.spinner().to_string()
                 } else {
                     glyph
@@ -2324,7 +2332,7 @@ fn recent_rects(x: u16, y: u16, w: u16, n: usize, two: bool) -> (Rect, Vec<Rect>
     }
     let at = |i: u16| {
         if two {
-            Rect::new(x, y + 2 + 3 * i, w, 2)
+            Rect::new(x, y + 3 + 4 * i, w, 2)
         } else {
             Rect::new(x, y + 1 + i, w, 1)
         }

@@ -47,6 +47,7 @@ impl Hub {
             updated_at: 0,
             archived_at: None,
             created_by: None,
+            agents_running: 0,
         };
         let db = self.db.lock().unwrap();
         let tx = db.unchecked_transaction()?;

@@ -27,11 +27,25 @@ pub fn room(w: usize) -> usize {
 }
 
 /// The surface of a card of `color`: what needs the person is on its tint, the rest on the band.
+/// While the card pulses (`theme::pulse`) the surface is a little brighter at the peak.
 fn ground(color: th::Role) -> th::Role {
-    if color == th::ATTENTION {
-        th::TINT
+    let (base, up) = if color == th::ATTENTION {
+        (th::TINT, th::TINT_HILITE)
     } else {
-        th::BAND
+        (th::BAND, th::HILITE)
+    };
+    match th::pulse() {
+        Some(p) => base.blend(up, 0.3 * p),
+        None => base,
+    }
+}
+
+/// The colour of the frame: the card's own, or while it pulses between that and half of it faded
+/// into the ground.
+fn line(color: th::Role) -> th::Role {
+    match th::pulse() {
+        Some(p) => color.blend(th::BG, 0.5 * (1.0 - p)),
+        None => color,
     }
 }
 
@@ -48,7 +62,7 @@ fn lifted(color: th::Role) -> th::Role {
 /// frame hugs the surface (the design's 1 px border) instead of sitting in the middle of a cell
 /// (`layout::rail`, the frame of every tinted box).
 fn rail(color: th::Role) -> Span<'static> {
-    layout::rail(color.on(ground(color)), false)
+    layout::rail(line(color).on(ground(color)), false)
 }
 
 /// The empty row on top of a card (`frame` makes it the top edge).
@@ -116,14 +130,15 @@ pub fn option(
 pub fn frame(lines: Vec<Line<'static>>, w: usize, color: th::Role) -> Vec<Line<'static>> {
     let (ground, w) = (ground(color), w.max(2));
     // The top and bottom edges are the card's tint with a thin line at the top / bottom of the cell.
-    let edge =
-        |top| Line::from(layout::edge_row(color.on(ground), w, top)).style(th::TEXT.on(ground));
+    let edge = |top| {
+        Line::from(layout::edge_row(line(color).on(ground), w, top)).style(th::TEXT.on(ground))
+    };
     let mut out = vec![edge(true)];
     for mut l in lines.into_iter().skip(1) {
         let gap = (w - 1).saturating_sub(l.width());
         l.spans
             .push(Span::styled(" ".repeat(gap), th::TEXT.on(ground)));
-        l.spans.push(layout::rail(color.on(ground), true));
+        l.spans.push(layout::rail(line(color).on(ground), true));
         out.push(l);
     }
     out.push(edge(false));

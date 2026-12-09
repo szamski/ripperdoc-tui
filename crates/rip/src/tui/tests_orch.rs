@@ -321,7 +321,7 @@ fn enter_and_a_click_open_the_thread_of_a_row_and_the_arrows_move() {
     render(&mut a, 100, 30);
     assert!(
         a.hit_at(Position::new(5, row as u16))
-            .is_some_and(|h| matches!(h, Hit::Orch(_)))
+            .is_some_and(|h| matches!(h, Hit::OrchRow(_)))
     );
 }
 
@@ -658,7 +658,7 @@ fn the_form_is_boxed_fields_after_the_design() {
 #[test]
 fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
     let mut a = figma_program().0;
-    let text = render(&mut a, 120, 34);
+    let text = render(&mut a, 120, 46);
     for want in [
         "Orchestrate  release-checks  · 0 working · needs you: 1 gate",
         "[×]",
@@ -689,7 +689,7 @@ fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
     );
     let moved = {
         press(&mut a, KeyCode::Up);
-        render(&mut a, 120, 34)
+        render(&mut a, 120, 46)
     };
     let again = moved.lines().position(|l| l.contains("◆ ship")).unwrap();
     assert_eq!(
@@ -699,7 +699,7 @@ fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
     );
     // The card is magenta, as what needs the person is everywhere.
     let mut b = figma_program().0;
-    let buf = draw(&mut b, 120, 34);
+    let buf = draw(&mut b, 120, 46);
     assert_eq!(buf[(2, at as u16 - 1)].symbol(), "╭");
     let magenta = th::ATTENTION.blend(th::BG, 0.8).fg().fg;
     assert_eq!(Some(buf[(2, at as u16 - 1)].fg), magenta);
@@ -707,6 +707,58 @@ fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
     let (mut b, _l) = running_program();
     let text = render(&mut b, 100, 22);
     assert!(text.contains("Gates · 2") && !text.contains('╭'), "{text}");
+}
+
+/// The program view with the cursor on row `sel`, drawn in the design's theme with the pointer on
+/// `hover`.
+fn program_buf(sel: usize, hover: Option<usize>) -> (ratatui::buffer::Buffer, String) {
+    th::scoped(th::Theme::Ripperdoc, || {
+        let mut a = figma_program().0;
+        if let Some(Overlay::Orch(Orch::Program(v))) = &mut a.overlay {
+            v.sel = sel;
+        }
+        a.hover = hover.map(Hit::OrchRow);
+        let buf = draw(&mut a, 120, 46);
+        let t = super::tests_look::text(&buf);
+        (buf, t)
+    })
+}
+
+#[test]
+fn the_pointer_paints_a_row_inside_its_own_box_and_leaves_a_card_alone() {
+    // The coordinator is the card; the pointer on it changes nothing, edge rows and margins included.
+    let (plain, text) = program_buf(0, None);
+    let (over, _) = program_buf(0, Some(0));
+    assert_eq!(plain, over, "{text}");
+    // The card has a blank row between it and the section header above and the next one below.
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.contains("● coordinator"))
+        .unwrap();
+    let head = lines
+        .iter()
+        .position(|l| l.contains("Coordinator ──"))
+        .unwrap();
+    let workers = lines
+        .iter()
+        .position(|l| l.contains("Workers · 3"))
+        .unwrap();
+    assert!(at - head >= 3 && workers - at >= 4, "{text}");
+    // A row that is no card gets the pointer's ground over its box and not over the margins.
+    let (buf, text) = program_buf(0, Some(2));
+    let y = text.lines().position(|l| l.contains("✓ examples")).unwrap() as u16;
+    let (ground, hover) = th::scoped(th::Theme::Ripperdoc, || {
+        (th::BG.bg_color(), th::HOVER.bg_color())
+    });
+    assert_eq!(buf[(0, y)].bg, ground, "{text}");
+    assert_eq!(buf[(1, y)].bg, ground, "{text}");
+    assert_eq!(buf[(2, y)].bg, hover, "{text}");
+    assert_eq!(buf[(117, y)].bg, hover, "{text}");
+    assert_eq!(buf[(119, y)].bg, ground, "{text}");
+    // The blank rows around it stay ground.
+    assert_eq!(buf[(40, y - 1)].bg, ground, "{text}");
+    assert_eq!(buf[(40, y + 1)].bg, ground, "{text}");
 }
 
 /// The form and the program view as text and with ANSI colours in `$RIP_DUMP_DIR` (run with

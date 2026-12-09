@@ -2,7 +2,8 @@
 //! Figma design (node `4:28`, "thread sidebar"): a muted `THREADS` label, then every thread of this
 //! client as one flat list, newest first with what works or waits for the user before the rest and a
 //! child indented under its parent. A thread is a state glyph and two lines, the title and
-//! `agent · state time`, with a blank line between rows. Under the open thread its subagents are
+//! `agent · state time`, with two blank lines between rows (a thread that is idle while its
+//! background subagents run is not `done`: it spins and says `waiting · 2 agents`). Under the open thread its subagents are
 //! listed the same way, indented like a child (a spinner, check or cross, the task, and under it
 //! `running · 1m12s`; the same rows and data as the right card, `panel::agents`), running first, at
 //! most `panel::SHOWN` and a muted `+ N more` for the rest (the card has them all). Subagents are
@@ -16,8 +17,9 @@
 //! faint tint of it. The open thread is that card; the keyboard cursor, while the sidebar has the
 //! keys, is the card with a stronger tint; the row under the pointer has a faint raised ground and no
 //! border. A thread that needs you and is not selected has only the magenta glyph and second line.
-//! A card's border takes the line between it and the row above and below it, so the rows do not
-//! move when the selection does. A click or Enter opens the thread; the header row of an
+//! A card's edges take the blank line next to its own row (the first of the two below it, the
+//! second above it), so the rows do not move when the selection does and one full blank line is
+//! left between the card and its neighbours. A click or Enter opens the thread; the header row of an
 //! orchestrate program opens its program view (`orch`). The wheel scrolls it.
 //!
 //! The data is the thread list the TUI already follows (`threads.subscribe`) and the activity ripd
@@ -155,8 +157,19 @@ fn parent_of(t: &Thread) -> Option<&str> {
     }
 }
 
+/// An idle thread whose subagents still run in the background: not `done`, it waits for them.
+pub(super) fn waits(t: &Thread) -> bool {
+    t.state == State::Idle && t.agents_running > 0
+}
+
+/// `waiting · 2 agents`: what a thread that `waits` says it does.
+pub(super) fn waiting_for(t: &Thread) -> String {
+    let n = t.agents_running;
+    format!("waiting · {n} agent{}", if n == 1 { "" } else { "s" })
+}
+
 fn working(t: &Thread) -> bool {
-    matches!(t.state, State::Running | State::AwaitingApproval)
+    matches!(t.state, State::Running | State::AwaitingApproval) || waits(t)
 }
 
 /// `now`, `12m`, `3h`, `2d`: the age of a quiet thread.
@@ -406,7 +419,11 @@ impl App {
     pub(super) fn side_spins(&self) -> bool {
         let agents = self.panel.running_agents(self.current.as_deref());
         self.side.rect.width > 0
-            && (agents || self.threads.iter().any(|t| t.state == State::Running))
+            && (agents
+                || self
+                    .threads
+                    .iter()
+                    .any(|t| t.state == State::Running || waits(t)))
     }
 
     /// Ctrl+b: show it (the keys go to it), or hide it. Hiding it by hand is final for the thread
@@ -569,7 +586,7 @@ impl App {
 
     /// The lines of a thread row, after the Figma design: a state glyph, the title, and under it
     /// `agent · state time` (`claude · running 1m12s`, `grok · needs you`, `claude · done`,
-    /// `claude · idle 2h`, `claude · on vps`). The selected row (`look`) is a card in the colour
+    /// `claude · idle 2h`, `claude · on vps`, `claude · waiting · 2 agents`). The selected row (`look`) is a card in the colour
     /// of its state, the pointer's row has a faint ground; a thread that needs you has its second
     /// line in the attention colour whatever the look.
     fn thread_lines(&self, t: &Thread, depth: usize, w: usize, look: Look) -> Block {
@@ -596,6 +613,9 @@ impl App {
                 Some(th::ATTENTION),
             ),
             State::Failed => (self.dot(t.state), "failed".to_string(), Some(th::ERROR)),
+            State::Idle if waits(t) => {
+                (self.dot(State::Running), waiting_for(t), Some(th::RUNNING))
+            }
             State::Idle => match host {
                 Some(h) => (
                     Span::styled(remote(), th::ACCENT.fg()),
@@ -612,7 +632,7 @@ impl App {
         };
         // A remote thread that is not quiet names its machine after the agent.
         let at = match host {
-            Some(h) if t.state != State::Idle => format!("@{h}"),
+            Some(h) if t.state != State::Idle || waits(t) => format!("@{h}"),
             _ => String::new(),
         };
         let sub = format!("{}{at} · {}", provider_name(&t.provider), what.trim_end());
@@ -628,6 +648,12 @@ impl App {
         let cell = layout::Cell::new(depth, w, edge, fill);
         // The glyph, its gap and a column that stays free.
         let room = cell.inner.saturating_sub(4);
+        // `claude · waiting · 2 agents` does not fit a column of 24: without the agent's name.
+        let sub = if waits(t) && sub.chars().count() > room {
+            what.clone()
+        } else {
+            sub
+        };
         // The open thread is bold while the cursor is elsewhere; its card says it otherwise.
         let title = if here && look != Look::Open {
             th::TEXT.fg().bold()
@@ -682,16 +708,18 @@ impl App {
         const FILL: usize = usize::MAX;
         let mut lines: Vec<(usize, Line<'static>)> = vec![];
         let mut here = None;
-        // The bottom edge of the card above: it is drawn on the line between that row and the next,
-        // so a card does not move what is around it.
+        // The bottom edge of the card above: it is drawn on the first of the two blank lines
+        // between the rows, a card's top edge on the second, so a card does not move what is around
+        // it and keeps one blank line from its neighbours.
         let mut closing: Option<(usize, Line<'static>)> = None;
-        // The line between two rows: the card's closing edge, else a blank.
-        let gap =
-            |lines: &mut Vec<(usize, Line<'static>)>,
-             closing: &mut Option<(usize, Line<'static>)>| match closing.take() {
-                Some(c) => lines.push(c),
-                None => lines.push((FILL, Line::default())),
-            };
+        // The two lines between two rows: the card's closing edge (else a blank), then the top
+        // edge of the card below (else a blank).
+        let gap = |lines: &mut Vec<(usize, Line<'static>)>,
+                   closing: &mut Option<(usize, Line<'static>)>,
+                   top: Option<(usize, Line<'static>)>| {
+            lines.push(closing.take().unwrap_or_else(|| (FILL, Line::default())));
+            lines.push(top.unwrap_or_else(|| (FILL, Line::default())));
+        };
         for (i, row) in rows.iter().enumerate() {
             if !matches!(
                 row,
@@ -701,7 +729,7 @@ impl App {
                     | Row::AgentMore { .. }
                     | Row::Note(_)
             ) {
-                gap(&mut lines, &mut closing);
+                gap(&mut lines, &mut closing, None);
             }
             match row {
                 Row::Head => {
@@ -759,7 +787,7 @@ impl App {
                 Row::Agent { id, sub, depth } => {
                     // Like a thread row without a card: a blank line (or the open card's edge)
                     // above it, the lines of the card's agent row indented under the thread.
-                    gap(&mut lines, &mut closing);
+                    gap(&mut lines, &mut closing, None);
                     let lead = 2 + 2 * depth;
                     let st = match self.side_look(i, false, Hit::Side(i)) {
                         Look::Cursor => RowState::Selected,
@@ -775,7 +803,7 @@ impl App {
                     drawn.push(Some(Target::Agent(id.clone())));
                 }
                 Row::AgentMore { n, depth } => {
-                    gap(&mut lines, &mut closing);
+                    gap(&mut lines, &mut closing, None);
                     let text = format!("{}+ {n} more", " ".repeat(2 + 2 * depth + 3));
                     lines.push((i, Line::styled(clip(&text, w), th::MUTED.fg())));
                     drawn.push(None);
@@ -791,17 +819,7 @@ impl App {
                     }
                     let look = self.side_look(i, is_here, Hit::Side(i));
                     let block = self.thread_lines(t, *depth, w, look);
-                    // The card's top edge is the line above it (after the card above's edge).
-                    match (block.top, closing.take()) {
-                        (Some(top), above) => {
-                            lines.extend(above);
-                            lines.push((i, top));
-                        }
-                        (None, above) => {
-                            closing = above;
-                            gap(&mut lines, &mut closing);
-                        }
-                    }
+                    gap(&mut lines, &mut closing, block.top.map(|t| (i, t)));
                     lines.extend(block.body.into_iter().map(|l| (i, l)));
                     closing = block.bottom.map(|b| (i, b));
                     drawn.push(Some(Target::Thread(id.clone())));

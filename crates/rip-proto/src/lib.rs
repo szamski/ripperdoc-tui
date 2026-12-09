@@ -188,6 +188,12 @@ pub struct Thread {
     /// chain of these is at most `MAX_SPAWN_DEPTH` long.
     #[serde(default)]
     pub created_by: Option<ThreadId>,
+    /// How many subagents of the thread (Claude's `Agent` tool) were started and have not ended.
+    /// A background one outlives the turn that launched it, so an `Idle` thread with a count
+    /// above 0 is still waiting for them. Runtime state: ripd resets it at boot, ACP threads
+    /// leave it 0, and a peer that does not send it reads as 0.
+    #[serde(default)]
+    pub agents_running: u32,
 }
 
 /// An `AgentText` ripd stores now is a whole message (`"whole": true`), so the one after it is

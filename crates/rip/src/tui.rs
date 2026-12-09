@@ -463,6 +463,8 @@ enum Hit {
     AskSkip,
     /// A row of the Orchestrate layer (`orch`): a form field, a program, a row of the program view.
     Orch(usize),
+    /// A row of the program view: a card that paints its own pointer look inside its box.
+    OrchRow(usize),
     /// A hint of the footer (the id of its key in `keys.rs`): does what the key does.
     Key(&'static str),
     /// A thread of the sidebar, and the header of a program in it (the row of what was drawn).
@@ -1158,7 +1160,7 @@ impl App {
                     (self.glitch, self.dirty) = (g, true);
                 }
             }
-            if self.spinning() || self.side_spins() || self.panel_spins() {
+            if self.spinning() || self.side_spins() || self.panel_spins() || self.pulsing() {
                 let t = (start.elapsed().as_millis() / 100) as u64;
                 if t != self.tick {
                     (self.tick, self.dirty) = (t, true);
@@ -2700,7 +2702,7 @@ impl App {
                     }
                 }
             }
-            Some(Hit::Orch(i)) => self.orch_click(i),
+            Some(Hit::Orch(i) | Hit::OrchRow(i)) => self.orch_click(i),
             Some(Hit::Side(i) | Hit::SideProg(i) | Hit::SideHead(i)) => self.side_click(i),
             Some(Hit::Panel(a)) => self.panel_act(a),
             Some(Hit::Mode) => self.open_mode(),

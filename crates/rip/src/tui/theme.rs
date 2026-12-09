@@ -457,6 +457,29 @@ pub fn scoped<R>(t: Theme, f: impl FnOnce() -> R) -> R {
     out
 }
 
+thread_local! {
+    /// How lit the cards that wait for the person are right now (`pulse`); `None`: not pulsing.
+    static PULSE: Cell<Option<f32>> = const { Cell::new(None) };
+}
+
+/// The phase of the pulse `t` seconds into the animation: a sine ease-in-out between 0 (dimmest)
+/// and 1 (brightest), two seconds a cycle, like the landing page's `.pulse-approval`.
+pub fn pulse_at(t: f32) -> f32 {
+    0.5 + 0.5 * (std::f32::consts::PI * t).cos()
+}
+
+/// Sets the phase the cards that wait for the person (`card`) are drawn at, for the frame that is
+/// drawn next; `None`: they keep their plain colours.
+pub fn set_pulse(phase: Option<f32>) {
+    PULSE.set(phase);
+}
+
+/// The phase of the pulse (see `pulse_at`); never in the `terminal` theme, which has no colours of
+/// its own to fade.
+pub fn pulse() -> Option<f32> {
+    PULSE.get().filter(|_| theme() != Theme::Terminal)
+}
+
 /// The terminal's own background, as it reported it (`u32::MAX`: it did not).
 static REPORTED: AtomicU32 = AtomicU32::new(u32::MAX);
 

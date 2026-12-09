@@ -554,7 +554,7 @@ fn the_wheel_over_it_scrolls_the_column_and_not_the_transcript() {
         "{side}"
     );
     // ... until the wheel takes it away.
-    for _ in 0..12 {
+    for _ in 0..30 {
         a.mouse_event(MouseEvent {
             kind: MouseEventKind::ScrollUp,
             column: 5,
@@ -1102,4 +1102,93 @@ fn the_tint_of_the_sidebars_card_reaches_its_frame() {
         assert_eq!(sides, 4, "two rows, two sides each");
         assert!(edges > 10, "a top and a bottom edge");
     });
+}
+
+#[test]
+fn two_blank_lines_lie_between_rows_and_a_card_keeps_one_from_its_neighbours() {
+    let (mut a, _l) = family();
+    let screen = render(&mut a, 120, 40);
+    let rows: Vec<String> = left(&screen, 30).lines().map(String::from).collect();
+    let at = |t: &str| rows.iter().position(|l| l.contains(t)).unwrap();
+    let blank = |i: usize| rows[i].trim().is_empty();
+    // The open thread is the card: its edges are the blank line next to it, one more is left.
+    let open = at("refactor parser");
+    assert!(
+        rows[open - 1].contains('╭') && rows[open + 2].contains('╰'),
+        "{screen}"
+    );
+    assert!(blank(open - 2) && blank(open + 3), "{screen}");
+    assert!(!blank(open - 3) && !blank(open + 4), "{screen}");
+    // Two quiet rows: two blank lines between them.
+    let (x, old) = (at("fix login"), at("an old chat"));
+    assert!(
+        blank(old - 1) && blank(old - 2) && !blank(old - 3),
+        "{screen}"
+    );
+    assert!(old > x, "{screen}");
+    // Selecting another thread moves nothing.
+    a.side.focus = true;
+    a.side.sel = a.side.drawn.iter().rposition(Option::is_some).unwrap();
+    let moved = left(&render(&mut a, 120, 40), 30);
+    let after = |t: &str| moved.lines().position(|l| l.contains(t)).unwrap();
+    for t in ["refactor parser", "fix login", "an old chat"] {
+        assert_eq!(after(t), at(t), "{t} moved\n{moved}");
+    }
+}
+
+#[test]
+fn an_idle_thread_whose_subagents_run_is_waiting_and_not_done() {
+    let (mut a, _l) = app();
+    a.now_ms = Some(NOW + 60_000);
+    open(&mut a, P, State::Idle);
+    // The other thread finished later, so by age it would lead the list.
+    a.upsert(Thread {
+        agents_running: 2,
+        ..thread(P, State::Idle, "refactor parser", NOW)
+    });
+    a.upsert(thread(X, State::Idle, "fix login", NOW + 1_000));
+    a.upsert(Thread {
+        agents_running: 1,
+        ..thread("c0000000-1", State::Idle, "one agent", NOW - 5_000)
+    });
+    a.side.shown = true;
+    a.side.manual = true;
+    let side = left(&render(&mut a, 120, 40), 32);
+    // The column is too narrow for `claude · waiting · 2 agents`: the agent's name goes.
+    assert!(side.contains("waiting · 2 agents"), "{side}");
+    assert!(side.contains("waiting · 1 agent "), "{side}");
+    // Only the thread that really finished says `done`, and the waiting ones come first.
+    assert_eq!(side.matches("claude · done").count(), 1, "{side}");
+    assert!(
+        at(&side, "refactor parser") < at(&side, "fix login"),
+        "{side}"
+    );
+    assert!(at(&side, "one agent") < at(&side, "fix login"), "{side}");
+    assert!(
+        !side.contains('✓') || side.matches('✓').count() == 1,
+        "{side}"
+    );
+    // The spinner ticks for it.
+    assert!(a.side_spins());
+    // Without subagents it is done again, and nothing spins.
+    a.upsert(thread(P, State::Idle, "refactor parser", NOW));
+    a.upsert(thread("c0000000-1", State::Idle, "one agent", NOW - 5_000));
+    render(&mut a, 120, 40);
+    assert!(!a.side_spins());
+}
+
+#[test]
+fn home_lists_a_thread_that_waits_for_its_subagents_as_working() {
+    let (mut a, _l) = app();
+    a.now_ms = Some(NOW + 60_000);
+    a.upsert(Thread {
+        agents_running: 2,
+        ..thread(P, State::Idle, "refactor parser", NOW)
+    });
+    let home = render(&mut a, 120, 40);
+    assert!(home.contains("claude · waiting · 2 agents"), "{home}");
+    assert!(!home.contains("done"), "{home}");
+    assert!(home.contains("1 running"), "{home}");
+    // The clock ticks for the spinner on Home too.
+    assert!(a.spinning());
 }

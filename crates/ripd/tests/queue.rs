@@ -16,7 +16,8 @@ use std::{
 // "slow..." messages keep the turn open (25 s) until they are interrupted, or until another message
 // arrives mid-turn: that one is taken into the turn (the reply names it), as the CLI (2.1.337) does.
 // "ask..." messages wait for an approval; a message that arrives meanwhile is only logged. A text
-// containing "bg" starts a background subagent first, which never reports back. Any other message is
+// containing "bg" starts a background subagent first, which never reports back (until one
+// containing "fin" arrives). Any other message is
 // answered at once. The reply names the message so the order of turns can be read from the log;
 // interrupts are logged to `claude.interrupts`.
 const FAKE_CLAUDE: &str = r#"#!/bin/bash
@@ -32,6 +33,9 @@ while read -r l; do
   echo '{"type":"assistant","session_id":"c1","message":{"content":[{"type":"text","text":"working '"$text"'"}]}}'
   case "$text" in *bg*)
     echo '{"type":"system","subtype":"task_started","task_id":"tk1","tool_use_id":"ag1","description":"scan repo","task_type":"local_agent","is_backgrounded":true}';;
+  esac
+  case "$text" in *fin*)
+    echo '{"type":"system","subtype":"task_notification","task_id":"tk1","tool_use_id":"ag1","status":"completed"}';;
   esac
   case "$text" in ask*)
     echo '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"Bash","tool_use_id":"tu1","input":{"command":"ls"}}}';;
@@ -484,6 +488,28 @@ fn claude_steer_goes_into_the_running_turn_without_interrupting() {
     assert_eq!(send(&home, &t, "plain", "steer")["queued"], false);
     wait_for(&home, &t, "plain turn", idle_with(3));
     assert!(lines(&home, "claude.interrupts").is_empty());
+}
+
+#[test]
+fn a_thread_counts_its_running_subagents_after_the_turn_ends() {
+    let home = dir("agents-running");
+    let _d = start(&home);
+    let t = create(&home, claude());
+    let running = |home: &Path| {
+        let all = call(home, "thread.list", json!({}));
+        all.as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == t.as_str())
+            .map(|x| x["agents_running"].as_u64().unwrap_or(0))
+    };
+    send(&home, &t, "bg one", "auto");
+    wait_for(&home, &t, "the turn", idle_with(1));
+    // Idle, but its background subagent still works.
+    assert_eq!(running(&home), Some(1));
+    send(&home, &t, "fin", "auto");
+    wait_for(&home, &t, "the second turn", idle_with(2));
+    assert_eq!(running(&home), Some(0));
 }
 
 #[test]

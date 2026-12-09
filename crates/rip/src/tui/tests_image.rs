@@ -66,6 +66,7 @@ fn thread(id: &str) -> Thread {
         updated_at: 0,
         archived_at: None,
         created_by: None,
+        agents_running: 0,
     }
 }
 

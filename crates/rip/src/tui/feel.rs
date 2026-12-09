@@ -261,6 +261,7 @@ fn hover_look(h: &Hit) -> Option<th::Look> {
         // Rows that paint their own lift (`RowState::Hover`), the pointer's own widgets, `[stop]`
         // (red by itself) and pictures.
         Hit::Menu(_)
+        | Hit::OrchRow(_)
         | Hit::Recent(_)
         | Hit::ModalRow(_)
         | Hit::Row(_)

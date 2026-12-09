@@ -24,7 +24,10 @@ pub async fn run(hub: &Hub, t: Thread, mut rx: mpsc::Receiver<Cmd>) -> Result<()
     let mut resume = t.provider_session.clone();
     let mut carry = None;
     loop {
-        match session(hub, &t, &mut rx, resume.take(), carry.take()).await? {
+        let ended = session(hub, &t, &mut rx, resume.take(), carry.take()).await;
+        // The process is gone, and its subagents with it.
+        let _ = hub.set_agents(&t.id, 0);
+        match ended? {
             Exit::Done => return Ok(()),
             Exit::ResumeFailed { reason, msg } => {
                 hub.emit(
@@ -379,6 +382,7 @@ async fn session(
                         Some("task_started" | "task_notification") => {
                             if let Some(p) = task_event(&v, &mut subagents) {
                                 hub.emit(&t.id, EventKind::Task, p)?;
+                                hub.set_agents(&t.id, subagents.len() as u32)?;
                             }
                         }
                         _ => {}
