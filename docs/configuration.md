@@ -33,6 +33,7 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `color` | `auto`, `truecolor`, `256`, `16` | `auto` | TUI | colour depth for the fixed themes (every theme but `terminal`); `auto` reads `COLORTERM` |
 | `theme` | `ripperdoc`, `terminal`, `groknight`, `tokyo-night`, `gruvbox-dark`, `catppuccin-mocha`, `catppuccin-latte`, `nord`, `dracula`, `rose-pine`, `solarized-dark`, `solarized-light`, `one-dark`, `kanagawa`, `everforest`, `cyberpunk` | `ripperdoc` | TUI | see [Themes](#themes) |
 | `icons` | `unicode`, `nerd`, `ascii` | `unicode` | TUI | `nerd` needs a Nerd Font; `RIP_ICONS` overrides |
+| `agent_card` | `shown`, `hidden` | `shown` | TUI | the card with the agents at the right of a thread (`Ctrl+Shift+a`) |
 | `mouse` | `on`, `off` | `on` | TUI | mouse capture (`Ctrl+g`) |
 | `scroll_lines` | `1`-`10` | `3` | TUI | lines per wheel notch and per arrow press |
 | `follow_up` | `steer`, `queue` | `steer` | TUI | what `Enter` does while the agent works (`Ctrl+s` does the other) |
@@ -102,6 +103,6 @@ Themes are built in; there is no loading of terminal theme files.
 | `RIP_ICONS` | TUI | `unicode`, `nerd` or `ascii`; overrides the `icons` setting |
 | `VISUAL`, `EDITOR` | TUI | editor for `Ctrl+Shift+e` / `/edit` |
 | `RIP_BIN` | `ripperdoc.lua`, `rip.lua` | the `rip` the Rex key mode and actions run (default `~/.local/bin/rip`) |
-| `RX_SESSION`, `RX_WINDOW`, `RX_APP`, `RX_OWNER` | `rx` | see [rex.md](rex.md#the-rx-wrapper) |
+| `RX_SESSION`, `RX_REX`, `RX_LOCAL`, `RX_APP`, `RX_CALL`, `RX_MAX_WAIT`, `RX_LOG_*` | `rx` | see [rex.md](rex.md#the-rx-wrapper) |
 
 ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_APP` and `RX_OWNER` for the agents it starts, so that `rx` names their jobs' blocks and files them by client. `RIPPERDOC_RX_SESSION_FILE` (the `REX_BLOCK` of the client that last wrote to the thread) is where `rx` finds the TUI to put a split beside; without that block the jobs go to windows of the session `rip-jobs` ([rex.md](rex.md#splits)).

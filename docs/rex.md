@@ -67,6 +67,12 @@ install -m 755 contrib/rex/rx ~/.local/bin/rx   # from a checkout
 curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/contrib/rex/rx -o ~/.local/bin/rx && chmod 755 ~/.local/bin/rx
 ```
 
+ripd only makes its agents use `rx` when it is at `~/.agents/bin/rx` (see [below](#ripd-makes-agents-use-rx)), so link it there too:
+
+```sh
+mkdir -p ~/.agents/bin && ln -s ~/.local/bin/rx ~/.agents/bin/rx
+```
+
 The choice is made from the command text, before it starts: a process that has begun cannot move to Rex. A long command the patterns do not know runs locally, up to the agent's own time limit; `RX_REX=1` sends any command to Rex. It needs `rex` and `jq` for the Rex path. When Rex is not available, or no session, window, split or block can be made, it runs the command locally and says so on stderr. Every call to Rex is bounded; only the wait for the command itself can be long, and that is bounded too (`RX_MAX_WAIT`).
 
 The command gets no pager (`GIT_PAGER`, `PAGER`, `MANPAGER`, `GH_PAGER`, `BAT_PAGER`, `AWS_PAGER`) and stdin `/dev/null`, because a Rex window is a terminal and nobody would answer `less` there.
