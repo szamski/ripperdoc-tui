@@ -10,7 +10,8 @@
 //! Controls on the terminal: Space pauses and resumes, Right plays one step while paused, `+` and
 //! `-` change the speed, `q` or ctrl+c quits. Other keys and the mouse are ignored, so a stray key
 //! cannot throw the script off; while paused the mouse wheel scrolls (it changes nothing the
-//! script depends on).
+//! script depends on). With `--record` there is no caption bar and only `q` and ctrl+c act: the
+//! whole terminal is the app, and a few seconds after the last step it ends by itself.
 
 use super::{App, Hit, theme as th};
 use crate::demo::script::{Person, Scenario};
@@ -44,6 +45,8 @@ const HOVER: Duration = Duration::from_millis(500);
 const HOLD: Duration = Duration::from_millis(900);
 /// What a live step waits for in a fast run.
 const LIVE_WAIT: Duration = Duration::from_secs(8);
+/// `--record`: how long the last frame stays before the app ends.
+const END: Duration = Duration::from_secs(3);
 
 /// Where the frames of a headless run go.
 pub struct Dump {
@@ -92,12 +95,24 @@ pub struct Auto {
     dump: Option<Dump>,
     /// Played without a terminal: what goes wrong fails the run instead of showing in the caption.
     headless: bool,
+    /// `--record`: no caption bar, no controls but quit; the app ends `END` after the last step.
+    record: bool,
+    end: Option<Instant>,
 }
 
 impl Auto {
     /// What the app drew without the caption bar: a text a step waits for is never the caption.
     fn shown(&self) -> &str {
+        if self.record {
+            return &self.screen;
+        }
         self.screen.rsplit_once('\n').map_or("", |(s, _)| s)
+    }
+
+    /// `--record` (see the module docs).
+    pub fn recording(mut self, on: bool) -> Self {
+        self.record = on;
+        self
     }
 
     /// `exe` and `file`: how an agent of this scenario is started (`rip demo-agent FILE AGENT`).
@@ -135,6 +150,8 @@ impl Auto {
             ansi: String::new(),
             dump: None,
             headless: false,
+            record: false,
+            end: None,
         })
     }
 
@@ -207,7 +224,12 @@ impl App {
     /// buffer of its own, so no footer or prompt is hidden under the bar.
     pub(super) fn draw(&mut self, f: &mut ratatui::Frame) {
         let area = f.area();
-        let Some(bar) = self.auto.as_ref().map(|a| a.bar(area.width)) else {
+        let Some(bar) = self
+            .auto
+            .as_ref()
+            .filter(|a| !a.record)
+            .map(|a| a.bar(area.width))
+        else {
             return self.draw_plain(f);
         };
         if area.height < 5 {
@@ -325,6 +347,8 @@ impl App {
                         self.quit = true
                     }
                     KeyCode::Char('q') => self.quit = true,
+                    // Recording: nothing the viewer cannot see changes the pace.
+                    _ if a.record => {}
                     KeyCode::Char(' ') => {
                         a.paused = !a.paused;
                         a.once = false;
@@ -364,6 +388,11 @@ impl App {
     }
 
     fn tick(&mut self, a: &mut Auto) -> Result<()> {
+        if a.done() && a.record {
+            // The last frame stays a moment, then the app ends.
+            let end = *a.end.get_or_insert_with(|| Instant::now() + END);
+            self.quit |= Instant::now() >= end;
+        }
         // Typing and holding stop at a pause; waiting for text goes on (it is only a look).
         let waiting = matches!(a.doing, Doing::Until(_) | Doing::When(_));
         if a.done() || (a.paused && !waiting) || Instant::now() < a.due {

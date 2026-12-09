@@ -8,6 +8,7 @@ Format, controls and what is real or simulated: [docs/review-mode.md](../../docs
 
 | File | Shows |
 | --- | --- |
+| `showreel.toml` | one story of about 70 s for a promo video: prompt, steer, queue, edit, approval, child thread, `/usage`, Orchestrate (play it with `--record`: no caption bar, ends by itself) |
 | `tour.toml` | the basic life of a thread, with a subagent in the card at the right and its live view (also played headless by `crates/rip/tests/review.rs`) |
 | `commands.toml` | rx background jobs as command cards (one fails), child threads in the sidebar, a pop-out in the drawer (needs Rex for the jobs) |
 | `panels.toml` | many threads in the sidebar (the quiet ones fold under `N more`), many agents in the card (a group of finished ones), an agent's view and the tools layer (`/output`) with its folds (140 columns or more) |

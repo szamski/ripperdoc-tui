@@ -1,0 +1,357 @@
+title = "Showreel: one bug, start to finish (about 70 s at 1x, made for `--record`)"
+about = """One story for a promo video: a prompt, a streamed diagnosis with tool calls, a steer, a queued \
+message, an edit with its diff, an approval, a child thread in the sidebar, /usage and an \
+Orchestrate program with workers, inbox and a gate. Best at 160x45 or more. \
+Play it with `rip demo showreel --record` (see docs/review-mode.md)."""
+agent = "main"
+
+[agents.main]
+
+# Scene 1: the prompt. The diagnosis is long on purpose: the person steers while it streams.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = """The test expects 6.14 for one item of 4.99 with 23% VAT and the function gives 6.13. \
+That smells like rounding. I will read the function and its test."""
+
+[[agents.main.scene.step]]
+tool = "Grep"
+arg = "invoiceTotal"
+out = """src/routes/billing.js:5:export function invoiceTotal(items) {
+test/billing.test.js:6:  assert.equal(invoiceTotal([{ price: 4.99, qty: 1 }]), 6.14);"""
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "src/routes/billing.js"
+out = "Read 14 lines"
+
+[[agents.main.scene.step]]
+tool = "Read"
+arg = "test/billing.test.js"
+out = "Read 7 lines"
+
+[[agents.main.scene.step]]
+used = 14200
+
+[[agents.main.scene.step]]
+say = """Found it. `invoiceTotal` multiplies the net by 1.23 and then rounds with `Math.floor`, so \
+4.99 becomes 6.1377 and is cut to 6.13 instead of going to 6.14. The test is right and the code is \
+wrong. Before I touch anything I want to audit every caller of the function, compare the rounding \
+per line with the rounding of the total, and check whether anything else depends on the floor.\n"""
+
+[[agents.main.scene.step]]
+wait = 12000
+
+# Scene 2: the steering message cut the audit. One edit, then an approval for the tests.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "Straight to the fix: round to the nearest cent, then run the suite."
+
+[[agents.main.scene.step]]
+edit = "src/routes/billing.js"
+from = "  return Math.floor(net * (1 + TAX_RATE) * 100) / 100;"
+to = """  // Round to the nearest cent: flooring cut 6.1377 to 6.13.
+  return Math.round(net * (1 + TAX_RATE) * 100) / 100;"""
+
+[[agents.main.scene.step]]
+used = 17900
+
+[[agents.main.scene.step]]
+say = """On it. The fix is one word: `Math.round` instead of `Math.floor`. I want to run the \
+suite to see it pass.\n\n"""
+
+[[agents.main.scene.step]]
+wait = 4500
+
+[[agents.main.scene.step]]
+ask = "Bash"
+arg = "npm test"
+
+[[agents.main.scene.step.allowed]]
+tool = "Bash"
+arg = "npm test"
+out = """> acme-api@2.4.0 test
+> node --test
+
+✔ adds VAT and rounds to the nearest cent (1.2ms)
+ℹ tests 1
+ℹ pass 1
+ℹ fail 0"""
+
+[[agents.main.scene.step.allowed]]
+say = "All green: 4.99 now totals 6.14.\n"
+
+[[agents.main.scene.step.denied]]
+say = "Understood, I did not run it.\n"
+
+# Scene 3: the queued message. A child thread checks the docs while this one stays.
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+think = "The docs may still say that totals are cut. A child thread can look while I stay here."
+
+[[agents.main.scene.step]]
+child = "docs"
+prompt = "Check the docs for rounding notes"
+
+[[agents.main.scene.step]]
+used = 21800
+
+[[agents.main.scene.step]]
+say = "The docs check runs in a thread of its own; it shows in the sidebar.\n"
+
+# Scene 4: the child reported (ripd tells the parent when a child's turn ends).
+[[agents.main.scene]]
+
+[[agents.main.scene.step]]
+say = "The docs thread is done: one line says totals are rounded to the cent, which is true now.\n"
+
+[agents.docs]
+
+[[agents.docs.scene]]
+
+[[agents.docs.scene.step]]
+think = "Search the docs folder for how totals are rounded."
+
+[[agents.docs.scene.step]]
+tool = "Grep"
+arg = "rounded"
+out = "docs/billing.md:12: Totals are rounded to the cent."
+
+[[agents.docs.scene.step]]
+wait = 2500
+
+[[agents.docs.scene.step]]
+say = "Nothing to change: the docs already say totals are rounded to the cent.\n"
+
+# The Orchestrate program, played by ripd's own coordinator and workers.
+[agents.coordinator]
+
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+think = "Three independent checks: the docs, the examples and the changelog. One worker each, and a gate before anything ships."
+
+[[agents.coordinator.scene.step]]
+delegate = "docs"
+goal = "Check every link in the docs"
+
+[[agents.coordinator.scene.step]]
+delegate = "examples"
+goal = "Run every example and report what fails"
+
+[[agents.coordinator.scene.step]]
+delegate = "changelog"
+goal = "Check that the changelog names every change"
+
+[[agents.coordinator.scene.step]]
+orch = "gate_park"
+args = { id = "ship", question = "All checks are in. Ship the release?", options = "yes,no", default_answer = "no" }
+
+[[agents.coordinator.scene.step]]
+say = "Three workers are on it and the ship gate is open for you. I will read their reports as they come.\n"
+
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+orch = "inbox_drain"
+args = { peek = true }
+
+[[agents.coordinator.scene.step]]
+say = "A report is in; I will keep reading until all three are.\n"
+
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+say = "Another report is in.\n"
+
+[[agents.coordinator.scene]]
+
+[[agents.coordinator.scene.step]]
+say = "All three workers reported. The release waits for your answer at the ship gate.\n"
+
+[agents.worker-docs]
+
+[[agents.worker-docs.scene]]
+
+[[agents.worker-docs.scene.step]]
+wait = 1500
+
+[[agents.worker-docs.scene.step]]
+say = "DOCS: no broken links in 34 pages.\n"
+
+[agents.worker-examples]
+
+[[agents.worker-examples.scene]]
+
+[[agents.worker-examples.scene.step]]
+wait = 3000
+
+[[agents.worker-examples.scene.step]]
+say = "EXAMPLES: all three run; the CLI one is slow (41s).\n"
+
+[agents.worker-changelog]
+
+[[agents.worker-changelog.scene]]
+
+[[agents.worker-changelog.scene.step]]
+wait = 4500
+
+[[agents.worker-changelog.scene.step]]
+say = "CHANGELOG: one change is missing (#212 health checks).\n"
+
+# ---- the person ------------------------------------------------------------------------------
+
+[[person]]
+caption = "Home: the quiet start screen"
+wait = 2000
+
+[[person]]
+caption = "The person types a prompt"
+type = "The invoice total is a cent off: 4.99 gives 6.13. Find out why."
+
+[[person]]
+caption = "Enter starts the thread; the agent reads and diagnoses"
+key = "enter"
+until = "Found it"
+within = 90
+live = true
+
+[[person]]
+caption = "A second thought while the answer streams: Enter steers and cuts the turn"
+type = "Skip the audit, just fix it and run the tests"
+
+[[person]]
+caption = "Enter steers: the new message starts a new turn at once"
+key = "enter"
+until = "On it"
+live = true
+
+[[person]]
+caption = "Another idea, typed while the agent works"
+type = "Then check the docs for rounding notes"
+
+[[person]]
+caption = "Ctrl+S queues it: it runs after the turn instead of cutting it"
+key = "ctrl+s"
+until = "queued ·"
+live = true
+wait = 1200
+
+[[person]]
+caption = "The agent asks before it runs the tests"
+when = "wants to run"
+wait = 1800
+
+[[person]]
+caption = "Yes: a click on the first option of the card"
+click = "allow"
+until = "All green"
+within = 60
+wait = 1200
+
+[[person]]
+caption = "The queued message runs next: a child thread of its own, in the sidebar"
+when = "rounding notes"
+wait = 2000
+live = true
+
+[[person]]
+caption = "A click on the child's row opens that thread"
+click = "side:1"
+wait = 2500
+live = true
+
+[[person]]
+caption = "Back to the parent: the child's report is its next turn"
+click = "side:0"
+until = "docs thread is done"
+within = 60
+wait = 1500
+live = true
+
+[[person]]
+caption = "The person types a slash command"
+type = "/usage"
+wait = 500
+
+[[person]]
+caption = "Enter runs /usage: the thread, the limits and the history"
+key = "enter"
+until = "Last 24 hours"
+wait = 3000
+
+[[person]]
+caption = "Esc closes the card"
+key = "esc"
+wait = 400
+
+[[person]]
+caption = "Ctrl+O opens Orchestrate: a program of workers; with none yet it opens the form"
+key = "ctrl+o"
+wait = 1200
+
+[[person]]
+caption = "The form: a name for the program"
+type = "release-checks"
+
+[[person]]
+caption = "Tab: the agent that runs the coordinator"
+key = "tab"
+wait = 500
+
+[[person]]
+caption = "Tab: the task, in plain words"
+key = "tab"
+
+[[person]]
+caption = "What the program should get done"
+type = "Check the docs, the examples and the changelog before the release"
+
+[[person]]
+caption = "Enter starts the program: a coordinator thread, then the program view"
+key = "enter"
+until = "release-checks"
+wait = 1200
+
+[[person]]
+caption = "Workers appear as the coordinator delegates; the ship gate waits for the person"
+until = "ship"
+within = 90
+wait = 2000
+
+[[person]]
+caption = "Workers report one by one into the inbox"
+until = "CHANGELOG: one change"
+within = 120
+wait = 1500
+
+[[person]]
+caption = "End selects the last row: the ship gate"
+key = "end"
+wait = 800
+
+[[person]]
+caption = "Enter on a gate opens its choices"
+key = "enter"
+until = "Gate · ship"
+wait = 1500
+
+[[person]]
+caption = "1 answers yes, through ripd: the gate leaves the list"
+key = "1"
+until = "nothing waits for you"
+wait = 1500
+
+[[person]]
+caption = "Home selects the coordinator again; Enter opens its thread"
+key = "home"
+wait = 500
+
+[[person]]
+caption = "The coordinator's closing summary"
+key = "enter"
+until = "All three workers reported"
+within = 60
+wait = 1500

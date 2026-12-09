@@ -28,6 +28,8 @@ pub struct Opts {
     pub headless: bool,
     pub dump: Option<PathBuf>,
     pub size: String,
+    /// `--record`: no caption bar, no controls but quit, the last frame held, then it exits.
+    pub record: bool,
 }
 
 const PROJECT: [(&str, &str); 6] = [
@@ -214,7 +216,8 @@ pub fn run(o: Opts) -> Result<()> {
         println!(
             "rip demo NAME             play a scenario (review mode: an autopilot plays the person)\n\
              rip demo --script FILE    play a scenario file\n\
-             rip demo NAME --headless --dump DIR [--size WxH]   no terminal: a frame per step into DIR\n\n{}\n\
+             rip demo NAME --headless --dump DIR [--size WxH]   no terminal: a frame per step into DIR\n\
+             rip demo NAME --record    for screen recording: no caption bar, 1x, ends by itself\n\n{}\n\
              While it plays: space pause/resume, right = one step (paused), +/- speed, q quit.\n\
              Format: docs/review-mode.md\n\n\
              rip demo screens          the 18 screens of the Figma design, one at a time (no ripd, no agent)\n\
@@ -225,6 +228,10 @@ pub fn run(o: Opts) -> Result<()> {
         return Ok(());
     }
     if o.name.as_deref() == Some("screens") && o.script.is_none() {
+        anyhow::ensure!(
+            !o.record,
+            "--record plays a scenario, not the screens gallery"
+        );
         return match (o.headless, o.dump) {
             (true, Some(dir)) => crate::tui::screens::dump(&dir, parse_size(&o.size)?),
             (true, None) => bail!("--headless needs --dump DIR"),
@@ -248,7 +255,8 @@ pub fn run(o: Opts) -> Result<()> {
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let exe = std::env::current_exe()?.display().to_string();
     let file = root.join("scenario.toml").display().to_string();
-    let auto = crate::tui::auto::Auto::new(&sc, exe, file, fast, rx.is_some());
+    let auto = crate::tui::auto::Auto::new(&sc, exe, file, fast, rx.is_some())
+        .map(|a| a.recording(o.record));
     eprintln!("{}\n{}\npreparing the demo ...", sc.title, sc.about);
     // ponytail: a SIGTERM/SIGHUP on `rip` ends it inside `tui::run` (exit), so then ripd and
     // the directory stay; `rm -rf /tmp/rip-demo-*` and kill that ripd is the cleanup.

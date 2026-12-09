@@ -13,6 +13,7 @@ rip demo                           # list the scenarios
 rip demo tour                      # play one
 rip demo --script my.toml          # play a scenario file
 rip demo tour --headless --dump DIR [--size 120x40]   # no terminal: a frame per step
+rip demo showreel --record         # for screen recording: see "Recording a video"
 ```
 
 ## Controls
@@ -26,6 +27,28 @@ rip demo tour --headless --dump DIR [--size 120x40]   # no terminal: a frame per
 
 Other keys and the mouse are ignored, so a stray key cannot throw the script off. While paused
 the mouse wheel scrolls. The bar on the last row reads `step 4/12: <caption>`.
+
+## Recording a video
+
+`rip demo showreel --record` is the one to film: a single story of about 70 seconds (a prompt, a
+streamed diagnosis with tool calls, a steer, a queued message, an edit with its diff, an approval,
+a child thread, `/usage`, an Orchestrate program). `--record` works with any scenario.
+
+- No caption bar and no controls: the whole terminal is the app. It starts at once at 1x. Only `q`
+  and `Ctrl+c` act (they quit); `Space`, `+`, `-` and the mouse do nothing, so a stray touch cannot
+  show in the video.
+- After the last step the final frame stays 3 seconds, then `rip` exits cleanly (the throwaway ripd
+  and home are removed as always).
+- Start recording first, then run the command, and trim the typed line in the editor. The demo
+  prints its title for a moment while ripd starts, then the screen is the app.
+- Size: 160x45 or more. The thread sidebar opens from 100 columns; the card at the right
+  (machine, branch, changes) shows at 160x45 and not at 120x40. Keep the size fixed during the take.
+- Font: a monospace with the block and box-drawing glyphs (the frames and bars use them), 16 to 18
+  pt, so the text stays readable after a downscale to 1080p. The `ripperdoc` theme is the default.
+- Run it inside Rex (or Ghostty, kitty) when the scenario shows images (`media`); the showreel has
+  none. Commands of `run` steps become Rex panes only in Rex; the showreel has none either.
+- `--record` can be combined with `--headless --dump DIR` to see the frames without the bar
+  (nothing is held at the end there).
 
 ## Real and simulated
 
@@ -75,6 +98,7 @@ The built-in ones are in `contrib/demo/*.toml` (embedded in the binary):
 
 | Name | Shows |
 | --- | --- |
+| `showreel` | one bug start to finish, for `--record`: a prompt, diagnosis, steer, queue, an edit with its diff, an approval, a child thread, `/usage`, Orchestrate with workers, inbox and a gate (about 70 s at 1x) |
 | `tour` | Home, a typed prompt, the thinking band, grouped tool calls, a code block with `[Copy]`, the answer, the per-turn summary |
 | `commands` | four commands through `rx` (command cards, one fails and stays open), two child threads in the thread sidebar, a pop-out in the drawer |
 | `steer` | a long turn steered mid-way, a queued message, an approval allowed once and denied once |

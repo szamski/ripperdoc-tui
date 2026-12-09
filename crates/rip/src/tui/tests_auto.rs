@@ -61,3 +61,23 @@ fn the_caption_bar_takes_the_last_row_and_hides_no_footer() {
         assert!(p[p.len() - 1].contains('╯'), "{plain}");
     });
 }
+
+#[test]
+fn recording_has_no_bar_and_only_quit_keys_act() {
+    th::scoped(th::Theme::by_name("groknight").unwrap(), || {
+        let sc = Scenario::parse(builtin("tour").unwrap()).unwrap();
+        let (mut a, _l) = app();
+        let auto = Auto::new(&sc, "rip".into(), "f.toml".into(), false, false).unwrap();
+        a.set_auto(auto.recording(true));
+        let shown = render(&mut a, 120, 40);
+        assert!(!shown.contains("step 1/"), "{shown}");
+        assert!(shown.lines().last().unwrap().contains('╯'), "{shown}");
+        let key = |c| Term::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        for c in [' ', '+', '-'] {
+            assert!(!a.auto_input(&key(c)));
+        }
+        assert!(!a.quit);
+        a.auto_input(&key('q'));
+        assert!(a.quit);
+    });
+}

@@ -79,6 +79,10 @@ enum Cli {
             requires = "headless"
         )]
         size: String,
+        /// For screen recording: no caption bar and no controls (the whole terminal is the app),
+        /// played at 1x from the first moment; the last frame is held 3 s, then it exits.
+        #[arg(long)]
+        record: bool,
     },
     /// The scripted agent of `rip demo` (ACP on stdio); started by ripd, not by hand.
     #[command(hide = true)]
@@ -409,12 +413,14 @@ fn main() -> Result<()> {
             headless,
             dump,
             size,
+            record,
         } => demo::run(demo::Opts {
             name,
             script,
             headless,
             dump,
             size,
+            record,
         }),
         Cli::DemoAgent { .. } | Cli::RxHook => unreachable!("handled above"),
         Cli::Host(cmd) => hostcmd::run(cmd, args.token.as_deref()),
