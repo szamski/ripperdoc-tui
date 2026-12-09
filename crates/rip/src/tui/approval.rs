@@ -60,14 +60,11 @@ fn key(r: &Req, i: usize) -> String {
 }
 
 /// The card in `w` columns: the request wrapped over at most `tall` rows, then the options.
-/// `roomy`: a blank row between them, and one of padding inside the frame above and below.
+/// `roomy`: a blank row between them (the edge rows of the frame are the padding above and below).
 pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
     let cw = card::room(w);
     let color = th::ATTENTION;
     let mut lines = vec![card::pad(color)];
-    if roomy {
-        lines.push(card::pad(color));
-    }
     let mut hits = vec![];
     let n = r.pend.len();
     let sel = r.sel.min(n.saturating_sub(1));
@@ -256,9 +253,6 @@ pub fn view(r: &Req, w: usize, tall: usize, roomy: bool) -> View {
         row.push(Span::raw(" "));
     }
     lines.push(card::row_flush(color, row));
-    if roomy {
-        lines.push(card::pad(color));
-    }
     View {
         lines: card::frame(lines, w, color),
         hits,

@@ -1575,7 +1575,7 @@ impl App {
     fn draw_pick(&self, f: &mut Frame, p: &Pick, body: Rect) {
         let w = body.width.saturating_sub(4).clamp(1, 56);
         let inner_w = (w as usize)
-            .saturating_sub(2 + 2 * pad_x(w.saturating_sub(2)) as usize)
+            .saturating_sub(2 + 2 * layout::FRAME_PAD as usize)
             .max(1);
         let question = fold(&p.question, inner_w);
         let error = p

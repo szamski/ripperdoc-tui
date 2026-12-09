@@ -176,7 +176,7 @@ fn task_lists_quotes_and_rules() {
 #[test]
 fn code_blocks_keep_indentation_and_wrap_at_spaces() {
     let src = "```rust\nfn main() {\n    let greeting = \"hello there\"; println!(\"{}\", greeting);\n}\n```";
-    // The header row: the language, and `[Copy]` flush right, one column in from where the prose ends (PAD_RIGHT, like a time).
+    // The header row: the language, and `[Copy]` flush right, two columns in from where the prose ends (the block's padding).
     for w in [45, 100] {
         let head = rows(src, w).remove(0);
         assert!(
@@ -185,7 +185,7 @@ fn code_blocks_keep_indentation_and_wrap_at_spaces() {
         );
         assert_eq!(
             head.trim_end().chars().count(),
-            w - 1,
+            w - 2,
             "[Copy] ends inside the edge: {head:?}"
         );
     }

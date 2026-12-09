@@ -39,7 +39,7 @@ fn tour_plays_headless_and_dumps_its_frames() {
     let last = read("final.txt");
     assert!(last.contains("Explored"), "{last}");
     assert!(last.contains("Done. The index"), "{last}");
-    assert!(last.contains("Thought for"), "{last}");
+    // (The last frame is a full screen: the thought band, in frame 4, may have scrolled off by now.)
     assert!(
         last.lines()
             .any(|l| l.contains("grok-4.7-build · ") && l.contains(" tok/s")),

@@ -1531,14 +1531,22 @@ mod tests {
         let (mut a, _l) = thread_with_agents();
         th::scoped(th::Theme::Ripperdoc, || {
             let buf = draw(&mut a, 150, 40);
-            let (ground, raised) = (th::BG.bg_color(), th::RAISED.bg_color());
+            let raised = th::RAISED.bg_color();
             let card = a.panel.rect;
             assert!(card.width > 0, "the card is there");
-            // The top and bottom edges (eighth blocks) are on the ground of the screen; the rows
+            // The top and bottom edges (eighth blocks, the line on the outer edge) and the rows
             // between are the surface up to the line, whose bars sit in tinted cells.
             for x in card.x..card.right() {
-                for (y, glyph) in [(card.y, "▁"), (card.bottom() - 1, "▔")] {
-                    assert_eq!(buf[(x, y)].bg, ground, "edge cell {x},{y}");
+                for (y, top) in [(card.y, true), (card.bottom() - 1, false)] {
+                    let glyph = match (top, x) {
+                        (true, x) if x == card.x => "🭽",
+                        (true, x) if x == card.right() - 1 => "🭾",
+                        (true, _) => "▔",
+                        (false, x) if x == card.x => "🭼",
+                        (false, x) if x == card.right() - 1 => "🭿",
+                        (false, _) => "▁",
+                    };
+                    assert_eq!(buf[(x, y)].bg, raised, "edge cell {x},{y}");
                     assert_eq!(buf[(x, y)].symbol(), glyph, "edge cell {x},{y}");
                 }
             }

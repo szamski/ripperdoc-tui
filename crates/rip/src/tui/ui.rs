@@ -152,6 +152,12 @@ fn inline_rect(a: Rect, caption: &str) -> Rect {
     Rect::new(a.right().saturating_sub(3 + w), a.y + 1, w, 1)
 }
 
+/// The name at the head of the header, as the landing page writes it; a phone keeps the short one
+/// so its chips fit.
+fn brand(w: usize) -> &'static str {
+    if w < 60 { "rip" } else { "RIPPERDOC" }
+}
+
 /// Columns kept free left and right of the content.
 pub(super) fn margin(w: u16) -> u16 {
     pad_x(w)
@@ -685,7 +691,7 @@ impl App {
         f.render_widget(Paragraph::new(lines.to_vec()), r);
     }
 
-    /// The header of Home, as the thread's: `▍rip · ⎇ main ~/Work/acme-api` and the version at the
+    /// The header of Home, as the thread's: `▍RIPPERDOC · ⎇ main ~/Work/acme-api` and the version at the
     /// right end (the running threads, hosts that do not answer and the host new threads go to
     /// join it while there are some).
     fn home_header(&self, at: Rect) -> Line<'static> {
@@ -741,7 +747,7 @@ impl App {
         let (at_peer, at_cwd) = self.new_place();
         let lead = vec![
             Span::styled("▍", th::MARK.fg()),
-            Span::styled("rip", th::TEXT.fg().bold()),
+            Span::styled(brand(at.width as usize), th::TEXT.fg().bold()),
         ];
         // On a phone the chips (what needs you, a host that does not answer) are worth more than
         // the folder.
@@ -1600,8 +1606,9 @@ impl App {
         }
 
         if let Some(v) = card {
-            // Right under the last line of the turn it belongs to (its top edge is the blank row
-            // apart), when the transcript is shorter than the room it has; else on the prompt's
+            // Under the last line of the turn it belongs to (a blank row apart: the card's top edge
+            // is tinted, so it is not that row), when the transcript is shorter than the room it
+            // has; else on the prompt's
             // side as the layout left it. Never taller than what the layout gave it: a squeezed card loses its top
             // (the request), the options stay under the user's hands.
             let n = v.lines.len();
@@ -1609,7 +1616,7 @@ impl App {
             let top = if off_bottom || agents > 0 {
                 waiting.y
             } else {
-                (chat.y + used).min(waiting.y)
+                (chat.y + used + 1).min(waiting.y)
             };
             let at = Rect::new(waiting.x, top, waiting.width, (n - skip) as u16);
             for (x, row, w, hit) in &v.hits {
@@ -1770,13 +1777,13 @@ impl App {
         )
     }
 
-    /// `▍rip · 4 threads · 1 needs you`: the brand and the counts, the line's lead (the threads
+    /// `▍RIPPERDOC · 4 threads · 1 needs you`: the brand and the counts, the line's lead (the threads
     /// from 80 columns), and where the click target of `needs you` is (column, width) when the
     /// picker has threads to list.
     fn header_lead(&self, w: usize) -> (Vec<Span<'static>>, Option<(u16, u16)>) {
         let mut lead = vec![
             Span::styled("▍", th::MARK.fg()),
-            Span::styled("rip", th::TEXT.fg().bold()),
+            Span::styled(brand(w), th::TEXT.fg().bold()),
         ];
         let threads = self
             .threads
@@ -1992,7 +1999,7 @@ impl App {
         let m = margin(head.width);
         let dw = head.width.saturating_sub(2 * m);
         let fw = dw.saturating_sub(2) as usize;
-        let pad = pad_x(fw as u16) as usize;
+        let pad = layout::FRAME_PAD as usize;
         let w = fw.saturating_sub(2 * pad);
         let sel = p.sel.min(rows.len().saturating_sub(1));
         // Blocks of lines: a project header, or a thread (what its click is, its lines).

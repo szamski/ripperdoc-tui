@@ -3242,10 +3242,10 @@ fn the_thread_header_is_the_brand_and_the_counts_and_names_neither_folder_branch
         let rows = rows_of(&text);
         let head = rows[0];
         // The counts come with the room (from 80 columns of header).
-        let lead = if w >= 100 {
-            "▍rip · 1 thread"
-        } else {
-            "▍rip"
+        let lead = match w {
+            100.. => "▍RIPPERDOC · 1 thread",
+            60.. => "▍RIPPERDOC",
+            _ => "▍rip",
         };
         assert!(head.trim_start().starts_with(lead), "{w}: {head:?}");
         assert!(
@@ -3267,7 +3267,12 @@ fn home_is_the_header_the_logo_and_menu_rows_with_the_key_first() {
         let text = render(&mut a, w, h);
         let rows = rows_of(&text);
         // The header and its rule are the thread screen's; no tip row and no footer without a hint.
-        assert!(rows[0].trim_start().starts_with("▍rip"), "{w}x{h}\n{text}");
+        assert!(
+            rows[0]
+                .trim_start()
+                .starts_with(if w < 60 { "▍rip" } else { "▍RIPPERDOC" }),
+            "{w}x{h}\n{text}"
+        );
         assert!(rows[1].trim().chars().all(|c| c == '─'), "{w}x{h}\n{text}");
         assert!(!text.contains("Tip: "), "{w}x{h}\n{text}");
         // Nothing is framed: the prompt is the only box, the caption sits inside it.
@@ -3403,12 +3408,19 @@ fn a_long_approval_wraps_on_a_narrow_screen_and_is_never_cut() {
         .iter()
         .position(|r| r.contains("Bash wants to run"))
         .unwrap_or_else(|| panic!("{text}"));
+    // The edge rows are the tint with the line on their outer edge; a blank column each side of the
+    // content, so the longest row ends one column before the right rail.
+    assert!(
+        rows[at - 1].contains("▔▔▔▔") && rows[at + 6].contains("▁▁▁▁"),
+        "{text}"
+    );
     assert_eq!(
-        rows[at..at + 5],
+        rows[at..at + 6],
         [
             " ▏ ◆ Bash wants to run  rm -rf target &&   ▕",
             " ▏   cargo clean --manifest-path           ▕",
-            " ▏   crates/rip/Cargo.toml && echo finished▕",
+            " ▏   crates/rip/Cargo.toml && echo         ▕",
+            " ▏   finished                              ▕",
             " ▏ 1 Yes   2 Always in this project        ▕",
             " ▏ 3 No   4 Tell it what to do             ▕",
         ],

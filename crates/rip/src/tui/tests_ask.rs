@@ -407,8 +407,8 @@ fn card_keys_follow_the_questions() {
     assert_eq!(press(&mut c, &[KeyCode::Char('1')]), Out::Stay);
     press(&mut c, &[KeyCode::BackTab]);
     assert!(
-        // (The edge, a row of padding, the header, then the question.)
-        c.view(100, 30).lines[3]
+        // (The edge, the header, then the question.)
+        c.view(100, 30).lines[2]
             .spans
             .iter()
             .any(|s| s.content.contains("How should"))

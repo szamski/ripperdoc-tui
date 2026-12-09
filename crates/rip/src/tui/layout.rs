@@ -11,7 +11,8 @@
 //! right). The conversation of a thread sits 3 columns in from the sidebar's rule (`margin`,
 //! narrower on a phone) and has one left edge: the `▍` of a message, the chevron of a band, the
 //! answer, the prompt box and its right edge, which is the right rail. Text inside a block on a
-//! surface keeps `PAD_RIGHT` before the surface's edge. The tests `the_screens_share_one_grid`
+//! surface keeps the block's padding (`PAD_RIGHT` in a band, 2 columns in a raised block or a code
+//! block, one blank column in a tinted frame) before the surface's edge. The tests `the_screens_share_one_grid`
 //! (tests_grid.rs) hold the screens to it.
 //!
 //! # Colours
@@ -143,12 +144,13 @@ fn lead(pad: usize) -> Vec<Span<'static>> {
     }
 }
 
-/// `body` as a block on the raised surface, `w` columns wide: `pad` columns left and right. The
+/// `body` as a block on the raised surface, `w` columns wide: `pad` columns left and right (the
+/// text ends `pad` columns before the surface's edge, as it starts `pad` columns after it). The
 /// rows above and below are the caller's (`half_pad`: half a row each, since a block on a surface
 /// with its text on the very edge looks cramped). Without surfaces (`terminal`) a dim `▍` takes the
 /// place of the left padding's first column.
 pub fn raised_block(body: Vec<Line<'static>>, w: usize, pad: usize) -> Vec<Line<'static>> {
-    let right = pad.min(PAD_RIGHT as usize);
+    let right = pad;
     let room = w.saturating_sub(pad + right);
     body.into_iter()
         .map(|line| {
@@ -242,7 +244,7 @@ pub fn band_line(spans: Vec<Span<'static>>, w: usize, pad: usize, expanded: bool
 pub struct Card {
     /// Inside the border.
     pub frame: Rect,
-    /// Inside the padding: `PAD_X` columns each side, one blank row on top.
+    /// Inside the padding: `FRAME_PAD` columns each side, one blank row on top.
     pub inner: Rect,
 }
 
@@ -253,11 +255,28 @@ pub fn rail(style: Style, right: bool) -> Span<'static> {
     Span::styled(if right { "▕" } else { "▏" }, style)
 }
 
-/// The top (`▁`, the line at the foot of its cell) or bottom (`▔`) edge of a tinted frame, `w`
-/// columns, on the ground around it: the tint is the rows between and nothing else.
+/// The top (`▔`, the line at the head of its cell) or bottom (`▁`) edge of a tinted frame, `w`
+/// columns. `style` is the line's colour on the tint: the rest of the cell is the tint, so the edge
+/// row is itself most of a row of padding inside the frame (and the card takes no row more).
 pub fn edge_row(style: Style, w: usize, top: bool) -> Span<'static> {
-    Span::styled((if top { "▁" } else { "▔" }).repeat(w), style)
+    // The corners join the line to the rails (`🭽🭾` / `🭼🭿`: an eighth on two sides of the cell),
+    // so the frame is closed where the rows meet the sides.
+    let (l, mid, r) = if top {
+        ('🭽', '▔', '🭾')
+    } else {
+        ('🭼', '▁', '🭿')
+    };
+    let text = match w {
+        0 => String::new(),
+        1 => mid.to_string(),
+        _ => format!("{l}{}{r}", mid.to_string().repeat(w - 2)),
+    };
+    Span::styled(text, style)
 }
+
+/// Blank columns between the rail of a tinted frame and its content (and between the content and the
+/// right rail): the rail's cell and this one are about the height of an edge row.
+pub const FRAME_PAD: u16 = 1;
 
 /// Has `surface` a fill? (The terminal theme may have none: a frame around no tint is a plain line.)
 fn tinted(surface: th::Role) -> bool {
@@ -267,8 +286,9 @@ fn tinted(surface: th::Role) -> bool {
 /// Draws a frame around `layer`: cleared, the ground, then `surface` inside the frame, whose line is
 /// `edge` and whose titles are those of `block` (a bordered block, rounded, as for a plain frame).
 /// Returns the inside (the one cell in on every side). With a tint the frame is square and flush:
-/// `▁` and `▔` rows on the ground above and below, `▏` and `▕` in the first and last cell of the
-/// tinted rows, so the tint reaches the line on all four sides (the approval card's frame, `card`).
+/// `▔` and `▁` rows above and below (the tint with the line on their outer edge: their own padding),
+/// `▏` and `▕` in the first and last cell of the rows between, so the tint reaches the line on all
+/// four sides (the approval card's frame, `card`).
 /// Without one (the terminal theme with no fill) it is the box-drawing block as it is.
 pub fn draw_frame(
     f: &mut Frame,
@@ -287,32 +307,24 @@ pub fn draw_frame(
     }
     let fill = surface.bg_style();
     let side = edge_style.patch(fill);
+    buf.set_style(layer, fill);
     for y in layer.y + 1..layer.bottom() - 1 {
-        buf.set_style(Rect::new(layer.x, y, layer.width, 1), fill);
         buf.set_span(layer.x, y, &rail(side, false), 1);
         buf.set_span(layer.right() - 1, y, &rail(side, true), 1);
     }
-    buf.set_span(
-        layer.x,
-        layer.y,
-        &edge_row(edge_style, layer.width as usize, true),
-        layer.width,
-    );
-    let bottom = layer.bottom() - 1;
-    buf.set_span(
-        layer.x,
-        bottom,
-        &edge_row(edge_style, layer.width as usize, false),
-        layer.width,
-    );
-    // The titles sit on the top row, on the ground, as they sat in the line.
+    for (y, top) in [(layer.y, true), (layer.bottom() - 1, false)] {
+        let row = edge_row(side, layer.width as usize, top);
+        buf.set_span(layer.x, y, &row, layer.width);
+    }
+    // The titles sit on the top row, as they sat in the line.
     let titles = Rect::new(layer.x + 1, layer.y, layer.width - 2, 1);
     f.render_widget(block.borders(Borders::NONE), titles);
     inside
 }
 
-/// A popup over what the frame shows: cleared, raised, in a rounded frame of the focus colour with
-/// `title` bold in the border and, with `close`, a ` [x] ` at the right; the content area is padded.
+/// A popup over what the frame shows: cleared, raised, in a flush frame of the focus colour with
+/// `title` bold in the top edge and, with `close`, a ` [x] ` at the right; the content area is padded
+/// (`FRAME_PAD` columns each side, a blank row under the title).
 pub fn card(f: &mut Frame, layer: Rect, title: &str, close: bool) -> Card {
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -322,11 +334,10 @@ pub fn card(f: &mut Frame, layer: Rect, title: &str, close: bool) -> Card {
         block = block.title(Line::styled(" [x] ", th::MUTED.fg()).right_aligned());
     }
     let frame = draw_frame(f, layer, block, th::BORDER_FOCUS.fg(), th::RAISED);
-    let p = pad_x(frame.width);
     let inner = Rect::new(
-        frame.x + p,
+        frame.x + FRAME_PAD,
         frame.y + PAD_Y,
-        frame.width.saturating_sub(2 * p),
+        frame.width.saturating_sub(2 * FRAME_PAD),
         frame.height.saturating_sub(PAD_Y),
     );
     Card { frame, inner }
@@ -373,8 +384,8 @@ pub fn card_tones(color: Option<th::Role>, strong: bool) -> (Style, Style) {
 /// border column and one blank. Without `edge` the row is no card and the border columns are blank;
 /// `fill` is the ground of the box (the card's tint, the pointer's lift, or none). With an `edge` and
 /// a tint the frame is the flush one of `rail` and `edge_row` (the border columns are tinted cells
-/// with an eighth bar, the top and bottom rows are on the ground); with no tint (the terminal theme)
-/// it is the rounded line.
+/// with an eighth bar, the top and bottom rows are tinted too, the line on their outer edge); with
+/// no tint (the terminal theme) it is the rounded line.
 pub struct Cell {
     pub lead: usize,
     pub inner: usize,
@@ -393,12 +404,12 @@ impl Cell {
         }
     }
 
-    /// The top (`top`) or bottom edge of a card, on the ground around it.
+    /// The top (`top`) or bottom edge of a card: a row of the tint with the line on its outer edge.
     pub fn rule(&self, top: bool) -> Line<'static> {
         let edge = self.edge.unwrap_or_default();
         let w = self.inner + 2;
         let line = if self.fill.bg.is_some() {
-            edge_row(edge, w, top)
+            edge_row(edge.patch(self.fill), w, top)
         } else {
             let (l, r) = if top { ('╭', '╮') } else { ('╰', '╯') };
             Span::styled(format!("{l}{}{r}", "─".repeat(self.inner)), edge)

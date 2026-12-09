@@ -351,10 +351,9 @@ impl Renderer {
             }
         }
         // Two columns of margin on the left, as the design has them (a `│ ` gutter where there is no
-        // band), one on the right: the `↩` of a token that had to be cut; the `[Copy]` button stops
-        // before it (`PAD_RIGHT`, as the time of a message does), so it sits in the column of every
-        // other right edge on a surface.
-        let inner = self.avail().saturating_sub(3).max(1);
+        // band), and two on the right, the first the `↩` of a token that had to be cut; `[Copy]`
+        // stops before them. Half a row above and below (`half_row`), as every block on a surface.
+        let inner = self.avail().saturating_sub(4).max(1);
         let bg = th::RAISED.bg_style();
         let left = || {
             if gutter() {
@@ -369,9 +368,9 @@ impl Renderer {
             v.extend(spans);
             v.push(Span::styled(" ".repeat(inner.saturating_sub(used)), bg));
             v.push(if cut {
-                Span::styled("↩", bg.patch(dim()))
+                Span::styled("↩ ", bg.patch(dim()))
             } else {
-                Span::styled(" ", bg)
+                Span::styled("  ", bg)
             });
             v
         };
@@ -380,7 +379,7 @@ impl Renderer {
         let room = if button {
             inner - COPY.len() - 1
         } else {
-            inner + 1
+            inner + 2
         };
         let label = clip_to(&c.lang, room);
         let mut head = vec![
@@ -391,12 +390,15 @@ impl Renderer {
             let fill = inner.saturating_sub(label.width() + COPY.len());
             head.push(Span::styled(" ".repeat(fill), bg));
             head.push(Span::styled(COPY, bg.patch(th::MUTED.fg()).bold()));
-            head.push(Span::styled(" ", bg));
+            head.push(Span::styled("  ", bg));
         } else {
             head.push(Span::styled(
-                " ".repeat((inner + 1).saturating_sub(label.width())),
+                " ".repeat((inner + 2).saturating_sub(label.width())),
                 bg,
             ));
+        }
+        if let Some(pad) = layout::half_row(self.avail(), th::RAISED, true) {
+            self.emit(pad.spans);
         }
         self.copies
             .push((self.out.len(), c.text.trim_end_matches('\n').to_string()));

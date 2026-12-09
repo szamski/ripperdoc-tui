@@ -359,7 +359,7 @@ fn the_header_says_neither_the_folder_nor_the_title_and_the_prompt_is_once() {
             "{w}x{h}\n{text}"
         );
         assert!(
-            rows[0].trim_start().starts_with("▍rip")
+            rows[0].trim_start().starts_with("▍RIPPERDOC")
                 && !rows[0].contains("main")
                 && !rows[0].contains("ripperdoc-tui"),
             "{}",
@@ -413,8 +413,8 @@ fn command_cards_and_ripd_bands_sit_on_the_same_grid_as_the_other_bands() {
         // The chevron of the band ripd wrote and of a command card are the column of every band.
         assert_eq!(first("ripd · inbox", "›"), content, "{msg}");
         assert_eq!(first("cargo test", "⌄"), content, "{msg}");
-        // [Copy] ends one column inside the right rail.
-        let right = w as usize - content - 1 - PAD_RIGHT as usize;
+        // [Copy] ends two columns inside the right rail (a code block's padding, as on the left).
+        let right = w as usize - content - 1 - 2;
         assert_eq!(span(row_with(&rows, "[Copy]")).unwrap().1, right, "{msg}");
         // The output of the failed command hangs from the same column on its bar.
         assert_eq!(col_of(row_with(&rows, "boom"), "┃"), content, "{msg}");

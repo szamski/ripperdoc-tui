@@ -5,7 +5,7 @@
 
 use super::{
     keys,
-    layout::{self, RowState, pad_x, selectable},
+    layout::{self, RowState, selectable},
     theme as th,
     ui::clip,
 };
@@ -639,7 +639,7 @@ pub fn draw(f: &mut Frame, input: Rect, p: Option<&Popup>) {
     };
     let layout::Card { frame, .. } = layout::card(f, area, title.trim(), false);
     let w = frame.width as usize;
-    let pad = pad_x(area.width) as usize;
+    let pad = layout::FRAME_PAD as usize;
     let rows = frame.height as usize;
     let first = (p.sel + 1).saturating_sub(rows);
     let shown = || p.rows.iter().enumerate().skip(first).take(rows);
@@ -1135,8 +1135,8 @@ mod tests {
                 "{rows:#?}"
             );
             assert!(rows[19].starts_with('╰'));
-            // Padding, the marker on the picked row, the name.
-            let pad = " ".repeat(if w >= 60 { 2 } else { 1 });
+            // Padding (one blank column), the marker on the picked row, the name.
+            let pad = " ";
             assert!(
                 rows[11].starts_with(&format!("│{pad}❯ /command-number-0")),
                 "{}",

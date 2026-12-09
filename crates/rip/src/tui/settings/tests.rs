@@ -437,7 +437,7 @@ fn layer_over_a_thread_at_100x43() {
     goto(&mut a, "mouse");
     let out = render(&mut a, 100, 43);
     // The thread stays visible beside the layer, which is centred and 76 wide, near the top.
-    assert!(out[0].starts_with("  ▍rip"), "{out:#?}");
+    assert!(out[0].starts_with("  ▍RIPPERDOC"), "{out:#?}");
     let top = out.iter().position(|r| r.contains("╭───")).unwrap();
     assert!(top <= 3, "{out:#?}");
     let rows = out.join("\n");

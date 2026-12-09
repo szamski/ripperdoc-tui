@@ -475,29 +475,31 @@ fn the_ripperdoc_theme_paints_the_header_the_approval_card_and_the_prompt_like_t
         });
     let t = text(&buf);
     let cell = |s: &str| cell_of(&buf, s);
-    // Header: `▍rip · 1 thread · 1 needs you`, on the raised row.
+    // Header: `▍RIPPERDOC · 1 thread · 1 needs you`, on the raised row.
     assert!(
         t.lines()
             .next()
             .unwrap()
-            .contains("▍rip · 1 thread · 1 needs you"),
+            .contains("▍RIPPERDOC · 1 thread · 1 needs you"),
         "{t}"
     );
-    assert_eq!((cell("▍rip").fg, cell("▍rip").bg), (mark, raised));
+    assert_eq!(
+        (cell("▍RIPPERDOC").fg, cell("▍RIPPERDOC").bg),
+        (mark, raised)
+    );
     assert_eq!(cell("1 needs you").fg, attn);
     // The card: the left rail in the attention colour on the tint (the edges above and below it are
-    // the thin lines of the same colour on the ground), `◆` and the yellow keys.
+    // the thin lines of the same colour on the tint), `◆` and the yellow keys.
     let row = t.lines().position(|l| l.contains("◆ Bash")).unwrap();
     let rail = t.lines().nth(row).unwrap().find('▏').unwrap();
     let rail = t.lines().nth(row).unwrap()[..rail].chars().count() as u16;
     let rail = &buf[(rail, row as u16)];
     assert_eq!((rail.fg, rail.bg), (attn, tint), "{t}");
-    // (A row of padding on the tint, above and below the two rows of content.)
-    let top = t.lines().nth(row - 2).unwrap();
-    assert!(top.contains("▁▁▁▁"), "{t}");
-    assert!(t.lines().nth(row - 1).unwrap().contains('▏'), "{t}");
-    assert!(t.lines().nth(row + 2).unwrap().contains('▏'), "{t}");
-    assert!(t.lines().nth(row + 3).unwrap().contains("▔▔▔▔"), "{t}");
+    // (The edge rows are the tint with the line on their outer edge: the padding above and below
+    // the two rows of content.)
+    assert!(t.lines().nth(row - 1).unwrap().contains("▔▔▔▔"), "{t}");
+    assert!(t.lines().nth(row + 1).unwrap().contains('▏'), "{t}");
+    assert!(t.lines().nth(row + 2).unwrap().contains("▁▁▁▁"), "{t}");
     assert_eq!(cell("◆ Bash").fg, attn);
     assert_eq!(cell("wants to run").fg, secondary);
     let key = cell("1 Yes");

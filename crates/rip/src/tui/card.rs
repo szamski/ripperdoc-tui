@@ -1,8 +1,9 @@
 //! What the approval card and the question card share: a frame in the colour of the card,
 //! a blank column, then the content (so it starts at column 2, as the prompt's `❯` does), and rows that are tapped whole.
-//! The frame is a thin line along the edge of the tinted rows (one-eighth blocks), so a card of one
-//! request is two rows inside its border, as in the design; where the screen has room the content
-//! gets a blank tinted row of padding above and below (`pad` again, after the first). The surface is a band in the themes with surfaces (the approval's, `TINT`, is a tint of its
+//! The frame is a thin line along the edge of the tinted rows (one-eighth blocks); the top and
+//! bottom edge rows are tinted too, with the line on their outer edge, so they are the padding above
+//! and below the content (a blank column and the rail's cell are the padding at the sides). The
+//! surface is a band in the themes with surfaces (the approval's, `TINT`, is a tint of its
 //! colour where a theme has one); the terminal theme has none, and its picked row is bold (its
 //! marker and the key tell the rest). A card is built with `pad` on top, `row`s and `option`s, and
 //! closed by `frame`.
@@ -20,9 +21,9 @@ pub struct View {
     pub hits: Vec<(u16, u16, u16, Hit)>,
 }
 
-/// Columns of content in a card `w` wide (the last column stays free).
+/// Columns of content in a card `w` wide: the right rail and a blank before it stay free.
 pub fn room(w: usize) -> usize {
-    w.saturating_sub(LEAD + 1)
+    w.saturating_sub(LEAD + 2)
 }
 
 /// The surface of a card of `color`: what needs the person is on its tint, the rest on the band.
@@ -50,7 +51,7 @@ fn rail(color: th::Role) -> Span<'static> {
     layout::rail(color.on(ground(color)), false)
 }
 
-/// The empty row on top of a card (`frame` makes it the top edge); one more is a row of padding.
+/// The empty row on top of a card (`frame` makes it the top edge).
 pub fn pad(color: th::Role) -> Line<'static> {
     Line::from(rail(color)).style(th::TEXT.on(ground(color)))
 }
@@ -114,10 +115,9 @@ pub fn option(
 /// right edge, and a bottom edge ends it.
 pub fn frame(lines: Vec<Line<'static>>, w: usize, color: th::Role) -> Vec<Line<'static>> {
     let (ground, w) = (ground(color), w.max(2));
-    // The top and bottom edges are a thin line at the bottom / top of their cell on the ground of
-    // the screen, so what is tinted is the content rows and nothing else.
+    // The top and bottom edges are the card's tint with a thin line at the top / bottom of the cell.
     let edge =
-        |top| Line::from(layout::edge_row(color.on(th::BG), w, top)).style(th::TEXT.on(th::BG));
+        |top| Line::from(layout::edge_row(color.on(ground), w, top)).style(th::TEXT.on(ground));
     let mut out = vec![edge(true)];
     for mut l in lines.into_iter().skip(1) {
         let gap = (w - 1).saturating_sub(l.width());

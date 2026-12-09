@@ -227,7 +227,7 @@ fn a_file_folds_and_tab_moves_between_files() {
 }
 
 #[test]
-fn a_tall_diff_scrolls_and_says_there_is_more() {
+fn a_tall_diff_scrolls() {
     let (mut a, l) = app();
     let big = |_| {
         let mut s =
@@ -241,10 +241,10 @@ fn a_tall_diff_scrolls_and_says_there_is_more() {
     let _rx = ripd(l, big, vec![]);
     open(&mut a);
     let text = render(&mut a, 45, 12);
-    assert!(text.contains("+ line 0") && !text.contains("+ line 79") && text.contains('▼'));
+    assert!(text.contains("+ line 0") && !text.contains("+ line 79"));
     press(&mut a, KeyCode::End);
     let text = render(&mut a, 45, 12);
-    assert!(text.contains("+ line 79") && !text.contains("+ line 0\n") && text.contains('▲'));
+    assert!(text.contains("+ line 79") && !text.contains("+ line 0\n"));
     press(&mut a, KeyCode::Home);
     assert!(render(&mut a, 45, 12).contains("+ line 0"));
 }

@@ -467,7 +467,7 @@ fn the_pointer_lifts_a_row_without_a_border_and_the_cursor_takes_the_card() {
     assert!(!screen.contains('┃'), "{screen}");
     let corners = left(&screen, 32)
         .lines()
-        .filter(|l| l.contains('▁'))
+        .filter(|l| l.contains('▔'))
         .count();
     assert_eq!(corners, 1, "only the open thread is a card");
     // The cursor on that row: it is the card, with the tint lifted.
@@ -481,7 +481,7 @@ fn the_pointer_lifts_a_row_without_a_border_and_the_cursor_takes_the_card() {
         .unwrap();
     let buf = th::scoped(t, || draw(&mut a, 120, 30));
     let (x, y) = card(&buf, "the lexer");
-    assert_eq!(buf[(x, y)].symbol(), "▁", "the quiet thread is a card too");
+    assert_eq!(buf[(x, y)].symbol(), "🭽", "the quiet thread is a card too");
     assert_eq!(buf[(x, y)].fg, th::scoped(t, || th::BORDER_FOCUS.color()));
     assert_eq!(
         buf[(x + 3, y + 1)].bg,
@@ -497,7 +497,7 @@ fn card(buf: &ratatui::buffer::Buffer, title: &str) -> (u16, u16) {
         .position(|l| l.chars().take(32).collect::<String>().contains(title))
         .unwrap_or_else(|| panic!("no {title:?} in\n{screen}")) as u16;
     let line = screen.lines().nth(y as usize - 1).unwrap();
-    let x = line.chars().position(|c| c == '▁').unwrap_or(0) as u16;
+    let x = line.chars().position(|c| c == '🭽').unwrap_or(0) as u16;
     (x, y - 1)
 }
 
@@ -724,14 +724,15 @@ fn the_selected_row_is_a_card_in_the_colour_of_its_state() {
             })
         };
         let (edge, fill) = want(false);
-        // The frame is flush: `▁` and `▔` on the ground above and below, and the sides are
-        // eighth bars in the edge colour on the tint.
-        assert_eq!(buf[(x, y)].symbol(), "▁", "{title}");
+        // The frame is flush: `▔` and `▁` above and below (on the tint) with corners that join
+        // them to the sides, which are eighth bars in the edge colour on the tint.
+        assert_eq!(buf[(x, y)].symbol(), "🭽", "{title}");
+        assert_eq!(buf[(x + 1, y)].symbol(), "▔", "{title}");
         assert_eq!(buf[(x, y)].fg, edge, "{title}: the border");
         assert_eq!(buf[(x, y + 1)].symbol(), "▏");
         assert_eq!(buf[(x, y + 1)].fg, edge);
         assert_eq!(buf[(x, y + 1)].bg, fill, "{title}: the side is on the tint");
-        assert_eq!(buf[(x, y + 3)].symbol(), "▔", "{title}");
+        assert_eq!(buf[(x, y + 3)].symbol(), "🭼", "{title}");
         assert_eq!(buf[(x + 4, y + 1)].bg, fill, "{title}: the tint");
         assert_ne!(fill, th::scoped(t, || th::BG.bg_color()), "{title}");
         assert_eq!(
@@ -1087,9 +1088,9 @@ fn the_tint_of_the_sidebars_card_reaches_its_frame() {
         for y in card.y..card.bottom() {
             // (The column's own rule is the 32nd.)
             let row: Vec<_> = (0..31).map(|x| &buf[(x, y)]).collect();
-            // The top and bottom edges are eighth blocks on the ground of the column ...
+            // The top and bottom edges are eighth blocks on the tint (their own padding) ...
             for c in row.iter().filter(|c| "▁▔".contains(c.symbol())) {
-                assert_eq!(c.bg, ground, "row {y}: {:?}", c.symbol());
+                assert_ne!(c.bg, ground, "row {y}: {:?}", c.symbol());
                 edges += 1;
             }
             // ... and the side bars sit in tinted cells, so the tint reaches the line.

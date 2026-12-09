@@ -87,7 +87,7 @@ fn the_header_the_status_row_and_the_prompt_say_what_the_figma_frame_says() {
     // Header: the brand and the counts, the context, the most pressing window and the estimate;
     // no folder, branch, title or reset time. A subtle rule under it, the sidebar's joining it.
     assert!(
-        rows[0].starts_with("  ▍rip · 5 threads · 1 needs you"),
+        rows[0].starts_with("  ▍RIPPERDOC · 5 threads · 1 needs you"),
         "{t}"
     );
     assert!(

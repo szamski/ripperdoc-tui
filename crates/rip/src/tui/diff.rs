@@ -499,7 +499,7 @@ fn body_rows_n(f: &File, w: usize, rows: &mut Vec<Line<'static>>, limit: usize) 
 
 /// Every row of the page at width `w`, and the row of each file's header. A row is the gutter (the
 /// line number, then the sign; `↳` on a continuation) and the text; a changed line is tinted from
-/// the sign to the edge. The last column stays free for the scroll arrows.
+/// the sign to the edge. The last column stays free.
 fn build(d: &Diff, w: usize) -> (Vec<Line<'static>>, Vec<usize>, Vec<(usize, usize)>) {
     let (mut rows, mut heads, mut mores) = (vec![], vec![], vec![]);
     for (i, f) in d.page.files.iter().enumerate() {
@@ -887,20 +887,6 @@ pub(super) fn draw(
                 Hit::Diff(Act::More(i)),
             ));
         }
-    }
-    // More above or below than fits: an arrow in the last cell of the first / last row.
-    let edge = body.right().saturating_sub(1);
-    if d.scroll > 0 && h > 0 {
-        f.render_widget(
-            Line::styled("▲", th::ACCENT.fg()),
-            Rect::new(edge, body.y, 1, 1),
-        );
-    }
-    if d.scroll + h < rows.len() && h > 0 {
-        f.render_widget(
-            Line::styled("▼", th::ACCENT.fg()),
-            Rect::new(edge, body.bottom() - 1, 1, 1),
-        );
     }
 }
 

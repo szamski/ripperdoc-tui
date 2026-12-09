@@ -349,6 +349,12 @@ impl B<'_> {
         } else {
             None
         };
+        // The half row above the language row stays with the header too.
+        if body.first().is_some_and(layout::is_half_row) {
+            let mut top = body.remove(0);
+            set_in(std::slice::from_mut(&mut top), ind);
+            self.out.push(top);
+        }
         let head = (!body.is_empty()).then(|| body.remove(0));
         if let Some(mut h) = head {
             self.copies

@@ -42,7 +42,7 @@ fn home_is_the_header_the_logo_the_tagline_start_and_the_recent_threads() {
     assert!(
         rows[0]
             .trim_start()
-            .starts_with("▍rip · ⎇ main /Users/me/Work/acme-api"),
+            .starts_with("▍RIPPERDOC · ⎇ main /Users/me/Work/acme-api"),
         "{all}"
     );
     assert!(
@@ -221,7 +221,7 @@ fn the_narrow_terminal_keeps_every_row_inside_80_columns_and_the_caption_in_the_
     let rows = rows_of(&shot(&mut a, 80, 30));
     let all = rows.join("\n");
     assert!(rows.iter().all(|r| r.chars().count() <= 80), "{all}");
-    assert!(rows[0].trim_start().starts_with("▍rip"), "{all}");
+    assert!(rows[0].trim_start().starts_with("▍RIPPERDOC"), "{all}");
     assert!(rows[0].contains("ctx ▰▰▱▱▱ 41%"), "{all}");
     for want in [
         "› Thought for 4s",
@@ -237,34 +237,28 @@ fn the_narrow_terminal_keeps_every_row_inside_80_columns_and_the_caption_in_the_
 }
 
 #[test]
-fn the_approval_card_has_two_rows_and_a_row_of_padding_each_side_between_its_thin_edges() {
+fn the_approval_card_has_two_rows_between_its_tinted_edge_rows() {
     let (mut a, _l) = super::screens::design();
     let rows = rows_of(&shot(&mut a, 140, 28));
     let all = rows.join("\n");
-    let (r, row) = row_with(&rows, "◆ Bash wants to run");
+    let (_, row) = row_with(&rows, "◆ Bash wants to run");
     assert!(row.contains('▏') && row.trim_end().ends_with('▕'), "{all}");
-    // The content rows are the two, a blank row of the card's tint above and below them, then the
-    // thin lines of the edges.
-    assert!(
-        rows[r - 2].contains("▁▁▁▁") && rows[r + 3].contains("▔▔▔▔"),
-        "{all}"
-    );
-    assert!(
-        rows[r - 1].contains('▏') && rows[r + 2].contains('▏'),
-        "{all}"
-    );
-    assert!(
-        rows[r + 1].contains("1 Yes") && rows[r + 1].contains("4 Tell it what to do"),
-        "{all}"
-    );
-    // On a short screen the padding is dropped: the content touches the edges, as before.
-    let rows = rows_of(&shot(&mut a, 140, 22));
-    let all = rows.join("\n");
-    let (r, _) = row_with(&rows, "◆ Bash wants to run");
-    assert!(
-        rows[r - 1].contains("▁▁▁▁") && rows[r + 2].contains("▔▔▔▔"),
-        "{all}"
-    );
+    // The two content rows, then the edge rows: the card's tint with the line on the outer edge,
+    // which are the padding above and below (no blank rows of their own, tall screen or short).
+    for h in [28, 22] {
+        let rows = rows_of(&shot(&mut a, 140, h));
+        let all = rows.join("\n");
+        let (r, _) = row_with(&rows, "◆ Bash wants to run");
+        assert!(
+            rows[r - 1].contains("▔▔▔▔") && rows[r + 2].contains("▁▁▁▁"),
+            "{all}"
+        );
+        assert!(rows[r].contains('▏') && rows[r + 1].contains('▏'), "{all}");
+        assert!(
+            rows[r + 1].contains("1 Yes") && rows[r + 1].contains("4 Tell it what to do"),
+            "{all}"
+        );
+    }
 }
 
 /// The screens, to `$RIP_DUMP_DIR/<name>.ansi.txt` (run with `COLORTERM=truecolor`); nothing without
