@@ -1047,7 +1047,10 @@ fn edit_runs_the_editor_on_a_private_file() {
     );
     // The file is the user's alone, and gone afterwards.
     let seen = std::env::temp_dir().join(format!("rf-mode-{}", std::process::id()));
-    let cmd = format!("stat -f %Lp \"$1\" > {} ;: ", seen.display());
+    let cmd = format!(
+        "{{ stat -c %a \"$1\" 2>/dev/null || stat -f %Lp \"$1\"; }} > {} ;: ",
+        seen.display()
+    );
     // `stat` prints the mode of the file the editor got as its argument.
     edit::run_editor(&format!("sh -c '{}' sh", cmd.replace('\'', "'\\''")), "x").unwrap();
     assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "600");

@@ -857,6 +857,11 @@ pub enum Mode {
 static MODE: AtomicU8 = AtomicU8::new(255);
 
 fn detect() -> Mode {
+    // Tests draw in true colour whatever terminal runs them (CI, ssh without COLORTERM); the ones
+    // about 256 or 16 colours set the mode themselves.
+    if cfg!(test) {
+        return Mode::True;
+    }
     if std::env::var("COLORTERM").is_ok_and(|v| v.contains("truecolor") || v.contains("24bit")) {
         Mode::True
     } else {
