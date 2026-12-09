@@ -65,7 +65,7 @@ jobs:
             Leave inline comments on specific lines. Put the overall review in `summary` (it is posted for you).
             Verdict `pass` when nothing blocks a merge, `changes` when something must be fixed first.
           claude_args: |
-            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*)"
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr diff:*),Bash(gh pr view:*)"
             --disallowedTools "Bash(git push:*)"
             --json-schema '{"type":"object","properties":{"verdict":{"type":"string","enum":["pass","changes"]},"summary":{"type":"string"}},"required":["verdict","summary"]}'
 
