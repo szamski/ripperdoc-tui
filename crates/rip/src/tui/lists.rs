@@ -294,7 +294,7 @@ impl App {
                 self.load_prompt(m);
                 return None;
             }
-            // Steer with this one now: it leaves the queue and cuts the turn short.
+            // Steer with this one now: it leaves the queue and steers the turn.
             (Kind::Queue, KeyCode::Enter) => {
                 let m = self.queue_take(&it.thread, it.id)?;
                 let files: Vec<PathBuf> = m

@@ -85,7 +85,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "send",
                 "Enter",
                 "send",
-                "send; in a turn it steers (cuts the turn short), or queues: Settings",
+                "send; in a turn it steers (the agent takes it after its current step), or queues: Settings",
             ),
             Bind(
                 "newline",

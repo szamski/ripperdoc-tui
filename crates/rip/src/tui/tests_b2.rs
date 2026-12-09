@@ -149,7 +149,7 @@ fn a_picked_help_row_opens_its_whole_text_and_a_click_picks_a_row() {
     // At 60 columns the text of a row is cut; the picked one opens under itself.
     let t = render(&mut a, 60, 30);
     assert!(
-        t.contains("send; in a turn it steers (cuts the") && t.contains("Settings"),
+        t.contains("send; in a turn it steers (the agent") && t.contains("Settings"),
         "{t}"
     );
     let (x, y) = at(&t, "Shift+Enter");
