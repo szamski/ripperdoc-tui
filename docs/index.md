@@ -32,7 +32,9 @@ rip <command> --help          # e.g. rip routine add --help
 | `rip doctor [--json]` | check the install and print fixes |
 | `rip demo [NAME]` | review mode: an autopilot plays a scripted scenario ([guide](review-mode.md)) |
 | `rip setup`, `rip setup skill [--dir DIR] [--force]` | the setup steps; install the `ripperdoc-setup` Claude Code skill |
-| `rip thread new`, `send`, `approve`, `tail`, `ls` | threads from the shell |
+| `rip thread new`, `rip send`, `rip approve`, `rip tail`, `rip ls` | threads from the shell |
+| `rip view` | a live pane: a thread's diff or a file (what the TUI pops out into Rex) |
+| `rip share` | let a thread read this Rex terminal (typing into it asks first) |
 | `rip archive`, `unarchive`, `rm` | hide, restore, delete threads |
 | `rip search`, `fork`, `snapshots` | find, branch, undo |
 | `rip rules` | always-allow rules |

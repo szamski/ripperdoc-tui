@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
+keywords.workspace = true
 description = "Terminal client and CLI for ripperdoc: many coding-agent threads, one nervous system"
 
 [dependencies]

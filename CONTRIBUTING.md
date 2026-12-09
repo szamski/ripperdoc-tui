@@ -62,7 +62,7 @@ Each commit should be one coherent change that builds and passes the checks. Use
 - Fill in the PR template: summary, how you tested, and screenshots for TUI changes at 45 and 120 columns.
 - Update the docs (`README.md`, `docs/`) when behaviour, commands, keys or config keys change. Every command you document should be checked against `rip <cmd> --help`.
 - Don't commit tokens, `$RIPPERDOC_HOME` contents, or personal paths.
-- CI is not set up yet, so run the three checks locally and say so in the PR.
+- CI only builds releases; no checks run on PRs yet. Run the three checks locally and say so in the PR.
 
 ## License
 
