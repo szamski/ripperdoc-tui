@@ -14,7 +14,7 @@ Website and docs: [www.ripperdoc.dev](https://www.ripperdoc.dev).
 ## Features
 
 - **Threads that outlive the terminal**: close the TUI, reboot, come back. Sessions resume where they stopped.
-- **Approvals with rules**: answer with `1`-`4`. "Always allow" saves a rule per project, and `rip rules` lists or removes them.
+- **Approvals with rules**: answer with `1`-`4` (Claude; Grok and ACP agents get yes/no). "Always allow" saves a rule per project, and `rip rules` lists or removes them.
 - **Permission modes**: `default`, `acceptEdits`, `auto`, `plan`, `full-access`. You can switch the agent, model and effort in the middle of a thread.
 - **Usage and limits**: context, rate-limit windows and an energy (eco) estimate in the header, with details in `/usage`.
 - **Undo that doesn't rely on the agent**: snapshots around every turn, a per-turn diff view (`F3`), `/undo`, `/fork`.
