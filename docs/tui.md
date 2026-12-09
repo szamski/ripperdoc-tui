@@ -306,7 +306,7 @@ On Home, `Esc` clears the prompt and its chips (`Ctrl+z` brings the text back). 
 ## Working with a running agent
 
 - **Queue**: `Ctrl+s` while the agent works queues the message (`Enter` queues instead, if `follow_up=queue`). The queue shows above the prompt. `Ctrl+x` takes the last message back, and `/queue` lists them all (`x` removes, `e` edits, `Enter` steers with that entry).
-- **Steer**: `Enter` (`Ctrl+s` with `follow_up=queue`) or `/steer TEXT` sends the message into the running turn: Claude takes it after the tool calls it is running, and its background subagents keep going (ACP agents have the turn cancelled first; `Esc Esc` still stops the turn).
+- **Steer**: `Enter` (`Ctrl+s` with `follow_up=queue`) or `/steer TEXT` sends the message into the running turn: Claude takes it after the tool calls it is running, and its background subagents keep going (a turn stuck on an approval, with no subagents running, is cut short and the message starts the next one; ACP agents have the turn cancelled first; `Esc Esc` still stops the turn).
 - **Stop**: `Esc Esc`, or `Ctrl+c` on an empty prompt. After a stop the queue is paused; press `Enter` on the empty prompt to resume it.
 
 ## Diff, undo, fork, search, copy
