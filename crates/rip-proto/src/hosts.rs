@@ -180,7 +180,7 @@ mod tests {
 
     #[test]
     fn names_are_lowercase_words_and_local_is_reserved() {
-        for ok in ["mikrus", "mac-mini", "a", "box2", &"x".repeat(32)] {
+        for ok in ["vps", "mac-mini", "a", "box2", &"x".repeat(32)] {
             assert!(validate_name(ok).is_ok(), "{ok}");
         }
         for bad in [

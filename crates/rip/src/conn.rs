@@ -773,7 +773,7 @@ mod tests {
     }
 
     fn saved() -> Vec<hosts::Host> {
-        hosts::parse("mikrus wss://m.ts.net:8443 tok1\nmini ws://127.0.0.1:7878 tok2\n").unwrap()
+        hosts::parse("vps wss://m.ts.net:8443 tok1\nmini ws://127.0.0.1:7878 tok2\n").unwrap()
     }
 
     #[test]
@@ -792,7 +792,7 @@ mod tests {
         );
         let e = resolve(&h, "nope").unwrap_err().to_string();
         assert!(
-            e.contains("mikrus, mini, local") && e.contains("rip host add"),
+            e.contains("vps, mini, local") && e.contains("rip host add"),
             "{e}"
         );
         // Even with no file, `local` resolves.
@@ -804,7 +804,7 @@ mod tests {
         let t = targets_of(&saved()).unwrap();
         assert_eq!(
             t.iter().map(Target::label).collect::<Vec<_>>(),
-            ["local", "mikrus", "mini"]
+            ["local", "vps", "mini"]
         );
         assert_eq!(targets_of(&[]).unwrap(), [Target::Local]);
     }

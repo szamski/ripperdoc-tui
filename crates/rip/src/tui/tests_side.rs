@@ -619,8 +619,8 @@ fn more_threads(a: &mut App) {
         ..child("a0000000-5", P, State::Idle, "docs page")
     });
     let dial: hosts::Dial = Arc::new(|| anyhow::bail!("not dialled here"));
-    a.peers.push(hosts::Peer::new("mikrus", dial));
-    a.upsert(child("mikrus/a0000000-6", P, State::Idle, "deploy smoke"));
+    a.peers.push(hosts::Peer::new("vps", dial));
+    a.upsert(child("vps/a0000000-6", P, State::Idle, "deploy smoke"));
 }
 
 /// The Figma design: each thread a glyph and two lines (`agent · state time`), one blank line
@@ -658,7 +658,7 @@ fn a_row_is_a_glyph_a_title_and_agent_state_time_with_a_blank_line_between_rows(
     assert_eq!(sub("the lexer").0, '○');
     assert_eq!(sub("the lexer").1, "claude · idle 3h", "{side}");
     assert_eq!(sub("deploy smoke").0, '⇄');
-    assert_eq!(sub("deploy smoke").1, "claude · on mikrus", "{side}");
+    assert_eq!(sub("deploy smoke").1, "claude · on vps", "{side}");
     for t in [
         "refactor parser",
         "the tests",
@@ -707,7 +707,7 @@ fn the_selected_row_is_a_card_in_the_colour_of_its_state() {
         (X, "fix login", "", Some(th::RUNNING)),
         ("a0000000-5", "docs page", "✓", Some(th::OK)),
         (C1, "the lexer", "○", None),
-        ("mikrus/a0000000-6", "deploy smoke", "⇄", None),
+        ("vps/a0000000-6", "deploy smoke", "⇄", None),
     ] {
         a.current = Some(id.into());
         let buf = th::scoped(t, || draw(&mut a, 120, 40));
@@ -862,13 +862,8 @@ fn dump_the_design() {
         NOW,
     ));
     let dial: hosts::Dial = Arc::new(|| anyhow::bail!("not dialled here"));
-    a.peers.push(hosts::Peer::new("mikrus", dial));
-    a.upsert(thread(
-        "mikrus/d0000000-5",
-        State::Idle,
-        "deploy smoke",
-        NOW,
-    ));
+    a.peers.push(hosts::Peer::new("vps", dial));
+    a.upsert(thread("vps/d0000000-5", State::Idle, "deploy smoke", NOW));
     a.screen = Screen::Thread;
     a.current = Some(id.into());
     act(&mut a, "d0000000-2", "Bash: cargo test");

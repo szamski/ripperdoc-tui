@@ -481,8 +481,8 @@ pub(super) fn design() -> (App, UnixListener) {
     });
     a.upsert(child("d0000000-4", id, State::Idle, "bump ratatui to 0.30"));
     let dial: hosts::Dial = Arc::new(|| anyhow::bail!("not dialled here"));
-    a.peers.push(hosts::Peer::new("mikrus", dial));
-    a.upsert(child("mikrus/d0000000-5", id, State::Idle, "deploy smoke"));
+    a.peers.push(hosts::Peer::new("vps", dial));
+    a.upsert(child("vps/d0000000-5", id, State::Idle, "deploy smoke"));
     a.screen = Screen::Thread;
     a.current = Some(id.into());
     act(&mut a, "d0000000-2", "Bash: cargo test");

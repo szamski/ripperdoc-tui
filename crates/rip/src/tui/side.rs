@@ -569,7 +569,7 @@ impl App {
 
     /// The lines of a thread row, after the Figma design: a state glyph, the title, and under it
     /// `agent · state time` (`claude · running 1m12s`, `grok · needs you`, `claude · done`,
-    /// `claude · idle 2h`, `claude · on mikrus`). The selected row (`look`) is a card in the colour
+    /// `claude · idle 2h`, `claude · on vps`). The selected row (`look`) is a card in the colour
     /// of its state, the pointer's row has a faint ground; a thread that needs you has its second
     /// line in the attention colour whatever the look.
     fn thread_lines(&self, t: &Thread, depth: usize, w: usize, look: Look) -> Block {
