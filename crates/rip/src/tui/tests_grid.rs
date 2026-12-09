@@ -231,6 +231,46 @@ fn home_lists_the_recent_threads_finished_ones_too_and_a_click_opens_one() {
     );
 }
 
+/// The pointer's ground on a recent thread is the box a card of it would have: its two lines and
+/// the blank rows above and below, over the width of the row and nothing else.
+#[test]
+fn the_pointer_on_a_recent_thread_lifts_the_box_of_a_card() {
+    use super::{tests_look::draw, theme as th};
+    let (mut a, _l) = app();
+    for n in 1..=3 {
+        let mut t = thread(&format!("c003aa11-{n}"), State::Idle);
+        t.updated_at = 1_700_000_000_000 + n;
+        a.upsert(t);
+    }
+    render(&mut a, 120, 40);
+    let (r, h) = a.hit_named("recent:1").expect("the second recent thread");
+    a.hover = Some(h);
+    let t = th::Theme::by_name("ripperdoc").unwrap();
+    let (buf, hover, bg) = th::scoped(t, || {
+        (
+            draw(&mut a, 120, 40),
+            th::HOVER.bg_color(),
+            th::BG.bg_color(),
+        )
+    });
+    if let Ok(dir) = std::env::var("RIP_DUMP_DIR") {
+        let ansi = super::tests_design::ansi(&buf);
+        std::fs::write(std::path::Path::new(&dir).join("home-hover.ansi.txt"), ansi).unwrap();
+    }
+    assert_eq!(r.height, 4, "{r:?}");
+    for y in r.top()..r.bottom() {
+        for x in [r.x, r.x + 5, r.right() - 1] {
+            assert_eq!(buf[(x, y)].bg, hover, "{x},{y}");
+        }
+        for x in [r.x - 1, r.right()] {
+            assert_eq!(buf[(x, y)].bg, bg, "outside the box: {x},{y}");
+        }
+    }
+    for y in [r.y - 1, r.bottom()] {
+        assert_eq!(buf[(r.x + 5, y)].bg, bg, "beyond the box: {y}");
+    }
+}
+
 #[test]
 fn one_grammar_of_key_hints_everywhere() {
     let ctxs = [

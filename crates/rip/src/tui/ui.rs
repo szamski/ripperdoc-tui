@@ -692,9 +692,14 @@ impl App {
         }
         let lines = [head, sub].map(|mut spans| {
             spans.insert(0, Span::raw(" "));
-            let line = Line::from(spans);
-            if hovered { th::hover(line) } else { line }
+            Line::from(spans)
         });
+        if hovered && th::theme().has_surfaces() {
+            // The pointer's ground is a card's box: the blank rows above and below included.
+            let top = r.y - 1;
+            let at = Rect::new(r.x, top, r.width, 4.min(f.area().bottom() - top));
+            f.buffer_mut().set_style(at, th::HOVER.bg_style());
+        }
         f.render_widget(Paragraph::new(lines.to_vec()), r);
     }
 
@@ -853,7 +858,14 @@ impl App {
                 g.recent_title,
             );
             for (i, (t, r)) in self.recent().into_iter().zip(&g.recent).enumerate() {
-                self.hit(*r, Hit::Recent(i));
+                // Two rows of text: a click or the pointer on the blank rows around them (a
+                // card's edges) counts too.
+                let at = if g.two_row {
+                    Rect::new(r.x, r.y - 1, r.width, 4.min(f.area().bottom() - (r.y - 1)))
+                } else {
+                    *r
+                };
+                self.hit(at, Hit::Recent(i));
                 let hovered = self.hover == Some(Hit::Recent(i));
                 if g.two_row {
                     self.draw_recent_two(f, t, *r, hovered);

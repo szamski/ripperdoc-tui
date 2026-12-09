@@ -453,16 +453,23 @@ fn the_pointer_lifts_a_row_without_a_border_and_the_cursor_takes_the_card() {
         )
     });
     let (r1, _) = a.hit_named("side:1").unwrap();
-    // The two lines of the row: the faint ground across the box, nothing drawn round it.
-    for y in [r1.y, r1.y + 1] {
+    // The box of a card: its two lines and the edge rows above and below them, all with the faint
+    // ground and nothing drawn round it.
+    assert_eq!(r1.height, 4, "{r1:?}");
+    for y in r1.top()..r1.bottom() {
         // The row is a child: the box starts at the indent.
         for x in [3, 8, 29] {
             assert_eq!(buf[(x, y)].bg, hover, "{x},{y}");
         }
-        for x in [1, 30] {
-            assert_eq!(buf[(x, y)].bg, bg, "the margin stays the ground");
+        for x in [0, 1, 2, 30, 31] {
+            assert_eq!(
+                buf[(x, y)].bg,
+                bg,
+                "outside the box stays the ground: {x},{y}"
+            );
         }
     }
+    assert_eq!(buf[(8, r1.bottom())].bg, bg, "the row below the box");
     let screen = text(&buf);
     assert!(!screen.contains('┃'), "{screen}");
     let corners = left(&screen, 32)

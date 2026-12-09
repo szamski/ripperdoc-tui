@@ -756,9 +756,16 @@ fn the_pointer_paints_a_row_inside_its_own_box_and_leaves_a_card_alone() {
     assert_eq!(buf[(2, y)].bg, hover, "{text}");
     assert_eq!(buf[(117, y)].bg, hover, "{text}");
     assert_eq!(buf[(119, y)].bg, ground, "{text}");
-    // The blank rows around it stay ground.
-    assert_eq!(buf[(40, y - 1)].bg, ground, "{text}");
-    assert_eq!(buf[(40, y + 1)].bg, ground, "{text}");
+    // The edge rows of its box (the blank rows next to it) carry the ground too, over the same
+    // columns; the rows beyond them stay ground.
+    for e in [y - 1, y + 1] {
+        assert_eq!(buf[(2, e)].bg, hover, "{text}");
+        assert_eq!(buf[(117, e)].bg, hover, "{text}");
+        assert_eq!(buf[(1, e)].bg, ground, "{text}");
+        assert_eq!(buf[(119, e)].bg, ground, "{text}");
+    }
+    assert_eq!(buf[(40, y - 2)].bg, ground, "{text}");
+    assert_eq!(buf[(40, y + 2)].bg, ground, "{text}");
 }
 
 /// The form and the program view as text and with ANSI colours in `$RIP_DUMP_DIR` (run with

@@ -382,7 +382,8 @@ pub fn card_tones(color: Option<th::Role>, strong: bool) -> (Style, Style) {
 
 /// The box of a thread row: `lead` blank columns (the indent), a border column, `inner` columns, a
 /// border column and one blank. Without `edge` the row is no card and the border columns are blank;
-/// `fill` is the ground of the box (the card's tint, the pointer's lift, or none). With an `edge` and
+/// `fill` is the ground of the box (the card's tint, the pointer's lift, or none), and `rule` is
+/// then a plain row of that ground, so the pointer's lift has the card's height too. With an `edge` and
 /// a tint the frame is the flush one of `rail` and `edge_row` (the border columns are tinted cells
 /// with an eighth bar, the top and bottom rows are tinted too, the line on their outer edge); with
 /// no tint (the terminal theme) it is the rounded line.
@@ -406,8 +407,13 @@ impl Cell {
 
     /// The top (`top`) or bottom edge of a card: a row of the tint with the line on its outer edge.
     pub fn rule(&self, top: bool) -> Line<'static> {
-        let edge = self.edge.unwrap_or_default();
         let w = self.inner + 2;
+        let Some(edge) = self.edge else {
+            return Line::from(vec![
+                Span::raw(" ".repeat(self.lead)),
+                Span::styled(" ".repeat(w), self.fill),
+            ]);
+        };
         let line = if self.fill.bg.is_some() {
             edge_row(edge.patch(self.fill), w, top)
         } else {

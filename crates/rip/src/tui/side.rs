@@ -636,7 +636,8 @@ impl App {
             _ => String::new(),
         };
         let sub = format!("{}{at} · {}", provider_name(&t.provider), what.trim_end());
-        let card = matches!(look, Look::Open | Look::Cursor);
+        // The pointer's row gets the card's edge rows too (plain ground), so its box is the card's.
+        let edges = look != Look::Rest;
         let (edge, fill) = match look {
             Look::Open | Look::Cursor => {
                 let (e, f) = layout::card_tones(tone, look == Look::Cursor);
@@ -666,7 +667,7 @@ impl App {
             th::MUTED.fg()
         };
         Block {
-            top: card.then(|| cell.rule(true)),
+            top: edges.then(|| cell.rule(true)),
             body: vec![
                 cell.row(vec![
                     Span::raw(" "),
@@ -679,7 +680,7 @@ impl App {
                     Span::styled(clip(&sub, room), sub_color),
                 ]),
             ],
-            bottom: card.then(|| cell.rule(false)),
+            bottom: edges.then(|| cell.rule(false)),
         }
     }
 

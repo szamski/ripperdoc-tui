@@ -1537,20 +1537,22 @@ impl App {
                         body[0].spans[1] =
                             Span::styled(icon(Icon::Select), th::ACCENT.fg().bold().patch(fill));
                     }
-                    let blank = (None, vec![Line::default()]);
-                    if airy && selected {
-                        let mut lines = vec![cell.rule(true)];
+                    if airy {
+                        // The two rows around a row are its edges: the card's, the pointer's
+                        // ground (the same box) or blank; they answer the pointer like the row.
+                        let edge_row = |top| {
+                            if selected || hovered {
+                                cell.rule(top)
+                            } else {
+                                Line::default()
+                            }
+                        };
+                        let mut lines = vec![edge_row(true)];
                         lines.extend(body);
-                        lines.push(cell.rule(false));
+                        lines.push(edge_row(false));
                         blocks.push((Some(at), lines));
                     } else {
-                        if airy {
-                            blocks.push(blank.clone());
-                        }
                         blocks.push((Some(at), body));
-                        if airy {
-                            blocks.push(blank);
-                        }
                     }
                     at += 1;
                 }
