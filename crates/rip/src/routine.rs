@@ -26,6 +26,8 @@ pub enum RoutineCmd {
         permission_mode: Option<String>,
         #[command(flatten)]
         when: When,
+        #[command(flatten)]
+        tree: Tree,
         /// Every run goes to this thread instead of a new one (ThreadId or prefix).
         #[arg(long = "continue", value_name = "THREAD")]
         keep: Option<String>,
@@ -70,6 +72,8 @@ pub enum RoutineCmd {
         permission_mode: Option<String>,
         #[command(flatten)]
         when: When,
+        #[command(flatten)]
+        tree: Tree,
     },
     /// Bring in the scheduled tasks of a T3 Code `statev2.sqlite` (a path on the host of ripd),
     /// switched off, so nothing runs twice while T3 still runs them. Each is imported once.
@@ -87,6 +91,27 @@ pub enum RoutineCmd {
 pub enum Agent {
     Claude,
     Grok,
+}
+
+/// Where each run works. Without these, in the cwd itself.
+#[derive(Args)]
+pub struct Tree {
+    /// Every run in a new git worktree off BASE_REF (default HEAD: what the repo of the cwd has
+    /// checked out). Write `--worktree=main`; on `edit` it replaces the stored setting and
+    /// `--worktree=` clears it.
+    #[arg(long, value_name = "BASE_REF", num_args = 0..=1, require_equals = true, default_missing_value = "HEAD")]
+    worktree: Option<String>,
+    /// With --worktree: `git fetch origin` first and branch from origin/BASE_REF.
+    #[arg(long, requires = "worktree")]
+    from_origin: bool,
+}
+
+impl Tree {
+    fn spec(&self) -> Option<Value> {
+        self.worktree
+            .as_ref()
+            .map(|b| json!({"base": b, "from_origin": self.from_origin}))
+    }
 }
 
 /// One of these says when (none on `edit`: the schedule stays).
@@ -289,7 +314,7 @@ fn next(r: &Routine) -> String {
 /// One routine of `rip routine ls`.
 fn ls_line(r: &Routine) -> String {
     format!(
-        "{:<8} {:<3} {:<28} {:<20} next {}  last {} {}  runs {}  {}",
+        "{:<8} {:<3} {:<28} {:<20} next {}  last {} {}  runs {}  {}{}",
         r.id,
         if r.enabled { "on" } else { "off" },
         r.title.chars().take(28).collect::<String>(),
@@ -298,7 +323,12 @@ fn ls_line(r: &Routine) -> String {
         local(r.last_run_at),
         r.last_status.as_deref().unwrap_or(""),
         r.run_count,
-        r.cwd
+        r.cwd,
+        r.worktree.as_ref().map_or(String::new(), |w| format!(
+            "  worktree {}{}",
+            w.base,
+            if w.from_origin { " (from origin)" } else { "" }
+        ))
     )
 }
 
@@ -367,6 +397,7 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
             model,
             permission_mode,
             when,
+            tree,
             keep,
             disabled,
             prompt,
@@ -379,6 +410,7 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
                 "routine.add",
                 json!({"title": title, "prompt": prompt, "cwd": crate::conn::host_path(&cwd)?, "provider": provider.name(),
                     "model": model, "permission_mode": permission_mode, "schedule": schedule,
+                    "worktree": tree.spec(),
                     "thread_mode": if thread.is_some() { ThreadMode::Continue } else { ThreadMode::FreshSession },
                     "thread": thread, "enabled": !disabled}),
             )?)?;
@@ -420,13 +452,14 @@ pub fn run(cmd: RoutineCmd) -> Result<()> {
             model,
             permission_mode,
             when,
+            tree,
         } => {
             let id = resolve(&mut c, &id)?;
             let r: Routine = serde_json::from_value(c.call(
                 "routine.edit",
                 json!({"id": id, "title": title, "prompt": prompt, "cwd": cwd.map(|p| crate::conn::host_path(&p)).transpose()?,
                     "provider": provider.map(|p| p.name()), "model": model, "permission_mode": permission_mode,
-                    "schedule": when.schedule()?}),
+                    "schedule": when.schedule()?, "worktree": tree.spec()}),
             )?)?;
             println!("{}  {}  next {}", r.id, describe(&r), next(&r));
         }
@@ -468,5 +501,46 @@ impl Agent {
             Agent::Claude => "claude",
             Agent::Grok => "grok",
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct T {
+        #[command(flatten)]
+        tree: Tree,
+        prompt: Option<String>,
+    }
+
+    fn spec(args: &[&str]) -> (Option<Value>, Option<String>) {
+        let t = T::try_parse_from([&["t"], args].concat()).unwrap();
+        (t.tree.spec(), t.prompt)
+    }
+
+    #[test]
+    fn worktree_takes_its_base_only_after_an_equals_sign() {
+        assert_eq!(spec(&[]), (None, None));
+        // A bare flag is HEAD, and the prompt after it stays the prompt.
+        assert_eq!(
+            spec(&["--worktree", "do it"]),
+            (
+                Some(json!({"base": "HEAD", "from_origin": false})),
+                Some("do it".into())
+            )
+        );
+        assert_eq!(
+            spec(&["--worktree=main", "--from-origin"]).0,
+            Some(json!({"base": "main", "from_origin": true}))
+        );
+        // Empty clears (the daemon reads an empty base as none).
+        assert_eq!(
+            spec(&["--worktree="]).0,
+            Some(json!({"base": "", "from_origin": false}))
+        );
+        assert!(T::try_parse_from(["t", "--from-origin"]).is_err());
     }
 }

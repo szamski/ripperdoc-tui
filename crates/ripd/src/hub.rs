@@ -380,6 +380,18 @@ fn check_worktree_name(n: &str) -> Result<()> {
     Ok(())
 }
 
+/// A start point for `git worktree add`: never an option, and one word.
+fn check_base_ref(b: &str) -> Result<()> {
+    if b.is_empty() || b.starts_with('-') || b.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        bail!("invalid base ref '{b}': a branch, tag or commit, not starting with '-'");
+    }
+    Ok(())
+}
+
+/// What `git fetch origin` may take before a worktree is made without it.
+const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+
 fn slugify(s: &str) -> String {
     s.chars()
         .map(|c| {
@@ -429,6 +441,8 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .arg("-C")
         .arg(dir)
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
         .stdin(std::process::Stdio::null())
         .output()
         .await
@@ -1754,7 +1768,9 @@ impl Hub {
                     .name
                     .filter(|n| !n.is_empty())
                     .unwrap_or_else(|| id[..8].into());
-                let (wt, cwd) = self.make_worktree(&p.cwd, &name).await?;
+                let (wt, cwd) = self
+                    .make_worktree(&p.cwd, &name, w.base.as_deref(), w.from_origin)
+                    .await?;
                 (cwd, Some(wt))
             }
             None => (p.cwd.clone(), None),
@@ -1793,11 +1809,21 @@ impl Hub {
         self.thread(&t.id)
     }
 
-    /// `git worktree add -b rip/<name> <home>/worktrees/<repo>-<hash>/<name> HEAD` for a thread
-    /// that starts in `cwd`. Returns the worktree and the thread's cwd inside it (the same
-    /// subdirectory `cwd` has in the repo). An existing branch or path is an error, never reused.
-    async fn make_worktree(&self, cwd: &str, name: &str) -> Result<(Worktree, String)> {
+    /// `git worktree add -b rip/<name> <home>/worktrees/<repo>-<hash>/<name> <base>` for a thread
+    /// that starts in `cwd`; `base` defaults to `HEAD`. With `from_origin`, `git fetch origin` runs
+    /// first and the start point is `origin/<base>`. Returns the worktree and the thread's cwd
+    /// inside it (the same subdirectory `cwd` has in the repo). An existing branch or path is an
+    /// error, never reused.
+    async fn make_worktree(
+        &self,
+        cwd: &str,
+        name: &str,
+        base: Option<&str>,
+        from_origin: bool,
+    ) -> Result<(Worktree, String)> {
         check_worktree_name(name)?;
+        let base = base.unwrap_or("HEAD");
+        check_base_ref(base)?;
         let cwd = Path::new(cwd).canonicalize()?;
         let top = git(&cwd, &["rev-parse", "--show-toplevel"])
             .await
@@ -1817,9 +1843,27 @@ impl Hub {
         if path.exists() {
             bail!("worktree path already exists: {}", path.display());
         }
+        let start = if from_origin {
+            tokio::time::timeout(FETCH_TIMEOUT, git(&top, &["fetch", "origin"]))
+                .await
+                .map_err(|_| {
+                    anyhow!(
+                        "git fetch origin timed out after {}s",
+                        FETCH_TIMEOUT.as_secs()
+                    )
+                })?
+                .map_err(|e| anyhow!("git fetch origin failed: {e}"))?;
+            if base.starts_with("origin/") {
+                base.to_string()
+            } else {
+                format!("origin/{base}")
+            }
+        } else {
+            base.to_string()
+        };
         std::fs::create_dir_all(&dir)?;
         let path_s = path.display().to_string();
-        git(&top, &["worktree", "add", "-b", &branch, &path_s, "HEAD"])
+        git(&top, &["worktree", "add", "-b", &branch, &path_s, &start])
             .await
             .map_err(|e| anyhow!("git worktree add failed: {e}"))?;
         let inner = match cwd.strip_prefix(&top) {
@@ -2995,7 +3039,7 @@ impl Hub {
                 unit
             };
             let (wt, cwd) = self
-                .make_worktree(&cwd, &slugify(&format!("{program}-{unit}")))
+                .make_worktree(&cwd, &slugify(&format!("{program}-{unit}")), None, false)
                 .await?;
             d.unit = Some(unit);
             (cwd, Some(wt))

@@ -26,6 +26,7 @@ fn routine(id: &str, schedule: Schedule, next: Option<i64>) -> Routine {
         permission_mode: None,
         schedule,
         thread_mode: ThreadMode::FreshSession,
+        worktree: None,
         thread: None,
         enabled: true,
         next_run_at: next,
@@ -202,6 +203,7 @@ async fn adding_enabling_and_editing_keep_the_next_run_right() {
         permission_mode: None,
         schedule,
         thread_mode: ThreadMode::FreshSession,
+        worktree: None,
         thread: None,
         enabled: true,
     };
@@ -458,6 +460,8 @@ async fn t3_scheduled_tasks_come_in_disabled_once_with_their_project_path_and_sc
         }
     );
     assert_eq!(a.last_run_at, parse_iso("2026-12-05T06:45:03.120Z"));
+    // This T3 has no workspace_strategy_json column: no worktree.
+    assert_eq!(a.worktree, None);
     // T3's effort is the routine's, and its thread runs with it.
     assert_eq!(a.effort.as_deref(), Some("high"));
     assert!(matches!(run_provider(a), Provider::Claude { effort: Some(e), .. } if e == "high"));
@@ -537,6 +541,43 @@ async fn t3_scheduled_tasks_come_in_disabled_once_with_their_project_path_and_sc
         hub.routine_import_t3(&fixture.display().to_string(), Some("Mars/Olympus"))
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn t3_workspace_strategy_becomes_the_worktree_of_the_routine() {
+    let dir = home("t3-worktree");
+    let hub = Hub::open(&dir.join("ripd.db")).unwrap();
+    let fixture = dir.join("statev2.sqlite");
+    let t3 = Connection::open(&fixture).unwrap();
+    t3.execute_batch(
+        "CREATE TABLE scheduled_tasks (task_id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL,
+            schedule_json TEXT NOT NULL, project_id TEXT NOT NULL, workspace_strategy_json TEXT);
+         INSERT INTO scheduled_tasks VALUES ('a', 'a', 'p', '{\"type\":\"interval\",\"everyMs\":3600000}', 'p1',
+            '{\"type\":\"worktree\",\"baseRef\":\"main\",\"startFromOrigin\":true}');
+         INSERT INTO scheduled_tasks VALUES ('b', 'b', 'p', '{\"type\":\"interval\",\"everyMs\":3600000}', 'p1',
+            '{\"type\":\"worktree\",\"baseRef\":\"origin/main\",\"startFromOrigin\":true}');
+         INSERT INTO scheduled_tasks VALUES ('c', 'c', 'p', '{\"type\":\"interval\",\"everyMs\":3600000}', 'p1',
+            '{\"type\":\"local\"}');
+         INSERT INTO scheduled_tasks VALUES ('d', 'd', 'p', '{\"type\":\"interval\",\"everyMs\":3600000}', 'p1', NULL);
+         INSERT INTO scheduled_tasks VALUES ('e', 'e', 'p', '{\"type\":\"interval\",\"everyMs\":3600000}', 'p1',
+            '{\"type\":\"worktree\",\"baseRef\":\"--upload-pack=x\"}');",
+    )
+    .unwrap();
+    drop(t3);
+    hub.routine_import_t3(&fixture.display().to_string(), None)
+        .unwrap();
+    let all = hub.routine_list().unwrap();
+    let wt = |id: &str| all.iter().find(|r| r.id == id).unwrap().worktree.clone();
+    let tree = |base: &str, from_origin| {
+        Some(RoutineWorktree {
+            base: base.into(),
+            from_origin,
+        })
+    };
+    assert_eq!(wt("t3-a"), tree("main", true));
+    assert_eq!(wt("t3-b"), tree("origin/main", true));
+    // Not a worktree type, no strategy, or a base that git would read as an option: the cwd itself.
+    assert_eq!((wt("t3-c"), wt("t3-d"), wt("t3-e")), (None, None, None));
 }
 
 /// A T3 database with one webhook task whose `filters` is the JSON given.
@@ -674,6 +715,7 @@ async fn enabling_needs_a_cwd_and_edit_can_clear_what_it_set() {
         permission_mode: Some("acceptEdits".into()),
         schedule: every(60),
         thread_mode: ThreadMode::Continue,
+        worktree: None,
         thread: None,
         enabled: false,
     };
@@ -771,6 +813,7 @@ async fn a_fixed_time_is_read_in_its_zone_then_the_configs_then_the_hosts() {
             permission_mode: None,
             schedule: at(Some("UTC")),
             thread_mode: ThreadMode::FreshSession,
+            worktree: None,
             thread: None,
             enabled: true,
         })
@@ -974,6 +1017,7 @@ async fn a_once_in_the_past_is_refused_instead_of_stored_enabled_with_no_next_ru
         permission_mode: None,
         schedule,
         thread_mode: ThreadMode::FreshSession,
+        worktree: None,
         thread: None,
         enabled,
     };
@@ -1015,7 +1059,7 @@ async fn a_once_in_the_past_is_refused_instead_of_stored_enabled_with_no_next_ru
 }
 
 #[test]
-fn a_routines_table_from_before_effort_gets_the_column() {
+fn a_routines_table_from_before_effort_and_worktree_gets_the_columns() {
     let db = Connection::open_in_memory().unwrap();
     db.execute_batch(
         "CREATE TABLE routines (id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -1026,6 +1070,19 @@ fn a_routines_table_from_before_effort_gets_the_column() {
     .unwrap();
     init(&db).unwrap();
     init(&db).unwrap();
-    store(&db, &routine("a", every(60), None)).unwrap();
-    assert_eq!(find(&db, "a").unwrap().effort, None);
+    db.execute(
+        "INSERT INTO routines (id, title, prompt, cwd, provider, schedule, thread_mode, enabled) VALUES ('old', 't', 'p', '/', 'claude', '{\"type\":\"interval\",\"seconds\":60}', 'fresh_session', 0)",
+        [],
+    )
+    .unwrap();
+    init(&db).unwrap();
+    assert_eq!(find(&db, "old").unwrap().worktree, None);
+    let mut r = routine("a", every(60), None);
+    r.worktree = Some(RoutineWorktree {
+        base: "main".into(),
+        from_origin: true,
+    });
+    store(&db, &r).unwrap();
+    let a = find(&db, "a").unwrap();
+    assert_eq!((a.effort, a.worktree), (None, r.worktree));
 }

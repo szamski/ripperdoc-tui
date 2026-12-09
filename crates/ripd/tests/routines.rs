@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{call, dir, events, texts, until};
+use common::{call, dir, events, texts, try_call, until};
 use rip_proto::{Rpc, routine::civil_from_days};
 use serde_json::{Value, json};
 use std::{
@@ -210,6 +210,111 @@ fn a_routine_runs_on_schedule_into_a_titled_thread_marked_as_its_run() {
     let second = out["thread"].as_str().unwrap();
     assert_ne!(second, id);
     assert_eq!(call(&home, "routine.list", json!({}))[0]["run_count"], 2);
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn a_routine_with_a_worktree_runs_each_run_in_its_own_one_off_the_fetched_origin() {
+    let home = dir("wt");
+    let _d = start(&home, None);
+    let (origin, repo, other) = (
+        home.join("origin.git"),
+        home.join("repo"),
+        home.join("other"),
+    );
+    git(&home, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+    git(&home, &["init", "-q", "-b", "main", "repo"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "origin", "main"]);
+    // origin moves on after the repo last looked: only a fetch brings it in.
+    git(&home, &["clone", "-q", origin.to_str().unwrap(), "other"]);
+    std::fs::write(other.join("b.txt"), "b\n").unwrap();
+    git(&other, &["add", "-A"]);
+    git(&other, &["commit", "-q", "-m", "from origin"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+
+    let r = call(
+        &home,
+        "routine.add",
+        json!({"title": "wt", "prompt": "go", "cwd": repo, "enabled": false,
+            "schedule": {"type": "interval", "seconds": 3600},
+            "worktree": {"base": "main", "from_origin": true}}),
+    );
+    let rid = r["id"].as_str().unwrap().to_string();
+    assert_eq!(r["worktree"], json!({"base": "main", "from_origin": true}));
+
+    // Two runs in the same second: two worktrees, both with the commit that was only on origin.
+    let ids: Vec<String> = (0..2)
+        .map(|_| {
+            let out = call(&home, "routine.run", json!({"id": rid}));
+            out["thread"].as_str().unwrap().to_string()
+        })
+        .collect();
+    let all = call(&home, "thread.list", json!({}));
+    let paths: Vec<PathBuf> = ids
+        .iter()
+        .map(|id| {
+            let t = all
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == *id)
+                .unwrap();
+            assert!(
+                t["worktree"]["branch"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("rip/")
+            );
+            let cwd = PathBuf::from(t["cwd"].as_str().unwrap());
+            assert!(cwd.starts_with(home.join("worktrees")), "{cwd:?}");
+            assert!(cwd.join("b.txt").exists(), "{cwd:?} is not off origin/main");
+            cwd
+        })
+        .collect();
+    assert_ne!(paths[0], paths[1]);
+
+    // A base that does not exist fails the run (not the scheduler), with the reason in last_status.
+    call(
+        &home,
+        "routine.edit",
+        json!({"id": rid, "worktree": {"base": "no-such-branch", "from_origin": true}}),
+    );
+    assert!(try_call(&home, "routine.run", json!({"id": rid})).is_err());
+    let r = &call(&home, "routine.list", json!({}))[0];
+    assert!(
+        r["last_status"].as_str().unwrap().starts_with("error: "),
+        "{r}"
+    );
+    // An empty base clears the setting: runs are in the cwd itself again.
+    let r = call(
+        &home,
+        "routine.edit",
+        json!({"id": rid, "worktree": {"base": ""}}),
+    );
+    assert_eq!(r["worktree"], Value::Null);
 }
 
 fn post(port: u16, path: &str, token: Option<&str>, body: &str) -> (u16, Value) {

@@ -10,7 +10,8 @@ use rip_proto::{
     CreateParams, EventKind, Provider, SendMode, State,
     orch::ProviderChoice,
     routine::{
-        Filter, FilterOp, Routine, RoutineAdd, RoutineEdit, Schedule, ThreadMode, parse_iso,
+        Filter, FilterOp, Routine, RoutineAdd, RoutineEdit, RoutineWorktree, Schedule, ThreadMode,
+        parse_iso,
     },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::Type};
@@ -19,12 +20,14 @@ use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 pub const SCHEMA: &str = "
-    -- Routines. Times are unix seconds; `schedule` is `rip_proto::routine::Schedule` as JSON.
+    -- Routines. Times are unix seconds; `schedule` is `rip_proto::routine::Schedule` and `worktree`
+    -- (NULL = run in cwd) a `RoutineWorktree`, both as JSON.
     CREATE TABLE IF NOT EXISTS routines (
         id TEXT PRIMARY KEY, title TEXT NOT NULL, prompt TEXT NOT NULL, cwd TEXT NOT NULL,
         provider TEXT NOT NULL, model TEXT, permission_mode TEXT, schedule TEXT NOT NULL,
         thread_mode TEXT NOT NULL, thread TEXT, enabled INTEGER NOT NULL, next_run_at INTEGER,
-        last_run_at INTEGER, last_status TEXT, run_count INTEGER NOT NULL DEFAULT 0, effort TEXT
+        last_run_at INTEGER, last_status TEXT, run_count INTEGER NOT NULL DEFAULT 0, effort TEXT,
+        worktree TEXT
     );
     -- One row per run, the key being its idempotency: `<routine>@<due time>` for a schedule,
     -- `<routine>#<dedupe key>` for a webhook. A thread listed here is the run of a routine.
@@ -47,6 +50,9 @@ pub fn init(db: &Connection) -> Result<()> {
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !cols.iter().any(|c| c == "effort") {
         db.execute("ALTER TABLE routines ADD COLUMN effort TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "worktree") {
+        db.execute("ALTER TABLE routines ADD COLUMN worktree TEXT", [])?;
     }
     Ok(())
 }
@@ -75,7 +81,7 @@ fn de<T: DeserializeOwned>(col: usize, s: String) -> rusqlite::Result<T> {
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(col, Type::Text, Box::new(e)))
 }
 
-const COLS: &str = "id, title, prompt, cwd, provider, model, permission_mode, schedule, thread_mode, thread, enabled, next_run_at, last_run_at, last_status, run_count, effort";
+const COLS: &str = "id, title, prompt, cwd, provider, model, permission_mode, schedule, thread_mode, thread, enabled, next_run_at, last_run_at, last_status, run_count, effort, worktree";
 
 fn routine_of(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
     Ok(Routine {
@@ -95,6 +101,10 @@ fn routine_of(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
         last_status: r.get(13)?,
         run_count: r.get::<_, i64>(14)? as u64,
         effort: r.get(15)?,
+        worktree: r
+            .get::<_, Option<String>>(16)?
+            .map(|w| de(16, w))
+            .transpose()?,
         tz: None,
         next_in_tz: None,
     })
@@ -102,11 +112,12 @@ fn routine_of(r: &rusqlite::Row) -> rusqlite::Result<Routine> {
 
 fn store(db: &Connection, r: &Routine) -> Result<()> {
     db.execute(
-        &format!("INSERT OR REPLACE INTO routines ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)"),
+        &format!("INSERT OR REPLACE INTO routines ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)"),
         params![
             r.id, r.title, r.prompt, r.cwd, name(&r.provider), r.model, r.permission_mode,
             serde_json::to_string(&r.schedule)?, name(&r.thread_mode), r.thread, r.enabled,
-            r.next_run_at, r.last_run_at, r.last_status, r.run_count as i64, r.effort
+            r.next_run_at, r.last_run_at, r.last_status, r.run_count as i64, r.effort,
+            r.worktree.as_ref().map(serde_json::to_string).transpose()?
         ],
     )?;
     Ok(())
@@ -164,6 +175,15 @@ fn model_ok(m: &Option<String>) -> Result<()> {
         bail!("invalid model");
     }
     Ok(())
+}
+
+/// A worktree setting as `routine.add`/`edit` store it: an empty base means none.
+fn worktree_ok(w: Option<RoutineWorktree>) -> Result<Option<RoutineWorktree>> {
+    match w {
+        Some(w) if w.base.is_empty() => Ok(None),
+        Some(w) => super::check_base_ref(&w.base).map(|()| Some(w)),
+        None => Ok(None),
+    }
 }
 
 /// Why `provider` cannot run on this host, given `agents.installed`.
@@ -443,7 +463,11 @@ impl Hub {
                         provider: run_provider(r),
                         cwd: r.cwd.clone(),
                         prompt: None,
-                        worktree: None,
+                        worktree: r.worktree.as_ref().map(|w| rip_proto::WorktreeSpec {
+                            name: None,
+                            base: Some(w.base.clone()),
+                            from_origin: w.from_origin,
+                        }),
                         parent: None,
                     })
                     .await?;
@@ -548,6 +572,7 @@ impl Hub {
         mode_ok(&p.permission_mode)?;
         model_ok(&p.model)?;
         p.schedule.check().map_err(|e| anyhow!(e))?;
+        let worktree = worktree_ok(p.worktree)?;
         if let Some(t) = &p.thread {
             self.thread(t)?;
         }
@@ -561,6 +586,7 @@ impl Hub {
             permission_mode: p.permission_mode,
             schedule: p.schedule,
             thread_mode: p.thread_mode,
+            worktree,
             thread: p.thread.filter(|_| p.thread_mode == ThreadMode::Continue),
             enabled: p.enabled,
             next_run_at: None,
@@ -650,6 +676,10 @@ impl Hub {
             if m != ThreadMode::Continue {
                 r.thread = None;
             }
+        }
+        // An empty base clears the worktree; none leaves it.
+        if let Some(w) = p.worktree {
+            r.worktree = worktree_ok(Some(w))?;
         }
         let rescheduled = p.schedule.is_some();
         if let Some(s) = p.schedule {
@@ -775,13 +805,14 @@ impl Hub {
             .optional()?
             .is_some();
         let sql = format!(
-            "SELECT task_id, title, prompt, schedule_json, project_id, {}, {}, {}, {}, {}, {} FROM scheduled_tasks ORDER BY title",
+            "SELECT task_id, title, prompt, schedule_json, project_id, {}, {}, {}, {}, {}, {}, {} FROM scheduled_tasks ORDER BY title",
             col("thread_mode"),
             col("model_selection_json"),
             col("runtime_mode"),
             col("run_count"),
             col("last_run_at"),
-            col("last_run_status")
+            col("last_run_status"),
+            col("workspace_strategy_json")
         );
         let mut st = src.prepare(&sql)?;
         let rows = st
@@ -799,14 +830,27 @@ impl Hub {
                     r.get::<_, Option<i64>>(8)?,
                     s(9)?,
                     s(10)?,
+                    s(11)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let (mut imported, mut skipped, mut notes) = (vec![], 0, vec![]);
         let mut fixed_without_tz = false;
         let db = self.db.lock().unwrap();
-        for (task, title, prompt, schedule, project, mode, model, runtime, count, last, status) in
-            rows
+        for (
+            task,
+            title,
+            prompt,
+            schedule,
+            project,
+            mode,
+            model,
+            runtime,
+            count,
+            last,
+            status,
+            strategy,
+        ) in rows
         {
             let id = format!("t3-{task}");
             let sched: Value = serde_json::from_str(&schedule).unwrap_or(Value::Null);
@@ -877,6 +921,7 @@ impl Hub {
                 } else {
                     ThreadMode::FreshSession
                 },
+                worktree: t3_worktree(strategy.as_deref()),
                 thread: None,
                 enabled: false,
                 next_run_at: None,
@@ -1039,6 +1084,22 @@ impl Hub {
             );
         }
     }
+}
+
+/// T3's `workspace_strategy_json`: `{"type":"worktree","baseRef":"main","startFromOrigin":true}`.
+/// Any other type (or none) runs in the project directory.
+fn t3_worktree(strategy: Option<&str>) -> Option<RoutineWorktree> {
+    let v: Value = serde_json::from_str(strategy?).ok()?;
+    (v["type"] == "worktree").then_some(())?;
+    let base = v["baseRef"]
+        .as_str()
+        .filter(|b| !b.is_empty())
+        .unwrap_or("HEAD");
+    super::check_base_ref(base).ok()?;
+    Some(RoutineWorktree {
+        base: base.into(),
+        from_origin: v["startFromOrigin"].as_bool().unwrap_or(false),
+    })
 }
 
 /// The reasoning effort in T3's `model_selection_json`, if it is one `claude --effort` takes: an

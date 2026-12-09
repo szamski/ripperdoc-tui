@@ -27,7 +27,7 @@ impl Hub {
         let cut = users.get(turn).copied().unwrap_or(u64::MAX);
         let id = uuid::Uuid::new_v4().to_string();
         let (cwd, worktree) = if p.worktree {
-            let (wt, cwd) = self.make_worktree(&src.cwd, &id[..8]).await?;
+            let (wt, cwd) = self.make_worktree(&src.cwd, &id[..8], None, false).await?;
             (cwd, Some(wt))
         } else {
             (src.cwd.clone(), None)

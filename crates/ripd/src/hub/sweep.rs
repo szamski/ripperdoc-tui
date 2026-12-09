@@ -267,6 +267,7 @@ mod tests {
                 prompt: None,
                 worktree: Some(rip_proto::WorktreeSpec {
                     name: Some(name.into()),
+                    ..Default::default()
                 }),
                 parent: None,
             })

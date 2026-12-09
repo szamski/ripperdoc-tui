@@ -467,6 +467,12 @@ pub struct CreateParams {
 pub struct WorktreeSpec {
     #[serde(default)]
     pub name: Option<String>,
+    /// Branch, tag or commit the worktree starts from; none = `HEAD` of the repo of `cwd`.
+    #[serde(default)]
+    pub base: Option<String>,
+    /// `git fetch origin` first and start from `origin/<base>` (`base` may already say `origin/`).
+    #[serde(default)]
+    pub from_origin: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

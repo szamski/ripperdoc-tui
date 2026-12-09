@@ -229,6 +229,16 @@ pub fn parse_iso(s: &str) -> Option<i64> {
     Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + sec - off)
 }
 
+/// Where each run of a routine starts: a new git worktree off `base` (a branch, tag or commit; `HEAD`
+/// = what the repo of the routine's cwd has checked out). `from_origin`: fetch `origin` first and
+/// branch from `origin/<base>`, as T3 Code's `startFromOrigin` does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineWorktree {
+    pub base: String,
+    #[serde(default)]
+    pub from_origin: bool,
+}
+
 /// A routine as `routine.list` shows it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Routine {
@@ -247,6 +257,9 @@ pub struct Routine {
     pub effort: Option<String>,
     pub schedule: Schedule,
     pub thread_mode: ThreadMode,
+    /// None = every run works in `cwd` itself.
+    #[serde(default)]
+    pub worktree: Option<RoutineWorktree>,
     /// The thread of a `continue` routine, once its first run started one.
     #[serde(default)]
     pub thread: Option<String>,
@@ -282,6 +295,8 @@ pub struct RoutineAdd {
     pub schedule: Schedule,
     #[serde(default)]
     pub thread_mode: ThreadMode,
+    #[serde(default)]
+    pub worktree: Option<RoutineWorktree>,
     /// Only with `continue`: the thread to keep using.
     #[serde(default)]
     pub thread: Option<String>,
@@ -297,8 +312,8 @@ fn yes() -> bool {
     true
 }
 
-/// `routine.edit`: what is given replaces what is stored; an empty `model` or `permission_mode`
-/// clears it.
+/// `routine.edit`: what is given replaces what is stored; an empty `model`, `permission_mode` or
+/// `worktree.base` clears it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct RoutineEdit {
     pub id: String,
@@ -318,6 +333,8 @@ pub struct RoutineEdit {
     pub schedule: Option<Schedule>,
     #[serde(default)]
     pub thread_mode: Option<ThreadMode>,
+    #[serde(default)]
+    pub worktree: Option<RoutineWorktree>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

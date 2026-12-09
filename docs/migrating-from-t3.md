@@ -61,7 +61,7 @@ Pass `--tz` with the time zone of the machine T3 ran on, because T3 doesn't stor
 | `approval-required` | default mode (unattended runs wait for approvals) |
 | `coalesceWindowSeconds` | dedupe window |
 | reasoning effort | kept for Claude runs |
-| worktree setting | not imported; the routine runs in its `cwd` |
+| worktree strategy (`baseRef`, `startFromOrigin`) | `--worktree=BASE_REF [--from-origin]`: each run in a new worktree |
 | unreadable webhook filter | replaced by a filter that matches nothing; fix it with `rip routine edit <id> --webhook --filter ...` |
 
 Details: [routines.md](routines.md#importing-t3-code-scheduled-tasks).
