@@ -49,7 +49,7 @@ impl Row {
 
 const ON_OFF: &[&str] = &["on", "off"];
 
-pub const ROWS: [Row; 25] = [
+pub const ROWS: [Row; 24] = [
     Row {
         section: "Appearance",
         key: "tools",
