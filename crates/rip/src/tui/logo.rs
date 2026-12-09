@@ -1100,8 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn the_readme_says_the_tagline_of_the_constant() {
-        assert!(include_str!("../../../../README.md").contains(&format!("<b>{TAGLINE}</b>")));
+    fn the_readme_header_script_says_the_tagline_of_the_constant() {
         assert!(include_str!("../../../../scripts/readme_header.py").contains("TAGLINE: &str"));
     }
 

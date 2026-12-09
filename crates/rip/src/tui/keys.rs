@@ -158,7 +158,7 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "output",
                 "click",
                 "output",
-                "a tool line opens the full output of its turn (/output); [Copy] copies a code block; [stop] stops the turn",
+                "a tool line opens the full output of its turn (/output); [Copy] copies a code block; [esc] stop stops the turn",
             ),
             Bind(
                 "select",

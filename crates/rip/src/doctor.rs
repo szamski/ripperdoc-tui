@@ -381,7 +381,7 @@ pub fn check_rx(env: &Env) -> Check {
         None if env.rex_relevant() => warn(
             "rx",
             "the `rx` wrapper is not on PATH (optional: agent windows in Rex)",
-            "`install -m755 contrib/rex/rx ~/.local/bin/rx` from the repository",
+            "`install -m755 contrib/rex/rx ~/.local/bin/rx && mkdir -p ~/.agents/bin && ln -sf ~/.local/bin/rx ~/.agents/bin/rx` from the repository",
         ),
         None => ok("rx", "`rx` wrapper not needed without Rex"),
     }

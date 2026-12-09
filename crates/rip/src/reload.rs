@@ -59,7 +59,7 @@ fn install_root() -> Result<PathBuf> {
         .is_ok_and(|r| r.components().any(|c| c.as_os_str() == "Cellar"))
     {
         bail!(
-            "{} is installed by Homebrew; reload rebuilds a `cargo install`ed ripperdoc. Use `brew upgrade ripperdoc` there, or `cargo install --locked --path crates/rip --path crates/ripd` from a checkout and run that rip",
+            "{} is installed by Homebrew; reload rebuilds a `cargo install`ed ripperdoc. Use `brew upgrade ripperdoc` there, or `cargo install --locked --path crates/rip && cargo install --locked --path crates/ripd` from a checkout and run that rip",
             exe.display()
         );
     }

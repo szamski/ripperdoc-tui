@@ -120,7 +120,7 @@ pub const ROWS: [Row; 25] = [
         name: "Follow-up while working",
         kind: Kind::Choice(&["steer", "queue"]),
         default: "steer",
-        tip: "Enter while working: steer (cut the turn short), or queue. Ctrl+s does the other.",
+        tip: "Enter in a turn steers (after the current step) or queues; Ctrl+s does the other.",
     },
     Row {
         section: "Editor & Input",
