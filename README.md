@@ -1,13 +1,3 @@
-<p align="center">
-  <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/header-still.png">
-    <img src="docs/assets/header.apng" width="100%" alt="RIPPERDOC">
-  </picture>
-</p>
-
-<!-- The tagline lives in one constant: TAGLINE in crates/rip/src/tui/logo.rs (a test checks this line). `uv run scripts/readme_header.py` renders the animated header. -->
-<p align="center"><b>Many agents. One nervous system.</b></p>
-
 # Ripperdoc
 
 Ripperdoc runs many coding-agent threads (Claude Code, Grok, any ACP agent) side by side and tells you which one needs you.
