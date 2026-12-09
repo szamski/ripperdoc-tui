@@ -2742,42 +2742,6 @@ fn the_stop_button_follows_the_hover_and_a_click_on_it_interrupts() {
     assert!(!render(&mut a, 100, 20).contains("[esc] stop"));
 }
 
-#[test]
-fn the_scrollbar_is_dark_at_the_end_and_shows_where_a_scrolled_transcript_is() {
-    let (mut a, _l) = app();
-    let id = "6600ff66-8";
-    open(&mut a, id, State::Idle);
-    let mut evs = vec![];
-    for i in 0..40 {
-        evs.push(ev(
-            id,
-            i + 1,
-            EventKind::UserMsg,
-            json!({"text": format!("message {i}")}),
-        ));
-    }
-    a.events.insert(id.into(), evs);
-    let (w, h) = (60u16, 20u16);
-    let thumb = |a: &mut App| {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| a.draw(f)).unwrap();
-        let buf = term.backend().buffer();
-        (0..h)
-            .filter(|y| buf[(w - 1, *y)].symbol() == "█")
-            .map(|y| (y, buf[(w - 1, y)].fg))
-            .collect::<Vec<_>>()
-    };
-    // Following the end there is nothing to show; scrolled back, the thumb says where.
-    assert!(thumb(&mut a).is_empty(), "no thumb at the end");
-    a.scroll = 10;
-    let up = thumb(&mut a);
-    assert!(!up.is_empty(), "a thumb for a long transcript");
-    assert!(up.iter().all(|(_, c)| *c == theme::MUTED.color()));
-    a.scroll = 20;
-    let more = thumb(&mut a);
-    assert!(more[0].0 < up[0].0, "the thumb moves up with the view");
-}
-
 /// A transcript subscription that needs no network, so that opening a thread stays offline.
 fn offline(a: &mut App, id: &str) {
     a.sub = Some(Sub {

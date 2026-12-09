@@ -46,7 +46,7 @@ use ratatui::{
     crossterm::event::{KeyCode, KeyEvent, KeyModifiers},
     layout::{Position, Rect},
     text::{Line, Span},
-    widgets::{Block, BorderType, Clear},
+    widgets::{Block, BorderType},
 };
 use rip_proto::{
     Event, EventKind,
@@ -480,7 +480,7 @@ impl App {
             return false;
         }
         let w = (main.width * 2 / 7).clamp(NARROW, WIDE);
-        // The last column is the scrollbar's.
+        // The last column stays free.
         self.panel.left = main.right().saturating_sub(1 + w);
         true
     }
@@ -915,8 +915,6 @@ impl App {
 
         let h = (body.iter().map(|(l, _)| l.len()).sum::<usize>() as u16 + 2).min(chat.height);
         let rect = Rect::new(x, chat.y, w, h);
-        f.render_widget(Clear, rect);
-        layout::fill_inside(f.buffer_mut(), rect, th::RAISED);
         let border = if self.panel.focus {
             th::ACCENT
         } else {
@@ -925,8 +923,7 @@ impl App {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(border.fg());
-        let inside = block.inner(rect);
-        f.render_widget(block, rect);
+        let inside = layout::draw_frame(f, rect, block, border.fg(), th::RAISED);
         let mut y = inside.y;
         for (lines, act) in body {
             let n = lines.len() as u16;
@@ -1530,17 +1527,25 @@ mod tests {
     }
 
     #[test]
-    fn the_cards_tint_stays_inside_its_frame_and_the_transcript_keeps_clear_of_it() {
+    fn the_cards_tint_reaches_its_frame_and_the_transcript_keeps_clear_of_it() {
         let (mut a, _l) = thread_with_agents();
         th::scoped(th::Theme::Ripperdoc, || {
             let buf = draw(&mut a, 150, 40);
             let (ground, raised) = (th::BG.bg_color(), th::RAISED.bg_color());
             let card = a.panel.rect;
             assert!(card.width > 0, "the card is there");
-            // The frame cells have the ground of the screen, the cells inside the surface.
-            for y in card.y..card.bottom() {
-                for x in [card.x, card.right() - 1] {
-                    assert_eq!(buf[(x, y)].bg, ground, "frame cell {x},{y}");
+            // The top and bottom edges (eighth blocks) are on the ground of the screen; the rows
+            // between are the surface up to the line, whose bars sit in tinted cells.
+            for x in card.x..card.right() {
+                for (y, glyph) in [(card.y, "▁"), (card.bottom() - 1, "▔")] {
+                    assert_eq!(buf[(x, y)].bg, ground, "edge cell {x},{y}");
+                    assert_eq!(buf[(x, y)].symbol(), glyph, "edge cell {x},{y}");
+                }
+            }
+            for y in card.y + 1..card.bottom() - 1 {
+                for (x, glyph) in [(card.x, "▏"), (card.right() - 1, "▕")] {
+                    assert_eq!(buf[(x, y)].bg, raised, "side cell {x},{y}");
+                    assert_eq!(buf[(x, y)].symbol(), glyph, "side cell {x},{y}");
                 }
             }
             assert_eq!(buf[(card.x + 2, card.y + 1)].bg, raised);

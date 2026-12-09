@@ -1,15 +1,9 @@
 //! Selecting a block of the transcript (`nav.rs`): a click selects it and frames it, a second click
-//! opens it, Esc and a click on nothing let go; and the scrollbar (`feel::bar_thumb`, `ui::scrollbar`).
+//! opens it, Esc and a click on nothing let go.
 
-use super::feel::bar_thumb;
 use super::tests_feel::{app, ev, open, press, render};
 use super::*;
-use ratatui::{
-    Terminal,
-    backend::TestBackend,
-    buffer::Cell,
-    crossterm::event::{MouseButton, MouseEvent, MouseEventKind},
-};
+use ratatui::crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 fn click(a: &mut App, col: usize, row: usize) {
     for kind in [
@@ -148,71 +142,6 @@ fn a_click_on_text_selects_its_message_and_enter_opens_a_selected_tool_line() {
     assert!(a.overlay.is_none() && a.tool_at_cursor());
     press(&mut a, KeyCode::Enter);
     assert!(matches!(a.overlay, Some(Overlay::Viewer(_))));
-}
-
-#[test]
-fn the_scrollbar_thumb_is_a_quiet_block_on_a_faint_track() {
-    // 100 rows seen through 10: a thumb of one row, at the bottom while the view follows the end.
-    assert_eq!(bar_thumb(100, 10, 0), (9, 1));
-    assert_eq!(bar_thumb(100, 10, 90), (0, 1));
-    assert_eq!(bar_thumb(20, 10, 0), (5, 5));
-
-    let (mut a, _l) = app();
-    let id = "9c1c0003-1";
-    open(&mut a, id, State::Idle);
-    let evs = (1..=40)
-        .map(|n| {
-            ev(
-                id,
-                n,
-                EventKind::UserMsg,
-                json!({"text": format!("message {n}")}),
-            )
-        })
-        .collect();
-    a.events.insert(id.into(), evs);
-    let (w, h) = (60u16, 20u16);
-    let col = |a: &mut App| {
-        let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
-        term.draw(|f| a.draw(f)).unwrap();
-        let buf = term.backend().buffer().clone();
-        (0..h).map(|y| buf[(w - 1, y)].clone()).collect::<Vec<_>>()
-    };
-    theme::scoped(theme::Theme::Cyberpunk, || {
-        // Following the end: a faint track, the thumb in the last row of it, fainter than at rest.
-        let cells = col(&mut a);
-        let (thumb, track): (Vec<_>, Vec<_>) = cells.iter().partition(|c| c.symbol() == "█");
-        assert!(!thumb.is_empty() && !track.is_empty());
-        let last = cells.iter().rposition(|c| c.symbol() == "█").unwrap();
-        assert!(
-            cells
-                .get(last + 1)
-                .is_none_or(|c| c.bg != theme::BAND.bg_color())
-        );
-        assert!(
-            track
-                .iter()
-                .filter(|c| c.bg == theme::BAND.bg_color())
-                .count()
-                > 3
-        );
-        let rest = theme::BAND.blend(theme::HILITE, 0.4);
-        assert!(
-            thumb
-                .iter()
-                .all(|c| c.fg == rest.color() && c.bg == rest.bg_color())
-        );
-        // Scrolled back it is the theme's `scrollbar_fg` (HILITE), and higher; no arrows.
-        a.scroll = 20;
-        let up = col(&mut a);
-        assert!(
-            up.iter()
-                .all(|c| c.symbol() != "█" || c.bg == theme::HILITE.bg_color())
-        );
-        assert!(up.iter().all(|c| !"▲▼↑↓".contains(c.symbol())));
-        let at = |cs: &[Cell]| cs.iter().position(|c| c.symbol() == "█").unwrap();
-        assert!(at(&up) < at(&cells));
-    });
 }
 
 #[test]

@@ -640,7 +640,7 @@ impl App {
             th::MUTED.fg()
         };
         Block {
-            top: card.then(|| cell.rule('╭', '╮')),
+            top: card.then(|| cell.rule(true)),
             body: vec![
                 cell.row(vec![
                     Span::raw(" "),
@@ -653,7 +653,7 @@ impl App {
                     Span::styled(clip(&sub, room), sub_color),
                 ]),
             ],
-            bottom: card.then(|| cell.rule('╰', '╯')),
+            bottom: card.then(|| cell.rule(false)),
         }
     }
 

@@ -7,7 +7,7 @@
 //! marker and the key tell the rest). A card is built with `pad` on top, `row`s and `option`s, and
 //! closed by `frame`.
 
-use super::{Hit, theme as th};
+use super::{Hit, layout, theme as th};
 use ratatui::text::{Line, Span};
 
 /// Columns before the content: the rail and a blank.
@@ -44,9 +44,10 @@ fn lifted(color: th::Role) -> th::Role {
 }
 
 /// The left edge of a row: a one-eighth bar in the card's colour at the very edge of the cell, so the
-/// frame hugs the surface (the design's 1 px border) instead of sitting in the middle of a cell.
+/// frame hugs the surface (the design's 1 px border) instead of sitting in the middle of a cell
+/// (`layout::rail`, the frame of every tinted box).
 fn rail(color: th::Role) -> Span<'static> {
-    Span::styled("▏", color.on(ground(color)))
+    layout::rail(color.on(ground(color)), false)
 }
 
 /// The empty row on top of a card (`frame` makes it the top edge); one more is a row of padding.
@@ -115,17 +116,16 @@ pub fn frame(lines: Vec<Line<'static>>, w: usize, color: th::Role) -> Vec<Line<'
     let (ground, w) = (ground(color), w.max(2));
     // The top and bottom edges are a thin line at the bottom / top of their cell on the ground of
     // the screen, so what is tinted is the content rows and nothing else.
-    let edge = |m: &str| {
-        Line::from(Span::styled(m.repeat(w), color.on(th::BG))).style(th::TEXT.on(th::BG))
-    };
-    let mut out = vec![edge("▁")];
+    let edge =
+        |top| Line::from(layout::edge_row(color.on(th::BG), w, top)).style(th::TEXT.on(th::BG));
+    let mut out = vec![edge(true)];
     for mut l in lines.into_iter().skip(1) {
         let gap = (w - 1).saturating_sub(l.width());
         l.spans
             .push(Span::styled(" ".repeat(gap), th::TEXT.on(ground)));
-        l.spans.push(Span::styled("▕", color.on(ground)));
+        l.spans.push(layout::rail(color.on(ground), true));
         out.push(l);
     }
-    out.push(edge("▔"));
+    out.push(edge(false));
     out
 }

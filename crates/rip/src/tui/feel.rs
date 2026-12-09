@@ -1,5 +1,5 @@
 //! What makes the TUI feel like a GUI app in a terminal that can do it: the pointer shape (OSC 22)
-//! and a highlight under the pointer, clickable footer hints, a scrollbar that drags, links
+//! and a highlight under the pointer, clickable footer hints, links
 //! (`links.rs`), one atomic frame (DEC 2026), the tab's progress (OSC 9;4) and desktop
 //! notifications (OSC 777). Every sequence is gated by [`Caps`] (what the terminal is known to
 //! understand) so another terminal never sees a byte of it, and everything has a keyboard equivalent
@@ -143,22 +143,6 @@ pub(super) fn progress(phase: Phase) -> String {
     }
 }
 
-/// The scroll offset (rows above the end of the thread) that a point `row` of a scrollbar `h` rows
-/// tall stands for (the top is the start of the thread); the thread is `total` rows long.
-pub(super) fn bar_scroll(row: usize, h: usize, total: usize) -> usize {
-    let h = h.max(2);
-    let max = total.saturating_sub(h);
-    max * (h - 1).saturating_sub(row.min(h - 1)) / (h - 1)
-}
-
-/// First row and length of the thumb of a scrollbar `h` rows tall (`total` > `h` rows of thread, the
-/// view `scroll` rows above its end).
-pub(super) fn bar_thumb(total: usize, h: usize, scroll: usize) -> (usize, usize) {
-    let thumb = (h * h / total).clamp(1, h);
-    let top = (total - h - scroll.min(total - h)) * (h - thumb) / (total - h);
-    (top, thumb)
-}
-
 /// Where the hints of a footer sit (column, width), as `ui::hints` lays them out in `w` columns.
 pub(super) fn hint_cells(items: &[(&str, &str)], w: usize) -> Vec<(u16, u16)> {
     let mut out = vec![];
@@ -234,10 +218,6 @@ pub(super) struct Fx {
     /// The links of the last frame, and the one a press went down on (to open on release).
     pub links: Vec<(Rect, Target)>,
     pub press: Option<(usize, Position)>,
-    /// The button went down on the scrollbar: its drag moves the view.
-    pub drag: bool,
-    /// Column, first row and height of the scrollbar of the last frame.
-    pub bar: Option<(u16, u16, u16)>,
     exists: Exists,
 }
 
@@ -290,7 +270,6 @@ fn hover_look(h: &Hit) -> Option<th::Look> {
         | Hit::Panel(_)
         | Hit::Stop
         | Hit::Input
-        | Hit::Bar(_)
         | Hit::Image(_) => None,
     }
 }
@@ -299,19 +278,10 @@ fn hover_look(h: &Hit) -> Option<th::Look> {
 const KEEP: Duration = Duration::from_secs(8);
 
 impl App {
-    /// After the frame is drawn, before it is flushed: the scrollbar, the links, the highlight under
+    /// After the frame is drawn, before it is flushed: the links, the highlight under
     /// the pointer.
     pub(super) fn fx_pass(&mut self, f: &mut Frame) {
         let full = f.area();
-        self.fx.bar = {
-            let hits = self.hits.borrow();
-            let top = hits.iter().find(|(_, h)| *h == Hit::Bar(0));
-            let n = hits
-                .iter()
-                .filter(|(_, h)| matches!(h, Hit::Bar(_)))
-                .count();
-            top.map(|(r, _)| (r.x, r.y, n as u16))
-        };
         let mut found = match self.link_area(full) {
             Some(area) => self.find_links(f.buffer_mut(), area),
             None => vec![],
@@ -432,7 +402,7 @@ impl App {
         let Some(at) = self.fx.at else {
             return "default";
         };
-        if self.fx.drag || self.link_at(at).is_some() {
+        if self.link_at(at).is_some() {
             return "pointer";
         }
         match self.hit_at(at) {
@@ -477,17 +447,6 @@ impl App {
             super::print_now(&want);
             self.fx.prog = (self.phase, epoch, Some(Instant::now()));
         }
-    }
-
-    /// A drag on the scrollbar: the view goes to the row of the pointer.
-    pub(super) fn bar_drag(&mut self, row: u16) {
-        let Some((_, y, h)) = self.fx.bar else { return };
-        let r = row.saturating_sub(y).min(h.saturating_sub(1)) as usize;
-        self.scroll = bar_scroll(r, self.view_h.max(2), self.anchor.1);
-    }
-
-    pub(super) fn bar_press(&mut self, at: Position) {
-        self.fx.drag = matches!(self.hit_at(at), Some(Hit::Bar(_)));
     }
 
     /// The hints of a footer that a click runs get areas of their own.
@@ -605,22 +564,6 @@ mod tests {
             assert_eq!(progress(p), "\x1b]9;4;0\x1b\\");
         }
         assert_eq!(pointer("pointer"), "\x1b]22;pointer\x1b\\");
-    }
-
-    #[test]
-    fn dragging_the_bar_maps_rows_to_offsets_from_the_end() {
-        // 10 rows of bar over 110 rows of thread: the top row is the start (offset 100), the
-        // bottom row the end (0), evenly between, and a drag past either end clamps.
-        assert_eq!(bar_scroll(0, 10, 110), 100);
-        assert_eq!(bar_scroll(9, 10, 110), 0);
-        assert_eq!(bar_scroll(99, 10, 110), 0);
-        let mid = bar_scroll(4, 10, 110);
-        assert!((50..=60).contains(&mid), "{mid}");
-        let ys: Vec<_> = (0..10).map(|r| bar_scroll(r, 10, 110)).collect();
-        assert!(ys.windows(2).all(|w| w[0] > w[1]), "{ys:?}");
-        // A thread that fits has nothing to scroll; a bar of one row does not divide by zero.
-        assert_eq!(bar_scroll(3, 10, 8), 0);
-        assert_eq!(bar_scroll(0, 1, 50), bar_scroll(0, 2, 50));
     }
 
     #[test]

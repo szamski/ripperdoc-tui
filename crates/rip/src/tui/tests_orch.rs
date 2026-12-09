@@ -680,7 +680,7 @@ fn the_program_view_is_sections_of_rows_and_the_selected_one_is_a_card() {
     ] {
         assert!(text.contains(want), "lacks {want:?}\n{text}");
     }
-    // The selected row is a rounded card in the colour of its state, the rows around it stay put.
+    // The selected row is a flush card in the colour of its state, the rows around it stay put.
     let lines: Vec<&str> = text.lines().collect();
     let at = lines.iter().position(|l| l.contains("◆ ship")).unwrap();
     assert!(

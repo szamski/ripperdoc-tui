@@ -1,5 +1,5 @@
 //! The GUI feel (`feel.rs`, `links.rs`): clickable footer hints, the pointer shape and the highlight
-//! under the pointer, a scrollbar that drags, links in a drawn frame, and the header that always
+//! under the pointer, links in a drawn frame, and the header that always
 //! shows the limits, the estimate and the context.
 
 use super::tests_feel::{app, ev, open, press, render, thread};
@@ -141,63 +141,6 @@ fn the_pointer_shows_a_chip_as_a_pill_a_button_as_a_link_and_a_row_as_a_lifted_r
             assert!(l.modifier.contains(Modifier::UNDERLINED), "{x}");
         }
     }
-}
-
-fn long_thread(a: &mut App, id: &str, n: u64) {
-    open(a, id, State::Idle);
-    let mut evs = vec![];
-    for i in 0..n {
-        evs.push(ev(
-            id,
-            2 * i + 1,
-            EventKind::UserMsg,
-            json!({"text": format!("q{i}")}),
-        ));
-        evs.push(ev(
-            id,
-            2 * i + 2,
-            EventKind::AgentText,
-            json!({"text": format!("answer {i}")}),
-        ));
-    }
-    a.events.insert(id.into(), evs);
-}
-
-#[test]
-fn the_scrollbar_drags_the_view() {
-    let (mut a, _l) = app();
-    a.mouse = true;
-    long_thread(&mut a, "fx00aa11-3", 40);
-    render(&mut a, 80, 24);
-    let (x, y, h) = a.fx.bar.expect("a bar");
-    assert!(h > 5 && a.anchor.1 > h as usize);
-    // Down on the top row: the start of the thread. The drag follows the pointer, past the ends too.
-    mouse(&mut a, MouseEventKind::Down(MouseButton::Left), x, y);
-    assert!(a.fx.drag);
-    let top = a.scroll;
-    assert!(top > 0);
-    mouse(
-        &mut a,
-        MouseEventKind::Drag(MouseButton::Left),
-        x,
-        y + h / 2,
-    );
-    let mid = a.scroll;
-    assert!(mid < top && mid > 0, "{mid} {top}");
-    assert_eq!(a.pointer_shape(), "pointer");
-    mouse(
-        &mut a,
-        MouseEventKind::Drag(MouseButton::Left),
-        3,
-        y + h + 9,
-    );
-    assert_eq!(a.scroll, 0, "dragged below the bar: the end");
-    mouse(&mut a, MouseEventKind::Up(MouseButton::Left), 3, y + h + 9);
-    assert!(!a.fx.drag);
-    // Without a press on the bar a drag selects text, it does not scroll.
-    mouse(&mut a, MouseEventKind::Down(MouseButton::Left), 10, y + 2);
-    mouse(&mut a, MouseEventKind::Drag(MouseButton::Left), 20, y + 4);
-    assert_eq!(a.scroll, 0);
 }
 
 /// Where a backend writes, to read it back.

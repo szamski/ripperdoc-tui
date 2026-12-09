@@ -533,7 +533,7 @@ fn the_ask_tool_line_is_hidden_but_other_tools_stay() {
 }
 
 #[test]
-fn home_and_end_jump_and_the_scrollbar_click_goes_to_that_place() {
+fn home_and_end_jump_to_the_start_and_the_end_of_the_thread() {
     let (mut a, _l) = app();
     let id = "99991111-1";
     open(&mut a, id, State::Idle);
@@ -552,25 +552,6 @@ fn home_and_end_jump_and_the_scrollbar_click_goes_to_that_place() {
     press(&mut a, KeyCode::Home, KeyModifiers::NONE);
     assert_eq!(a.scroll, TOP);
     press(&mut a, KeyCode::End, KeyModifiers::NONE);
-    assert_eq!(a.scroll, 0);
-    // The scrollbar's top row is the beginning, its last row the end.
-    render(&mut a, 45, 20);
-    let bars: Vec<Rect> = a
-        .hits
-        .borrow()
-        .iter()
-        .filter(|(_, h)| matches!(h, Hit::Bar(_)))
-        .map(|(r, _)| *r)
-        .collect();
-    assert!(bars.len() > 3);
-    let (first, last) = (bars[0], *bars.last().unwrap());
-    a.click(Position::new(first.x, first.y));
-    let top = a.scroll;
-    assert!(top > 0);
-    let mid = bars[bars.len() / 2];
-    a.click(Position::new(mid.x, mid.y));
-    assert!(a.scroll > 0 && a.scroll < top, "{} of {top}", a.scroll);
-    a.click(Position::new(last.x, last.y));
     assert_eq!(a.scroll, 0);
 }
 

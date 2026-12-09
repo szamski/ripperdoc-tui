@@ -433,8 +433,6 @@ enum Hit {
     Cancel,
     /// The `[×]` of the settings layer.
     SettingsClose,
-    /// A row of the scrollbar (0 = top): the view jumps to that place of the thread.
-    Bar(usize),
     /// The pill above the prompt of a view that left the end: back to the end.
     Bottom,
     /// The "N need you" chip: the picker, filtered to those threads.
@@ -2565,16 +2563,11 @@ impl App {
                 let at = Position::new(m.column, m.row);
                 self.fx.at = Some(at);
                 self.sel_press(at);
-                self.bar_press(at);
                 self.link_press(at);
                 return self.click(at);
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.fx.drag => {
-                return self.bar_drag(m.row);
-            }
             MouseEventKind::Drag(MouseButton::Left) => return self.sel_drag(m),
             MouseEventKind::Up(MouseButton::Left) => {
-                self.fx.drag = false;
                 self.sel_release();
                 return self.link_release(Position::new(m.column, m.row));
             }
@@ -2710,9 +2703,6 @@ impl App {
             Some(Hit::Orch(i)) => self.orch_click(i),
             Some(Hit::Side(i) | Hit::SideProg(i) | Hit::SideHead(i)) => self.side_click(i),
             Some(Hit::Panel(a)) => self.panel_act(a),
-            Some(Hit::Bar(row)) => {
-                self.scroll = feel::bar_scroll(row, self.view_h.max(2), self.anchor.1);
-            }
             Some(Hit::Mode) => self.open_mode(),
             Some(Hit::Usage) => self.open_usage(),
             Some(Hit::ModalRow(i)) => {

@@ -23,7 +23,7 @@
 //! rows carry a plain yellow dot.
 //!
 //! The rows are the sidebar's: a glyph, a name, one dim line under it, and the selected row a
-//! rounded card in the colour of its state (`layout::Cell`). The card's edges are the blank rows
+//! flush card in the colour of its state (`layout::Cell`). The card's edges are the blank rows
 //! between two rows, so selecting does not move anything; a screen too short for them draws the
 //! rows tight and lifts the selected one (`❯`). Workers and the inbox are columns.
 //!
@@ -1516,7 +1516,7 @@ impl App {
                     };
                     let mut lines = vec![];
                     if airy && selected {
-                        lines.push(cell.rule('╭', '╮'));
+                        lines.push(cell.rule(true));
                     } else if airy && !after_sel {
                         lines.push(Line::default());
                     }
@@ -1528,7 +1528,7 @@ impl App {
                     }
                     lines.extend(body);
                     if airy && selected {
-                        lines.push(cell.rule('╰', '╯'));
+                        lines.push(cell.rule(false));
                     }
                     after_sel = selected;
                     blocks.push((Some(at), lines));

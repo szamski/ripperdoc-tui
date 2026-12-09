@@ -450,14 +450,10 @@ pub fn shell(
 
 /// A pane over a modal (a dropdown): raised, in the same border, no title. Returns the inside.
 pub fn pane(f: &mut Frame, layer: Rect) -> Rect {
-    f.render_widget(Clear, layer);
-    layout::fill_inside(f.buffer_mut(), layer, th::RAISED);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(th::BORDER_FOCUS.fg());
-    let inside = block.inner(layer);
-    f.render_widget(block, layer);
-    inside
+    layout::draw_frame(f, layer, block, th::BORDER_FOCUS.fg(), th::RAISED)
 }
 
 /// The keys line of a modal: `Enter:open │ ←→:change`, the keys in the accent of keys, the rest

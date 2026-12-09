@@ -132,7 +132,7 @@ fn a_selected_row_keeps_its_dot_and_is_never_inverted() {
             assert_eq!(dot.bg, hi, "{n}: on the highlight surface");
             assert_eq!(title.bg, hi, "{n}");
             // Full width: the last column of the dialog's inside is on the surface too.
-            let border = line[..line.rfind('│').unwrap()].chars().count();
+            let border = line[..line.rfind('▕').unwrap()].chars().count();
             let last = &buf[((border - 1) as u16, y as u16)];
             assert_eq!(last.bg, hi, "{n}: the row is full width");
             assert_ne!(hi, Color::Reset);

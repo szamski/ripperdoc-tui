@@ -1595,10 +1595,6 @@ impl App {
                 );
             }
         }
-        self.scrollbar(
-            f,
-            Rect::new(full.right().saturating_sub(1), chat.y, 1, chat.height),
-        );
         if let Some(line) = queued {
             f.render_widget(line, queue_a);
         }
@@ -1881,54 +1877,6 @@ impl App {
         let at = Rect::new(chat.x + (chat.width - w) / 2, row.y, w, 1);
         f.render_widget(line.style(th::RAISED.bg_style()), at);
         self.hit(at, Hit::Bottom);
-    }
-
-    /// One column at the right edge of the transcript, from the first row of it to the last: a
-    /// faint track and a thumb as long as the view is of the whole. The thumb is fainter still
-    /// while the view follows the end (the terminal theme draws nothing then) and brighter once it
-    /// left it.
-    ///
-    /// Ported from the scrollbar of Grok Build's transcript (Apache-2.0)
-    /// `xai-grok-pager/src/views/agent.rs` `render_scrollbar` and `xai-grok-pager-render`
-    /// `render/scrollbar.rs`: the theme's `scrollbar_bg` is the track (`BAND` here, a 5% lift of the
-    /// ground) and `scrollbar_fg` the thumb (`HILITE`, 14%), blended 40% toward the track while
-    /// following; no arrows. The thumb is a full block that carries its colour as background too
-    /// (`thumb_fill_style`: some terminals draw `█` striped otherwise). A click or drag on it is
-    /// `bar_scroll` (`feel`); Grok's `scrollbar_click_to_offset` puts the middle of the thumb where
-    /// the pointer is, here the ends of the track are the ends of the thread and the rows between
-    /// are in proportion.
-    fn scrollbar(&self, f: &mut Frame, a: Rect) {
-        let (total, h) = (self.anchor.1, a.height as usize);
-        if total <= h || h == 0 || a.x == 0 {
-            return;
-        }
-        for y in 0..h {
-            self.hit(Rect::new(a.x, a.y + y as u16, 1, 1), Hit::Bar(y));
-        }
-        let (top, thumb) = super::feel::bar_thumb(total, h, self.scroll);
-        let following = self.scroll == 0;
-        // Nearly invisible while the view follows the end.
-        if following && th::theme() == th::Theme::Terminal {
-            return;
-        }
-        let color = if following {
-            th::BAND.blend(th::HILITE, 0.4)
-        } else {
-            th::HILITE
-        };
-        // The track is only a tint: what sits in the column (a long line) stays.
-        f.buffer_mut().set_style(a, th::BAND.bg_style());
-        let fill = if th::theme().has_surfaces() {
-            color.fg().bg(color.bg_color())
-        } else {
-            color.fg()
-        };
-        for y in 0..thumb {
-            f.render_widget(
-                Line::styled("█", fill),
-                Rect::new(a.x, a.y + (top + y) as u16, 1, 1),
-            );
-        }
     }
 
     // ---- overlays ----------------------------------------------------------------------
