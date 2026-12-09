@@ -716,7 +716,8 @@ impl Hub {
                 std::env::var("RIPPERDOC_IDLE_SECS")
                     .ok()
                     .and_then(|s| s.parse().ok())
-                    .unwrap_or(600),
+                    // An hour: the prompt cache lives that long, so a resume after a pause still reads it.
+                    .unwrap_or(3600),
             ),
             home: path.parent().map(Path::to_path_buf).unwrap_or_default(),
             rip_bin: std::env::var_os("RIPPERDOC_RIP_BIN").map_or_else(

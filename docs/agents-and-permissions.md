@@ -10,7 +10,7 @@
 
 ripd lists the agents it finds on its `PATH`. Only those can be picked in the TUI.
 
-Agent processes that sit idle are stopped after 10 minutes (`RIPPERDOC_IDLE_SECS`, default 600). The next message resumes the session (Claude `--resume`, ACP `session/load`).
+Agent processes that sit idle are stopped after an hour (`RIPPERDOC_IDLE_SECS`, default 3600, the life of the prompt cache). The next message resumes the session (Claude `--resume`, ACP `session/load`).
 
 Pick the agent for new threads with `Ctrl+p` on Home (this session only) or the `agent` setting (saved). From the shell, use `--provider`:
 

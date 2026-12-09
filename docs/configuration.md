@@ -87,7 +87,7 @@ Themes are built in; there is no loading of terminal theme files.
 | `RIPPERDOC_REMOTE` | `rip` | same as `--remote URL` |
 | `RIPPERDOC_TOKEN` | `rip` | token for `--remote` / `rip host add` (safer than `--token`) |
 | `RIPPERDOC_WS` | `ripd` | same as `--ws 127.0.0.1:PORT` |
-| `RIPPERDOC_IDLE_SECS` | `ripd` | seconds before an idle agent process is stopped (default 600; it resumes on the next message) |
+| `RIPPERDOC_IDLE_SECS` | `ripd` | seconds before an idle agent process is stopped (default 3600, the life of the prompt cache; it resumes on the next message) |
 | `RIPPERDOC_T3_DB` | `ripd` | T3 Code database (default `~/.t3/userdata/statev2.sqlite`) |
 | `CLAUDE_CONFIG_DIR` | `ripd` | where Claude session files are looked for when importing T3 threads (default `~/.claude`) |
 | `RIPPERDOC_REPO` | `rip reload` | the ripperdoc repository to build from |
