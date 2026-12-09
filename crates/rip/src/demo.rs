@@ -220,7 +220,7 @@ pub fn run(o: Opts) -> Result<()> {
              rip demo NAME --record    for screen recording: no caption bar, 1x, ends by itself\n\n{}\n\
              While it plays: space pause/resume, right = one step (paused), +/- speed, q quit.\n\
              Format: docs/review-mode.md\n\n\
-             rip demo screens          the 18 screens of the Figma design, one at a time (no ripd, no agent)\n\
+             rip demo screens          18 reference screens of the TUI, one at a time (no ripd, no agent)\n\
              \x20                         left/right (h/l, PgUp/PgDn) switch, q or Esc quit\n\
              rip demo screens --headless --dump DIR [--size WxH]   write each screen as text and ANSI",
             script::list()

@@ -196,14 +196,6 @@ pub const ROWS: [Row; 25] = [
     },
     Row {
         section: "Threads",
-        key: "rx_close_idle_mins",
-        name: "Close agent windows after",
-        kind: Kind::Choice(&["0", "5", "10", "15", "30", "60"]),
-        default: "10",
-        tip: "Idle minutes before an agent's Rex window closes (0 = never).",
-    },
-    Row {
-        section: "Threads",
         key: "rx_wrap",
         name: "Run commands in Rex",
         kind: Kind::Choice(ON_OFF),

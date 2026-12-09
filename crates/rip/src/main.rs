@@ -59,8 +59,8 @@ enum Cli {
     /// throwaway ripd and home and scripted agents; nothing of yours shows, nothing is left
     /// behind. Without a name the scenarios are listed.
     Demo {
-        /// The scenario to play (embedded; `rip demo` lists them), or `screens`: the screens of the
-        /// Figma design, one at a time, with no ripd and no agent.
+        /// The scenario to play (embedded; `rip demo` lists them), or `screens`: reference
+        /// screens of the TUI, one at a time, with no ripd and no agent.
         name: Option<String>,
         /// Play this TOML file instead (see docs/review-mode.md).
         #[arg(long, value_name = "FILE")]

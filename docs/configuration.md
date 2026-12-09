@@ -45,7 +45,6 @@ In Settings: `↑↓`/`j` `k` move, `Space`/`Enter`/`→` change a row, `←` go
 | `auto_archive_days` | `0`, `1`, `3`, `7`, `14`, `30`, `90` | `7` | ripd | archive finished threads idle this long (0 = never); imported T3 threads are left alone |
 | `worktree_ttl_days` | `0`, `3`, `8`, `14`, `30` | `8` | ripd | remove clean worktrees idle this long (0 = never) |
 | `rx_wrap` | `on`, `off` | `on` | ripd | agents run shell commands through `rx` ([rex.md](rex.md#ripd-makes-agents-use-rx)); read when an agent process starts |
-| `rx_close_idle_mins` | `0`, `5`, `10`, `15`, `30`, `60` | `10` | `rx` | close an agent's Rex window after this many idle minutes (0 = never) |
 | `notify` | `on`, `off` | `on` | TUI, `rip watch`, ripd | notifications at all |
 | `notify_sound` | `on`, `off` | `on` | TUI, `rip watch`, ripd | the Glass sound of macOS notifications (in Rex, Rex's own setting decides) |
 | `notify_needs` | `on`, `off` | `on` | TUI, `rip watch`, ripd | an approval or question waits |
@@ -63,7 +62,7 @@ Keys read by ripd (`auto_title`, `auto_resume`, `snapshots`, `auto_archive_days`
 
 | Theme | Source of the colours |
 | --- | --- |
-| `ripperdoc` (default) | the Figma design of the TUI window (Landing & Docs) |
+| `ripperdoc` (default) | ripperdoc's own: neon yellow, magenta and cyan on near-black violet |
 | `terminal` | your terminal's ANSI palette |
 | `groknight` | Grok Build `groknight.rs` (neutral grey, TokyoNight accents) |
 | `tokyo-night` | folke/tokyonight.nvim, night |

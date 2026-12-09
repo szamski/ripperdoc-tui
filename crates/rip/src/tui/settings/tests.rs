@@ -136,10 +136,6 @@ fn rows_have_valid_defaults_and_unique_keys() {
         assert_eq!(r.default, default);
         assert!(ok.iter().all(|v| r.valid(v)));
     }
-    // `rx` (a shell script) reads this key and agrees on its default.
-    let close = &ROWS[index("rx_close_idle_mins")];
-    assert_eq!(close.default, "10");
-    assert!(!remote(close.key) && close.valid("0") && close.valid("60") && !close.valid("7"));
 }
 
 #[test]

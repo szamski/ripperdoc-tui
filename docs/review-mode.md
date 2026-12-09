@@ -79,7 +79,7 @@ from what it said, the context from its `used` steps), so the summary line under
 
 ## The screens gallery
 
-`rip demo screens` shows the 18 screens of the Figma design (01 Home ... 17 narrow terminal) one
+`rip demo screens` shows 18 reference screens of the TUI (01 Home ... 17 narrow terminal) one
 at a time in the real app, in the `ripperdoc` theme, at the size of your terminal. There is no
 ripd and no agent: every screen is an `App` built in-process with fixture state (the same fixtures
 the screen tests use, `crates/rip/src/tui/screens.rs`), in a scratch directory that is gone at the

@@ -72,9 +72,7 @@ Ask, in this order (skip any the user has no opinion on; the defaults are sensib
    `ascii`), `color` (`auto`, `truecolor`, `256`, `16`).
 3. **Notifications**: `notify` on/off, then `notify_needs` (an approval or a question waits),
    `notify_done` (a turn ended), `notify_error`, `notify_sound`. Inside Rex it notifies by itself.
-4. **Window auto-close**, `rx_close_idle_mins` (Rex agent windows): `0` never, or `5`, `10`
-   (default), `15`, `30`, `60` idle minutes.
-5. **Worktree cleanup**, `worktree_ttl_days`: ripd removes a thread's clean worktree once its
+4. **Worktree cleanup**, `worktree_ttl_days`: ripd removes a thread's clean worktree once its
    branch is merged or it was idle this long. `8` is the default, `0` never; dirty worktrees always
    stay. Optionally `auto_archive_days` (default `7`, `0` never) for finished threads.
 
