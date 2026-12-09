@@ -3246,7 +3246,7 @@ fn the_thread_header_is_the_brand_and_the_counts_and_names_neither_folder_branch
         let lead = match w {
             100.. => "▍RIPPERDOC · 1 thread",
             60.. => "▍RIPPERDOC",
-            _ => "▍rip",
+            _ => "▍RIP",
         };
         assert!(head.trim_start().starts_with(lead), "{w}: {head:?}");
         assert!(
@@ -3271,7 +3271,7 @@ fn home_is_the_header_the_logo_and_menu_rows_with_the_key_first() {
         assert!(
             rows[0]
                 .trim_start()
-                .starts_with(if w < 60 { "▍rip" } else { "▍RIPPERDOC" }),
+                .starts_with(if w < 60 { "▍RIP" } else { "▍RIPPERDOC" }),
             "{w}x{h}\n{text}"
         );
         assert!(rows[1].trim().chars().all(|c| c == '─'), "{w}x{h}\n{text}");

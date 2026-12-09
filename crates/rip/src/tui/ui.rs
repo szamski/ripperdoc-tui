@@ -155,7 +155,7 @@ fn inline_rect(a: Rect, caption: &str) -> Rect {
 /// The name at the head of the header, as the landing page writes it; a phone keeps the short one
 /// so its chips fit.
 fn brand(w: usize) -> &'static str {
-    if w < 60 { "rip" } else { "RIPPERDOC" }
+    if w < 60 { "RIP" } else { "RIPPERDOC" }
 }
 
 /// Columns kept free left and right of the content.
