@@ -71,6 +71,7 @@ The letter shortcuts are `Ctrl+Shift+letter`, not `Alt+letter`: with Option (Alt
 | `Enter` | open or close the thought or tool group the jump landed on (empty prompt; a click on its band does the same) |
 | `Ctrl+t` | expand or fold all tool calls and subagents |
 | `F3` | what the thread changed, per turn: `←→` turns, `u` puts a turn back (`/diff`, `/undo`) |
+| `F4` | the last image of the thread, full screen (`/image`) |
 | `Ctrl+Shift+o` `Ctrl+Shift+v` `Ctrl+Shift+p` `Ctrl+Shift+l` | pop out into the drawer: the diff, the file of the last tool call, this thread, its log (`/pop`) |
 | `Ctrl+Shift+t` | the terminal of a command card in the drawer, or put it away |
 | click | a tool line opens the full output of its turn (`/output`); `[Copy]` copies a code block; `[esc] stop` stops the turn |
@@ -153,7 +154,7 @@ The list shows eight threads; the quiet ones after them fold under `+ N more` (a
 
 - **Keys**: `Ctrl+b` gives the sidebar the arrows: `↑↓` `PgUp` `PgDn` `Home` `End` move, `Enter` opens the thread, `Esc` gives the keys back to the prompt (typing does too). A click on a row opens it, the wheel over the column scrolls it (not the transcript).
 - **Programs**: a thread that leads an [Orchestrate](#orchestrate) program has the program above it (`slug  working/total`); a click on it opens its program view.
-- **When it is there**: hidden with a single thread. It opens by itself when a child thread appears under the open thread, a subagent of it starts, or an Orchestrate program starts, on a terminal of 100 columns or more; on 60 to 99 columns only `Ctrl+b` shows it (24 to 26 columns wide), and under 60 the key says so. After you hide it on a thread (or on Home) it does not open again by itself there; `Ctrl+b` brings it back.
+- **When it is there**: hidden with a single thread. It opens by itself when a child thread appears under the open thread, a subagent of it starts, or an Orchestrate program starts, on a terminal of 100 columns or more; on 60 to 99 columns only `Ctrl+b` shows it (a third of the width, 24 to 32 columns), and under 60 the key says so. After you hide it on a thread (or on Home) it does not open again by itself there; `Ctrl+b` brings it back.
 - **Data**: the thread list the TUI already follows and the activity ripd sends for running threads. Nothing is polled. Threads of other hosts are listed too.
 
 It replaces the Lineage pane that `rx` used to open in Rex. `Ctrl+b` is no longer "cursor back" in the prompt; `←` does that.
