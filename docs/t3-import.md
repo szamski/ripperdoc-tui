@@ -33,10 +33,10 @@ written by the running app) on 2026-12-04; T3 can change its schema at any relea
 | Project | `projection_projects(project_id, title, workspace_root, deleted_at)`; skip `deleted_at IS NOT NULL`. Projects are real checkouts (any directory, or `~/.t3/projects/<name>`) or the pseudo-project "No project" with `workspace_root = ~/.t3/scratch`. |
 | Thread | `orchestration_v2_projection_threads(thread_id, project_id, title, default_provider, active_provider_thread_id, updated_at, archived_at, deleted_at, payload_json)`. Ids are UUIDs or strings like `mcp:launch:<hex>`, `import:codex:<id>`, `import:claudeAgent:<uuid>`, `thread:subagent:<hex>`. `payload_json` is camelCase: `worktreePath`, `lineage.relationshipToParent`, `providerInstanceId`, ... |
 | Skipped threads | `deleted_at IS NOT NULL` (deleted), `lineage.relationshipToParent = 'subagent'` (work a T3 agent delegated), and threads without any `user_message`/`assistant_message` item. `archived_at` is reported as `archived`, not skipped. |
-| Provider session | `active_provider_thread_id` -> `..._provider_threads(provider_thread_id, driver, provider_session_id, payload_json)`. `driver` is `claudeAgent` (155) or `grok` (6); legacy `import:codex:*` threads have none. The provider's own id is `payload_json -> $.nativeThreadRef.nativeId` (`strength` is always `strong`). T3's `thread_id` is NOT the Claude session id. One provider thread per thread in practice. |
+| Provider session | `active_provider_thread_id` -> `..._provider_threads(provider_thread_id, driver, provider_session_id, payload_json)`. `driver` is `claudeAgent` or `grok`; legacy `import:codex:*` threads have none. The provider's own id is `payload_json -> $.nativeThreadRef.nativeId` (`strength` is always `strong`). T3's `thread_id` is NOT the Claude session id. One provider thread per thread in practice. |
 | Session cwd | `provider_thread.provider_session_id` -> `..._provider_sessions.payload_json -> $.cwd`. Worktree threads carry the worktree path here (`~/.t3/worktrees/...`); `payload_json.worktreePath` of the thread is the fallback, then the project root. |
 | Transcript | `orchestration_v2_projection_turn_items(thread_id, ordinal, type, status, payload_json)` ordered by `ordinal, turn_item_id`: one sequence holding messages and tools. `user_message` / `assistant_message` have `payload.text`; `command_execution` has `input` (the command, text), `output` (text), `exitCode`; `dynamic_tool` has `toolName`, `input` (object), `output` (object, array or text). Time: `payload.startedAt` / `completedAt` (ISO 8601 UTC, ms). Other types (`reasoning`, `checkpoint`, `file_change`, `web_search`, `file_search`, `subagent`, `notification`, `compaction`, ...) are not imported. |
-| `orchestration_v2_projection_messages` | Has the same message texts plus `role` and `createdBy`, but also ~540 user-role messages that T3 never shows (agent/server generated) and no tools, so the transcript comes from the turn items. |
+| `orchestration_v2_projection_messages` | Has the same message texts plus `role` and `createdBy`, but also many user-role messages that T3 never shows (agent/server generated) and no tools, so the transcript comes from the turn items. |
 
 Mapping to ripd events: `user_message` -> `user_msg {text}`, `assistant_message` -> `agent_text {text}`,
 `command_execution` -> `tool_call {id, name: "Bash", input: {command}}` + `tool_result {id, content, is_error}`,
@@ -48,7 +48,7 @@ and marked `[truncated, N bytes]`.
 
 `claude --resume <id>` finds the session only in `<config>/projects/<cwd with every non-alphanumeric character
 replaced by '-'>/<id>.jsonl` of the directory it is started in (`/Users/a/.t3/x` -> `-Users-a--t3-x`). Checked on
-147 live Claude threads: 91 had the file, 56 did not (old sessions Claude has cleaned up). The rule matched every
+a real database: threads whose old sessions Claude has cleaned up have no file. The rule matched every
 existing file, including paths with `.` in them. `resumable` for Claude is exactly "that file exists for the
 thread's cwd". A resumed session appends to the same file (one test session grew by ~0.5 MB for two turns).
 
@@ -57,8 +57,8 @@ thread's cwd". A resumed session appends to the same file (one test session grew
 Opened with `file:<percent-encoded path>?mode=ro` (`SQLITE_OPEN_READ_ONLY | SQLITE_OPEN_URI`), `busy_timeout`
 5 s, `PRAGMA query_only`. Nothing is copied or created next to it. Caveat: with T3 closed and no `-wal`/`-shm`
 files, SQLite may have to create them even for a read-only connection of a WAL database. Reads run on tokio's
-blocking pool. `t3.list` on the real database: 10-20 ms end to end (CLI, daemon, SQLite), 69 threads in the
-biggest project, so no extra index or copy is needed (`orchestration_v2_projection_threads_project_updated_idx`,
+blocking pool. `t3.list` on the real database: 10-20 ms end to end (CLI, daemon, SQLite) with dozens of threads in a
+project, so no extra index or copy is needed (`orchestration_v2_projection_threads_project_updated_idx`,
 `..._turn_items_thread_type_idx` cover it).
 
 ## Limits and risks
