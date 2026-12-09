@@ -1,7 +1,8 @@
 //! What the approval card and the question card share: a frame in the colour of the card,
 //! a blank column, then the content (so it starts at column 2, as the prompt's `❯` does), and rows that are tapped whole.
 //! The frame is a thin line along the edge of the tinted rows (one-eighth blocks), so a card of one
-//! request is two rows inside its border, as in the design. The surface is a band in the themes with surfaces (the approval's, `TINT`, is a tint of its
+//! request is two rows inside its border, as in the design; where the screen has room the content
+//! gets a blank tinted row of padding above and below (`pad` again, after the first). The surface is a band in the themes with surfaces (the approval's, `TINT`, is a tint of its
 //! colour where a theme has one); the terminal theme has none, and its picked row is bold (its
 //! marker and the key tell the rest). A card is built with `pad` on top, `row`s and `option`s, and
 //! closed by `frame`.
@@ -48,7 +49,7 @@ fn rail(color: th::Role) -> Span<'static> {
     Span::styled("▏", color.on(ground(color)))
 }
 
-/// The empty row on top of a card (`frame` makes it the top edge).
+/// The empty row on top of a card (`frame` makes it the top edge); one more is a row of padding.
 pub fn pad(color: th::Role) -> Line<'static> {
     Line::from(rail(color)).style(th::TEXT.on(ground(color)))
 }

@@ -215,24 +215,35 @@ impl Card {
         Out::Stay
     }
 
-    /// The card in `w` columns and at most `max` rows: descriptions go first when there is not
-    /// room, then the question's length, then the options out of view of the highlighted one.
+    /// The card in `w` columns and at most `max` rows: the blank row of padding inside the frame
+    /// above and below the content goes first when there is not room, then the descriptions, then
+    /// the question's length, then the options out of view of the highlighted one.
     pub fn view(&self, w: usize, max: usize) -> View {
-        for (desc, qmax) in [(true, 4), (false, 2)] {
-            let v = self.build(w, desc, qmax, None);
+        for (padded, desc, qmax) in [(true, true, 4), (false, true, 4), (false, false, 2)] {
+            let v = self.build(w, padded, desc, qmax, None);
             if v.lines.len() <= max {
                 return v;
             }
         }
-        self.build(w, false, 1, Some(max))
+        self.build(w, false, false, 1, Some(max))
     }
 
-    fn build(&self, w: usize, desc: bool, qmax: usize, window: Option<usize>) -> View {
+    fn build(
+        &self,
+        w: usize,
+        padded: bool,
+        desc: bool,
+        qmax: usize,
+        window: Option<usize>,
+    ) -> View {
         let cw = card::room(w);
         let q = self.q();
         let color = th::ACCENT;
         let mut lines: Vec<Line<'static>> = vec![card::pad(color)];
         let mut hits = vec![];
+        if padded {
+            lines.push(card::pad(color));
+        }
 
         // The header, and which question of how many.
         let name = if q.header.is_empty() {
@@ -410,6 +421,9 @@ impl Card {
             v
         };
         lines.push(card::row(color, row));
+        if padded {
+            lines.push(card::pad(color));
+        }
         View {
             lines: card::frame(lines, w, color),
             hits,

@@ -4,7 +4,7 @@
 //! where the screen is short and reads at 40 columns.
 //!
 //! Ported from grok-build `xai-grok-pager/src/views/usage_modal.rs` (Apache-2.0): the modal over
-//! the screen, a bold header per block, the `█░` allowance bar with its percentage, `Resets:` in the
+//! the screen, a bold header per block, the `▆▂` allowance bar with its percentage, `Resets:` in the
 //! muted colour, the footer of keys.
 
 use super::{
@@ -179,7 +179,8 @@ impl Usage {
             .collect();
         let nw = names.iter().map(|n| n.width()).max().unwrap_or(0) + 3;
         for (n, (l, name)) in live.iter().zip(&names).enumerate() {
-            if n > 0 && !wide {
+            // A blank row between windows: the trend of one must not touch the bars of the next.
+            if n > 0 {
                 out.push(Line::default());
             }
             if wide {
@@ -213,7 +214,7 @@ impl Usage {
         out
     }
 
-    /// A window as the design's table: `Session (5h)  used     ████░░  18%   resets 14:20`, and
+    /// A window as the design's table: `Session (5h)  used     ▆▆▆▂▂▂  18%   resets 14:20`, and
     /// under it `elapsed`, with the trend of its use where ripd has samples.
     fn window_table(
         &self,
@@ -475,13 +476,14 @@ pub fn draw(f: &mut Frame, u: &mut Usage, hits: &RefCell<Vec<(Rect, Hit)>>) {
     let iw = modal::inner_w(f.area().width, WIDE);
     let lines = u.lines(iw, unix_secs());
     // The title, the lines and the keys, with the border around.
-    let card = modal::shell(f, hits, "Usage", "", WIDE, lines.len() as u16 + 4);
+    // A blank row sits between the lines and the keys.
+    let card = modal::shell(f, hits, "Usage", "", WIDE, lines.len() as u16 + 5);
     let inner = card.inner;
     let list = Rect::new(
         inner.x,
         inner.y,
         inner.width,
-        inner.height.saturating_sub(1),
+        inner.height.saturating_sub(2),
     );
     (u.total, u.h) = (lines.len(), usize::from(list.height));
     u.top = u.top.min(u.max());
@@ -631,8 +633,8 @@ mod tests {
             "\
 Limits ─────────────────────────
   Session (5h)   resets in 2h00m
-  used    █████████░░░░░░░░  55%
-  elapsed ██████████░░░░░░░  60%
+  used    ▆▆▆▆▆▆▆▆▆▂▂▂▂▂▂▂▂  55%
+  elapsed ▆▆▆▆▆▆▆▆▆▆▂▂▂▂▂▂▂  60%
   trend     ▂▂▂▂▂▄▄▄▅▅
 
 History ────────────────────────
@@ -645,8 +647,8 @@ History ────────────────────────
        18    00    06
 
   By model
-  claude-opus-4-7   ██████   54K
-  claude-sonnet-4-6 ░░░░░░  2.0K
+  claude-opus-4-7   ▆▆▆▆▆▆   54K
+  claude-sonnet-4-6 ▂▂▂▂▂▂  2.0K
   cache 4.0M read · 100K written"
         );
         // 40 columns: the card's text is 32 wide, and nothing is longer.

@@ -80,7 +80,7 @@ const TERMINAL: [&str; 9] = [
 ];
 
 /// Agents listed before `+N more`, per group; finished agents fold by themselves above `FEW`.
-const SHOWN: usize = 4;
+pub(super) const SHOWN: usize = 4;
 const FEW: usize = 3;
 /// The most lines the list of agents takes in the card, and the rows a wheel notch moves.
 const LIST_MAX: usize = 16;
@@ -187,6 +187,13 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    /// An agent of the thread `key` runs, as of the last time its agents were listed.
+    pub(super) fn running_agents(&self, key: Option<&str>) -> bool {
+        self.subs
+            .as_ref()
+            .is_some_and(|(k, _, s)| Some(k.as_str()) == key && s.running > 0)
+    }
+
     /// The card is off in a test unless it is the card that is tested: the tests of the screens at
     /// 120 columns and more are about the screens.
     pub(super) fn new() -> Self {
@@ -502,8 +509,9 @@ impl App {
         }
     }
 
-    /// The agents of the open thread, running first, then the finished ones, the newest first.
-    fn agents(&mut self) -> Vec<(String, Sub)> {
+    /// The agents of the open thread, running first, then the finished ones, the newest first (the
+    /// card lists them, and so does the thread sidebar under the open thread).
+    pub(super) fn agents(&mut self) -> Vec<(String, Sub)> {
         let Some(key) = self.current.clone() else {
             return vec![];
         };
@@ -539,7 +547,13 @@ impl App {
     /// The lines of one agent, as a row of the sidebar has them: the state glyph and the task
     /// (primary while it runs), and under it `state · time` in muted (and, while it runs, what it
     /// did last when there is room). The row is a tinted card while it has the cursor.
-    fn agent_row(&self, s: &Sub, now: i64, w: usize, st: RowState) -> Vec<Line<'static>> {
+    pub(super) fn agent_row(
+        &self,
+        s: &Sub,
+        now: i64,
+        w: usize,
+        st: RowState,
+    ) -> Vec<Line<'static>> {
         let status = s.status();
         let glyph = match status {
             Status::Running => layout::spinner_span(self.tick),
@@ -902,8 +916,7 @@ impl App {
         let h = (body.iter().map(|(l, _)| l.len()).sum::<usize>() as u16 + 2).min(chat.height);
         let rect = Rect::new(x, chat.y, w, h);
         f.render_widget(Clear, rect);
-        th::wash(f.buffer_mut(), rect);
-        f.buffer_mut().set_style(rect, th::RAISED.bg_style());
+        layout::fill_inside(f.buffer_mut(), rect, th::RAISED);
         let border = if self.panel.focus {
             th::ACCENT
         } else {
@@ -1086,11 +1099,17 @@ impl App {
     // ---- the view of an agent ----------------------------------------------------------------
 
     fn open_agent(&mut self, i: usize) {
-        let (Some(Nav::Agent(id)), Some(thread)) =
-            (self.panel.rows.get(i).cloned(), self.current.clone())
-        else {
+        if let Some(Nav::Agent(id)) = self.panel.rows.get(i).cloned() {
+            self.open_agent_id(&id);
+        }
+    }
+
+    /// The view of the agent `id` of the open thread (the card's rows and the sidebar's open it).
+    pub(super) fn open_agent_id(&mut self, id: &str) {
+        let Some(thread) = self.current.clone() else {
             return;
         };
+        let id = id.to_string();
         let Some(s) = self
             .agents()
             .into_iter()
@@ -1254,6 +1273,8 @@ impl App {
                 self.panel.writing.insert(id.into());
             }
             EventKind::ToolResult if self.panel.writing.remove(id) => self.panel_git(&e.thread),
+            // A subagent starts: the thread sidebar lists it under the thread.
+            EventKind::ToolCall if tools::is_agent_call(&e.payload) => self.side_news(),
             EventKind::StateChanged
                 if matches!(e.payload["state"].as_str(), Some("idle" | "failed")) =>
             {
@@ -1506,6 +1527,30 @@ mod tests {
 
     fn render(a: &mut App, w: u16, h: u16) -> String {
         text(&th::scoped(th::Theme::Terminal, || draw(a, w, h)))
+    }
+
+    #[test]
+    fn the_cards_tint_stays_inside_its_frame_and_the_transcript_keeps_clear_of_it() {
+        let (mut a, _l) = thread_with_agents();
+        th::scoped(th::Theme::Ripperdoc, || {
+            let buf = draw(&mut a, 150, 40);
+            let (ground, raised) = (th::BG.bg_color(), th::RAISED.bg_color());
+            let card = a.panel.rect;
+            assert!(card.width > 0, "the card is there");
+            // The frame cells have the ground of the screen, the cells inside the surface.
+            for y in card.y..card.bottom() {
+                for x in [card.x, card.right() - 1] {
+                    assert_eq!(buf[(x, y)].bg, ground, "frame cell {x},{y}");
+                }
+            }
+            assert_eq!(buf[(card.x + 2, card.y + 1)].bg, raised);
+            // The conversation's surfaces end two columns before the frame at least.
+            for y in card.y..card.bottom() {
+                for x in card.x.saturating_sub(2)..card.x {
+                    assert_ne!(buf[(x, y)].bg, raised, "{x},{y}");
+                }
+            }
+        });
     }
 
     fn ctrl_shift_a(a: &mut App) {

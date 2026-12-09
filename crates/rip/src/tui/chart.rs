@@ -1,6 +1,6 @@
 //! The bars of `/usage`, from what ripd already reports: each limit window's use against the time
 //! that has gone by in it (is the account burning faster than the window passes?), and the tokens
-//! of the open thread by kind. Plain `█░` cells in lines, so they scroll with the text and every
+//! of the open thread by kind. Plain `▆▂` cells in lines, so they scroll with the text and every
 //! terminal draws them, at 40 columns too. The history (`usage.history` of ripd) is drawn the same
 //! way: a bar per day, a sparkline of the last 24 hours (the eight block heights of ratatui's
 //! `Sparkline`, as text so it scrolls), a bar per model and a sparkline of each limit window's use
@@ -141,16 +141,23 @@ pub(super) fn token_rows(u: &Usage) -> Vec<Row> {
     .collect()
 }
 
-/// `█████░░░░░` of `w` cells: `pct` (0..100) of them filled in `fill`, the rest dim.
+/// The glyphs of a bar and of its track: the lower part of the cell, not all of it, so the bars of
+/// two rows under each other have a gap between them instead of merging into one block (a block
+/// element fills its part of the cell exactly, in the terminals the TUI is made for); the track is
+/// a thin line under where the bar goes on.
+const LEVEL: &str = "▆";
+const TRACK: &str = "▂";
+
+/// `▆▆▆▆▂▂▂▂▂▂` of `w` cells: `pct` (0..100) of them in `fill`, the rest the track, dim.
 pub(super) fn meter(pct: f64, w: usize, fill: th::Role) -> Vec<Span<'static>> {
     let on = ((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as usize;
     vec![
-        Span::styled("█".repeat(on.min(w)), fill.fg()),
-        Span::styled("░".repeat(w - on.min(w)), th::BORDER_FOCUS.fg()),
+        Span::styled(LEVEL.repeat(on.min(w)), fill.fg()),
+        Span::styled(TRACK.repeat(w - on.min(w)), th::BORDER_FOCUS.fg()),
     ]
 }
 
-/// `rows` as lines of `w` columns: `label ██████░░░░  text`, the labels and the texts aligned. A
+/// `rows` as lines of `w` columns: `label ▆▆▆▆▂▂▂▂  text`, the labels and the texts aligned. A
 /// bar is scaled to `max` (a percentage: 100), or to the biggest row. The label column is `label_w`
 /// at least.
 pub(super) fn rows(rows: &[Row], w: usize, max: Option<u64>, label_w: usize) -> Vec<Line<'static>> {

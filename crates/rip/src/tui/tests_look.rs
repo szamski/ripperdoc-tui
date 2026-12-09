@@ -492,9 +492,12 @@ fn the_ripperdoc_theme_paints_the_header_the_approval_card_and_the_prompt_like_t
     let rail = t.lines().nth(row).unwrap()[..rail].chars().count() as u16;
     let rail = &buf[(rail, row as u16)];
     assert_eq!((rail.fg, rail.bg), (attn, tint), "{t}");
-    let top = t.lines().nth(row - 1).unwrap();
+    // (A row of padding on the tint, above and below the two rows of content.)
+    let top = t.lines().nth(row - 2).unwrap();
     assert!(top.contains("▁▁▁▁"), "{t}");
-    assert!(t.lines().nth(row + 2).unwrap().contains("▔▔▔▔"), "{t}");
+    assert!(t.lines().nth(row - 1).unwrap().contains('▏'), "{t}");
+    assert!(t.lines().nth(row + 2).unwrap().contains('▏'), "{t}");
+    assert!(t.lines().nth(row + 3).unwrap().contains("▔▔▔▔"), "{t}");
     assert_eq!(cell("◆ Bash").fg, attn);
     assert_eq!(cell("wants to run").fg, secondary);
     let key = cell("1 Yes");

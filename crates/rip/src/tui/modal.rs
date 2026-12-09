@@ -451,7 +451,7 @@ pub fn shell(
 /// A pane over a modal (a dropdown): raised, in the same border, no title. Returns the inside.
 pub fn pane(f: &mut Frame, layer: Rect) -> Rect {
     f.render_widget(Clear, layer);
-    f.buffer_mut().set_style(layer, th::RAISED.bg_style());
+    layout::fill_inside(f.buffer_mut(), layer, th::RAISED);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(th::BORDER_FOCUS.fg());

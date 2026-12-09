@@ -12,7 +12,7 @@ use super::{
     cards::OPEN,
     chat::duration,
     icons::{Icon, icon},
-    layout::{band_line, left_bar_block, raised_block},
+    layout::{band_line, half_pad, left_bar_block, raised_block},
     theme as th,
     ui::{clip, wrap},
 };
@@ -192,8 +192,8 @@ fn colour_bar(lines: &mut [Line<'static>], pad: usize, bar: th::Role) {
     }
 }
 
-/// The user's message, `w` columns: a raised block with an accent bar, padding left and right (no
-/// rows above or below the text: the design's block is one row of text) and attachments as chips
+/// The user's message, `w` columns: a raised block with an accent bar, padding left and right, half
+/// a row above and below (`half_pad`; the bar stops at the text rows) and attachments as chips
 /// under the text. A message that is not delivered yet has a dim bar and says so on its last row. `steer`: it
 /// cut a turn short (`↪` in front).
 // Ported from grok-build xai-grok-pager/src/scrollback/blocks/user.rs (Apache-2.0).
@@ -261,7 +261,7 @@ pub(super) fn user_block(
         th::MARK
     };
     colour_bar(&mut lines, pad, bar);
-    lines
+    half_pad(lines, w, th::RAISED)
 }
 
 /// `12s`, `2m05s`.

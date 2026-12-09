@@ -24,7 +24,8 @@
 //! - `selectable`: a row of a list or menu, full width, selected / hover / rest
 //!   (`views/modal_list.rs` `fill_highlight`, `views/welcome/menu.rs` `render_menu`).
 //! - `raised_block`: a full-width block on the raised surface with padding left and right
-//!   (`scrollback/blocks/user.rs` `prompt_band_color_for`: the `bg_light` band behind a prompt).
+//!   (`scrollback/blocks/user.rs` `prompt_band_color_for`: the `bg_light` band behind a prompt);
+//!   `half_pad` gives it half a row above and below.
 //! - `left_bar_block`: a dim `┃` bar and indented content (`scrollback/blocks/thinking.rs`
 //!   `body_rail_span`; `glyphs::accent_bar`).
 //! - `band_line`: a summary line (no fill) with a chevron (`glyphs::chevron`, `chevron_down`).
@@ -38,6 +39,7 @@ use super::{
 };
 use ratatui::{
     Frame,
+    buffer::Buffer,
     layout::Rect,
     style::{Modifier, Style},
     text::{Line, Span},
@@ -142,9 +144,10 @@ fn lead(pad: usize) -> Vec<Span<'static>> {
     }
 }
 
-/// `body` as a block on the raised surface, `w` columns wide: `pad` columns left and right and no
-/// rows of padding above or below (the design's block is one text row on the surface). Without
-/// surfaces (`terminal`) a dim `▍` takes the place of the left padding's first column.
+/// `body` as a block on the raised surface, `w` columns wide: `pad` columns left and right. The
+/// rows above and below are the caller's (`half_pad`: half a row each, since a block on a surface
+/// with its text on the very edge looks cramped). Without surfaces (`terminal`) a dim `▍` takes the
+/// place of the left padding's first column.
 pub fn raised_block(body: Vec<Line<'static>>, w: usize, pad: usize) -> Vec<Line<'static>> {
     let right = pad.min(PAD_RIGHT as usize);
     let room = w.saturating_sub(pad + right);
@@ -159,6 +162,36 @@ pub fn raised_block(body: Vec<Line<'static>>, w: usize, pad: usize) -> Vec<Line<
             Line::from(spans).style(th::RAISED.bg_style())
         })
         .collect()
+}
+
+/// Half a row of padding for a block on `surface`, `w` columns wide: `above` `▄` (its lower half is
+/// the surface), else `▀` under the block (its upper half is). The other half is the ground, which
+/// the block sits on. A block-element glyph fills its half of the cell exactly, where a box-drawing
+/// one would be a line through the middle. `None` in `terminal`, which has colours of its own only
+/// (the surface would be a colour of ours as a foreground).
+pub fn half_row(w: usize, surface: th::Role, above: bool) -> Option<Line<'static>> {
+    if th::theme() == th::Theme::Terminal {
+        return None;
+    }
+    let st = Style::new().fg(surface.bg_color()).bg(th::BG.bg_color());
+    let glyph = if above { "▄" } else { "▀" };
+    Some(Line::from(Span::styled(glyph.repeat(w), st)))
+}
+
+/// Is `l` a `half_row`, perhaps behind the bar or indent of a quote or a list? (Its text is no
+/// content: a selection skips it.)
+pub fn is_half_row(l: &Line) -> bool {
+    let text = || l.spans.iter().flat_map(|s| s.content.chars());
+    text().any(|c| c == '▄' || c == '▀') && text().all(|c| "▄▀ │┃▏".contains(c))
+}
+
+/// `rows` of a block on `surface` with half a row of padding above and below (`half_row`).
+pub fn half_pad(mut rows: Vec<Line<'static>>, w: usize, surface: th::Role) -> Vec<Line<'static>> {
+    if let (Some(top), Some(bottom)) = (half_row(w, surface, true), half_row(w, surface, false)) {
+        rows.insert(0, top);
+        rows.push(bottom);
+    }
+    rows
 }
 
 /// `body` behind a bar of `bar` (default: the dim bar), a blank, then the content: live thinking,
@@ -214,12 +247,19 @@ pub struct Card {
     pub inner: Rect,
 }
 
+/// `layer` washed with the ground, and `surface` on the cells strictly inside its one-cell frame: a
+/// frame is drawn mid-cell, so a tint on the frame cells would stick out half a cell past the line.
+/// The frame (drawn after) keeps the ground, of the screen or of the backdrop under a popup.
+pub fn fill_inside(buf: &mut Buffer, layer: Rect, surface: th::Role) {
+    th::wash(buf, layer);
+    buf.set_style(Block::bordered().inner(layer), surface.bg_style());
+}
+
 /// A popup over what the frame shows: cleared, raised, in a rounded frame of the focus colour with
 /// `title` bold in the border and, with `close`, a ` [x] ` at the right; the content area is padded.
 pub fn card(f: &mut Frame, layer: Rect, title: &str, close: bool) -> Card {
     f.render_widget(Clear, layer);
-    th::wash(f.buffer_mut(), layer);
-    f.buffer_mut().set_style(layer, th::RAISED.bg_style());
+    fill_inside(f.buffer_mut(), layer, th::RAISED);
     let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(th::BORDER_FOCUS.fg())
@@ -278,7 +318,9 @@ pub fn card_tones(color: Option<th::Role>, strong: bool) -> (Style, Style) {
 
 /// The box of a thread row: `lead` blank columns (the indent), a border column, `inner` columns, a
 /// border column and one blank. Without `edge` the row is no card and the border columns are blank;
-/// `fill` is the ground of the box (the card's tint, the pointer's lift, or none).
+/// `fill` is the ground of the box (the card's tint, the pointer's lift, or none). A frame is drawn
+/// mid-cell, so with an `edge` the fill stays strictly inside it: the frame cells (the rules and the
+/// sides) keep the ground around the box, else the tint would stick out half a cell past the line.
 pub struct Cell {
     pub lead: usize,
     pub inner: usize,
@@ -297,9 +339,9 @@ impl Cell {
         }
     }
 
-    /// The top (`╭─╮`) or bottom (`╰─╯`) edge of a card.
+    /// The top (`╭─╮`) or bottom (`╰─╯`) edge of a card, on the ground around it.
     pub fn rule(&self, l: char, r: char) -> Line<'static> {
-        let edge = self.edge.unwrap_or_default().patch(self.fill);
+        let edge = self.edge.unwrap_or_default();
         Line::from(vec![
             Span::raw(" ".repeat(self.lead)),
             Span::styled(format!("{l}{}{r}", "─".repeat(self.inner)), edge),
@@ -310,7 +352,7 @@ impl Cell {
     pub fn row(&self, body: Vec<Span<'static>>) -> Line<'static> {
         let used: usize = body.iter().map(Span::width).sum();
         let side = || match self.edge {
-            Some(e) => Span::styled("│", e.patch(self.fill)),
+            Some(e) => Span::styled("│", e),
             None => Span::styled(" ", self.fill),
         };
         let mut spans = vec![Span::raw(" ".repeat(self.lead)), side()];

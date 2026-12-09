@@ -510,19 +510,19 @@ fn usage_shows_the_bars_and_scrolls_when_the_screen_is_short() {
         tall.contains("used")
             && tall.contains("42%")
             && tall.contains("elapsed")
-            && tall.contains('█'),
+            && tall.contains('▆'),
         "{tall}"
     );
     assert!(tall.contains("resets in"), "{tall}");
     // A short screen shows the top; the rest is a scroll away.
-    let short = draw(&mut a, 8);
+    let short = draw(&mut a, 9);
     assert!(
         short.contains("Session (5h)") && !short.contains("elapsed"),
         "{short}"
     );
     a.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
     // The end is the history, still asked for.
-    assert!(draw(&mut a, 8).contains("loading…"));
+    assert!(draw(&mut a, 9).contains("loading…"));
 }
 
 /// Stage 1 x stage 2: the link and hover pass leaves the cells of a picture alone (a link there

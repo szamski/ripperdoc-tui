@@ -134,7 +134,20 @@ fn the_user_block_is_one_raised_row_behind_an_accent_bar() {
     // Under the accent colour of the theme, apart from the dimmer bar of a message not delivered.
     let buf = draw(&mut a, 100, 16);
     let bar = buf[(3, at as u16)].fg;
-    assert_eq!(bar, th::ACCENT.fg().fg.unwrap_or(bar));
+    assert_eq!(bar, th::ACCENT.fg().fg.unwrap_or(bar)); // On a surface it has half a row of padding above and below (the bar stops at the text); the
+    // terminal theme, with no surface of its own, has no half rows.
+    assert!(!screen.contains('▄') && !screen.contains('▀'), "{screen}");
+    let on = th::scoped(th::Theme::Ripperdoc, || text(&draw(&mut a, 100, 16)));
+    let rows: Vec<&str> = on.lines().collect();
+    let at = rows.iter().position(|r| r.contains("▍ fix")).unwrap();
+    assert!(
+        rows[at - 1].contains("▄▄▄▄") && rows[at + 1].contains("▀▀▀▀"),
+        "{on}"
+    );
+    assert!(
+        !rows[at - 1].contains('▍') && !rows[at + 1].contains('▍'),
+        "{on}"
+    );
 }
 
 /// The `terminal` theme with `reported` as the background the terminal told: the screen of a

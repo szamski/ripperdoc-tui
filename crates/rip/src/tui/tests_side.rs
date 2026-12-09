@@ -953,3 +953,152 @@ fn dump_the_design() {
     std::fs::write(Path::new(&dir).join("design.ansi.txt"), ansi(&buf)).unwrap();
     std::fs::write(Path::new(&dir).join("design.txt"), text(&buf)).unwrap();
 }
+
+// ---- the subagents of the open thread -------------------------------------------------------
+
+/// The family of `family()` where the open thread P has a subagent at work (`ag1`), one that
+/// finished (`ag2`) and a child thread; no right card (the tests have it off), so what the
+/// sidebar lists is all there is.
+fn with_agents() -> (App, UnixListener) {
+    let (mut a, l) = family();
+    let agent = |seq, id: &str, task: &str| {
+        ev(
+            P,
+            seq,
+            EventKind::ToolCall,
+            json!({"id": id, "name": "Agent", "input": {"description": task, "prompt": task}}),
+        )
+    };
+    a.events.insert(
+        P.into(),
+        vec![
+            agent(1, "ag2", "Write the tests"),
+            ev(
+                P,
+                2,
+                EventKind::ToolResult,
+                json!({"id": "ag2", "content": "done", "is_error": false}),
+            ),
+            agent(3, "ag1", "Map the query paths"),
+        ],
+    );
+    (a, l)
+}
+
+/// The title of the agent view that is open.
+fn viewing(a: &App) -> String {
+    match &a.overlay {
+        Some(Overlay::Viewer(v)) => v.title.clone(),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn the_open_threads_subagents_are_listed_under_it_and_a_click_or_enter_opens_the_agent() {
+    let (mut a, _l) = with_agents();
+    let side = left(&render(&mut a, 120, 30), 32);
+    // Under the open thread, before its children; running first, then the finished one.
+    let order = [
+        "refactor parser",
+        "Map the query paths",
+        "Write the tests",
+        "the lexer",
+    ];
+    let pos: Vec<usize> = order.iter().map(|n| at(&side, n)).collect();
+    assert!(pos.windows(2).all(|w| w[0] < w[1]), "{side}");
+    // One level in, as a child thread is, with the state under the task.
+    let col = |s: &str, n: &str| s.lines().find_map(|l| l.find(n)).unwrap();
+    assert_eq!(
+        col(&side, "Map the query paths"),
+        col(&side, "the lexer"),
+        "{side}"
+    );
+    assert!(
+        side.contains("running ·") && side.contains("done ·"),
+        "{side}"
+    );
+    // Enter on the row (↑↓ reach it): the agent's view, as the card opens it.
+    a.side.focus = true;
+    a.side.snap = true;
+    render(&mut a, 120, 30);
+    press(&mut a, KeyCode::Down);
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(viewing(&a), "Agent · Map the query paths");
+    // A click on the finished one.
+    a.overlay = None;
+    render(&mut a, 120, 30);
+    let (r, _) = a.hit_named("side:2").unwrap();
+    click(&mut a, Position::new(r.x + 3, r.y));
+    assert_eq!(viewing(&a), "Agent · Write the tests");
+    assert_eq!(a.current.as_deref(), Some(P), "it stayed on the thread");
+}
+
+#[test]
+fn the_subagent_list_is_bounded_and_a_new_subagent_opens_the_sidebar_once() {
+    let (mut a, _l) = with_agents();
+    let evs = a.events.get_mut(P).unwrap();
+    for i in 0..4 {
+        evs.push(ev(
+            P,
+            10 + i,
+            EventKind::ToolCall,
+            json!({"id": format!("x{i}"), "name": "Agent", "input": {"description": format!("extra {i}")}}),
+        ));
+    }
+    // Six agents, four shown (as the card shows them), the rest a note.
+    let side = left(&render(&mut a, 120, 40), 32);
+    assert!(side.contains("+ 2 more"), "{side}");
+    assert!(
+        !side.contains("Write the tests"),
+        "the finished one is past the cap: {side}"
+    );
+
+    // A subagent that starts opens the sidebar, as a child thread does; a replay is no news.
+    let (mut a, _l) = app();
+    a.now_ms = Some(NOW);
+    open(&mut a, P, State::Running);
+    a.side_track(false);
+    let mut call = ev(
+        P,
+        1,
+        EventKind::ToolCall,
+        json!({"id": "ag1", "name": "Agent", "input": {"description": "scan"}}),
+    );
+    call.ts = NOW - 300_000;
+    a.panel_event(&call);
+    assert!(!a.side_open(), "history");
+    call.ts = NOW;
+    a.panel_event(&call);
+    assert!(a.side_open(), "a subagent started");
+    // Hidden by hand: not again, on this thread.
+    render(&mut a, 120, 30);
+    ctrl(&mut a, 'b');
+    assert!(!a.side_open());
+    a.panel_event(&call);
+    assert!(!a.side_open());
+}
+
+#[test]
+fn the_tint_of_the_sidebars_card_stays_inside_its_frame() {
+    let (mut a, _l) = family();
+    th::scoped(th::Theme::Ripperdoc, || {
+        let buf = draw(&mut a, 120, 30);
+        let ground = th::BG.bg_color();
+        let (card, _) = a.hit_named("side:0").unwrap();
+        let mut sides = 0;
+        for y in card.y..card.bottom() {
+            // (The column's own rule is the 32nd.)
+            let row: Vec<_> = (0..31).map(|x| &buf[(x, y)]).collect();
+            // The frame cells (corners, rules, sides) have the ground of the column ...
+            for c in row.iter().filter(|c| "╭╮╰╯─│".contains(c.symbol())) {
+                assert_eq!(c.bg, ground, "row {y}: {:?}", c.symbol());
+                sides += usize::from(c.symbol() == "│");
+            }
+            // ... and the tint is on the cells inside.
+            if let Some(x) = row.iter().position(|c| c.symbol() == "│") {
+                assert_ne!(row[x + 1].bg, ground, "row {y}: the inside is tinted");
+            }
+        }
+        assert_eq!(sides, 4, "two rows, two sides each");
+    });
+}

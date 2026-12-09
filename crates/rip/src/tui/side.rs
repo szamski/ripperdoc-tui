@@ -2,7 +2,12 @@
 //! Figma design (node `4:28`, "thread sidebar"): a muted `THREADS` label, then every thread of this
 //! client as one flat list, newest first with what works or waits for the user before the rest and a
 //! child indented under its parent. A thread is a state glyph and two lines, the title and
-//! `agent · state time`, with a blank line between rows. `Ctrl+b` opens it (and gives it the keys),
+//! `agent · state time`, with a blank line between rows. Under the open thread its subagents are
+//! listed the same way, indented like a child (a spinner, check or cross, the task, and under it
+//! `running · 1m12s`; the same rows and data as the right card, `panel::agents`), running first, at
+//! most `panel::SHOWN` and a muted `+ N more` for the rest (the card has them all). Subagents are
+//! not threads: a click or Enter on one opens the agent's view, as the card does, and the card is
+//! not needed for it (it only has room on a wide terminal). `Ctrl+b` opens it (and gives it the keys),
 //! `Ctrl+b` again hides it.
 //!
 //! The row that is selected is a card, the shape of the one the design gives the thread that needs
@@ -19,9 +24,9 @@
 //! sends for running threads: nothing is polled.
 //!
 //! It is hidden by default. It opens by itself, once per event, when a child thread appears under
-//! the open thread or an orchestrate program starts; not on a terminal under `WIDE` columns (there
-//! only `Ctrl+b` shows it, down to `MIN` columns), and not again for a thread it was closed on by
-//! hand.
+//! the open thread, a subagent of the open thread starts (`side_news`) or an orchestrate program
+//! starts; not on a terminal under `WIDE` columns (there only `Ctrl+b` shows it, down to `MIN`
+//! columns), and not again for a thread it was closed on by hand.
 //!
 //! The overflow row ported from Grok Build (Apache-2.0) `xai-grok-pager/src/views/dashboard/
 //! render.rs` (`render_idle_overflow`): the list shows `CAP` threads and folds the quiet ones beyond
@@ -34,7 +39,10 @@ use super::{
     App, Hit,
     chat::duration,
     icons::{self, Icon, icon},
-    layout, theme as th,
+    layout::{self, RowState},
+    panel::SHOWN,
+    theme as th,
+    tools::Sub,
     ui::{clip, hints, provider_name},
 };
 use ratatui::{
@@ -72,6 +80,8 @@ const DONE_MS: i64 = 10 * 60_000;
 pub(super) enum Target {
     Thread(String),
     Program(String),
+    /// A subagent of the open thread (its id): opens the agent's view.
+    Agent(String),
     /// The `+ N more` row: lists the rest, or folds it again.
     More,
 }
@@ -91,6 +101,17 @@ enum Row {
     },
     Thread {
         id: String,
+        depth: usize,
+    },
+    /// A subagent of the open thread, as a child of it would be.
+    Agent {
+        id: String,
+        sub: Box<Sub>,
+        depth: usize,
+    },
+    /// `+ N more`: the subagents past `SHOWN` (a note, the card lists them all).
+    AgentMore {
+        n: usize,
         depth: usize,
     },
     Note(&'static str),
@@ -235,8 +256,9 @@ impl App {
         )
     }
 
-    /// `t` and what is under it, each child under its parent.
-    fn walk(&self, t: &Thread, depth: usize, rows: &mut Vec<Row>) {
+    /// `t` and what is under it: its subagents when it is the open thread, then each child under
+    /// its parent. `subs` are the agents of the open thread.
+    fn walk(&self, t: &Thread, depth: usize, subs: &[(String, Sub)], rows: &mut Vec<Row>) {
         rows.push(Row::Thread {
             id: t.id.clone(),
             depth,
@@ -244,10 +266,27 @@ impl App {
         if depth >= DEPTH {
             return;
         }
+        if self.current.as_deref() == Some(&t.id) {
+            for (id, sub) in subs.iter().take(SHOWN) {
+                rows.push(Row::Agent {
+                    id: id.clone(),
+                    sub: Box::new(sub.clone()),
+                    depth: depth + 1,
+                });
+            }
+            // ponytail: a note; the card lists them all. A toggle like the thread list's when the
+            // sidebar is the only place to reach the rest.
+            if subs.len() > SHOWN {
+                rows.push(Row::AgentMore {
+                    n: subs.len() - SHOWN,
+                    depth: depth + 1,
+                });
+            }
+        }
         let mut kids = self.kids_of(&t.id);
         kids.sort_by_key(|k| self.rank(k));
         for k in kids {
-            self.walk(k, depth + 1, rows);
+            self.walk(k, depth + 1, subs, rows);
         }
     }
 
@@ -303,8 +342,8 @@ impl App {
     }
 
     /// Every thread of this client, flat: the tops of the families in `rank` order, children
-    /// nested under their parent.
-    fn side_rows(&self) -> Vec<Row> {
+    /// nested under their parent, the open thread's subagents (`subs`) under it.
+    fn side_rows(&self, subs: &[(String, Sub)]) -> Vec<Row> {
         let live: Vec<&Thread> = self
             .threads
             .iter()
@@ -327,7 +366,7 @@ impl App {
                     total: ws.len(),
                 });
             }
-            self.walk(t, 0, &mut items);
+            self.walk(t, 0, subs, &mut items);
         }
         let mut rows = vec![Row::Head];
         if !items.iter().any(|r| matches!(r, Row::Thread { .. })) {
@@ -365,7 +404,9 @@ impl App {
 
     /// The clock must tick for the spinners and the elapsed times in the column.
     pub(super) fn side_spins(&self) -> bool {
-        self.side.rect.width > 0 && self.threads.iter().any(|t| t.state == State::Running)
+        let agents = self.panel.running_agents(self.current.as_deref());
+        self.side.rect.width > 0
+            && (agents || self.threads.iter().any(|t| t.state == State::Running))
     }
 
     /// Ctrl+b: show it (the keys go to it), or hide it. Hiding it by hand is final for the thread
@@ -409,6 +450,15 @@ impl App {
             s.kids.insert(here, n);
         }
         (s.progs, s.seeded) = (progs, true);
+    }
+
+    /// A subagent of the open thread has started: opens the sidebar, where it is listed under the
+    /// thread, by the rules a new child thread has (not for a thread it was closed on by hand).
+    pub(super) fn side_news(&mut self) {
+        let here = self.current.clone().unwrap_or_default();
+        if self.side.seeded && !self.side.declined.contains(&here) {
+            self.side.shown = true;
+        }
     }
 
     // ---- keys, mouse -------------------------------------------------------------------------
@@ -488,6 +538,7 @@ impl App {
                 }
             }
             Target::Program(slug) => self.open_program(&slug),
+            Target::Agent(id) => self.open_agent_id(&id),
             Target::More => {}
         }
     }
@@ -622,7 +673,8 @@ impl App {
     }
 
     pub(super) fn draw_side(&mut self, f: &mut Frame, rect: Rect) {
-        let rows = self.side_rows();
+        let subs = self.agents();
+        let rows = self.side_rows(&subs);
         let w = rect.width.saturating_sub(1) as usize;
         let room = rect.height.saturating_sub(1) as usize;
         let mut drawn = Vec::with_capacity(rows.len());
@@ -641,7 +693,14 @@ impl App {
                 None => lines.push((FILL, Line::default())),
             };
         for (i, row) in rows.iter().enumerate() {
-            if !matches!(row, Row::Head | Row::Thread { .. } | Row::Note(_)) {
+            if !matches!(
+                row,
+                Row::Head
+                    | Row::Thread { .. }
+                    | Row::Agent { .. }
+                    | Row::AgentMore { .. }
+                    | Row::Note(_)
+            ) {
                 gap(&mut lines, &mut closing);
             }
             match row {
@@ -696,6 +755,30 @@ impl App {
                     let right = Span::styled(format!("{working}/{total}"), th::MUTED.fg());
                     lines.push((i, flat(left, vec![right], w, look)));
                     drawn.push(Some(Target::Program(slug.clone())));
+                }
+                Row::Agent { id, sub, depth } => {
+                    // Like a thread row without a card: a blank line (or the open card's edge)
+                    // above it, the lines of the card's agent row indented under the thread.
+                    gap(&mut lines, &mut closing);
+                    let lead = 2 + 2 * depth;
+                    let st = match self.side_look(i, false, Hit::Side(i)) {
+                        Look::Cursor => RowState::Selected,
+                        Look::Hover => RowState::Hover,
+                        _ => RowState::Rest,
+                    };
+                    for mut l in
+                        self.agent_row(sub, self.ripd_now(), w.saturating_sub(lead + 1), st)
+                    {
+                        l.spans.insert(0, Span::raw(" ".repeat(lead)));
+                        lines.push((i, l));
+                    }
+                    drawn.push(Some(Target::Agent(id.clone())));
+                }
+                Row::AgentMore { n, depth } => {
+                    gap(&mut lines, &mut closing);
+                    let text = format!("{}+ {n} more", " ".repeat(2 + 2 * depth + 3));
+                    lines.push((i, Line::styled(clip(&text, w), th::MUTED.fg())));
+                    drawn.push(None);
                 }
                 Row::Thread { id, depth } => {
                     let Some(t) = self.threads.iter().find(|t| &t.id == id) else {
@@ -779,6 +862,7 @@ impl App {
             match drawn.get(row) {
                 Some(Some(Target::Thread(_))) => self.hit(at, Hit::Side(row)),
                 Some(Some(Target::Program(_))) => self.hit(at, Hit::SideProg(row)),
+                Some(Some(Target::Agent(_))) => self.hit(at, Hit::Side(row)),
                 Some(Some(Target::More)) => self.hit(at, Hit::SideHead(row)),
                 _ => {}
             }

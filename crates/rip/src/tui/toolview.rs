@@ -17,7 +17,7 @@ use super::{
     blocks::{self, Delivery},
     edits,
     icons::{Icon, icon},
-    layout::raised_block,
+    layout::{self, half_pad, raised_block},
     md, theme as th,
     ui::{brief, clip, flat, wrap},
 };
@@ -56,8 +56,19 @@ pub(super) struct Rows {
     pub copies: Vec<(usize, String)>,
 }
 
+/// What a block of the rows is: blocks of the kinds below are set apart by a blank row, as the
+/// conversation sets them (`chat::sep`); the calls of a tool group stay together.
+#[derive(Clone, Copy, PartialEq)]
+enum Blk {
+    Prompt,
+    Text,
+    Tool,
+    Note,
+}
+
 struct B<'a> {
     out: Vec<Line<'static>>,
+    last: Option<Blk>,
     folds: Vec<(usize, String)>,
     copies: Vec<(usize, String)>,
     w: usize,
@@ -79,6 +90,7 @@ pub(super) fn rows(evs: &[Event], w: usize, open: &HashSet<String>, all: bool, k
     let edits = edits::build(evs);
     let mut b = B {
         out: vec![],
+        last: None,
         folds: vec![],
         copies: vec![],
         w: w.max(20),
@@ -88,6 +100,23 @@ pub(super) fn rows(evs: &[Event], w: usize, open: &HashSet<String>, all: bool, k
     };
     for e in evs {
         let id = e.payload["id"].as_str().unwrap_or_default();
+        let blk = match e.kind {
+            // The result of a call is under it.
+            EventKind::ToolResult if calls.contains_key(id) => None,
+            EventKind::ToolCall | EventKind::ToolResult => Some(Blk::Tool),
+            EventKind::UserMsg => Some(Blk::Prompt),
+            EventKind::AgentText => Some(Blk::Text),
+            EventKind::Info | EventKind::Error => Some(Blk::Note),
+            _ => None,
+        };
+        if let Some(blk) = blk {
+            if b.last
+                .is_some_and(|l| l != blk || matches!(blk, Blk::Prompt | Blk::Text))
+            {
+                b.out.push(Line::default());
+            }
+            b.last = Some(blk);
+        }
         match e.kind {
             EventKind::ToolCall => b.call(e, results.get(id).copied(), edits.get(id)),
             // The result of a call is under it; one whose call is not here stands alone.
@@ -196,7 +225,7 @@ impl B<'_> {
 
     /// `rows` (indented by `ind`), cut to `shown` rows with a fold row under them (`lead` columns
     /// further in) that opens the rest; open, all of them and a fold row that closes. A cut of one
-    /// row is not made.
+    /// row is not made. `true`: there is no fold row, all of `rows` are there and nothing follows them.
     fn folded(
         &mut self,
         key: String,
@@ -204,12 +233,12 @@ impl B<'_> {
         shown: usize,
         ind: usize,
         lead: usize,
-    ) {
+    ) -> bool {
         let total = rows.len();
         if total <= shown + 1 {
             set_in(&mut rows, ind);
             self.out.extend(rows);
-            return;
+            return true;
         }
         let open = self.is_open(&key);
         if !open {
@@ -231,6 +260,7 @@ impl B<'_> {
             Span::raw(" ".repeat(ind + lead)),
             Span::styled(text, th::MARK.fg()),
         ]));
+        false
     }
 
     /// Markdown as the conversation draws it.
@@ -281,7 +311,7 @@ impl B<'_> {
                 None => {}
             }
         }
-        self.out.extend(rows);
+        self.out.extend(half_pad(rows, self.w, th::RAISED));
     }
 
     fn thinking(&mut self, e: &Event) {
@@ -312,6 +342,13 @@ impl B<'_> {
         let (rows, _) = md::render_blocks(&src, self.w.saturating_sub(ind));
         // The language row (with its `[Copy]`) stays with the header of the block, not in the fold.
         let mut body = rows;
+        // The half row under the code is kept for a block that is shown whole: the fold counts
+        // rows of code, and a fold row under the block is the end of it.
+        let pad = if body.last().is_some_and(layout::is_half_row) {
+            body.pop()
+        } else {
+            None
+        };
         let head = (!body.is_empty()).then(|| body.remove(0));
         if let Some(mut h) = head {
             self.copies
@@ -319,7 +356,12 @@ impl B<'_> {
             set_in(std::slice::from_mut(&mut h), ind);
             self.out.push(h);
         }
-        self.folded(key, body, CODE, ind, 0);
+        if self.folded(key, body, CODE, ind, 0)
+            && let Some(mut pad) = pad
+        {
+            set_in(std::slice::from_mut(&mut pad), ind);
+            self.out.push(pad);
+        }
     }
 
     /// A text value under its `key:`, wrapped, folded.

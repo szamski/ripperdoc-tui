@@ -2,7 +2,7 @@
 //! given width (the caller decides how wide). A message that is still streaming is rendered the
 //! same way, so an unclosed code fence or emphasis just shows as far as it got.
 
-use super::theme as th;
+use super::{layout, theme as th};
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::{
     style::Style,
@@ -406,6 +406,10 @@ impl Renderer {
             for (r, cut) in wrap_code(hl.line(&line.replace('\t', "    "), bg), inner) {
                 self.emit(row(r, cut));
             }
+        }
+        // Half a row under the last row of code, as the header row is the top of the block.
+        if let Some(pad) = layout::half_row(self.avail(), th::RAISED, false) {
+            self.emit(pad.spans);
         }
         if let Some(h) = hint {
             self.emit(h.spans);

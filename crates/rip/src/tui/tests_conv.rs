@@ -88,12 +88,16 @@ fn the_idle_conversation_is_a_user_row_bands_markdown_a_code_block_and_the_summa
     let (mut a, _l) = idle_conversation(140);
     a.side.shown = true;
     a.side.manual = true;
-    let rows = rows_of(&shot(&mut a, 140, 30));
+    // (Three rows taller than it was: the half rows of padding of the message and the code.)
+    let rows = rows_of(&shot(&mut a, 140, 33));
     let all = rows.join("\n");
     let (u, user) = row_with(&rows, "▍ A thread's events load slowly");
-    // One row of text on the raised ground, a blank row, then the bands.
+    // One row of text on the raised ground with half a row of padding above and below it, a
+    // blank row, then the bands.
     assert!(
-        rows[u + 1].ends_with('│') && rows[u + 2].contains("› Thought for 4s"),
+        rows[u - 1].contains("▄▄▄▄")
+            && rows[u + 1].contains("▀▀▀▀")
+            && rows[u + 3].contains("› Thought for 4s"),
         "{all}"
     );
     assert!(user.contains("Find out why and fix it."), "{all}");
@@ -233,19 +237,32 @@ fn the_narrow_terminal_keeps_every_row_inside_80_columns_and_the_caption_in_the_
 }
 
 #[test]
-fn the_approval_card_has_two_rows_between_its_thin_edges() {
+fn the_approval_card_has_two_rows_and_a_row_of_padding_each_side_between_its_thin_edges() {
     let (mut a, _l) = super::screens::design();
     let rows = rows_of(&shot(&mut a, 140, 28));
     let all = rows.join("\n");
     let (r, row) = row_with(&rows, "◆ Bash wants to run");
     assert!(row.contains('▏') && row.trim_end().ends_with('▕'), "{all}");
-    // The content rows are the two, the edges the thin lines above and below, no empty rows.
+    // The content rows are the two, a blank row of the card's tint above and below them, then the
+    // thin lines of the edges.
     assert!(
-        rows[r - 1].contains("▁▁▁▁") && rows[r + 2].contains("▔▔▔▔"),
+        rows[r - 2].contains("▁▁▁▁") && rows[r + 3].contains("▔▔▔▔"),
+        "{all}"
+    );
+    assert!(
+        rows[r - 1].contains('▏') && rows[r + 2].contains('▏'),
         "{all}"
     );
     assert!(
         rows[r + 1].contains("1 Yes") && rows[r + 1].contains("4 Tell it what to do"),
+        "{all}"
+    );
+    // On a short screen the padding is dropped: the content touches the edges, as before.
+    let rows = rows_of(&shot(&mut a, 140, 22));
+    let all = rows.join("\n");
+    let (r, _) = row_with(&rows, "◆ Bash wants to run");
+    assert!(
+        rows[r - 1].contains("▁▁▁▁") && rows[r + 2].contains("▔▔▔▔"),
         "{all}"
     );
 }
