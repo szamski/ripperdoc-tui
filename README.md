@@ -17,7 +17,9 @@ One `ripd` runs per machine, and one `rip` can follow several machines at once.
 
 Website and docs: [www.ripperdoc.dev](https://www.ripperdoc.dev).
 
-<img src="docs/assets/social-preview.png" width="100%" alt="Ripperdoc: many agents, one nervous system. Run Claude Code, Grok and any ACP agent side by side in your terminal.">
+<a href="https://www.ripperdoc.dev/#demo"><img src="docs/assets/reel.apng" width="100%" alt="Ripperdoc showreel: ask, review the diff, orchestrate a crew of agents. Click for the full video."></a>
+
+<sub>21-second excerpt. <a href="https://www.ripperdoc.dev/#demo">Watch the full showreel</a>.</sub>
 
 ## Features
 
