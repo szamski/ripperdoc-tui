@@ -100,6 +100,7 @@ The built-in ones are in `contrib/demo/*.toml` (embedded in the binary):
 | `showreel` | one bug start to finish, for `--record`: a prompt, diagnosis, steer, queue, an edit with its diff, an approval, a child thread, `/usage`, Orchestrate with workers, inbox and a gate (about 70 s at 1x) |
 | `tour` | Home, a typed prompt, the thinking band, grouped tool calls, a code block with `[Copy]`, the answer, the per-turn summary |
 | `commands` | four commands through `rx` (command cards, one fails and stays open), two child threads in the thread sidebar, a pop-out in the drawer |
+| `panels` | many threads in the sidebar and many agents in the card at the right (more than they have room for), an agent's view |
 | `steer` | a long turn steered mid-way, a queued message, an approval allowed once and denied once |
 | `keys` | Up and Down through the conversation, the prompt's focus states, the Ctrl+Shift+h history finder, the pill that goes back to the bottom |
 | `orchestrate` | the `/orchestrate` form, a program with workers, inbox and gate |

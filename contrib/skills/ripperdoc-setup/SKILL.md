@@ -23,7 +23,7 @@ propose the changes.
   "Not now" is a fine answer; note it and move on.
 - Keep the user's pace: after each step say what was done in one line.
 
-Paths: `$RIPPERDOC_HOME` is `~/.local/share/ripperdoc` unless set (then `$XDG_DATA_HOME/ripperdoc`).
+Paths: the ripperdoc home is `$RIPPERDOC_HOME`, else `$XDG_DATA_HOME/ripperdoc`, else `~/.local/share/ripperdoc`.
 The config is the file `config` in it. All keys and values: [references/config-keys.md](references/config-keys.md).
 
 ## 1. Check the install
@@ -33,7 +33,8 @@ or `✗` failure, with a one-line fix under it. Read the result to the user in s
 what needs a decision. If `rip` is not found at all: offer `brew install szamski/tap/ripperdoc` or
 `curl -fsSL https://raw.githubusercontent.com/szamski/ripperdoc-tui/main/install.sh | sh` (ask which;
 the script puts both binaries in `~/.cargo/bin`, make sure it is on PATH). Only for a development
-setup ask where the repository is checked out and run `cargo install --path crates/rip --path crates/ripd` there.
+setup ask where the repository is checked out and run `cargo install --locked --path crates/ripd` and
+`cargo install --locked --path crates/rip` there.
 
 ## 2. Fix the findings
 
@@ -149,14 +150,14 @@ user's terminal: tell them the command, do not run the TUI).
 
 | Finding | Meaning and fix |
 |---|---|
-| `ripd ... binary is not next to rip or on PATH` (✗) | Reinstall both: `brew upgrade ripperdoc` or the curl one-liner above; from a checkout `cargo install --path crates/rip --path crates/ripd`. |
+| `ripd ... binary is not next to rip or on PATH` (✗) | Reinstall both: `brew upgrade ripperdoc` or the curl one-liner above; from a checkout `cargo install --locked --path crates/ripd`, then the same for `crates/rip`. |
 | `rip X but the running ripd is Y` (!) | A stale daemon after an upgrade. After a yes: `rip reload --no-build` (waits for running turns, then restarts ripd on the binaries on disk). Reinstall both binaries first when they differ. |
 | `... is not writable` / `cannot be created` (✗) | `$RIPPERDOC_HOME` is not yours: `ls -ld` it, `chmod u+w`, or set `RIPPERDOC_HOME` to a directory you own. |
 | claude is not on PATH (✗) | Install Claude Code, run `claude` once to log in, put its directory on PATH (GUI-launched terminals have a shorter PATH than your shell). |
 | claude --version failed (!) | Run it yourself; update or reinstall Claude Code. Doctor never starts a session. |
 | `git` missing (!) | Worktrees, the diff view and the branch header need it; macOS: `xcode-select --install`. |
 | `COLORTERM is ...` (!) | Not a truecolor terminal: use one, or `export COLORTERM=truecolor` if yours is, or set `color=256`/`16`; `theme=terminal` needs no truecolor. |
-| Nerd Font hint | Not detectable. `printf ' \n'` should show two icons, not boxes; boxes: keep `icons=unicode`. |
+| Nerd Font hint | Not detectable. `printf '\ue0a0 \uf121\n'` should show two icons, not boxes; boxes: keep `icons=unicode`. |
 | `rx` wrapper missing (!) | Section 4: install `contrib/rex/rx` onto PATH. |
 | `does not load ripperdoc.lua` / no Rex config (!) | Section 4: the `dofile` line, then `rex config reload`. |
 | `host NAME is offline` (!) | Is the host awake and on the tailnet (`tailscale status`)? Does its ripd run with `--ws` (`rip service status` there)? Is `tailscale serve` still set up? `rip host ls` re-probes. |
