@@ -164,3 +164,51 @@ fn queued_reports_are_rows_without_the_steer_line() {
         "{text}"
     );
 }
+
+#[test]
+fn reports_joined_into_one_message_are_a_row_each() {
+    let joined = [
+        report("Unit 1", "finished", "text one"),
+        report("Unit 2", "failed", "error: x"),
+        report("Unit 3", "finished", ""),
+    ]
+    .join("\n\n");
+    let (mut a, _l) = parent(std::slice::from_ref(&joined));
+    let text = render(&mut a, 100, 24);
+    assert!(text.contains("› ✓ Unit 1 · finished"), "{text}");
+    assert!(text.contains("› ✕ Unit 2 · failed"), "{text}");
+    assert!(text.contains("↳ ✓ Unit 3 · finished"), "{text}");
+    assert!(
+        !text.contains("[ripd]") && !text.contains("text one"),
+        "{text}"
+    );
+    // The second opens on its own, the first stays folded.
+    click_on(&mut a, &text, "Unit 2");
+    click_on(&mut a, &text, "Unit 2");
+    let text = render(&mut a, 100, 24);
+    assert!(
+        text.contains("error: x") && !text.contains("text one"),
+        "{text}"
+    );
+    // Waiting in the queue, the same message is a queued row each, and more than three fold.
+    let (mut a, _l) = parent(&[]);
+    let queue = |text: String| QueueState {
+        items: vec![Queued {
+            id: 1,
+            text,
+            attachments: vec![],
+        }],
+        paused: false,
+    };
+    a.queue.insert("9a7e0001-1".into(), queue(joined));
+    let text = render(&mut a, 100, 30);
+    assert!(text.contains("↳ ✓ Unit 1 · finished · queued"), "{text}");
+    assert!(text.contains("↳ ✕ Unit 2 · failed · queued"), "{text}");
+    let many: Vec<_> = (1..=5)
+        .map(|i| report(&format!("Unit {i}"), "finished", "t"))
+        .collect();
+    a.queue
+        .insert("9a7e0001-1".into(), queue(many.join("\n\n")));
+    let text = render(&mut a, 100, 30);
+    assert!(text.contains("› 5 threads reported"), "{text}");
+}

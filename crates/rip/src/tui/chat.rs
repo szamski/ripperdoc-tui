@@ -824,16 +824,28 @@ fn user(out: &mut Vec<Line<'static>>, last: &mut Blk, ev: &Event, c: &Ctx) {
     c.marks.borrow_mut().exts.push((from, out.len() - from));
 }
 
-/// The thread report a stored message is, if it is one.
-fn report_of(e: &Event) -> Option<rip_proto::orch::ThreadReport<'_>> {
-    (e.kind == EventKind::UserMsg)
-        .then(|| rip_proto::orch::thread_report(e.payload["text"].as_str().unwrap_or_default()))
-        .flatten()
+/// The thread reports a stored message is: one, or several ripd joined while the creator was busy
+/// (none for any other message).
+fn reports_of(e: &Event) -> Vec<rip_proto::orch::ThreadReport<'_>> {
+    if e.kind != EventKind::UserMsg {
+        return vec![];
+    }
+    rip_proto::orch::thread_reports(e.payload["text"].as_str().unwrap_or_default())
 }
 
-/// How many of `evs` from the first on are thread reports.
+/// How many of `evs` from the first on are messages of thread reports.
 fn report_run(evs: &[Event]) -> usize {
-    evs.iter().take_while(|e| report_of(e).is_some()).count()
+    evs.iter().take_while(|e| !reports_of(e).is_empty()).count()
+}
+
+/// The fold key of the `k`th report of a message that holds several (the first one is the
+/// message's own number, as when a message was one report).
+fn report_key(seq: u64, k: usize) -> u64 {
+    if k == 0 {
+        seq
+    } else {
+        blocks::REPORT_ROW_KEY | seq << 8 | k as u64
+    }
 }
 
 /// The reports of finished threads (`evs`, all of them reports): a row each, or with more than
@@ -846,24 +858,30 @@ fn reports(out: &mut Vec<Line<'static>>, last: &mut Blk, evs: &[Event], c: &Ctx)
     }
     let w = c.w;
     let key = REPORTS_KEY | evs[0].seq;
-    let grouped = evs.len() > REPORTS_MAX;
+    // A row per report, however many messages they came in.
+    let units: Vec<_> = evs
+        .iter()
+        .flat_map(|e| {
+            reports_of(e)
+                .into_iter()
+                .enumerate()
+                .map(move |(k, r)| (report_key(e.seq, k), r))
+        })
+        .collect();
+    let grouped = units.len() > REPORTS_MAX;
     let open = c.unfolded.contains(&key);
     let mut m = c.marks.borrow_mut();
     if grouped {
-        let failed = evs
-            .iter()
-            .filter(|e| report_of(e).is_some_and(|r| r.failed))
-            .count();
+        let failed = units.iter().filter(|(_, r)| r.failed).count();
         m.folds.push((out.len(), key));
         m.exts.push((out.len(), 1));
-        out.push(blocks::reports_group(evs.len(), failed, w, open));
+        out.push(blocks::reports_group(units.len(), failed, w, open));
     }
     if !grouped || open {
-        for e in evs {
-            let Some(r) = report_of(e) else { continue };
-            let rows = blocks::report_rows(&r, w, c.unfolded.contains(&e.seq), false);
+        for (key, r) in units {
+            let rows = blocks::report_rows(&r, w, c.unfolded.contains(&key), false);
             if blocks::report_folds(&r) {
-                m.folds.push((out.len(), e.seq));
+                m.folds.push((out.len(), key));
             }
             m.threads.push((out.len(), r.thread.to_string()));
             m.exts.push((out.len(), rows.len()));
@@ -1160,7 +1178,7 @@ impl App {
             cut -= 1;
         }
         // A run of reports at the end may still grow into a group.
-        while cut > 0 && report_of(&evs[cut - 1]).is_some() {
+        while cut > 0 && !reports_of(&evs[cut - 1]).is_empty() {
             cut -= 1;
         }
         let subs = tools::subs(evs);
@@ -1309,25 +1327,29 @@ impl App {
             // row for many.
             let run = items[i..]
                 .iter()
-                .take_while(|q| rip_proto::orch::thread_report(&q.text).is_some())
+                .take_while(|q| !rip_proto::orch::thread_reports(&q.text).is_empty())
                 .count();
             if run > 0 {
                 sep(&mut tail, &mut last, Blk::Note);
                 let from = tail.len();
-                if run > REPORTS_MAX {
-                    let failed = items[i..i + run]
-                        .iter()
-                        .filter(|q| {
-                            rip_proto::orch::thread_report(&q.text).is_some_and(|r| r.failed)
-                        })
-                        .count();
-                    tail.push(blocks::reports_group(run, failed, w, false));
+                // (the report, the queue row it came in)
+                let units: Vec<_> = items[i..i + run]
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(k, q)| {
+                        rip_proto::orch::thread_reports(&q.text)
+                            .into_iter()
+                            .map(move |r| (r, i + k))
+                    })
+                    .collect();
+                if units.len() > REPORTS_MAX {
+                    let failed = units.iter().filter(|(r, _)| r.failed).count();
+                    tail.push(blocks::reports_group(units.len(), failed, w, false));
                     queued.push((from, 1, i));
                 } else {
-                    for (k, q) in items[i..i + run].iter().enumerate() {
-                        let r = rip_proto::orch::thread_report(&q.text).unwrap();
-                        queued.push((tail.len(), 1, i + k));
-                        tail.extend(blocks::report_rows(&r, w, false, true));
+                    for (r, row) in &units {
+                        queued.push((tail.len(), 1, *row));
+                        tail.extend(blocks::report_rows(r, w, false, true));
                     }
                 }
                 i += run;

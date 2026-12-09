@@ -1933,6 +1933,17 @@ impl Hub {
                 w.branch
             );
         }
+        // A report may have been appended to the row since it was read for this delivery.
+        let m = match from_queue {
+            Some(row) => Msg {
+                text: db
+                    .query_row("SELECT text FROM queue WHERE id = ?1", [row], |r| r.get(0))
+                    .optional()?
+                    .unwrap_or(m.text),
+                files: m.files,
+            },
+            None => m,
+        };
         let (t, titled) = self.begin_turn(db, id, &m)?;
         self.snap_recorded(db, id, snap);
         if titled {
@@ -2017,8 +2028,40 @@ impl Hub {
 
     /// Keep a message for the thread's next turn: in SQLite, so it survives a reload or restart.
     /// `drain`: it is queued only because ripd is about to restart, which the thread is told.
+    ///
+    /// A message about a thread (a report, an approval wait) that arrives while the last thing in
+    /// the queue is such a message too is appended to it: what piled up while the creator was busy
+    /// is one turn, not one per thread. Never into a person's message, and never past one: only the
+    /// last row takes it, so the order stays what it was.
     fn enqueue(&self, db: &Connection, id: &str, m: &Msg, drain: bool) -> Result<()> {
         load(db, id)?;
+        let last = db
+            .query_row(
+                "SELECT id, text, files FROM queue WHERE thread = ?1 ORDER BY id DESC LIMIT 1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((row, text, files)) = last
+            && !drain
+            && m.files.is_empty()
+            && files == "[]"
+            && rip_proto::orch::is_thread_notice(&m.text)
+            && rip_proto::orch::is_thread_notice(&text)
+        {
+            db.execute(
+                "UPDATE queue SET text = ?2 WHERE id = ?1",
+                params![row, format!("{text}\n\n{}", m.text.trim_start())],
+            )?;
+            self.queue_notify(db, id);
+            return Ok(());
+        }
         db.execute(
             "INSERT INTO queue (thread, text, files) VALUES (?1, ?2, ?3)",
             params![id, m.text, serde_json::to_string(&m.files)?],

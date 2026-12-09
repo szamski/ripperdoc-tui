@@ -109,7 +109,7 @@ All 212 tests pass.
 
 - `cwd` is required and is a path on that machine. The thread runs there with that machine's defaults (agent, model and permission mode as its ripd and `claude` have them), not with this thread's. Its own approvals wait for you on that machine.
 - Threads of another machine are written `host/id`, as in the TUI. Pass that back as it is to `thread_send` and `thread_read` (the `host` argument is then not needed), or give the host and an id or unique prefix.
-- You are told as for a local thread: one message when its turn ends (`finished` or `failed`, with its last answer), and one when it stops for an approval or a question, since nobody on this side can answer that. The other machine needs no way back here; it never learns who asked.
+- You are told as for a local thread: one message when its turn ends (`finished` or `failed`, with a short excerpt of its last answer; `thread_read` has the whole), and one when it stops for an approval or a question, since nobody on this side can answer that. The other machine needs no way back here; it never learns who asked.
 - The limits are the same, counted here: at most 20 messages an hour from one thread to one remote thread, ten threads at work on other machines per agent, and threads made by agents nest at most 3 deep. That depth counts the chain across machines: the remote thread knows how deep it is, and its own agent cannot get past 3 either.
 - The agent never sees a token: `rip mcp` reads `$RIPPERDOC_HOME/hosts` and connects itself.
 

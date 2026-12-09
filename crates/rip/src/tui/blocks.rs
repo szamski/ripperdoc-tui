@@ -39,6 +39,8 @@ pub(super) enum Delivery {
 pub(super) const THOUGHT_KEY: u64 = 1 << 62;
 /// The fold key of a group of thread reports (`REPORTS_KEY | seq of the first`).
 pub(super) const REPORTS_KEY: u64 = 1 << 60;
+/// The fold key of the second and later report of one message (`REPORT_ROW_KEY | seq << 8 | k`).
+pub(super) const REPORT_ROW_KEY: u64 = 1 << 59;
 /// More reports than this in a row fold into one `N threads reported` row.
 pub(super) const REPORTS_MAX: usize = 3;
 

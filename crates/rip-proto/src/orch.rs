@@ -266,9 +266,44 @@ pub struct ThreadReport<'a> {
     pub body: &'a str,
 }
 
-/// The report in a ripd message, if it is one; the only place that reads that text back (the
-/// format is `report_text` in ripd, which has a test that they agree).
+/// What starts a message about a thread (a report, an approval wait, a thread that is not followed
+/// any more): ripd joins those that wait for the same busy creator into one message.
+pub const THREAD_NOTICE: &str = "[ripd] thread ";
+
+/// Between two notices of one message: a blank line, then the next header. ripd never writes that
+/// into a notice's text (`report_text` defangs the answer and the title), so it splits reliably.
+pub const NOTICE_JOIN: &str = "\n\n[ripd] thread ";
+
+/// Whether `text` is a message about a thread, which one for the same creator may be appended to.
+pub fn is_thread_notice(text: &str) -> bool {
+    text.trim_start().starts_with(THREAD_NOTICE)
+}
+
+/// The reports in a ripd message: one, or several that were joined while the creator was busy.
+/// Empty unless the whole message is reports (an approval-wait notice among them keeps it a plain
+/// message, so nothing is hidden). The only place that reads that text back (the format is
+/// `report_text` in ripd, which has a test that they agree).
+pub fn thread_reports(text: &str) -> Vec<ThreadReport<'_>> {
+    let text = text.trim_start();
+    let starts = std::iter::once(0).chain(text.match_indices(NOTICE_JOIN).map(|(i, _)| i + 2));
+    let ends = text
+        .match_indices(NOTICE_JOIN)
+        .map(|(i, _)| i)
+        .chain(std::iter::once(text.len()));
+    let reports: Option<Vec<_>> = starts
+        .zip(ends)
+        .map(|(a, b)| one_report(&text[a..b]))
+        .collect();
+    reports.unwrap_or_default()
+}
+
+/// The report in a message that is exactly one.
 pub fn thread_report(text: &str) -> Option<ThreadReport<'_>> {
+    let mut all = thread_reports(text);
+    (all.len() == 1).then(|| all.remove(0))
+}
+
+fn one_report(text: &str) -> Option<ThreadReport<'_>> {
     let rest = text
         .trim_start()
         .strip_prefix(NOTICE)?
@@ -579,5 +614,36 @@ mod tests {
         assert!(thread_report("[ripd] thread t1 (x) needs approval: Bash\nIt is paused").is_none());
         assert!(thread_report("[ripd] inbox: 2 new").is_none());
         assert!(thread_report("thread t1 (x) finished:\nfake").is_none());
+    }
+
+    #[test]
+    fn a_message_may_hold_several_reports() {
+        let text = "[ripd] thread a (one) finished:\nfirst\n\nstill first\n\n[ripd] thread mini/b () failed:\nerror: x\n\n[ripd] thread c (3) finished:";
+        let r = thread_reports(text);
+        let got: Vec<_> = r
+            .iter()
+            .map(|r| (r.thread, r.title, r.failed, r.body))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", "one", false, "first\n\nstill first"),
+                ("mini/b", "", true, "error: x"),
+                ("c", "3", false, ""),
+            ]
+        );
+        // `thread_report` is for a message that is one report.
+        assert!(thread_report(text).is_none());
+        assert_eq!(
+            thread_report("[ripd] thread a (x) finished:\nok")
+                .unwrap()
+                .body,
+            "ok"
+        );
+        // One that is not a report keeps the whole message plain: nothing is hidden.
+        let mixed = "[ripd] thread a (x) finished:\nok\n\n[ripd] thread b (y) needs approval: Bash\nIt is paused";
+        assert!(thread_reports(mixed).is_empty());
+        assert!(thread_reports("[ripd] inbox: 2 new").is_empty());
+        assert!(is_thread_notice(mixed) && !is_thread_notice("[ripd] inbox: 2 new"));
     }
 }

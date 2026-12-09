@@ -258,7 +258,7 @@ Every row has one state, shown as the same glyph and colour in every section:
 
 In a coordinator's or a worker's thread, what ripd wrote there (`inbox: 1 new`, a thread's report, the brief the agent started with) is a muted line or a band that opens on a click, never a message with the bar of your own.
 
-A child thread's report to its creator (`[ripd] thread ID (TITLE) finished:` and its answer) is one row in the parent's conversation, `› ✓ Check the config notes · finished  [open]` (`✕ … failed` for one that did not make it): `✓`/`✕` is how it ended, a click (or `Enter` on the selected row) shows the text behind it, `[open]` goes to that thread. One with no text is `↳ ✓ …`. While the parent is busy the reports wait in its queue as `↳ ✓ … · queued` rows (a click opens the queue); more than three in a row are one `› N threads reported` row that opens into them. They never show the `queued · click to steer` line.
+A child thread's report to its creator (`[ripd] thread ID (TITLE) finished:` and its answer) is one row in the parent's conversation, `› ✓ Check the config notes · finished  [open]` (`✕ … failed` for one that did not make it): `✓`/`✕` is how it ended, a click (or `Enter` on the selected row) shows the text behind it, `[open]` goes to that thread. One with no text is `↳ ✓ …`. While the parent is busy the reports wait in its queue as `↳ ✓ … · queued` rows (a click opens the queue); more than three in a row are one `› N threads reported` row that opens into them. They never show the `queued · click to steer` line. Reports that arrived while the parent was busy come in one message, and are one row each as well.
 
 ## Completion
 
