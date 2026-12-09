@@ -435,8 +435,8 @@ impl Jobs {
     }
 
     /// Ask Rex for its events, once per session. They are those of the session the jobs live in
-    /// (`rip-jobs`, from the newest job that has a window): the TUI's own session says nothing of
-    /// them. Without a stream (no Rex, a `rex` that fails) nothing changes for the caller: it polls.
+    /// (from the newest job that has a block: the user's session for a split, `rip-jobs` for a
+    /// window there). Without a stream (no Rex, a `rex` that fails) nothing changes for the caller: it polls.
     fn listen(&mut self) {
         let Some(session) = self
             .list
@@ -692,8 +692,9 @@ impl App {
 
     /// `[open]` on a card (its handle), or `[close]` on the one that is shown. A command that ended
     /// shows its output file (`rip view file`, or the TUI's own viewer outside Rex); one that runs
-    /// in a Rex window shows that window, read again every second (it is in another session, where
-    /// a block cannot be moved from).
+    /// in a Rex block of the TUI's own window (a split beside it) has no drawer: its split is
+    /// focused; one in another session (a window of `rip-jobs`, where a block cannot be moved
+    /// from) shows that window, read again every second.
     pub(super) fn open_job(&mut self, handle: String) {
         let client = self.jobs.client.clone();
         if self.jobs.shown.as_deref() == Some(&handle) {
@@ -731,7 +732,13 @@ impl App {
                 };
                 let label = job.label.trim_start_matches("rx · ").to_string();
                 let cmd = mirror(&job.session, &job.block);
-                self.drawer_do(&client, Put::Pane { label, cmd, cwd });
+                let put = Put::Pane {
+                    label,
+                    cmd,
+                    cwd,
+                    job: Some(job.block.clone()),
+                };
+                self.drawer_do(&client, put);
             }
             (None, None) => self.status = "not in Rex: there is no drawer".into(),
         }

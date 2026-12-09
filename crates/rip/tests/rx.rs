@@ -24,14 +24,17 @@ case $1 in
   window) [ "$2" != ls ] || echo '{"windows":[{"label":"rip-jobs","layers":[{"blocks":[{"block_id":"b0"}]}]}]}' ;;
   run)
     shift; w=
+    # A split (`rex run --split ...`) is a new block each time; a window is always b1.
+    id=b1
+    case " $* " in *" --split "*) id=b$(( $(wc -l < "$D/blocks" 2>/dev/null || echo 0) + 2 )); echo "$id" >> "$D/blocks" ;; esac
     while [ "$1" != -- ]; do [ "$1" = --wait ] && w=1; shift; done
     shift
     [ -z "$FAKE_NO_PANE" ] || { echo "no pane" >&2; exit 1; }
     rm -f "$D/rc" "$D/in"; mkfifo "$D/in"
     (sleep 20 > "$D/in" &) > /dev/null 2>&1
     ("$@" < "$D/in" > "$D/out" 2>&1; echo $? > "$D/rc.tmp"; mv "$D/rc.tmp" "$D/rc") > /dev/null 2>&1 &
-    echo '{"block_ids":["b1"],"window_id":"w1"}'
-    [ -z "$w" ] || exec "$0" wait b1 ;;
+    echo "{\"block_ids\":[\"$id\"],\"window_id\":\"w1\"}"
+    [ -z "$w" ] || exec "$0" wait "$id" ;;
   wait)
     shift; lim=
     while [ $# -gt 0 ]; do [ "$1" = --for ] && { lim=${2%s}; shift; }; shift; done
@@ -43,7 +46,14 @@ case $1 in
     done
     exit "$(cat "$D/rc")" ;;
   capture) cat "$D/out" ;;
-  block) ;;
+  block)
+    case $2 in
+      # The TUI ($FAKE_TUI) and the blocks the fake made are in a window of the session sess:u.
+      inspect) grep -qx "$3" "$D/blocks" 2>/dev/null || [ "$3" = "$FAKE_TUI" ] || exit 3
+        echo '{"session_id":"sess:u","block":{"placement":"placed"}}' ;;
+      call) echo "{\"columns\":${FAKE_COLS:-200}}" ;;
+      close) for last; do :; done; grep -vx "$last" "$D/blocks" > "$D/blocks.tmp" 2>/dev/null; mv "$D/blocks.tmp" "$D/blocks" 2>/dev/null; true ;;
+    esac ;;
   *) echo "fake rex: $*" >&2; exit 9 ;;
 esac
 "#;
@@ -385,9 +395,10 @@ fn the_window_is_named_after_the_command_and_the_thread_and_never_in_the_users_s
         calls.contains("--label echo hi · Fix the login form"),
         "{calls}"
     );
-    // The session of the user is not used, nor made; the state file is the client's.
+    // The session of the user is not used, nor made; the state file is the client's. (The block
+    // of the client is only looked at: this one is not in a window, so no split.)
     assert!(
-        !calls.contains("Ripperdoc") && !calls.contains("block:abc-1"),
+        !calls.contains("Ripperdoc") && !calls.contains("--split"),
         "{calls}"
     );
     assert!(calls.contains("run -s rip-jobs"), "{calls}");
@@ -482,4 +493,228 @@ fn old_and_surplus_logs_are_swept() {
     let left = (has("ancient.log"), has("a.log"), has("b.log"));
     let _ = std::fs::remove_dir_all(&base);
     assert_eq!(left, (false, false, true));
+}
+
+// The split: a long command lands beside the block of the TUI, in the user's own window.
+
+/// `rx` in a base with shims, for a TUI whose block is `block:tui` (as the client file says), 200
+/// columns wide unless `env` says otherwise.
+fn tui(base: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
+    let client = base.join("client");
+    std::fs::write(&client, "block:tui\n").unwrap();
+    let title = base.join("thread-1");
+    std::fs::write(&title, "Fix it\n").unwrap();
+    let (client, title) = (client.to_string_lossy(), title.to_string_lossy());
+    let mut c = rx_command(
+        base,
+        args[0],
+        &[
+            ("RX_SESSION", ""),
+            ("FAKE_TUI", "block:tui"),
+            ("RIPPERDOC_RX_SESSION_FILE", &client),
+            ("RIPPERDOC_RX_WINDOW_FILE", &title),
+            ("RX_REX", ""),
+        ],
+    );
+    c.args(&args[1..]).envs(env.iter().copied());
+    c
+}
+
+fn calls_of(base: &Path) -> Vec<String> {
+    std::fs::read_to_string(base.join("calls"))
+        .unwrap_or_default()
+        .lines()
+        .map(String::from)
+        .collect()
+}
+
+fn jobs_of(base: &Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(base.join("home/.cache/rx/jobs-tui"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.split('\t').map(String::from).collect())
+        .collect()
+}
+
+#[test]
+fn a_server_gets_a_split_on_the_right_of_the_tui_and_stays_until_it_is_stopped() {
+    if !have_jq() {
+        return;
+    }
+    let base = setup("split");
+    shims(&base);
+    let out = tui(&base, &["npm run dev"], &[]).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let calls = calls_of(&base);
+    let run = calls.iter().find(|c| c.starts_with("run ")).unwrap();
+    assert!(
+        run.starts_with("run -s sess:u -b block:tui --split right --ratio 40 ")
+            && run.contains("--label npm run dev · Fix it"),
+        "{run}"
+    );
+    // No window, nothing in `rip-jobs`, no rename.
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("window") || c.starts_with("new")),
+        "{calls:?}"
+    );
+    // The job names the user's session and the split; it ended, and its block is still there.
+    let jobs = jobs_of(&base);
+    assert_eq!(
+        (&jobs[0][0][..], &jobs[0][4][..], &jobs[0][5][..]),
+        ("S", "sess:u", "b2"),
+        "{jobs:?}"
+    );
+    assert_eq!(jobs[1][0], "E");
+    assert!(jobs.iter().all(|j| j[0] != "P"), "{jobs:?}");
+    assert!(
+        !calls.iter().any(|c| c.starts_with("block close")),
+        "{calls:?}"
+    );
+
+    // The agent stops it by its label: the block closes, the job is closed.
+    let stop = tui(&base, &["--stop", "npm run dev"], &[])
+        .output()
+        .unwrap();
+    assert!(stop.status.success(), "{stop:?}");
+    assert!(
+        String::from_utf8_lossy(&stop.stdout).contains("stopped"),
+        "{stop:?}"
+    );
+    assert!(
+        calls_of(&base)
+            .iter()
+            .any(|c| c == "block close -s sess:u b2")
+    );
+    assert_eq!(jobs_of(&base).last().unwrap()[0], "P");
+    // A second stop finds nothing open; and a block that is not a job of rx is never closed.
+    for target in ["npm run dev", "block:tui", "b9"] {
+        let again = tui(&base, &["--stop", target], &[]).output().unwrap();
+        assert_eq!(again.status.code(), Some(1), "{target}: {again:?}");
+    }
+    assert_eq!(
+        calls_of(&base)
+            .iter()
+            .filter(|c| c.starts_with("block close"))
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn long_commands_started_together_share_one_split() {
+    if !have_jq() {
+        return;
+    }
+    let base = setup("stack");
+    shims(&base);
+    let started: Vec<_> = ["web", "api", "docs"]
+        .iter()
+        .map(|label| {
+            let mut c = tui(&base, &["--bg", label, "npm run dev"], &[]);
+            c.stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            c.spawn().unwrap()
+        })
+        .collect();
+    for mut c in started {
+        assert!(c.wait().unwrap().success());
+    }
+    let runs: Vec<String> = calls_of(&base)
+        .into_iter()
+        .filter(|c| c.starts_with("run "))
+        .collect();
+    assert_eq!(runs.len(), 3, "{runs:?}");
+    // One on the right of the TUI, the others below the newest block of the split.
+    assert_eq!(
+        runs.iter()
+            .filter(|r| r.contains("-b block:tui --split right"))
+            .count(),
+        1,
+        "{runs:?}"
+    );
+    assert!(
+        runs.iter().any(|r| r.contains("-b b2 --split below")),
+        "{runs:?}"
+    );
+    assert!(
+        runs.iter().any(|r| r.contains("-b b3 --split below")),
+        "{runs:?}"
+    );
+    // Each is a job of the thread, named by its label, in the one session.
+    let jobs = jobs_of(&base);
+    let started: Vec<_> = jobs.iter().filter(|j| j[0] == "S").collect();
+    assert_eq!(started.len(), 3, "{jobs:?}");
+    assert!(
+        started
+            .iter()
+            .all(|j| j[4] == "sess:u" && j[7] == "thread-1"),
+        "{jobs:?}"
+    );
+    for label in ["web", "api", "docs"] {
+        assert!(
+            started.iter().any(|j| j[9] == format!("{label} · Fix it")),
+            "{label}: {jobs:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_command_that_is_not_a_server_closes_its_block_when_it_ends() {
+    if !have_jq() {
+        return;
+    }
+    let base = setup("splitclose");
+    let out = tui(&base, &["echo built"], &[("RX_REX", "1")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "built\n");
+    let calls = calls_of(&base);
+    assert!(
+        calls.iter().any(|c| c.contains("--split right")),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| c == "block close -s sess:u b2"),
+        "{calls:?}"
+    );
+    assert_eq!(jobs_of(&base).last().unwrap()[0], "P");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_narrow_tui_or_one_not_in_rex_gets_the_window_in_rip_jobs_as_before() {
+    if !have_jq() {
+        return;
+    }
+    // A phone: 45 columns would be left to a TUI beside a split.
+    let base = setup("narrow");
+    shims(&base);
+    let out = tui(&base, &["npm run dev"], &[("FAKE_COLS", "80")])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let calls = calls_of(&base);
+    assert!(
+        calls.iter().any(|c| c.starts_with("run -s rip-jobs ")),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.contains("--split")), "{calls:?}");
+    // No such block (the TUI is gone) or RX_SESSION named: the same.
+    for env in [("FAKE_TUI", "block:other"), ("RX_SESSION", "fakes")] {
+        let base = setup("gone");
+        shims(&base);
+        let out = tui(&base, &["npm run dev"], &[env]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert!(
+            !calls_of(&base).iter().any(|c| c.contains("--split")),
+            "{env:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    let _ = std::fs::remove_dir_all(&base);
 }

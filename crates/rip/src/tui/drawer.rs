@@ -1,8 +1,9 @@
 //! The drawer: at most one split under the TUI, in the Rex window the TUI runs in, about a third of
 //! its height: a pane of its own. It shows what `[open]` / Ctrl+Shift+t chose for a command (its output
-//! file, or a live view of its Rex window while it runs: a job's window is in the session
-//! `rip-jobs`, and a Rex block can only move inside its session) or a pop-out (the diff, a file, a
-//! thread, a log). Opening something else replaces what is there.
+//! file, or a live view of its Rex window while it runs when that window is in another session, a
+//! block can only move inside its session) or a pop-out (the diff, a file, a thread, a log). A running
+//! job that has its split in the TUI's own window has no drawer: `[open]` focuses the split.
+//! Opening something else replaces what is there.
 //!
 //! The drawer has no state of its own: what is in it is read from the layout of the TUI's window
 //! each time (a pane this module opened, which carries the label prefix `PANE`); a block the user
@@ -56,11 +57,14 @@ impl Rex for Cli {
 /// What to put in the drawer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Put {
-    /// A command in a pane of its own.
+    /// A command in a pane of its own. `job`: the Rex block of a running job whose output this
+    /// shows; when that block is in the TUI's own window (a split beside it), it is focused instead
+    /// and no pane is made.
     Pane {
         label: String,
         cmd: String,
         cwd: PathBuf,
+        job: Option<String>,
     },
     /// Nothing: put away what is in it.
     Close,
@@ -72,6 +76,8 @@ struct Layout {
     session: String,
     /// The panes of the drawer that share the TUI's window with it.
     drawn: Vec<String>,
+    /// Every other block of that window.
+    beside: Vec<String>,
 }
 
 fn layout(rex: &dyn Rex, client: &str) -> Result<Layout, String> {
@@ -100,11 +106,20 @@ fn layout(rex: &dyn Rex, client: &str) -> Result<Layout, String> {
         .find(|b| b.iter().any(|(id, _)| id == client))
         .ok_or("the TUI's block is not in a window of its session")?;
     let drawn = mine
-        .into_iter()
+        .iter()
         .filter(|(id, label)| id != client && label.starts_with(PANE))
-        .map(|(id, _)| id)
+        .map(|(id, _)| id.clone())
         .collect();
-    Ok(Layout { session, drawn })
+    let beside = mine
+        .into_iter()
+        .map(|(id, _)| id)
+        .filter(|id| id != client)
+        .collect();
+    Ok(Layout {
+        session,
+        drawn,
+        beside,
+    })
 }
 
 /// Does what `p` says. `client` is the Rex block of the TUI. The block that is in the drawer
@@ -112,11 +127,19 @@ fn layout(rex: &dyn Rex, client: &str) -> Result<Layout, String> {
 pub fn put(rex: &dyn Rex, client: &str, p: &Put) -> Result<Option<String>, String> {
     let l = layout(rex, client)?;
     let s = l.session.as_str();
+    if let Put::Pane { job: Some(job), .. } = p
+        && l.beside.contains(job)
+    {
+        rex.rex(&["focus", "-s", s, job])?;
+        return Ok(None);
+    }
     for block in &l.drawn {
         rex.rex(&["block", "close", "-s", s, block])?;
     }
     match p {
-        Put::Pane { label, cmd, cwd } => {
+        Put::Pane {
+            label, cmd, cwd, ..
+        } => {
             let label = format!("{PANE}{label}");
             let cwd = cwd.to_string_lossy();
             let mut args = vec![
@@ -306,6 +329,7 @@ pub(super) mod fake {
                     w.1.push((id.clone(), label));
                     Ok(json!({"block_ids": [id]}).to_string())
                 }
+                ["focus", ..] => Ok(String::new()),
                 ["capture", ..] => Ok("$ cmd\nline 1\n\nline 2\nline 3\n".into()),
                 ["wait", .., block] => self
                     .waits

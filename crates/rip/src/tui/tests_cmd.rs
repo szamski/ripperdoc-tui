@@ -623,6 +623,27 @@ fn open_shows_the_window_of_a_running_job_and_the_file_of_one_that_ended() {
 }
 
 #[test]
+fn open_focuses_the_split_of_a_running_job_that_sits_beside_the_tui() {
+    let (mut a, _l) = app();
+    let file = state_file("split", &thread_state());
+    let f = thread_with_jobs(&mut a, &file);
+    // `rx` made the split in the TUI's own window: no drawer, nothing to mirror.
+    f.windows.lock().unwrap()[0]
+        .1
+        .push(("block:j1".into(), "cargo test · t".into()));
+    a.open_job("block:j1".into());
+    settle(&mut a);
+    let calls = f.calls();
+    assert!(
+        calls.iter().any(|c| c == "focus -s session:1 block:j1"),
+        "{calls:?}"
+    );
+    assert!(!calls.iter().any(|c| c.starts_with("run ")), "{calls:?}");
+    assert_eq!(a.jobs.shown, None);
+    assert_eq!(f.blocks("main").len(), 2, "{:?}", f.blocks("main"));
+}
+
+#[test]
 fn alt_t_opens_the_drawer_on_the_newest_command_and_closes_it() {
     let (mut a, _l) = app();
     let file = state_file("alt", &thread_state());

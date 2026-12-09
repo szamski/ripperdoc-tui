@@ -55,9 +55,8 @@ a child thread, `/usage`, an Orchestrate program). `--record` works with any sce
 - Real: the TUI, ripd, the threads, their events, approvals, steering and queueing, child threads,
   the Orchestrate program (units, inbox, gate), edits to the sample project, and the commands of
   `run` steps.
-- In Rex (the window `rip demo` runs in): the commands of `run` steps go through `rx` as background
-  jobs of that window's Rex session, so their cards show a live tail and `[open]` puts one in the
-  drawer. Outside Rex, or headless, they run plainly and the caption says so.
+- In Rex (the window `rip demo` runs in): the commands of `run` steps go through `rx`, so their cards
+  show a live tail and `[open]` puts one in the drawer (a long one runs in a split beside the demo). Outside Rex, or headless, they run plainly and the caption says so.
 - Simulated: the agent. It plays the script and no model is called. Token counts come from the
   script. `/usage` shows thread usage only; limit windows come from Claude events.
 - Images need kitty graphics (Rex, Ghostty, kitty), so headless frames show none. A mermaid

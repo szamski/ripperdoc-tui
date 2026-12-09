@@ -68,7 +68,7 @@ impl Msg {
 /// The instruction that makes an ACP agent run its commands through `rx`.
 const RX_NOTE: &str = "[ripperdoc: run every shell command through ~/.agents/bin/rx, as \
 `~/.agents/bin/rx 'COMMAND'` (single-quote the whole command; `~/.agents/bin/rx --bg LABEL 'COMMAND'` \
-for one that keeps running, a server or a watcher). It runs the command in the background in Rex and prints \
+for one that keeps running, a server or a watcher; it runs in a split beside the user, and you stop it with `~/.agents/bin/rx --stop LABEL` when you are done with it). It runs the command in the background in Rex and prints \
 its output and exit status.]";
 
 fn rx_hook_settings(rip: &Path) -> String {
@@ -504,11 +504,12 @@ fn no_resume_token(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Start the watch as a window of the session `rip-jobs` (where `rx` keeps its jobs: one session
-/// for what rip runs in Rex, nothing of it in the user's own) unless there is one. A failure is not
-/// worth more than a line: the next background event tries again.
-// ponytail: `rx` makes that session too and the two check before they make it; a start within the
-// same moment can make two (rx then uses the first). A lock shared with `rx` if that is seen.
+/// Start the watch as a DETACHED block (it runs, it is in no window, so nobody sees it) unless there
+/// is one. A detached block still reports its program status to Rex, which is all the watch is for.
+/// It lives in the first session of the user (a session of its own would show in Rex's sidebar); only
+/// when Rex has none, an empty `rip-jobs` is made for it. A watch left in a window by an earlier
+/// ripd (a window `rip · attention` of `rip-jobs`) is taken out of its window, not started again. A
+/// failure is not worth more than a line: the next background event tries again.
 fn attention_session(rip: &Path) {
     // `RIPPERDOC_REX_BIN` is for tests; launchd gives ripd no Homebrew PATH.
     let bin = std::env::var_os("RIPPERDOC_REX_BIN").map_or_else(
@@ -521,51 +522,99 @@ fn attention_session(rip: &Path) {
         },
         PathBuf::from,
     );
-    let rex = || {
-        let mut c = std::process::Command::new(&bin);
-        c.arg("--autostart=false")
+    let rex = |args: &[&str]| -> Option<Value> {
+        let o = std::process::Command::new(&bin)
+            .arg("--autostart=false")
+            .args(args)
             .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        c
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        o.status
+            .success()
+            .then(|| serde_json::from_slice(&o.stdout).unwrap_or(Value::Null))
     };
-    let json = |args: &[&str]| -> Option<Value> {
-        serde_json::from_slice(&rex().args(args).output().ok()?.stdout).ok()
-    };
-    // The id of the session, which a label does not name for sure (two can share one).
-    let session = json(&["ls", "--json"]).and_then(|v| {
-        v["sessions"]
-            .as_array()?
-            .iter()
-            .find(|s| s["label"] == JOBS)
-            .map(|s| s["session_id"].as_str().unwrap_or(JOBS).to_string())
-    });
-    let mut new = rex();
-    match &session {
-        None => new.args(["new", JOBS, "--window", ATTENTION]),
-        Some(id) => {
-            let there = json(&["window", "ls", "-s", id, "--json"]).is_some_and(|v| {
-                v["windows"]
-                    .as_array()
-                    .is_some_and(|w| w.iter().any(|w| w["label"] == ATTENTION))
-            });
-            if there {
-                return;
-            }
-            new.args(["window", "new", "-s", id, ATTENTION, "--focus=false"])
+    // The ids of the sessions (an id names one for sure, a label can be shared), the user's first.
+    let mut sessions: Vec<(String, String)> = rex(&["ls", "--json"])
+        .and_then(|v| {
+            Some(
+                v["sessions"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(|s| {
+                        Some((
+                            s["label"].as_str()?.into(),
+                            s["session_id"].as_str()?.into(),
+                        ))
+                    })
+                    .collect(),
+            )
+        })
+        .unwrap_or_default();
+    sessions.sort_by_key(|(label, _)| label == JOBS);
+    for (_, id) in &sessions {
+        let blocks = rex(&["block", "ls", "-s", id, "--json"]);
+        let Some(b) = blocks
+            .as_ref()
+            .and_then(|v| v["blocks"].as_array())
+            .and_then(|b| b.iter().find(|b| b["label"] == ATTENTION))
+        else {
+            continue;
+        };
+        if b["placement"] == "placed"
+            && let Some(block) = b["block_id"].as_str()
+        {
+            rex(&[
+                "api",
+                "call",
+                "-s",
+                id,
+                "session.detach_block",
+                &json!({"block_id": block}).to_string(),
+            ]);
         }
-    };
-    new.args(["--shell", "none"]);
-    if std::env::var_os("RIPPERDOC_HOME").is_some() {
-        new.args(["--env", "RIPPERDOC_HOME"]);
+        return;
     }
-    new.arg("--").arg(rip).args(["watch", "--all-hosts"]);
-    match new.stdout(std::process::Stdio::null()).status() {
-        Ok(s) if s.success() => {}
-        r => eprintln!("ripd: could not start the notification watch in Rex: {r:?}"),
+    let host = match sessions.first() {
+        Some((_, id)) => id.clone(),
+        None => match rex(&[
+            "api",
+            "call",
+            "session.create",
+            &json!({"label": JOBS}).to_string(),
+        ])
+        .and_then(|v| v["session_id"].as_str().map(String::from))
+        {
+            Some(id) => id,
+            None => return eprintln!("ripd: could not make a session for the notification watch"),
+        },
+    };
+    let mut options = json!({
+        "command": [rip, "watch", "--all-hosts"],
+        "shell": "none",
+        // Always closes with its program, so a dead watch is not mistaken for a live one.
+        "exit": {"on_completion": true, "quick_exit_threshold_ms": 0},
+    });
+    if let Some(home) = std::env::var_os("RIPPERDOC_HOME") {
+        options["env"] = json!({"RIPPERDOC_HOME": home.to_string_lossy()});
+    }
+    let args = json!({"flavor": "com.superlogical.terminal.shell", "label": ATTENTION, "options": options});
+    if rex(&[
+        "api",
+        "call",
+        "-s",
+        &host,
+        "session.new_block",
+        &args.to_string(),
+    ])
+    .is_none()
+    {
+        eprintln!("ripd: could not start the notification watch in Rex");
     }
 }
 
-/// The Rex session of `rx`'s jobs, and in it the window of the hidden `rip watch`.
+/// The Rex session `rx` keeps the jobs in when there is no TUI to put a split beside, and the label
+/// of the hidden `rip watch` block.
 const JOBS: &str = "rip-jobs";
 const ATTENTION: &str = "rip · attention";
 
@@ -1129,8 +1178,7 @@ impl Hub {
         }
     }
 
-    /// The one hidden `rip watch --all-hosts` of the Rex server, a window of the session `rip-jobs`:
-    /// it follows every thread and writes their status records, so Rex can notify on every client
+    /// The one hidden `rip watch --all-hosts` of the Rex server, a detached block (no window): it follows every thread and writes their status records, so Rex can notify on every client
     /// for threads that no TUI shows. Idempotent: one attempt at a time, and a window that already
     /// exists (the watch closes it when it ends) is left alone.
     /// Called when ripd starts and when a background thread needed it and found none.

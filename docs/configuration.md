@@ -104,4 +104,4 @@ Themes are built in; there is no loading of terminal theme files.
 | `RIP_BIN` | `ripperdoc.lua`, `rip.lua` | the `rip` the Rex key mode and actions run (default `~/.local/bin/rip`) |
 | `RX_SESSION`, `RX_WINDOW`, `RX_APP`, `RX_OWNER` | `rx` | see [rex.md](rex.md#the-rx-wrapper) |
 
-ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_APP` and `RX_OWNER` for the agents it starts, so that `rx` names their jobs' windows and files them by client. The windows themselves are always in the session `rip-jobs` ([rex.md](rex.md#the-rx-wrapper)).
+ripd sets `RIPPERDOC_RX_SESSION`, `RIPPERDOC_RX_WINDOW`, `RIPPERDOC_RX_WINDOW_FILE`, `RIPPERDOC_RX_APP` and `RX_OWNER` for the agents it starts, so that `rx` names their jobs' blocks and files them by client. `RIPPERDOC_RX_SESSION_FILE` (the `REX_BLOCK` of the client that last wrote to the thread) is where `rx` finds the TUI to put a split beside; without that block the jobs go to windows of the session `rip-jobs` ([rex.md](rex.md#splits)).

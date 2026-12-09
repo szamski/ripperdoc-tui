@@ -4,16 +4,27 @@
 #
 # Where it runs:
 #   - a short command (git, rg, cargo test, ls ...) runs HERE, in rx's own process: no Rex, no window;
-#   - a command that does not end by itself (a dev server, a watcher, `tail -f` ...: see `long`
-#     below), or any command with RX_REX=1, runs in a Rex window of its own, in the session
-#     `rip-jobs` (or $RX_SESSION) and never in the session the user works in; RX_LOCAL=1 forces
-#     the plain run. A command that has begun cannot move to Rex: what takes long and is not in
-#     the list runs here until it ends (the agent's own time limit applies);
-#   - `rx --bg LABEL 'COMMAND'` starts a long-running COMMAND (server, watch, test daemon) in its
-#     own window named LABEL and prints its block id. It is not a job: it is not recorded.
-# The window is named "COMMAND · TITLE" (the thread's title, from $RIPPERDOC_RX_WINDOW_FILE) and
-# closes by itself when the command ends. Rex down, or no session / window / block could be made →
-# the command runs here and rx says so on stderr.
+#   - a command that does not end by itself (a dev server, a watcher, `tail -f` ...: see `server`
+#     below), or any command with RX_REX=1, runs in Rex; RX_LOCAL=1 forces the plain run. A command
+#     that has begun cannot move to Rex: what takes long and is not in the list runs here until it
+#     ends (the agent's own time limit applies). Where in Rex:
+#       * a SPLIT on the right of the block of the rip TUI (the first line of
+#         $RIPPERDOC_RX_SESSION_FILE) in the user's own window, when that block can be found and is
+#         at least 100 columns wide. One split per thread: what the thread starts while its split
+#         is open is stacked in it. A server (what `server` knows, and every `--bg`) stays there,
+#         also after it ended, until the agent stops it: `rx --stop LABEL|BLOCK`; any other command
+#         closes its block when it ends;
+#       * else (no Rex block of the TUI: headless, remote, narrow, or RX_SESSION is set) a window of
+#         its own in the session `rip-jobs` (or $RX_SESSION), never in the user's session, closed
+#         when the command ends.
+#   - `rx --bg LABEL 'COMMAND'` starts a long-running COMMAND (server, watch, test daemon) in the
+#     same way, named LABEL, and prints its block id; it is recorded as a job, without an end until
+#     the command ends.
+#   - `rx --stop LABEL|BLOCK` closes the window or split of a job this client's rx made (only those),
+#     which ends the command in it.
+# The block is named "COMMAND · TITLE" (the thread's title, from $RIPPERDOC_RX_WINDOW_FILE). Rex
+# down, or no session / window / block could be made → the command runs here and rx says so on
+# stderr.
 #
 # Every command, here or in Rex, leaves its output in ~/.cache/rx/out/<job>.log (the last
 # $RX_LOG_CAP bytes, 1 MiB; a Rex window's whole scrollback is read just before it closes). Logs
@@ -40,8 +51,11 @@
 # and exits 124.
 osc_def='printf "\033]7501;state=%s:app=%s\033\\\\" "$1" "$2"'
 
-bg=
-if [ "${1:-}" = --bg ]; then bg=$2; shift 2; fi
+bg= stop=
+case ${1:-} in
+  --bg) bg=${2:-}; [ $# -ge 3 ] || { echo "rx: --bg LABEL 'COMMAND'" >&2; exit 2; }; shift 2 ;;
+  --stop) stop=${2:-}; [ -n "$stop" ] || { echo "rx: --stop LABEL|BLOCK" >&2; exit 2; }; shift 2 ;;
+esac
 case ${1:-} in
   --pop|--home|--lineage) echo "rx: $1 is gone: rip opens its drawer itself (rx-jobs-v1)" >&2; exit 2 ;;
 esac
@@ -92,6 +106,26 @@ sweep() {
     rm -f "$out/$f"
   done
 }
+
+# rx --stop LABEL|BLOCK: close the window or split of the newest job of this client that has that
+# block or label (`LABEL` or `LABEL · TITLE`), not closed yet. Only jobs rx made: never any other
+# block of the user's. The program in it ends with its block.
+if [ -n "$stop" ]; then
+  hit=$(STOP=$stop awk -F'\t' '
+    $1 == "S" { n++; id[n] = $2; ses[n] = $5; blk[n] = $6; lab[n] = $10 }
+    $1 == "P" { closed[$2] = 1 }
+    END { t = ENVIRON["STOP"]
+      for (i = n; i >= 1; i--)
+        if (blk[i] != "" && !(id[i] in closed) && (blk[i] == t || lab[i] == t || index(lab[i], t " · ") == 1)) {
+          print id[i] "\t" ses[i] "\t" blk[i] "\t" lab[i]; exit } }' "$jobs" 2>/dev/null)
+  if [ -z "$hit" ]; then echo "rx: no open job '$stop' made by rx (a label or a block id)" >&2; exit 1; fi
+  hid=$(printf '%s' "$hit" | cut -f1) hses=$(printf '%s' "$hit" | cut -f2) hblk=$(printf '%s' "$hit" | cut -f3)
+  if command rex --timeout 5s block close -s "$hses" "$hblk" >/dev/null 2>&1; then note=stopped; else note="already closed"; fi
+  printf 'P\t%s\n' "$hid" >> "$jobs"
+  echo "rx: $note $(printf '%s' "$hit" | cut -f4) ($hblk)"
+  exit 0
+fi
+
 sweep
 # ponytail: trim is not atomic with concurrent appends, and a job still running whose `S` line is
 # among the oldest loses it (rip then shows its card as a plain command).
@@ -100,9 +134,13 @@ sweep
 # Commands that do not end by themselves: dev servers, watchers, followers. A pattern list is all
 # there is to go by (a command that has begun cannot move to Rex); `--bg` and RX_REX=1 name the rest.
 # ponytail: guesses by name; a server this does not know runs here until the agent gives up on it.
+# `server` is the list; `long` adds the two switches. A server keeps its split until it is stopped.
 long() {
   [ -z "${RX_LOCAL:-}" ] || return 1
   [ -z "${RX_REX:-}" ] || return 0
+  server "$1"
+}
+server() {
   w='[[:space:]]'
   start="(^|[;&|(]$w*)([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]*$w+)*"
   printf '%s\n' "$1" | grep -Eq "${start}("\
@@ -147,71 +185,133 @@ command rex whoami >/dev/null 2>&1 || run_here "Rex unavailable"
 command -v jq >/dev/null 2>&1 || run_here "jq is missing"
 
 keeper='printf "rx: the background commands run in windows of their own\n"; exec tail -f /dev/null'
-# The session, and in it the window `rip-jobs` (it keeps the session alive between jobs). One rx at
-# a time looks and makes: two that found neither made two sessions (or two windows) of the same
-# name. The lock is a directory (mkdir is atomic); one a killed rx left is taken over after ten
-# seconds (ponytail: a slow `rex new` over ten seconds can still race; flock is not on macOS).
-lock=$cache/lock-$(printf '%s' "$session" | shasum | cut -c1-16)
-n=0
-until mkdir "$lock" 2>/dev/null; do
-  n=$((n + 1))
-  [ "$n" -le 100 ] || { rmdir "$lock" 2>/dev/null; n=0; }
-  sleep 0.1
-done
-missing=
-if ! rex ls --json 2>/dev/null | jq -e --arg s "$session" '.sessions[] | select(.label == $s or .session_id == $s)' >/dev/null 2>&1; then
-  rex new "$session" --window rip-jobs -- sh -c "$keeper" >/dev/null 2>&1 || missing="Rex has no session $session"
-elif ! rex window ls -s "$session" --json 2>/dev/null | jq -e 'any(.windows[]; .label == "rip-jobs")' >/dev/null 2>&1; then
-  rex window new -s "$session" rip-jobs --focus=false -- sh -c "$keeper" >/dev/null 2>&1 || missing="Rex has no window rip-jobs"
-fi
-# The id of the session is the one name used from here on (a label can be shared by two sessions, an
-# id cannot).
-sid=$(rex ls --json 2>/dev/null | jq -r --arg s "$session" 'first(.sessions[] | select(.label == $s or .session_id == $s)) | .session_id // empty' 2>/dev/null)
-rmdir "$lock" 2>/dev/null
-[ -z "$missing" ] || run_here "$missing"
-session=${sid:-$session}
+# A lock is a directory (mkdir is atomic); one a killed rx left is taken over after ten seconds
+# (ponytail: a slow `rex` over ten seconds can still race; flock is not on macOS).
+lock_take() {
+  n=0
+  until mkdir "$lock" 2>/dev/null; do
+    n=$((n + 1))
+    [ "$n" -le 100 ] || { rmdir "$lock" 2>/dev/null; n=0; }
+    sleep 0.1
+  done
+}
+lock_free() { rmdir "$lock" 2>/dev/null; }
 
-# What runs in the window: the command (its stdin is /dev/null except for --bg), then the window
+# Where the job goes. A SPLIT beside the block of the rip TUI the user works in (`cblock`), when that
+# block is in a window and wide enough: `ssid` is its session. Else (no TUI block: headless, remote;
+# a narrow one: a phone; or RX_SESSION named a session) a window in the session `rip-jobs`.
+# ponytail: 100 columns, so that the TUI keeps 60 beside a split of 40 %.
+ssid=
+if [ -n "$cblock" ] && [ -z "${RX_SESSION:-}" ]; then
+  ssid=$(rex block inspect "$cblock" --json 2>/dev/null | jq -r 'select(.block.placement == "placed") | .session_id // empty' 2>/dev/null)
+  cols=$(rex block call -b "$cblock" size 2>/dev/null | jq -r '.columns // 0' 2>/dev/null)
+  [ "${cols:-0}" -ge 100 ] 2>/dev/null || ssid=
+fi
+
+if [ -z "$ssid" ]; then
+  # The session, and in it the window `rip-jobs` (it keeps the session alive between jobs). One rx at
+  # a time looks and makes: two that found neither made two sessions (or two windows) of the same name.
+  lock=$cache/lock-$(printf '%s' "$session" | shasum | cut -c1-16)
+  lock_take
+  missing=
+  if ! rex ls --json 2>/dev/null | jq -e --arg s "$session" '.sessions[] | select(.label == $s or .session_id == $s)' >/dev/null 2>&1; then
+    rex new "$session" --window rip-jobs -- sh -c "$keeper" >/dev/null 2>&1 || missing="Rex has no session $session"
+  elif ! rex window ls -s "$session" --json 2>/dev/null | jq -e 'any(.windows[]; .label == "rip-jobs")' >/dev/null 2>&1; then
+    rex window new -s "$session" rip-jobs --focus=false -- sh -c "$keeper" >/dev/null 2>&1 || missing="Rex has no window rip-jobs"
+  fi
+  # The id of the session is the one name used from here on (a label can be shared by two sessions, an
+  # id cannot).
+  sid=$(rex ls --json 2>/dev/null | jq -r --arg s "$session" 'first(.sessions[] | select(.label == $s or .session_id == $s)) | .session_id // empty' 2>/dev/null)
+  lock_free
+  [ -z "$missing" ] || run_here "$missing"
+  session=${sid:-$session}
+  where="Rex window"
+else
+  session=$ssid
+  where="Rex split"
+fi
+
+# What runs in the block: the command (its stdin is /dev/null except for --bg), then the block
 # reads its own screen, scrollback and all, into the log. When the rx that waits for it is not
-# there any more (--bg; it gave up after RX_MAX_WAIT; it was killed) the window finishes the job
-# itself: the real `E`, `P` and closing. Else rx does, after `rex wait`.
-# Arguments: STATE APP LOG JOBS ID RXPID CAP STDIN NOPAGER COMMAND.
-wrapper=$osc_def'; log=$3 jobs=$4 id=$5 rxpid=$6 cap=$7 in=$8 np=$9; shift 9
+# there any more (--bg; it gave up after RX_MAX_WAIT; it was killed) the block finishes the job
+# itself: the real `E`, and (unless it is a server in a split, which stays until `rx --stop`) `P`
+# and closing. Else rx does, after `rex wait`.
+# Arguments: STATE APP LOG JOBS ID RXPID CAP STDIN NOPAGER KEEP COMMAND.
+wrapper=$osc_def'; log=$3 jobs=$4 id=$5 rxpid=$6 cap=$7 in=$8 np=$9; keep=${10}; shift 10
 printf "\033[2m$ %s\033[0m\n" "$(printf "%s" "$*" | head -n 1)"
 if [ "$in" = null ]; then env $np sh -c "$*" </dev/null; else env $np sh -c "$*"; fi
 rc=$?
 rex capture -b "$REX_BLOCK" --trim --unwrap 2>/dev/null | tail -n +2 | tail -c "$cap" > "$log"
 if [ -z "$rxpid" ] || ! kill -0 "$rxpid" 2>/dev/null; then
-  [ -z "$id" ] || printf "E\t%s\t%s\t%s\nP\t%s\n" "$id" "$(date +%s)" "$rc" "$id" >> "$jobs"
-  rex block close "$REX_BLOCK" >/dev/null 2>&1
+  if [ "$keep" = 1 ]; then
+    [ -z "$id" ] || printf "E\t%s\t%s\t%s\n" "$id" "$(date +%s)" "$rc" >> "$jobs"
+  else
+    [ -z "$id" ] || printf "E\t%s\t%s\t%s\nP\t%s\n" "$id" "$(date +%s)" "$rc" "$id" >> "$jobs"
+    rex block close "$REX_BLOCK" >/dev/null 2>&1
+  fi
 fi
 exit "$rc"'
-# The window's name: what runs and for which thread.
+# The name of the block: what runs and for which thread.
 name() { if [ -n "$title" ]; then printf '%s · %s' "$(short "$(flat "$1")" 30)" "$(short "$(flat "$title")" 30)"; else short "$(flat "$1")" 40; fi; }
 rename() { w=$(printf '%s' "$1" | jq -r '.window_id // empty'); [ -z "$w" ] || rex window rename -s "$session" "$w" "$2" >/dev/null 2>&1; }
 
 if [ -n "$bg" ]; then
+  id=bg.$$.$(date +%s) rxpid= stdin=tty
   label=$(name "$bg")
-  json=$(rex run -s "$session" -c "$PWD" --keep-open --focus=false --label "$label" --json -- \
-    sh -c "$wrapper" rx working "$app" "$out/bg.$$.$(date +%s).log" "" "" "" "$cap" tty "$nopager" "$cmdline" 2>/dev/null)
-  rename "$json" "$label"
-  printf '%s' "$json" | jq -r '.block_ids[0] // empty'
-  exit
+else
+  id=$$.$(date +%s) rxpid=$$ stdin=null
+  label=$(name "$cmdline")
 fi
-
-id=$$.$(date +%s)
 log=$out/$id.log
-label=$(name "$cmdline")
-json=$(rex run -s "$session" -c "$PWD" --keep-open --focus=false --label "$label" --json -- \
-  sh -c "$wrapper" rx working "$app" "$log" "$jobs" "$id" "$$" "$cap" null "$nopager" "$cmdline" 2>/dev/null)
+# A server in a split stays there, also after its command ended, until the agent stops it.
+keep=0
+if [ -n "$ssid" ] && { [ -n "$bg" ] || server "$cmdline"; }; then keep=1; fi
+spawn() {
+  rex run "$@" -c "$PWD" --keep-open --focus=false --label "$label" --json -- \
+    sh -c "$wrapper" rx working "$app" "$log" "$jobs" "$id" "$rxpid" "$cap" "$stdin" "$nopager" "$keep" "$cmdline" 2>/dev/null
+}
+if [ -n "$ssid" ]; then
+  # One split per thread: the new block goes on the right of the TUI, or below the newest block of
+  # this thread's split that is still open (what an earlier rx of the thread started). One rx at a
+  # time looks, makes and records, so two started together share the split.
+  # ponytail: every block below halves the one above it; the user resizes.
+  lock=$cache/lock-$(printf '%s' "$cblock" | shasum | cut -c1-16)
+  lock_take
+  anchor=$cblock dir=right ratio=40
+  open=$(THREAD=$thread SES=$ssid awk -F'\t' '
+    $1 == "S" { n++; id[n] = $2; ses[n] = $5; blk[n] = $6; th[n] = $8 }
+    $1 == "P" { closed[$2] = 1 }
+    END { for (i = n; i >= 1; i--)
+      if (blk[i] != "" && !(id[i] in closed) && ses[i] == ENVIRON["SES"] && th[i] == ENVIRON["THREAD"]) print blk[i] }' "$jobs" 2>/dev/null | head -n 5)
+  for b in $open; do
+    if rex block inspect "$b" --json 2>/dev/null | jq -e '.block.placement == "placed"' >/dev/null 2>&1; then
+      anchor=$b dir=below ratio=50
+      break
+    fi
+  done
+  json=$(spawn -s "$ssid" -b "$anchor" --split "$dir" --ratio "$ratio")
+else
+  json=$(spawn -s "$session")
+fi
 block=$(printf '%s' "$json" | jq -r '.block_ids[0] // empty')
-[ -n "$block" ] || run_here "rex run failed"
-rename "$json" "$label"
+if [ -z "$block" ]; then
+  [ -z "$ssid" ] || lock_free
+  [ -z "$bg" ] || { echo "rx: Rex made no block for it" >&2; exit 1; }
+  run_here "rex run failed"
+fi
+[ -n "$ssid" ] || rename "$json" "$label"
 printf 'S\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$id" "$(date +%s)" "$$" "$session" "$block" "$call" \
   "$thread" "$(flat "$PWD")" "$(flat "$label")" "$(flat "$cmdline")" >> "$jobs"
+[ -z "$ssid" ] || lock_free
+
+if [ -n "$bg" ]; then
+  printf '%s\n' "$block"
+  echo "rx: running in its $where; stop it with: $0 --stop $block" >&2
+  exit 0
+fi
 # The wait is bounded by $RX_MAX_WAIT seconds (default 600, 0 = no limit): `rex wait --for` fails
 # with "wait timed out" on stderr. Then rx prints what the pane shows so far, says the command still
-# runs there, leaves the window alone (it closes itself when the command ends) and exits 124.
+# runs there, leaves the block alone and exits 124.
 max=${RX_MAX_WAIT:-600} limit=
 [ "$max" -gt 0 ] 2>/dev/null && limit="--for ${max}s"
 # shellcheck disable=SC2086 # $limit is a flag and its value, or nothing
@@ -223,11 +323,14 @@ printf 'E\t%s\t%s\t%s\n' "$id" "$(date +%s)" "$rc" >> "$jobs"
 if [ -n "$timedout" ]; then
   # The pane's first line is the command; rex gives stdout and stderr as one stream.
   rex capture -s "$session" -b "$block" --trim --unwrap | tail -n +2
-  echo "rx: still running in its Rex window after ${max}s (RX_MAX_WAIT), not waiting any longer" >&2
+  echo "rx: still running in its $where after ${max}s (RX_MAX_WAIT), not waiting any longer; stop it with: $0 --stop $block" >&2
   exit "$rc"
 fi
-# The window left its screen in the log before it ended (else read it now); then it goes.
+# The block left its screen in the log before it ended (else read it now). Then it goes, but a
+# server in a split stays for the user to read until the agent stops it.
 if [ -s "$log" ]; then cat "$log"; else rex capture -s "$session" -b "$block" --trim --unwrap | tail -n +2 | tee "$log"; fi
-rex block close -s "$session" "$block" >/dev/null 2>&1
-printf 'P\t%s\n' "$id" >> "$jobs"
+if [ "$keep" != 1 ]; then
+  rex block close -s "$session" "$block" >/dev/null 2>&1
+  printf 'P\t%s\n' "$id" >> "$jobs"
+fi
 exit "$rc"

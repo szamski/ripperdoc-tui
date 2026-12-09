@@ -28,16 +28,17 @@ done
 const FAKE_OSASCRIPT: &str =
     "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/osascript.log\"\n";
 
-/// Logs its arguments; `ls --json` lists the session `rip-jobs` (and `window ls` the watch window)
-/// once `new` (or `window new`) was run.
+/// Logs its arguments. `ls --json` lists the sessions of `rex.sessions` (default: one of the user's,
+/// `work`); `block ls` the blocks of `rex.blocks` (default none); `api call ... session.new_block`
+/// puts a detached watch in them, `session.create` answers with a session id.
 const FAKE_REX: &str = r#"#!/bin/sh
 d=$(dirname "$0")
 printf '%s\n' "$*" >> "$d/rex.log"
 case "$*" in
-  *" ls --json"*) if [ -f "$d/rex.session" ]; then echo '{"sessions":[{"label":"rip-jobs","session_id":"session:1"}]}'; else echo '{"sessions":[]}'; fi ;;
-  *" window ls "*) if [ -f "$d/rex.window" ]; then echo '{"windows":[{"label":"rip · attention"}]}'; else echo '{"windows":[{"label":"rip-jobs"}]}'; fi ;;
-  *" window new "*) touch "$d/rex.window" ;;
-  *" new "*) touch "$d/rex.session" "$d/rex.window" ;;
+  *" ls --json"*) if [ -f "$d/rex.sessions" ]; then cat "$d/rex.sessions"; else echo '{"sessions":[{"label":"work","session_id":"session:1"}]}'; fi ;;
+  *" block ls "*) if [ -f "$d/rex.blocks" ]; then cat "$d/rex.blocks"; else echo '{"blocks":[]}'; fi ;;
+  *" session.create "*) echo '{"session_id":"session:9"}' ;;
+  *" session.new_block "*) echo '{"blocks":[{"block_id":"block:w","label":"rip · attention","placement":"detached"}]}' > "$d/rex.blocks"; echo '{"block_id":"block:w"}' ;;
 esac
 "#;
 
@@ -293,24 +294,51 @@ fn rex_log(home: &Path) -> String {
     std::fs::read_to_string(home.join("bin/rex.log")).unwrap_or_default()
 }
 
+/// The calls of `session.new_block` in the log, as JSON.
+fn new_blocks(home: &Path) -> Vec<Value> {
+    rex_log(home)
+        .lines()
+        .filter(|l| l.contains("session.new_block"))
+        .map(|l| serde_json::from_str(l.split("session.new_block ").nth(1).unwrap()).unwrap())
+        .collect()
+}
+
 #[test]
-fn with_rex_running_ripd_says_nothing_itself_and_keeps_one_watch_in_rex() {
+fn with_rex_running_ripd_says_nothing_itself_and_keeps_one_hidden_watch_in_rex() {
     let root = dir("notify-rex");
     let home = root.join("home");
     let _d = start_daemon(&home, "", true, true);
-    // At start: the hidden `rip watch` gets its session, once.
-    until("the watch session", || {
-        rex_log(&home).contains(" new ").then_some(())
+    // At start: the hidden `rip watch` is a block in a session of the user, in no window.
+    until("the watch block", || {
+        rex_log(&home).contains("session.new_block").then_some(())
     });
-    let new = rex_log(&home)
+    let rexlog = rex_log(&home);
+    let first = rexlog
         .lines()
-        .find(|l| l.contains(" new "))
-        .unwrap()
-        .to_string();
+        .find(|l| l.contains("session.new_block"))
+        .unwrap();
     assert!(
-        new.contains("new rip-jobs --window rip · attention --shell none --env RIPPERDOC_HOME -- ")
-            && new.ends_with("rip watch --all-hosts"),
-        "{new}"
+        first.contains("api call -s session:1 session.new_block "),
+        "{first}"
+    );
+    let args = &new_blocks(&home)[0];
+    assert_eq!(args["label"], "rip · attention");
+    assert_eq!(args["flavor"], "com.superlogical.terminal.shell");
+    assert_eq!(args["options"]["shell"], "none");
+    assert_eq!(args["options"]["exit"]["quick_exit_threshold_ms"], 0);
+    let cmd = args["options"]["command"].as_array().unwrap();
+    assert!(cmd[0].as_str().unwrap().ends_with("rip"), "{cmd:?}");
+    assert_eq!((&cmd[1], &cmd[2]), (&json!("watch"), &json!("--all-hosts")));
+    assert!(
+        args["options"]["env"]["RIPPERDOC_HOME"].is_string(),
+        "{args}"
+    );
+    // Nothing visible: no window, no session of its own.
+    assert!(
+        !rexlog.contains(" window new ")
+            && !rexlog.contains(" new rip-jobs")
+            && !rexlog.contains("session.create"),
+        "{rexlog}"
     );
     // A background thread waits and ends its turn: Rex is told by that watch, not by ripd.
     let id = create(&home, &root.join("proj"));
@@ -324,30 +352,59 @@ fn with_rex_running_ripd_says_nothing_itself_and_keeps_one_watch_in_rex() {
     until("idle", || (state(&home, &id) == "idle").then_some(()));
     std::thread::sleep(Duration::from_millis(600));
     assert_eq!(log(&home), "", "no osascript while Rex runs");
-    // The session exists, so asking again starts no second watch.
-    let news = |h: &Path| rex_log(h).lines().filter(|l| l.contains(" new ")).count();
-    assert_eq!(news(&home), 1, "{}", rex_log(&home));
+    // The block exists, so asking again starts no second watch.
+    assert_eq!(new_blocks(&home).len(), 1, "{}", rex_log(&home));
 }
 
 #[test]
-fn the_watch_joins_the_session_rx_made_as_a_window_of_its_own() {
-    let root = dir("notify-window");
+fn without_a_session_the_watch_gets_an_empty_one_and_an_old_watch_window_is_taken_out_of_its_window()
+ {
+    // Rex has no session at all: one is made for the watch (a block cannot hang in nothing).
+    let root = dir("notify-nosession");
     let home = root.join("home");
-    // `rx` made `rip-jobs` first: the watch is a window in it, not a session.
     std::fs::create_dir_all(home.join("bin")).unwrap();
-    std::fs::write(home.join("bin/rex.session"), "").unwrap();
+    std::fs::write(home.join("bin/rex.sessions"), r#"{"sessions":[]}"#).unwrap();
     let _d = start_daemon(&home, "", true, true);
-    until("the watch window", || {
-        rex_log(&home).contains(" window new ").then_some(())
+    until("the watch block", || {
+        rex_log(&home).contains("session.new_block").then_some(())
     });
     let log = rex_log(&home);
-    let line = log.lines().find(|l| l.contains(" window new ")).unwrap();
     assert!(
-        line.contains("window new -s session:1 rip · attention --focus=false --shell none --env RIPPERDOC_HOME -- ")
-            && line.ends_with("rip watch --all-hosts"),
-        "{line}"
+        log.contains("session.create {\"label\":\"rip-jobs\"}"),
+        "{log}"
     );
-    assert!(!log.lines().any(|l| l.contains(" new rip-jobs")), "{log}");
+    assert!(
+        log.contains("api call -s session:9 session.new_block "),
+        "{log}"
+    );
+
+    // An earlier ripd left the watch in a window of `rip-jobs` (which comes after the user's own
+    // sessions): it is detached there and keeps running, not started a second time.
+    let root = dir("notify-oldwatch");
+    let home = root.join("home");
+    std::fs::create_dir_all(home.join("bin")).unwrap();
+    std::fs::write(
+        home.join("bin/rex.sessions"),
+        r#"{"sessions":[{"label":"rip-jobs","session_id":"session:j"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("bin/rex.blocks"),
+        r#"{"blocks":[{"block_id":"block:old","label":"rip · attention","placement":"placed"}]}"#,
+    )
+    .unwrap();
+    let _d = start_daemon(&home, "", true, true);
+    until("the old watch detached", || {
+        rex_log(&home)
+            .contains("session.detach_block")
+            .then_some(())
+    });
+    let log = rex_log(&home);
+    assert!(
+        log.contains("api call -s session:j session.detach_block {\"block_id\":\"block:old\"}"),
+        "{log}"
+    );
+    assert!(!log.contains("session.new_block"), "{log}");
 }
 
 #[test]

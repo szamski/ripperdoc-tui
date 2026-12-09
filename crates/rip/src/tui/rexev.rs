@@ -1,5 +1,5 @@
-//! The events of the Rex session the jobs live in, `rip-jobs` (`rex events --json -s SESSION`; the
-//! session of the TUI itself says nothing of them): one process for the whole TUI, read by one
+//! The events of the Rex session the jobs live in, the user's own for a split beside the TUI,
+//! `rip-jobs` for a window there (`rex events --json -s SESSION`): one process for the whole TUI, read by one
 //! thread (`jobs`), killed when the TUI lets go of it. What Rex says (observed, Rex 2026-12): a
 //! block appearing (`block_created`), its program ending (`block_event` / `child_exited` with the
 //! exit code), the block closing (`block_closed`), what it listens on (`block_event` /

@@ -280,7 +280,15 @@ impl App {
 
         // The drawer takes a second or so (several `rex` calls): not on the UI thread.
         let block = block.to_string();
-        self.drawer_do(&block, Put::Pane { label, cmd, cwd });
+        self.drawer_do(
+            &block,
+            Put::Pane {
+                label,
+                cmd,
+                cwd,
+                job: None,
+            },
+        );
     }
 
     /// The same thing in the TUI, and the reason in one line.
