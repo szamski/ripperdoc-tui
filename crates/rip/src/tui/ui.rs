@@ -1992,11 +1992,11 @@ impl App {
         f.render_widget(foot_hints(&keyed, w), foot);
     }
 
-    /// The resume picker: a bordered dialog (pad 2) with a search row and the count at its right, a
-    /// dashed rule under each project's path, and the threads under it: the picked one over four
-    /// rows (title and age, `agent / branch / state`, the last prompt and the last reply, the
-    /// last two where the transcript is known here), the others over two and a gap. On a narrow
-    /// screen two rows for the picked one and one for the others.
+    /// The resume picker: a bordered dialog (pad 2) with a search row and the count at its right and
+    /// one flat list of threads, newest first: the picked one over four rows (title and age,
+    /// `project / agent / branch / state` with `@host` for another machine, the last prompt and the
+    /// last reply, the last two where the transcript is known here), the others over two and a gap.
+    /// On a narrow screen two rows for the picked one and one for the others.
     fn draw_picker(&self, f: &mut Frame, p: &Picker, head: Rect, body: Rect) {
         let rows = self.picked_in(p);
         let hidden = self
@@ -2015,14 +2015,14 @@ impl App {
                 n,
             ],
         };
-        // The card is as tall as its list (a project title, then the threads), not as the screen.
+        // The card is as tall as its list, not as the screen.
         let m = margin(head.width);
         let dw = head.width.saturating_sub(2 * m);
         let fw = dw.saturating_sub(2) as usize;
         let pad = layout::FRAME_PAD as usize;
         let w = fw.saturating_sub(2 * pad);
         let sel = p.sel.min(rows.len().saturating_sub(1));
-        // Blocks of lines: a project header, or a thread (what its click is, its lines).
+        // Blocks of lines: a thread (what its click is, its lines).
         let tall = w >= 56;
         // The rows span the frame (the highlight reaches both edges); their text keeps the padding.
         let padded = |l: Line<'static>| {
@@ -2034,17 +2034,11 @@ impl App {
             spans.push(Span::raw(" ".repeat(fw.saturating_sub(used))));
             Line::from(spans).style(style)
         };
-        let mut blocks: Vec<(Option<usize>, Vec<Line>)> = vec![];
+        let mut blocks: Vec<(usize, Vec<Line>)> = vec![];
         for (i, t) in rows.iter().enumerate() {
-            let group = |o: &Thread| (self.host_of(&o.id), o.project.clone());
-            if i == 0 || group(rows[i - 1]) != group(t) {
-                let n = rows.iter().filter(|o| group(o) == group(t)).count();
-                let host = self.host_of(&t.id).map(|i| self.peers[i].name.as_str());
-                blocks.push((None, vec![padded(project_row(&t.project, host, n, w))]));
-            }
             blocks.push((
-                Some(i),
-                self.picker_item(t, i == sel, w, (tall, head.width >= 60))
+                i,
+                self.picker_item(t, i == sel, w, tall)
                     .into_iter()
                     .map(&padded)
                     .collect(),
@@ -2104,10 +2098,7 @@ impl App {
         }
         let h = list_a.height as usize;
         let list_full = Rect::new(frame.x, list_a.y, frame.width, list_a.height);
-        let on = blocks
-            .iter()
-            .position(|(i, _)| *i == Some(sel))
-            .unwrap_or(0);
+        let on = sel;
         let (mut top, mut used) = (on, blocks[on].1.len());
         while top > 0 && used + blocks[top - 1].1.len() <= h {
             top -= 1;
@@ -2118,11 +2109,9 @@ impl App {
             if lines.len() >= h {
                 break;
             }
-            if let Some(i) = i {
-                let at = list_a.y + lines.len() as u16;
-                let n = l.len().min(h - lines.len()) as u16;
-                self.hit(Rect::new(list_full.x, at, list_full.width, n), Hit::Pick(i));
-            }
+            let at = list_a.y + lines.len() as u16;
+            let n = l.len().min(h - lines.len()) as u16;
+            self.hit(Rect::new(list_full.x, at, list_full.width, n), Hit::Pick(i));
             lines.extend(l);
         }
         lines.truncate(h);
@@ -2140,13 +2129,7 @@ impl App {
     }
 
     /// One thread of the picker: see `draw_picker`.
-    fn picker_item(
-        &self,
-        t: &Thread,
-        on: bool,
-        w: usize,
-        (tall, wide): (bool, bool),
-    ) -> Vec<Line<'static>> {
+    fn picker_item(&self, t: &Thread, on: bool, w: usize, tall: bool) -> Vec<Line<'static>> {
         let (state, glyph, color) = state_style(t.state);
         let glyph = if t.state == State::Running {
             self.spinner().to_string()
@@ -2160,10 +2143,6 @@ impl App {
             (Role::Worker { .. }, _) => "  W ",
         };
         let (badge, off) = (self.badge(&t.id), self.offline(&t.id));
-        // `@mini` after the title of a saved host's thread, when the row is wide enough for it.
-        let at = badge
-            .filter(|_| wide && self.host_of(&t.id).is_some())
-            .map_or(String::new(), |h| format!(" @{h}"));
         let age = self.last_active(t).map_or(String::new(), age);
         let lead = if on {
             format!("{} ", icon(Icon::Select))
@@ -2172,7 +2151,7 @@ impl App {
         };
         // Title, then the age flush right.
         let head = format!("{lead}{role}");
-        let room = w.saturating_sub(head.width() + 2 + age.width() + 1 + at.width());
+        let room = w.saturating_sub(head.width() + 2 + age.width() + 1);
         let title = clip(&self.label(t), room);
         let pad = " ".repeat(room.saturating_sub(title.width()) + 1);
         let mut out = vec![Line::from(vec![
@@ -2196,7 +2175,6 @@ impl App {
                     _ => th::TEXT.fg(),
                 },
             ),
-            Span::styled(at, th::DIM.fg()),
             Span::raw(pad),
             Span::styled(age, th::MUTED.fg()),
         ])];
@@ -2207,7 +2185,10 @@ impl App {
                 Span::styled(clip(&text, w.saturating_sub(indent.width() + 1)), st),
             ])
         };
-        let mut meta = vec![provider_name(&t.provider)];
+        let mut meta = vec![
+            crate::activity::folder(&t.project).to_string(),
+            provider_name(&t.provider),
+        ];
         if let Some(wt) = &t.worktree {
             meta.push(wt.branch.clone());
         }
@@ -2225,8 +2206,18 @@ impl App {
             meta.push("offline".into());
         }
         if on || tall {
-            let host = badge.map_or(String::new(), |h| format!(" · {h}"));
-            out.push(plain(format!("{}{host}", meta.join(" / ")), th::MUTED.fg()));
+            // The machine, once there is more than one: `@mini` stands out from `local`.
+            let (at, st) = match (badge, self.host_of(&t.id)) {
+                (Some(h), Some(_)) => (format!(" · @{h}"), th::ACCENT.fg()),
+                (Some(h), None) => (format!(" · {h}"), th::MUTED.fg()),
+                _ => (String::new(), th::MUTED.fg()),
+            };
+            let room = w.saturating_sub(indent.width() + 1 + at.width());
+            out.push(Line::from(vec![
+                Span::raw(indent.clone()),
+                Span::styled(clip(&meta.join(" / "), room), th::MUTED.fg()),
+                Span::styled(at, st),
+            ]));
         }
         if on && tall {
             if let Some(p) = self.last_text(&t.id, EventKind::UserMsg) {
@@ -2403,25 +2394,6 @@ fn spread<'a>(mut left: Vec<Span<'a>>, right: Vec<Span<'a>>, w: usize) -> Line<'
     left.push(Span::raw(" ".repeat(w.saturating_sub(l + r).max(1))));
     left.extend(right);
     Line::from(left)
-}
-
-/// The header row of a project in the resume list: its path, how many threads follow, and a
-/// dashed rule to the edge.
-fn project_row(project: &str, host: Option<&str>, n: usize, w: usize) -> Line<'static> {
-    let count = format!(" ({n}){}", host.map_or(String::new(), |h| format!(" @{h}")));
-    let path = short_path(
-        project.trim_end_matches('/'),
-        w.saturating_sub(count.width() + 6),
-    );
-    let used = path.width() + count.width() + 1;
-    Line::from(vec![
-        Span::styled(path, th::MUTED.fg().bold()),
-        Span::styled(count, th::MUTED.fg()),
-        Span::styled(
-            format!(" {}", "┄".repeat(w.saturating_sub(used))),
-            th::BORDER.fg(),
-        ),
-    ])
 }
 
 pub(super) fn bar(title: &str, right: &str, w: usize) -> Line<'static> {

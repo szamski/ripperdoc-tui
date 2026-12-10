@@ -122,7 +122,7 @@ The letter shortcuts are `Ctrl+Shift+letter`, not `Alt+letter`: with Option (Alt
 
 ### Thread picker
 
-`Ctrl+r` opens it. Type to filter; threads are grouped by project. The card is as tall as its list (one line says so when there is none).
+`Ctrl+r` opens it. Type to filter; the threads are one flat list, newest first, each row naming its project. The card is as tall as its list (one line says so when there is none).
 
 | Key | What it does |
 | --- | --- |

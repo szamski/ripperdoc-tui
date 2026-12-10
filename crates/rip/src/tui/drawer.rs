@@ -171,6 +171,32 @@ pub fn put(rex: &dyn Rex, client: &str, p: &Put) -> Result<Option<String>, Strin
     }
 }
 
+/// A TUI alone in its Rex session names the session and its window after the project folder (Rex's
+/// own names are random: `tidal-spire`, `Window ca66d233`). `client` is the TUI's block. Any other
+/// block in the session, a detached one too, is the user's own arrangement and nothing is renamed.
+/// Each call is bounded by `--timeout`; the caller runs this off the UI thread and ignores the error.
+pub fn name_session(rex: &dyn Rex, client: &str, cwd: &str) -> Result<(), String> {
+    let label = crate::activity::folder(cwd);
+    // A name that starts with `-` would be read as a flag.
+    if label.is_empty() || label.starts_with(['-', '/']) {
+        return Ok(());
+    }
+    let ask = |args: &[&str]| rex.rex(&[&["--timeout", "3s"], args].concat());
+    let v: Value = serde_json::from_str(&ask(&["block", "ls", "-s", client, "--json"])?)
+        .map_err(|e| format!("rex block ls: {e}"))?;
+    let [only] = v["blocks"].as_array().map_or(&[][..], Vec::as_slice) else {
+        return Ok(());
+    };
+    if only["block_id"] != client {
+        return Ok(());
+    }
+    ask(&["session", "rename", client, label])?;
+    if let Some(w) = only["window_id"].as_str() {
+        ask(&["window", "rename", "-s", client, w, label])?;
+    }
+    Ok(())
+}
+
 /// The text of a job's block as it is on screen now: its last `n` non-empty lines after the first
 /// (the command `rx` printed).
 pub fn tail(rex: &dyn Rex, session: &str, block: &str, n: usize) -> Result<Vec<String>, String> {
@@ -259,6 +285,52 @@ pub(super) mod fake {
             ws.retain(|(_, bs)| !bs.is_empty());
             got
         }
+    }
+
+    /// A Rex session with `blocks` (the first is the TUI's) that records what it is asked.
+    struct Session {
+        blocks: Vec<&'static str>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl Rex for Session {
+        fn rex(&self, args: &[&str]) -> Result<String, String> {
+            // `--timeout 3s` leads every call.
+            assert_eq!(args[..2], ["--timeout", "3s"]);
+            self.calls.lock().unwrap().push(args[2..].join(" "));
+            match args[2..] {
+                ["block", "ls", ..] => Ok(json!({"blocks": self.blocks.iter()
+                    .map(|b| json!({"block_id": b, "window_id": "window:w1"})).collect::<Vec<_>>()})
+                .to_string()),
+                _ => Ok(String::new()),
+            }
+        }
+    }
+
+    #[test]
+    fn a_tui_alone_in_its_session_names_session_and_window_after_the_folder() {
+        let run = |blocks: Vec<&'static str>, cwd: &str| {
+            let s = Session {
+                blocks,
+                calls: Mutex::new(vec![]),
+            };
+            name_session(&s, "block:me", cwd).unwrap();
+            s.calls.into_inner().unwrap()
+        };
+        assert_eq!(
+            run(vec!["block:me"], "/w/ripperdoc/"),
+            [
+                "block ls -s block:me --json",
+                "session rename block:me ripperdoc",
+                "window rename -s block:me window:w1 ripperdoc",
+            ]
+        );
+        // Another block (a split, a detached one) or another TUI's block: the user's, not ours.
+        assert_eq!(run(vec!["block:me", "block:x"], "/w/a").len(), 1);
+        assert_eq!(run(vec!["block:other"], "/w/a").len(), 1);
+        // No usable folder name: nothing is asked at all.
+        assert!(run(vec!["block:me"], "/").is_empty());
+        assert!(run(vec!["block:me"], "/w/-x").is_empty());
     }
 
     impl Rex for Fake {

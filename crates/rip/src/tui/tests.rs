@@ -2371,7 +2371,7 @@ fn the_terminal_gets_the_thread_title_agent_icon_and_what_it_does() {
     a.current = Some(id.into());
     assert_eq!(
         a.osc(),
-        "\x1b]2;fix the flaky test\x07\x1b]7501;state=working:app=claude-code:title=Zml4IHRoZSBmbGFreSB0ZXN0:msg=VGhpbmtpbmc=\x1b\\"
+        "\x1b]2;p · fix the flaky test\x07\x1b]7501;state=working:app=claude-code:title=cCDCtyBmaXggdGhlIGZsYWt5IHRlc3Q=:msg=VGhpbmtpbmc=\x1b\\"
     );
     let mut g = thread("7009aa11-1", State::Idle);
     g.provider = crate::conn::grok();
@@ -2381,7 +2381,7 @@ fn the_terminal_gets_the_thread_title_agent_icon_and_what_it_does() {
     a.phase = activity::Phase::Idle;
     assert!(
         a.osc()
-            .ends_with("state=idle:app=grok:title=Z3JvayBqb2I=\x1b\\")
+            .ends_with("state=idle:app=grok:title=cCDCtyBncm9rIGpvYg==\x1b\\")
     );
 }
 
@@ -2420,8 +2420,45 @@ fn rex_status_follows_the_turn_approval_error_and_idle() {
     assert_eq!(state_of(&mut a), "done");
     assert!(a.osc().contains("msg=VHVybiBmaW5pc2hlZA=="));
     assert_eq!(state_of(&mut a), "done");
+    // The message is the gist of what the agent said in that turn, not of an earlier one.
+    let said = |text: &str| ev(id, 2, EventKind::AgentText, json!({"text": text}));
+    a.events.insert(
+        id.into(),
+        vec![
+            ev(id, 1, EventKind::UserMsg, json!({"text": "go"})),
+            said("Fixed the flaky test. Ran 12 times."),
+        ],
+    );
+    assert!(a.osc().contains("msg=Rml4ZWQgdGhlIGZsYWt5IHRlc3Qu"));
+    a.events.insert(
+        id.into(),
+        vec![
+            said("An answer of the turn before."),
+            ev(id, 3, EventKind::UserMsg, json!({"text": "again"})),
+        ],
+    );
+    assert!(a.osc().contains("msg=VHVybiBmaW5pc2hlZA=="));
     a.key(key(KeyCode::Char('x')));
     assert_eq!(state_of(&mut a), "idle");
+    // A question is told as it is asked, without a lead.
+    a.upsert(thread(id, State::AwaitingApproval));
+    a.events.insert(
+        id.into(),
+        vec![ev(
+            id,
+            1,
+            EventKind::ApprovalRequest,
+            json!({"request_id": "r2", "questions": [{"question": "Which format?"}]}),
+        )],
+    );
+    let o = a.osc();
+    assert!(
+        o.contains("kind=question:") && o.contains("msg=V2hpY2ggZm9ybWF0Pw=="),
+        "{o}"
+    );
+    a.events.clear();
+    a.upsert(thread(id, State::Idle));
+    a.key(key(KeyCode::Char('x')));
     // A failed turn is an error with ripd's message; the next turn is working again.
     a.upsert(thread(id, State::Running));
     assert_eq!(state_of(&mut a), "working");

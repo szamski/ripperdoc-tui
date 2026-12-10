@@ -444,11 +444,13 @@ fn watch_tells_rex_when_a_thread_of_another_host_finishes() {
         .args(["--host", "mini", "send", &id[..8], "go"])
         .output()
         .unwrap());
-    // `done` as the thread's own record (`id=`), titled "mini: <thread>" (base64 of "mini: "
-    // opens the title), with the agent's app.
+    // `done` as the thread's own record (`id=`), titled "mini · <project> · <thread>" (base64 of
+    // "mini · r" opens the title), with the agent's app.
     wait(&out, "\x1b]7501;state=done:id=rip");
     let text = String::from_utf8_lossy(&out.lock().unwrap()).to_string();
-    assert!(text.contains(":title=bWluaTog"), "{text:?}");
+    assert!(text.contains(":title=bWluaSDCtyBy"), "{text:?}");
+    // The message is what the agent said ("hi", through `thread.result`), not "Turn finished".
+    assert!(text.contains(":msg=aGk=\x1b"), "{text:?}");
     assert!(
         !text.contains("state=blocked") && !text.contains("state=error"),
         "{text:?}"

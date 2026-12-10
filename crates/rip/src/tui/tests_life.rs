@@ -1,4 +1,4 @@
-//! The resume list of Stage 19D: threads grouped by project, archived ones a tab away, archive
+//! The resume list of Stage 19D: one flat list that names each thread's project, archived ones a tab away, archive
 //! and delete from the keyboard, and the mark of a thread an agent made.
 
 use super::*;
@@ -108,7 +108,7 @@ fn four(a: &mut App) {
 }
 
 #[test]
-fn the_picker_groups_threads_under_their_project_and_hides_the_archived() {
+fn the_picker_is_one_flat_list_that_names_each_threads_project_and_hides_the_archived() {
     let (mut a, _l) = app();
     four(&mut a);
     picker(&mut a);
@@ -118,18 +118,18 @@ fn the_picker_groups_threads_under_their_project_and_hides_the_archived() {
             text.find(s)
                 .unwrap_or_else(|| panic!("{w} cols: no {s:?}\n{text}"))
         };
-        // alpha's threads (second one created after beta's) follow alpha's header; beta's follows.
-        let order = [
-            "alpha (2)",
-            "alpha one",
-            "alpha two",
-            "beta (1)",
-            "beta one",
-        ];
+        // The order of the list (no updates here: the order they came in), not alpha's then beta's.
+        let order = ["alpha one", "beta one", "alpha two"];
         assert!(
             order.windows(2).all(|p| at(p[0]) < at(p[1])),
             "{w} cols:\n{text}"
         );
+        // No project header rows; the selected row's meta line names the project.
+        assert!(
+            !text.contains("alpha (") && !text.contains("┄"),
+            "{w} cols:\n{text}"
+        );
+        assert!(text.contains("alpha / claude / idle"), "{w} cols:\n{text}");
         assert!(!text.contains("beta old"), "{w} cols:\n{text}");
         assert!(
             text.contains("3 sessions") && text.contains("1 archived"),
@@ -147,7 +147,6 @@ fn tab_shows_the_archived_threads_and_tab_again_hides_them() {
     for w in SIZES {
         let text = render(&mut a, w, 24);
         assert!(text.contains("beta old"), "{w} cols:\n{text}");
-        assert!(text.contains("beta (2)"), "{w} cols:\n{text}");
         assert!(text.contains("archived"), "{w} cols:\n{text}");
     }
     // The filter still applies, and the selection stays on a row.

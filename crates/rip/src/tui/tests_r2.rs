@@ -134,7 +134,7 @@ fn a_refused_delete_says_why_and_the_way_out_at_45_columns() {
 }
 
 #[test]
-fn the_resume_list_has_the_newest_first_within_each_project() {
+fn the_resume_list_is_one_list_with_the_newest_thread_first() {
     let (mut a, _l) = app();
     a.upsert(thread("aaaa0001-1", "/w/alpha", "alpha old", 100));
     a.upsert(thread("bbbb0001-1", "/w/beta", "beta mid", 200));
@@ -146,12 +146,12 @@ fn the_resume_list_has_the_newest_first_within_each_project() {
         .iter()
         .map(|t| t.title.as_deref().unwrap())
         .collect();
-    // The project of the newest thread leads; inside a project the newest thread does.
-    assert_eq!(order, ["alpha new", "alpha old", "beta mid", "beta oldest"]);
+    // Not grouped by project: only the time orders it.
+    assert_eq!(order, ["alpha new", "beta mid", "alpha old", "beta oldest"]);
     a.overlay = Some(Overlay::Picker(p));
     let text = render(&mut a, 45, 24);
     let at = |s: &str| text.find(s).unwrap_or_else(|| panic!("no {s:?}\n{text}"));
-    assert!(at("alpha new") < at("alpha old") && at("alpha old") < at("beta mid"));
+    assert!(at("alpha new") < at("beta mid") && at("beta mid") < at("alpha old"));
     // The cursor starts on the first row: the newest thread.
     assert!(matches!(&a.overlay, Some(Overlay::Picker(p)) if p.sel == 0));
 }

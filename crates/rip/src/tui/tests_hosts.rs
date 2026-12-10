@@ -103,30 +103,24 @@ fn one_list_newest_first_with_the_host_of_each_row() {
             .unwrap_or_else(|| panic!("{n} missing in\n{wide}"))
     };
     assert!(pos("alpha new") < pos("app on mini"), "{wide}");
-    // Grouped per host: the folder of `mini` is its own group, marked with the host.
-    assert!(row(&wide, "/srv/app").contains("@mini"), "{wide}");
-    // Every row has a meta line at this width; the host is its badge, and a dim suffix follows
-    // the title of the saved host's row only.
-    assert!(row(&wide, "app on mini").contains("@mini"), "{wide}");
+    // One flat list: no project header rows, the host is not a group.
+    assert!(!wide.contains('┄'), "{wide}");
+    // Every row has a meta line at this width: project, agent, state, then the machine; only
+    // the saved host's row carries `@`.
+    assert!(wide.contains("app / claude / idle · @mini"), "{wide}");
+    assert!(!row(&wide, "app on mini").contains('@'), "{wide}");
     assert!(!row(&wide, "alpha new").contains('@'), "{wide}");
-    assert!(wide.contains("claude / idle · mini"), "{wide}");
-    assert!(wide.contains("claude / idle · local"), "{wide}");
+    assert!(wide.contains("alpha / claude / idle · local"), "{wide}");
 
-    // At 45 columns only the selected row has a meta line, and the host is in it, not after the title.
-    for _ in 0..2 {
-        press(&mut a, KeyCode::Down);
-    }
+    // At 45 columns only the selected row has a meta line, and the host is in it.
+    press(&mut a, KeyCode::Down);
     let narrow = render(&mut a, 45, 24);
     assert!(!row(&narrow, "app on mini").contains("@mini"), "{narrow}");
-    assert!(narrow.contains("claude / idle · mini"), "{narrow}");
+    assert!(narrow.contains("app / claude / idle · @mini"), "{narrow}");
     assert!(!narrow.contains("· local"), "{narrow}");
     for l in narrow.lines() {
         assert!(l.chars().count() <= 45, "{l}");
     }
-    // The suffix starts at 60 columns, whatever else the width allows.
-    let (w60, w59) = (render(&mut a, 60, 24), render(&mut a, 59, 24));
-    assert!(row(&w60, "app on mini").contains(" @mini"), "{w60}");
-    assert!(!row(&w59, "app on mini").contains("@mini"), "{w59}");
 }
 
 #[test]
@@ -189,7 +183,10 @@ fn a_host_that_goes_away_is_dimmed_and_comes_back_without_a_popup() {
     }
     a.open_picker();
     let wide = render(&mut a, 120, 30);
-    assert!(wide.contains("claude / idle / offline · mini"), "{wide}");
+    assert!(
+        wide.contains("app / claude / idle / offline · @mini"),
+        "{wide}"
+    );
     assert!(wide.contains("alpha new"), "the other host is untouched");
     // A call for its thread says so in the status line and goes nowhere.
     a.overlay = None;

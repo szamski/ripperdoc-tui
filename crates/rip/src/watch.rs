@@ -2,7 +2,8 @@
 //! when a thread needs you, ends a turn or fails, tells the terminal it runs in. In Rex that is a
 //! status record per thread (OSC 7501 with an `id`, which Rex turns into a notification per its own
 //! settings, on every client): `blocked` with `kind=permission` or `question` and what is asked
-//! (`Approve Bash: cargo test`), `done` (`Turn finished · 1m19s`), `error`, and for the coordinator
+//! (`Approve Bash: cargo test`; a question is told as it is asked), `done` (the first sentence of the
+//! last answer, `Fixed the build. · 1m19s`), `error` (its first line), and for the coordinator
 //! of an Orchestrate program `working` with `progress` of its units. A thread started by another
 //! (a spawned thread, an Orchestrate worker) is a record below its parent's (`parent/child`), so Rex
 //! shows it under it. In any other terminal a macOS notification. Deciding is pure (`phase_of`,
@@ -259,6 +260,8 @@ pub struct Board {
     threads: HashMap<String, Thread>,
     /// What each waiting thread asks (`Activity::detail`).
     asks: HashMap<String, String>,
+    /// What a thread whose turn just ended last said, until its change is told.
+    answers: HashMap<String, String>,
     /// Units done and to do of the program of each coordinator.
     units: HashMap<String, (u64, u64)>,
     /// When the turn of each running thread was first seen.
@@ -274,6 +277,11 @@ impl Board {
         }
     }
 
+    /// What a thread last said, for the change that ends its turn (it comes just before it).
+    pub fn said(&mut self, host: &str, id: &str, answer: String) {
+        self.answers.insert(key(host, id), answer);
+    }
+
     /// A thread changed (`kind`: what it meant). `home` is where a TUI marks the thread it shows.
     pub fn changed(
         &mut self,
@@ -285,6 +293,7 @@ impl Board {
         now: Instant,
     ) -> String {
         let k = key(host, &t.id);
+        let answer = self.answers.remove(&k);
         self.tree.learn(host, t);
         self.threads.insert(k.clone(), t.clone());
         if t.state != State::AwaitingApproval {
@@ -333,12 +342,26 @@ impl Board {
             .then(|| self.units.get(&k).copied())
             .flatten()
             .filter(|(_, total)| *total > 0);
+        let said =
+            |a: &str| Some(activity::gist(a)).filter(|g| !g.is_empty() && g != "(no output)");
         let msg = match phase {
-            Phase::Blocked | Phase::Asking => ask
+            Phase::Blocked => ask
                 .cloned()
                 .unwrap_or_else(|| "Needs your approval or answer".into()),
-            Phase::Done => after("Turn finished"),
-            Phase::Error => after("Turn failed"),
+            Phase::Asking => ask.map_or("Needs your approval or answer".into(), |a| {
+                a.strip_prefix("Question: ").unwrap_or(a).into()
+            }),
+            Phase::Done => after(
+                &answer
+                    .as_deref()
+                    .and_then(said)
+                    .unwrap_or("Turn finished".into()),
+            ),
+            // ripd's report of a failed turn starts with `error: `.
+            Phase::Error => answer
+                .as_deref()
+                .and_then(|a| said(a.strip_prefix("error: ")?))
+                .unwrap_or_else(|| after("Turn failed")),
             Phase::Working => units.map_or(String::new(), |(d, n)| format!("{d}/{n} units done")),
             Phase::Idle => String::new(),
         };
@@ -351,7 +374,7 @@ impl Board {
                 path: self.tree.path(host, &t.id),
                 phase,
                 app: app_id(&t.provider),
-                title: label_of(host, t),
+                title: title_of(host, t),
                 msg,
                 progress,
             },
@@ -504,6 +527,12 @@ fn label(host: &Target, t: &Thread) -> String {
     label_of(&host.label(), t)
 }
 
+/// What a record's second line says: `project · title`, `host · project · title` for another machine.
+fn title_of(host: &str, t: &Thread) -> String {
+    let host = (host != Target::Local.label()).then_some(host);
+    activity::title(host, &t.project, &crate::thread_title(t))
+}
+
 fn label_of(host: &str, t: &Thread) -> String {
     let title = crate::thread_title(t);
     if host == Target::Local.label() {
@@ -518,7 +547,8 @@ enum Msg {
     Down(String, String),
     /// The list a (re)connection starts with.
     List(Target, Vec<Thread>),
-    Changed(Target, Box<Thread>, Option<Kind>),
+    /// The last of them is what the thread last said, when its turn ended.
+    Changed(Target, Box<Thread>, Option<Kind>, Option<String>),
     /// What a thread waiting for you asks.
     Detail(Target, String, String),
     /// Units done and to do of a coordinator's program.
@@ -542,6 +572,14 @@ fn units_of(target: &Target, coordinator: &str) -> Option<(u64, u64)> {
     let n = |s: &str| counts.get(s).copied().unwrap_or(0);
     let total = counts.values().sum::<u64>() - n("abandoned");
     (total > 0).then(|| (n("done"), total))
+}
+
+/// What a thread last said (`thread.result`), for the news of its ended turn. A connection of its
+/// own, like `units_of`.
+fn answer_of(target: &Target, id: &str) -> Option<String> {
+    let mut c = Conn::attach_to(target).ok()?;
+    let v = c.call("thread.result", json!({"thread": id})).ok()?;
+    v["result"].as_str().map(String::from)
 }
 
 /// The coordinator whose program a thread belongs to.
@@ -594,8 +632,13 @@ fn follow(target: Target, tx: mpsc::Sender<Msg>) {
                             {
                                 let change = tracker.update(&t);
                                 let program = coordinator_of(&t).map(String::from);
+                                let said = change
+                                    .filter(|k| {
+                                        matches!(k, Kind::Done | Kind::Error) && tells(&t, change)
+                                    })
+                                    .and_then(|_| answer_of(&target, &t.id));
                                 if tx
-                                    .send(Msg::Changed(target.clone(), Box::new(t), change))
+                                    .send(Msg::Changed(target.clone(), Box::new(t), change, said))
                                     .is_err()
                                 {
                                     return;
@@ -691,7 +734,10 @@ pub fn run(all_hosts: bool) -> Result<()> {
                         board.list(&h.label(), &list);
                         continue;
                     }
-                    (Sender::Records, Msg::Changed(h, t, kind)) => {
+                    (Sender::Records, Msg::Changed(h, t, kind, said)) => {
+                        if let Some(said) = said {
+                            board.said(&h.label(), &t.id, said);
+                        }
                         board.changed(&cfg, &home, &h.label(), &t, kind, now)
                     }
                     (Sender::Records, Msg::Detail(h, id, d)) => {
@@ -701,7 +747,7 @@ pub fn run(all_hosts: bool) -> Result<()> {
                         board.units(&cfg, &home, &h.label(), &id, u, now)
                     }
                     (Sender::Records, Msg::Gone(h, id)) => board.gone(&h.label(), &id),
-                    (Sender::System, Msg::Changed(host, t, kind)) if announces(&t) => {
+                    (Sender::System, Msg::Changed(host, t, kind, _)) if announces(&t) => {
                         if let Some(kind) = kind.filter(|k| cfg.wants(*k)) {
                             notify::system(&notify::notice(kind, &label(&host, &t), &cfg));
                         }
@@ -965,7 +1011,21 @@ mod tests {
         }
 
         fn change(&mut self, t: &Thread, kind: Option<Kind>, secs: u64) -> String {
+            self.said(t, kind, None, secs)
+        }
+
+        /// A change with what the thread last said.
+        fn said(
+            &mut self,
+            t: &Thread,
+            kind: Option<Kind>,
+            said: Option<&str>,
+            secs: u64,
+        ) -> String {
             let at = self.t0 + Duration::from_secs(secs);
+            if let Some(said) = said {
+                self.board.said("local", &t.id, said.into());
+            }
             self.board
                 .changed(&self.cfg, &self.home, "local", t, kind, at)
         }
@@ -1016,7 +1076,7 @@ mod tests {
         assert_eq!(field(&osc, "kind"), Some("permission"));
         assert_eq!(field(&osc, "progress"), None);
         assert_eq!(text(&osc, "msg"), "Approve Bash: cargo test");
-        assert_eq!(text(&osc, "title"), "fix the build");
+        assert_eq!(text(&osc, "title"), "p · fix the build");
         // A question is another kind, with its text.
         let b = thread("b", State::AwaitingApproval, Role::Plain);
         r.board.detail(
@@ -1029,7 +1089,7 @@ mod tests {
         );
         let osc = r.change(&b, Some(Kind::NeedsYou), 6);
         assert_eq!(field(&osc, "kind"), Some("question"), "{osc:?}");
-        assert_eq!(text(&osc, "msg"), "Question: which format?");
+        assert_eq!(text(&osc, "msg"), "which format?");
         // Without a detail the record still says what to do.
         let c = thread("c", State::AwaitingApproval, Role::Plain);
         assert_eq!(
@@ -1090,6 +1150,46 @@ mod tests {
         let b = thread("b", State::Failed, Role::Plain);
         assert_eq!(
             text(&r.change(&b, Some(Kind::Error), 80), "msg"),
+            "Turn failed"
+        );
+    }
+
+    #[test]
+    fn a_finished_turn_says_the_gist_of_its_answer_and_a_failed_one_its_error() {
+        let mut r = Rig::new();
+        let run = thread("a", State::Running, Role::Plain);
+        let idle = thread("a", State::Idle, Role::Plain);
+        r.change(&run, None, 0);
+        let done = r.said(
+            &idle,
+            Some(Kind::Done),
+            Some("## **Fixed** the build. Tests pass.\n\nMore."),
+            79,
+        );
+        assert_eq!(text(&done, "msg"), "Fixed the build. · 1m19s");
+        // No answer text (ripd says so, or could not be asked): the old line.
+        r.change(&run, None, 100);
+        let none = r.said(&idle, Some(Kind::Done), Some("(no output)"), 101);
+        assert_eq!(text(&none, "msg"), "Turn finished · 1s");
+        // A failed turn tells the first line of its error.
+        let failed = thread("b", State::Failed, Role::Plain);
+        let err = r.said(
+            &failed,
+            Some(Kind::Error),
+            Some("error: rate limited\n\nhalf an answer"),
+            102,
+        );
+        assert_eq!(text(&err, "msg"), "rate limited");
+        assert_eq!(
+            text(
+                &r.said(
+                    &thread("c", State::Failed, Role::Plain),
+                    Some(Kind::Error),
+                    None,
+                    103
+                ),
+                "msg"
+            ),
             "Turn failed"
         );
     }
@@ -1218,6 +1318,9 @@ mod tests {
         let box_ = Target::remote("mini", "ws://127.0.0.1:1", "t").unwrap();
         assert_eq!(label(&Target::Local, &t), "fix the build");
         assert_eq!(label(&box_, &t), "mini: fix the build");
+        // A record's title says the project, and the host first when it is another machine.
+        assert_eq!(title_of(&Target::Local.label(), &t), "p · fix the build");
+        assert_eq!(title_of(&box_.label(), &t), "mini · p · fix the build");
         assert_eq!(app_id(&t.provider), "claude-code");
         assert_eq!(
             app_id(&Provider::Acp {

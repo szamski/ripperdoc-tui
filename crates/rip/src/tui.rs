@@ -185,6 +185,18 @@ fn run_with(thread: Option<String>, auto: Option<auto::Auto>) -> Result<()> {
     catch_signals();
     app.fx.caps = feel::Caps::detect();
     feel::enable(app.fx.caps);
+    // In Rex, alone in its session: the session is named after the project (not for a remote TUI,
+    // whose folder is another machine's).
+    if let Ok(block) = std::env::var("REX_BLOCK")
+        && block.starts_with("block:")
+        && app.auto.is_none()
+        && crate::conn::remote_url().is_none()
+    {
+        let cwd = app.cwd.clone();
+        std::thread::spawn(move || {
+            let _ = drawer::name_session(&drawer::Cli, &block, &cwd);
+        });
+    }
     let mut term = init(app.mouse);
     let res = app.run(&mut term);
     restore();
@@ -1378,7 +1390,14 @@ impl App {
                     } else {
                         (Phase::Blocked, "Approve")
                     };
-                    (phase, what.map_or(lead.into(), |w| format!("{lead}: {w}")))
+                    // A question is told as it is asked.
+                    (
+                        phase,
+                        what.map_or(lead.into(), |w| match asks {
+                            true => w,
+                            false => format!("{lead}: {w}"),
+                        }),
+                    )
                 } else if self.busy(&t.id) {
                     (Phase::Working, self.doing_now(&t.id))
                 } else if t.state == State::Failed {
@@ -1386,8 +1405,10 @@ impl App {
                         .events
                         .get(&t.id)
                         .and_then(|e| e.iter().rev().find(|e| e.kind == EventKind::Error));
-                    let msg =
-                        err.map_or("failed".into(), |e| ui::error_text(&e.payload["message"]));
+                    let msg = err
+                        .map(|e| ui::error_text(&e.payload["message"]))
+                        .and_then(|m| m.lines().find(|l| !l.trim().is_empty()).map(String::from))
+                        .unwrap_or_else(|| "failed".into());
                     (Phase::Error, msg)
                 } else {
                     (Phase::Idle, String::new())
@@ -1396,7 +1417,13 @@ impl App {
                     Provider::Claude { .. } => "claude-code".to_string(),
                     p => ui::provider_name(p),
                 };
-                (self.titled(t), app, raw, msg)
+                let host = self.host_of(&t.id).map(|i| &*self.peers[i].name);
+                (
+                    activity::title(host, &t.project, &self.label(t)),
+                    app,
+                    raw,
+                    msg,
+                )
             }
             _ => {
                 let c = self.counts();
@@ -1408,11 +1435,17 @@ impl App {
                 ("ripperdoc".into(), String::new(), raw, c.line())
             }
         };
+        let finished = || {
+            self.current
+                .as_ref()
+                .and_then(|id| self.last_said(id))
+                .unwrap_or_else(|| "Turn finished".into())
+        };
         let (phase, msg) = match (raw, self.phase) {
             (Phase::Idle, Phase::Working | Phase::Blocked | Phase::Asking) if !self.interrupted => {
-                (Phase::Done, "Turn finished".into())
+                (Phase::Done, finished())
             }
-            (Phase::Idle, Phase::Done) => (Phase::Done, "Turn finished".into()),
+            (Phase::Idle, Phase::Done) => (Phase::Done, finished()),
             _ => (raw, msg),
         };
         if !matches!(phase, Phase::Working | Phase::Blocked | Phase::Asking) {
@@ -1422,6 +1455,18 @@ impl App {
         // Quiet: nothing for Rex to show or notify from, whatever the thread does.
         let told = if self.quiet { Phase::Idle } else { phase };
         activity::osc(told, &app, &title, if self.quiet { "" } else { &msg })
+    }
+
+    /// The gist of what the agent said in the turn that just ended; `None` when it said nothing.
+    fn last_said(&self, id: &str) -> Option<String> {
+        let e = self
+            .events
+            .get(id)?
+            .iter()
+            .rev()
+            .take_while(|e| e.kind != EventKind::UserMsg)
+            .find(|e| e.kind == EventKind::AgentText)?;
+        Some(activity::gist(e.payload["text"].as_str()?)).filter(|g| !g.is_empty())
     }
 
     /// The user acted: a finished turn counts as seen.
@@ -3353,14 +3398,12 @@ impl App {
     }
 
     /// What the picker lists: the threads whose label, provider, state, id or directory contain
-    /// every word of the filter (archived ones only when asked for), grouped by project (groups in
-    /// the order their first thread appears, threads keeping their order inside a group, workers
-    /// under their coordinator).
+    /// every word of the filter (archived ones only when asked for), in the order of `threads`:
+    /// newest first across all hosts and projects, workers under their coordinator.
     fn picked_in(&self, p: &Picker) -> Vec<&Thread> {
         let words: Vec<String> = p.filter.split_whitespace().map(str::to_lowercase).collect();
         let needing: Vec<&str> = self.needing().iter().map(|t| t.id.as_str()).collect();
-        let mut rows: Vec<&Thread> = self
-            .threads
+        self.threads
             .iter()
             .filter(|t| {
                 if t.archived_at.is_some() && !p.archived {
@@ -3379,17 +3422,7 @@ impl App {
                 .to_lowercase();
                 words.iter().all(|w| hay.contains(w))
             })
-            .collect();
-        // A project is per host: the same folder on two machines is two groups.
-        let group = |t: &Thread| (self.host_of(&t.id), t.project.clone());
-        let mut projects = vec![];
-        for t in &rows {
-            if !projects.contains(&group(t)) {
-                projects.push(group(t));
-            }
-        }
-        rows.sort_by_key(|t| projects.iter().position(|p| *p == group(t)));
-        rows
+            .collect()
     }
 
     /// `thread.archive` / `thread.unarchive` on the selected thread.

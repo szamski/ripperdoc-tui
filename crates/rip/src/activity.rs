@@ -61,6 +61,47 @@ fn clean(s: &str, max: usize) -> String {
     out
 }
 
+/// The folder a project path ends in (the path itself when it has no name).
+pub fn folder(project: &str) -> &str {
+    std::path::Path::new(project)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(project)
+}
+
+/// What a notification's second line says: `PROJECT · TITLE`, with `HOST · ` first for a thread of
+/// another machine. [`clean`] cuts it at the title's end when it is too long.
+pub fn title(host: Option<&str>, project: &str, title: &str) -> String {
+    let host = host.map_or(String::new(), |h| format!("{h} · "));
+    format!("{host}{} · {title}", folder(project))
+}
+
+/// The gist of an agent's answer for a notification: its first sentence or line, markdown markers
+/// dropped, at most 140 characters; empty when it has no text.
+pub fn gist(answer: &str) -> String {
+    let line = answer
+        .lines()
+        .map(|l| {
+            l.trim_start_matches(|c: char| c.is_whitespace() || "#>-*+".contains(c))
+                .replace("**", "")
+                .replace("__", "")
+                .replace('`', "")
+        })
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default();
+    // ponytail: a dot-space inside an abbreviation ends the sentence early; fine for a preview.
+    let end = [". ", "! ", "? "]
+        .iter()
+        .filter_map(|p| line.find(p).map(|i| i + 1))
+        .min()
+        .unwrap_or(line.len());
+    let sentence = line[..end].trim();
+    match sentence.char_indices().nth(140) {
+        Some((i, _)) => format!("{}…", sentence[..i].trim_end()),
+        None => sentence.to_string(),
+    }
+}
+
 /// `OSC 2` (window title) and `OSC 7501` (status). `app` is a Rex app id (empty: none), `msg` the
 /// one-line detail. Rex limits: title 192 bytes, msg 2048.
 pub fn osc(phase: Phase, app: &str, title: &str, msg: &str) -> String {
@@ -209,5 +250,23 @@ mod tests {
             record("p", Phase::Done, "", "", "", Some(50)),
             "\x1b]7501;state=done:id=p\x1b\\"
         );
+    }
+
+    #[test]
+    fn a_notification_is_titled_with_its_project_and_says_the_gist_of_the_answer() {
+        assert_eq!(title(None, "/w/ripperdoc", "fix it"), "ripperdoc · fix it");
+        assert_eq!(
+            title(Some("mikrus"), "/srv/app/", "fix it"),
+            "mikrus · app · fix it"
+        );
+        assert_eq!(
+            gist("\n## **Fixed** the `build`. Tests pass.\nmore"),
+            "Fixed the build."
+        );
+        assert_eq!(gist("```\n- first line only"), "first line only");
+        assert_eq!(gist("  \n"), "");
+        let long = gist(&"é".repeat(300));
+        assert_eq!(long.chars().count(), 141);
+        assert!(long.ends_with('…'));
     }
 }

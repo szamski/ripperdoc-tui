@@ -1,6 +1,10 @@
 # Several machines
 
-Every machine runs its own `ripd`. Clients on the same machine talk to it over a unix socket. Clients on other machines reach it over a WebSocket, which you have to expose yourself.
+## One rip, several machines
+
+Every machine runs its own `ripd`. Run `rip` only on the machine you sit at (the Mac): the threads of the linked hosts show in the same list, and messages and approvals go to the host of the thread. You do not start `rip` on the VPS, and you do not open the VPS in Rex to work there. A Rex connected to the VPS is only a shell on it.
+
+Clients on the same machine talk to it over a unix socket. Clients on other machines reach it over a WebSocket, which you have to expose yourself.
 
 ## 1. Expose ripd on the remote machine
 
@@ -89,7 +93,7 @@ For one-off use, `--remote URL` (or `RIPPERDOC_REMOTE`) with a token works witho
 
 Plain `rip` follows this machine **and every saved host** at once:
 
-- `Ctrl+r` lists the threads of all hosts together, newest first and grouped by project per host. Rows on other hosts show `@mini`.
+- `Ctrl+r` lists the threads of all hosts together, one flat list, newest first. Each row names its project folder, and rows on other hosts show `@mini` on their second line.
 - If a host goes away, its rows stay, dimmed and marked `offline`, and they come back on their own when the host returns.
 - Messages, approvals, `/diff`, `/fork` and the rest go to the thread's own host. `◆ N need you` and `/next` count every host.
 - On Home, `Ctrl+p` has a Host row for starting a new thread on another machine. The Dir row then lists folders on that machine.
