@@ -206,6 +206,7 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/fork [TURN]` | yes | a new thread from this conversation |
 | `/search TEXT` | | find a message in all threads |
 | `/copy` | yes | copy the last reply to the clipboard |
+| `/claude` | yes | copy the command that continues this thread in Claude Code ([details](agents-and-permissions.md#continue-in-claude-code)) |
 | `/usage` | | what this thread used, and the limits |
 | `/edit` | | write a prompt in `$VISUAL` / `$EDITOR` (`Ctrl+Shift+e`) |
 | `/orchestrate` | | start or watch a program (`Ctrl+o`) |

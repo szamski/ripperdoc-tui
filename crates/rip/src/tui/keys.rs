@@ -716,6 +716,12 @@ pub(super) const CMDS: &[Cmd] = &[
     Cmd("fork", "TURN", "a new thread from this conversation", true),
     Cmd("search", "TEXT", "find a message in all threads", false),
     Cmd("copy", "", "copy the last reply to the clipboard", true),
+    Cmd(
+        "claude",
+        "",
+        "copy the command that continues this thread in Claude Code",
+        true,
+    ),
     Cmd("usage", "", "what this thread used, and the limits", false),
     Cmd(
         "edit",

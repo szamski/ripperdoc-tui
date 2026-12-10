@@ -33,6 +33,7 @@ rip <command> --help          # e.g. rip routine add --help
 | `rip demo [NAME]` | review mode: an autopilot plays a scripted scenario ([guide](review-mode.md)) |
 | `rip setup`, `rip setup skill [--dir DIR] [--force]` | the setup steps; install the `ripperdoc-setup` Claude Code skill |
 | `rip thread new`, `rip send`, `rip approve`, `rip tail`, `rip ls` | threads from the shell |
+| `rip claude [THREAD] [--print]` | continue a thread in Claude Code (`claude --resume`) |
 | `rip view` | a live pane: a thread's diff or a file (what the TUI pops out into Rex) |
 | `rip share` | let a thread read this Rex terminal (typing into it asks first) |
 | `rip archive`, `unarchive`, `rm` | hide, restore, delete threads |

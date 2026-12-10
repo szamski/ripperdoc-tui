@@ -925,6 +925,44 @@ fn copy_sends_the_last_reply_as_an_osc_52_sequence() {
     assert!(bytes.len() <= 70_000 && String::from_utf8(bytes).is_ok());
 }
 
+#[test]
+fn claude_copies_the_command_that_continues_the_thread_in_claude_code() {
+    let (mut a, _l) = app();
+    let id = "f900bb22-3";
+    open(&mut a, id, State::Idle);
+    a.input = "/claude".into();
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(
+        a.status,
+        "/claude: no Claude session yet (send a message first)"
+    );
+    assert!(a.emit.is_empty());
+    a.threads[0].provider_session = Some("0b7e3c52-9a41".into());
+    a.threads[0].state = State::Running;
+    a.input = "/claude".into();
+    press(&mut a, KeyCode::Enter);
+    let cmd = "cd '/p/proj' && claude --resume 0b7e3c52-9a41";
+    assert_eq!(a.emit, [viewer::osc52(cmd)]);
+    assert_eq!(
+        a.status,
+        format!("{cmd} - copied (it is working: Claude Code will open a copy)")
+    );
+    // Another agent has no Claude session to resume.
+    a.emit.clear();
+    a.threads[0].provider = Provider::Acp {
+        command: vec!["grok".into()],
+    };
+    a.input = "/claude".into();
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.status, "/claude: not a Claude thread");
+    assert!(a.emit.is_empty());
+    // On Home it only says where it works.
+    a.go_home();
+    a.input = "/claude".into();
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(a.status, "/claude works in a thread");
+}
+
 // ---- I10: queue ---------------------------------------------------------------------------
 
 fn queued(items: &[(u64, &str)]) -> QueueState {

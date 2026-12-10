@@ -2482,6 +2482,7 @@ impl App {
             "fork" => self.fork_thread(arg.parse().ok()),
             "search" => self.open_search(arg),
             "copy" => self.copy_last(),
+            "claude" => self.copy_claude(),
             "usage" => self.open_usage(),
             "orchestrate" => self.open_orch(),
             "import" => self.open_import(),

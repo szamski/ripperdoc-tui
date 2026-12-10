@@ -90,6 +90,14 @@ In a thread, `Ctrl+p` (or `/model`, or a click on the agent/model in the prompt'
 - **Other agent**: the thread keeps its id and transcript. The new agent starts a new session, and its first message carries the conversation so far. Full access stays on across the switch.
 - Usage follows the agent that spends. Token and cost totals stay with the thread.
 
+## Continue in Claude Code
+
+A Claude thread can be reopened in Claude Code itself: `rip claude [THREAD]` runs `claude --resume` in the thread's folder (without THREAD, the newest Claude thread of the current directory), and `/claude` in the TUI copies the same command, `cd '<folder>' && claude --resume <session>`, to the clipboard. `rip claude --print` only prints it. Claude threads that have not run yet have no session, and other agents are refused.
+
+- Run it in the thread's folder and on its machine. For a thread of another host, `/claude` starts the status line with `on NAME:` and `rip claude --host NAME` prints the command; neither runs it for you.
+- A thread that is working is not stopped or shared: Claude Code opens a copy of its session, and the two go different ways from there.
+- What you do in Claude Code is not shown in rip: the thread keeps its own transcript.
+
 ## Questions from the agent (AskUserQuestion)
 
 When Claude asks a question, a card replaces the approval bar. It shows one question at a time, with numbered options and an "Other" row where you type your own answer.

@@ -1,4 +1,5 @@
 mod activity;
+mod claude;
 mod conn;
 mod demo;
 mod doctor;
@@ -184,6 +185,16 @@ enum Cli {
         /// shown as offline); with --json each row gets a "host" field.
         #[arg(long, conflicts_with = "host")]
         all_hosts: bool,
+    },
+    /// Continue a thread in Claude Code: runs `claude --resume` in the thread's folder. With
+    /// --host (or --remote), or --print, it only prints the command, to run on that machine.
+    /// A thread that is working is not touched: Claude Code opens a copy of its session.
+    Claude {
+        /// An id or a unique prefix; default: the newest Claude thread of the current directory.
+        thread: Option<String>,
+        /// Print the command instead of running it.
+        #[arg(long)]
+        print: bool,
     },
     /// Hide a thread from the lists; `rip unarchive`, or a message sent to it, brings it back.
     /// ripd also archives threads that have been idle and finished for `auto_archive_days`.
@@ -526,6 +537,7 @@ fn main() -> Result<()> {
             )?;
             Ok(())
         }
+        Cli::Claude { thread, print } => claude::run(thread.as_deref(), print),
         Cli::Archive { thread } => life::archive(&thread, true),
         Cli::Unarchive { thread } => life::archive(&thread, false),
         Cli::Rm { thread, yes, force } => life::rm(&thread, yes, force),

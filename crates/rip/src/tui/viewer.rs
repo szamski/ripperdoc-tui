@@ -196,6 +196,23 @@ impl App {
         self.toast(format!("Copied {n} line{}", if n == 1 { "" } else { "s" }));
     }
 
+    /// `/claude`: the command that continues the thread in Claude Code, on the clipboard and in
+    /// the status line (the terminal that runs it must be on the thread's machine).
+    pub(super) fn copy_claude(&mut self) {
+        let Some(t) = self.cur() else { return };
+        let host = match self.host_of(&t.id) {
+            Some(i) => Some(self.peers[i].name.as_str()),
+            None => crate::conn::current()
+                .is_remote()
+                .then_some(self.home_name.as_str()),
+        };
+        let line = crate::claude::status(t, host);
+        if let Ok(cmd) = crate::claude::command(t) {
+            self.copy_out(&cmd);
+        }
+        self.status = line;
+    }
+
     fn last_reply(&self) -> Option<String> {
         let evs = self.events.get(self.current.as_ref()?)?;
         let end = evs.iter().rposition(|e| e.kind == EventKind::AgentText)?;

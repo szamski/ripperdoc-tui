@@ -486,3 +486,30 @@ fn a_peer_stream_keys_its_threads_and_reconnects_on_its_own() {
     assert!(seen.contains(&"down".to_string()), "{seen:?}");
     assert_eq!(seen.last().unwrap(), "list mini/m1,mini/m9");
 }
+
+#[test]
+fn claude_names_the_machine_the_command_has_to_run_on() {
+    let (mut a, _local, _mini) = world();
+    for (id, session) in [("l2", "aaaa"), ("mini/m1", "bbbb")] {
+        a.threads
+            .iter_mut()
+            .find(|t| t.id == id)
+            .unwrap()
+            .provider_session = Some(session.into());
+    }
+    a.open_thread("mini/m1".into());
+    typed(&mut a, "/claude");
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(
+        a.status,
+        "on mini: cd '/srv/app/src' && claude --resume bbbb - copied"
+    );
+    // A thread of this machine needs no prefix.
+    a.open_thread("l2".into());
+    typed(&mut a, "/claude");
+    press(&mut a, KeyCode::Enter);
+    assert_eq!(
+        a.status,
+        "cd '/w/alpha/src' && claude --resume aaaa - copied"
+    );
+}
