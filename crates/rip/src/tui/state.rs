@@ -97,7 +97,7 @@ pub struct Stamp {
 
 impl Stamp {
     pub fn now() -> Option<Self> {
-        let m = std::fs::metadata(std::env::current_exe().ok()?).ok()?;
+        let m = std::fs::metadata(rip_proto::exe_on_disk().ok()?).ok()?;
         Some(Self {
             mtime: m.modified().ok(),
             ino: m.ino(),
@@ -166,7 +166,7 @@ pub fn take_view() -> Option<View> {
 
 /// Become the `rip` on disk, same arguments and environment. Returns only on failure.
 pub fn exec_self() -> io::Error {
-    match std::env::current_exe() {
+    match rip_proto::exe_on_disk() {
         Ok(exe) => {
             let mut cmd = std::process::Command::new(exe);
             cmd.args(std::env::args_os().skip(1));

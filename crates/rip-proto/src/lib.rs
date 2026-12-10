@@ -965,3 +965,33 @@ pub fn token_path() -> PathBuf {
 pub fn hook_token_path() -> PathBuf {
     home_dir().join("hook_token")
 }
+
+/// The running binary's path on disk. Linux names a binary replaced under a running process
+/// (`cargo install`, `rip reload`) `PATH (deleted)`, which is no file: the new binary is at `PATH`.
+pub fn exe_on_disk() -> std::io::Result<PathBuf> {
+    std::env::current_exe().map(undeleted)
+}
+
+fn undeleted(p: PathBuf) -> PathBuf {
+    match p.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+        Some(s) => PathBuf::from(s),
+        None => p,
+    }
+}
+
+#[cfg(test)]
+mod exe_tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_binary_is_found_at_its_path_without_the_deleted_mark() {
+        assert_eq!(
+            undeleted("/h/.cargo/bin/ripd (deleted)".into()),
+            PathBuf::from("/h/.cargo/bin/ripd")
+        );
+        assert_eq!(
+            undeleted("/usr/bin/rip".into()),
+            PathBuf::from("/usr/bin/rip")
+        );
+    }
+}

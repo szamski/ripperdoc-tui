@@ -149,7 +149,7 @@ async fn main() -> Result<()> {
 /// gone and the lock and sockets close on exec (all opened close-on-exec), so the new process starts
 /// as if after a stop, under the same pid. Returns only on failure.
 fn reexec() -> std::io::Error {
-    let exe = match std::env::current_exe() {
+    let exe = match rip_proto::exe_on_disk() {
         Ok(e) => e,
         Err(e) => return e,
     };

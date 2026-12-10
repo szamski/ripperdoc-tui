@@ -87,7 +87,7 @@ pub fn clear() {
 /// `rip [--host NAME | --remote URL] [tui --thread ID]`. The remote token is never part of it (it would be
 /// stored by the terminal): a resumed remote session needs RIPPERDOC_TOKEN in its environment.
 fn argv(thread: Option<&str>) -> Vec<String> {
-    let exe = std::env::current_exe()
+    let exe = rip_proto::exe_on_disk()
         .ok()
         .filter(|p| p.is_absolute())
         .and_then(|p| p.to_str().map(String::from))

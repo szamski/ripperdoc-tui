@@ -242,7 +242,7 @@ impl App {
             Err(why) => return self.fall_back(&p, why, file.map(|f| f.0)),
         };
 
-        let exe = std::env::current_exe()
+        let exe = rip_proto::exe_on_disk()
             .ok()
             .filter(|e| e.exists())
             .map_or_else(|| "rip".to_string(), |e| e.to_string_lossy().into_owned());
