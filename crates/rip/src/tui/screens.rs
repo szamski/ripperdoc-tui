@@ -399,6 +399,15 @@ pub(super) fn reports() -> (App, UnixListener) {
     (a, l)
 }
 
+/// A saved host that is not really there (`up` says whether it answers).
+pub(super) fn peer(a: &mut App, name: &str, up: bool) -> usize {
+    let dial: hosts::Dial = std::sync::Arc::new(|| anyhow::bail!("a fixture has no ripd to dial"));
+    let mut p = hosts::Peer::new(name, dial);
+    p.up = up;
+    a.peers.push(p);
+    a.peers.len() - 1
+}
+
 /// 01: Home.
 pub(super) fn home() -> (App, UnixListener) {
     let (mut a, l) = app();
@@ -427,8 +436,67 @@ pub(super) fn home() -> (App, UnixListener) {
         "bump ratatui to 0.30",
         NOW,
     ));
+    // A thread of another machine carries its tag.
+    peer(&mut a, "mikrus", true);
+    let mut far = thread(
+        "mikrus/e1000000-4",
+        State::Running,
+        "migrate the sessions table",
+        NOW + 2 * 3_600_000 - 900_000,
+    );
+    far.project = "/srv/api".into();
+    a.upsert(far);
     a.screen = Screen::Home;
     a.current = None;
+    (a, l)
+}
+
+/// 18: Home before the first thread: how to start, and the machines.
+pub(super) fn home_empty() -> (App, UnixListener) {
+    let (mut a, l) = app();
+    a.cwd = "/Users/me/Work/acme-api".into();
+    a.t3 = vec![];
+    peer(&mut a, "mikrus", true);
+    peer(&mut a, "lab", false);
+    a.screen = Screen::Home;
+    a.current = None;
+    (a, l)
+}
+
+/// 19: Home with the branch popover over its chip.
+pub(super) fn home_branch() -> (App, UnixListener) {
+    let (mut a, l) = home();
+    a.chips.focus = Some(chips::Chip::Branch);
+    a.chips.pop = Some(chips::Pop::Branch {
+        thread: None,
+        dir: "/Users/me/Work/acme-api".into(),
+        current: Some("main".into()),
+        list: ["main", "fix/login-redirect", "feat/routines", "docs/landing"]
+            .map(String::from)
+            .to_vec(),
+        sel: 1,
+        typing: None,
+    });
+    (a, l)
+}
+
+/// 20: the resume list: days, the tag of another machine, the machine filter.
+pub(super) fn picker_screen() -> (App, UnixListener) {
+    let (mut a, l) = home();
+    let day = 86_400_000;
+    a.upsert(thread(
+        "e1000000-5",
+        State::Idle,
+        "add the usage chart",
+        NOW + 2 * 3_600_000 - day - 3_600_000,
+    ));
+    a.upsert(thread(
+        "e1000000-6",
+        State::Idle,
+        "fix the flaky eco test",
+        NOW + 2 * 3_600_000 - 5 * day,
+    ));
+    a.open_picker();
     (a, l)
 }
 
@@ -1305,8 +1373,9 @@ const fn shot(name: &'static str, build: Build) -> Shot {
     }
 }
 
-/// The 18 screens of the Figma file, in its order.
-const SHOTS: [Shot; 18] = [
+/// The screens of the Figma file, in its order (01-17 are the first design, 18-20 Home with the
+/// where-chips and the resume list).
+const SHOTS: [Shot; 21] = [
     shot("01-home", home),
     shot("02-thread", || {
         let (mut a, l) = with_side(idle_conversation(140));
@@ -1347,6 +1416,9 @@ const SHOTS: [Shot; 18] = [
         max: (80, u16::MAX),
         ..shot("17-narrow", narrow)
     },
+    shot("18-home-empty", home_empty),
+    shot("19-home-branch", home_branch),
+    shot("20-picker", picker_screen),
 ];
 
 /// `s` built in the theme of the design (what a fixture draws to prime its caches is in it too).
@@ -1496,11 +1568,11 @@ fn caption(i: usize, name: &str, width: u16) -> Line<'static> {
 mod tests {
     use super::*;
 
-    /// All 18 screens build and draw at a laptop's size and a small one, none is empty and no two
+    /// All 21 screens build and draw at a laptop's size and a small one, none is empty and no two
     /// are alike.
     #[test]
-    fn the_18_screens_build_draw_and_differ() {
-        assert_eq!(SHOTS.len(), 18);
+    fn the_21_screens_build_draw_and_differ() {
+        assert_eq!(SHOTS.len(), 21);
         for size in [(120, 40), (80, 30)] {
             let dir = std::env::temp_dir().join(format!(
                 "rip-screens-{}-{}x{}",

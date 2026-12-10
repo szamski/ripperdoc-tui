@@ -227,6 +227,7 @@ pub(super) struct Fx {
 fn hover_look(h: &Hit) -> Option<th::Look> {
     match h {
         Hit::Pick(_)
+        | Hit::PickHost
         | Hit::Import(_)
         | Hit::Fold(_)
         | Hit::ViewFold(_)
@@ -271,6 +272,9 @@ fn hover_look(h: &Hit) -> Option<th::Look> {
         | Hit::Panel(_)
         | Hit::Stop
         | Hit::Input
+        | Hit::Pop(_)
+        | Hit::PopBody
+        | Hit::Where(_)
         | Hit::Image(_) => None,
     }
 }

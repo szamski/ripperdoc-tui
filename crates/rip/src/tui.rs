@@ -12,6 +12,7 @@ mod blocks;
 mod card;
 mod cards;
 mod chart;
+mod chips;
 pub(crate) mod chat;
 mod complete;
 pub(crate) mod diff;
@@ -103,6 +104,8 @@ mod tests_select;
 mod tests_side;
 #[cfg(test)]
 mod tests_welcome;
+#[cfg(test)]
+mod tests_where;
 pub(crate) mod theme;
 mod tools;
 mod toolview;
@@ -372,8 +375,10 @@ enum Overlay {
 struct Picker {
     filter: String,
     sel: usize,
-    /// Archived threads are listed too (tab).
+    /// Archived threads are listed too (Ctrl+l).
     archived: bool,
+    /// The machine the list is of (Tab): 0 all, 1 this one, then the saved hosts in order.
+    machine: usize,
     /// A delete waits for a yes (ctrl+d): the thread's id.
     confirm: Option<String>,
     /// What ripd said a delete would take along (git-ignored files): the yes then forces it.
@@ -394,6 +399,8 @@ enum Item {
     New,
     Resume,
     Orch,
+    Settings,
+    Help,
     Import(usize),
     Quit,
 }
@@ -407,6 +414,13 @@ enum Hit {
     Recent(usize),
     /// A row of the resume picker (index in the filtered list).
     Pick(usize),
+    /// The machine chip of the picker: the next machine to filter by.
+    PickHost,
+    /// One of the where-chips of Home (0 machine, 1 folder, 2 branch).
+    Where(usize),
+    /// A row of the popover of a chip, and the popover itself (a click on it is not a click behind it).
+    Pop(usize),
+    PopBody,
     /// A row of the import list (index in `App::t3`).
     Import(usize),
     /// A picture of the transcript (its key in `image`): the full-screen view.
@@ -775,6 +789,11 @@ struct App {
     home_name: String,
     /// New threads go to this peer and folder on it (`None`: this session's machine and `cwd`).
     new_at: Option<(usize, String)>,
+    /// The next new thread starts in a git worktree based on this branch (and named for a new
+    /// branch `rip/<name>`, when there is a name): what the branch chip of Home picked.
+    new_base: Option<(String, Option<String>)>,
+    /// The where-chips of Home and their popover (the branch popover of a thread too).
+    chips: chips::Chips,
     /// Threads as ripd lists them; `threads` is the same in display order.
     raw: Vec<Thread>,
     threads: Vec<Thread>,
@@ -987,6 +1006,8 @@ impl App {
             peers: vec![],
             home_name: crate::conn::current().label(),
             new_at: None,
+            new_base: None,
+            chips: chips::Chips::default(),
             raw: vec![],
             threads: vec![],
             events: Default::default(),
@@ -1505,7 +1526,13 @@ impl App {
     }
 
     fn items(&self) -> Vec<Item> {
-        let mut v = vec![Item::New, Item::Resume, Item::Orch];
+        let mut v = vec![
+            Item::New,
+            Item::Resume,
+            Item::Orch,
+            Item::Settings,
+            Item::Help,
+        ];
         if self.t3_new() > 0 {
             v.push(Item::Import(self.t3_new()));
         }
@@ -1576,6 +1603,7 @@ impl App {
         self.current = Some(id);
         self.restore_draft();
         self.overlay = None;
+        self.chips_reset();
         self.scroll = 0;
         self.block_at = None;
         self.req = 0;
@@ -1594,6 +1622,7 @@ impl App {
         self.stash_draft();
         self.screen = Screen::Home;
         self.current = None;
+        self.chips_reset();
         self.restore_draft();
         self.scroll = 0;
         self.block_at = None;
@@ -2028,6 +2057,10 @@ impl App {
         if self.overlay.is_some() {
             return self.overlay_key(k);
         }
+        // A popover of the where-chips owns the keys; so does a chip that Tab focused.
+        if self.chips_key(k) {
+            return;
+        }
         // Ctrl+b, and the arrows and Enter while the sidebar has the keys.
         if self.side_key(k) || self.panel_key(k) {
             return;
@@ -2284,6 +2317,11 @@ impl App {
             KeyCode::Char('?') if self.input.is_empty() && self.attached.is_empty() => {
                 self.open_help()
             }
+            // Tab with nothing typed: the chips under the logo (`chips_key`). With text it does
+            // what it always did (complete a word, else nothing).
+            KeyCode::Tab if self.input.is_empty() && self.attached.is_empty() => {
+                self.chips.focus = Some(chips::Chip::Machine)
+            }
             KeyCode::Enter if self.input.is_empty() && self.attached.is_empty() => {
                 let item = self.items()[self.menu.min(n - 1)];
                 self.activate(item);
@@ -2419,6 +2457,7 @@ impl App {
         match c.0 {
             "settings" => self.open_settings(),
             "help" => self.open_help(),
+            "branch" => self.open_branch(),
             "new" => {
                 self.create(None, &[]);
             }
@@ -2693,6 +2732,13 @@ impl App {
     fn click(&mut self, at: Position) {
         self.seen();
         let hit = self.hit_at(at);
+        // A click outside the popover closes it, and goes no further (a chip may open its own).
+        if self.chips.pop.is_some() && !matches!(hit, Some(Hit::Pop(_) | Hit::PopBody)) {
+            self.chips.pop = None;
+            if !matches!(hit, Some(Hit::Where(_))) {
+                return;
+            }
+        }
         match hit {
             None => {}
             Some(Hit::Menu(i)) => {
@@ -2728,6 +2774,14 @@ impl App {
                     self.overlay = self.import_key(m, k).map(Overlay::Import);
                 }
             }
+            Some(Hit::Where(i)) => {
+                if let Some(c) = chips::Chip::at(i) {
+                    self.open_chip(c);
+                }
+            }
+            Some(Hit::Pop(i)) => self.pop_click(i),
+            Some(Hit::PopBody) => {}
+            Some(Hit::PickHost) => self.pick_next_host(),
             Some(Hit::Image(key)) => self.imgview = image::path_of(key),
             // The first click on a row of the transcript selects its block, the second opens it.
             Some(Hit::Tool(line)) if self.pick(line) => self.open_output(Some(line)),
@@ -2845,6 +2899,8 @@ impl App {
             }
             Item::Resume => self.open_picker(),
             Item::Orch => self.open_orch(),
+            Item::Settings => self.open_settings(),
+            Item::Help => self.open_help(),
             Item::Import(_) => self.open_import(),
             Item::Quit => self.quit = true,
         }
@@ -2854,21 +2910,53 @@ impl App {
     /// place ripd reads them from.
     #[cfg(test)]
     fn create_params(&self, prompt: &Option<String>) -> Value {
-        self.create_params_in(prompt, &self.cwd)
+        self.create_params_in(prompt, &self.cwd, self.new_base.as_ref())
     }
 
-    fn create_params_in(&self, prompt: &Option<String>, cwd: &str) -> Value {
+    fn create_params_in(
+        &self,
+        prompt: &Option<String>,
+        cwd: &str,
+        base: Option<&(String, Option<String>)>,
+    ) -> Value {
         json!({"provider": self.provider(), "cwd": cwd, "prompt": prompt,
-               "worktree": self.new_worktree.then(|| json!({}))})
+               "worktree": self.worktree_spec(base)})
+    }
+
+    /// The `worktree` of `thread.create`: from the branch the chip picked (a new branch name makes
+    /// `rip/<name>`), else a worktree of its own when the agent layer asks for one.
+    fn worktree_spec(&self, base: Option<&(String, Option<String>)>) -> Option<Value> {
+        match base {
+            Some((base, name)) => Some(json!({"base": base, "name": name})),
+            None => self.new_worktree.then(|| json!({})),
+        }
     }
 
     /// A new thread in the current directory (or the one picked on a saved host); with a prompt it
     /// starts the first turn. False when the thread could not be created. With images the thread
     /// is created first and the message sent to it, as `thread.create` takes no attachments.
     fn create(&mut self, prompt: Option<String>, files: &[PathBuf]) -> bool {
-        let first = if files.is_empty() { &prompt } else { &None };
         let (host, cwd) = self.new_place();
-        let params = self.create_params_in(first, &cwd);
+        let base = self.new_base.clone();
+        let made = self.create_in(host, cwd, prompt, files, base);
+        // The branch the chip picked was for this thread only.
+        if made {
+            self.new_base = None;
+        }
+        made
+    }
+
+    /// `create` in `cwd` on `host`, in a worktree of `base` when there is one.
+    fn create_in(
+        &mut self,
+        host: Option<usize>,
+        cwd: String,
+        prompt: Option<String>,
+        files: &[PathBuf],
+        base: Option<(String, Option<String>)>,
+    ) -> bool {
+        let first = if files.is_empty() { &prompt } else { &None };
+        let params = self.create_params_in(first, &cwd, base.as_ref());
         let params =
             crate::conn::with_rex(params, host.is_some() || crate::conn::current().is_remote());
         let Some(t) = self
@@ -3287,7 +3375,7 @@ impl App {
                 .map(|i| (i, p.dir().map_or_else(|| self.cwd.clone(), String::from)));
             if let Some(d) = p.dir().filter(|d| self.new_at.is_none() && *d != self.cwd) {
                 self.cwd = d.to_string();
-                self.branch = None;
+                self.branch = git_branch(&self.cwd);
             }
             if let Err(e) = state::write_mode(&self.home, &self.mode) {
                 self.status = format!("cannot save the mode: {e}");
@@ -3412,6 +3500,14 @@ impl App {
                 if p.need && !needing.contains(&t.id.as_str()) {
                     return false;
                 }
+                let on = self.host_of(&t.id);
+                if match p.machine {
+                    0 => false,
+                    1 => on.is_some(),
+                    m => on != Some(m - 2),
+                } {
+                    return false;
+                }
                 let hay = format!(
                     "{} {} {} {}",
                     self.label(t),
@@ -3423,6 +3519,23 @@ impl App {
                 words.iter().all(|w| hay.contains(w))
             })
             .collect()
+    }
+
+    /// The machine after `m` in the picker's filter: all, this one, each saved host, all again.
+    fn next_machine(&self, m: usize) -> usize {
+        if self.peers.is_empty() {
+            return 0;
+        }
+        (m + 1) % (2 + self.peers.len())
+    }
+
+    /// A click on the machine chip of the picker.
+    fn pick_next_host(&mut self) {
+        if let Some(Overlay::Picker(mut p)) = self.overlay.take() {
+            p.machine = self.next_machine(p.machine);
+            p.sel = 0;
+            self.overlay = Some(Overlay::Picker(p));
+        }
     }
 
     /// `thread.archive` / `thread.unarchive` on the selected thread.
@@ -3477,7 +3590,8 @@ impl App {
             KeyCode::Esc => return None,
             KeyCode::Char('r') if ctrl => return None,
             KeyCode::Char('u') if ctrl => p.filter.clear(),
-            KeyCode::Tab => p.archived = !p.archived,
+            KeyCode::Tab => p.machine = self.next_machine(p.machine),
+            KeyCode::Char('l') if ctrl => p.archived = !p.archived,
             KeyCode::Char('a') if ctrl => {
                 if let Some((id, on)) = self
                     .picked_in(&p)

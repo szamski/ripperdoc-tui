@@ -59,18 +59,23 @@ fn home_is_the_header_the_logo_the_tagline_start_and_the_recent_threads() {
         "❯ Ctrl+n  New thread",
         "Ctrl+r  Resume",
         "Ctrl+o  Orchestrate",
+        "F2      Settings",
+        "?       Help & keys",
         "Ctrl+q  Quit",
         "refactor acp map_update",
-        "grok · needs you",
+        "p · needs you",
         "docs: routines page",
-        "claude · idle 12m",
+        "p · idle 12m",
         "bump ratatui to 0.30",
+        "Ctrl+r all ›",
+        "new thread in",
+        "Tab  change where",
         "Ask anything…",
     ] {
         assert!(all.contains(want), "lacks {want:?}\n{all}");
     }
-    // No tip row and no footer; the prompt's box is the only frame (the card of the thread that
-    // needs you is two thin lines).
+    // No tip row and no footer; the prompt's box is the only frame (the thread that needs you is
+    // a row on the raised ground, not a card).
     assert!(
         !all.contains("Tip:") && !all.contains("Ctrl+q:quit"),
         "{all}"
@@ -81,6 +86,25 @@ fn home_is_the_header_the_logo_the_tagline_start_and_the_recent_threads() {
     let (y, line) = row_with(&rows, "START");
     assert!(line.contains("RECENT THREADS"), "{all}");
     assert!(rows[y + 1].contains("❯ Ctrl+n  New thread"), "{all}");
+    // One grid of rows: the n-th thread is on the n-th row of the menu, both one row each.
+    let order = [
+        "refactor acp map_update",
+        "docs: routines page",
+        "migrate the sessions table",
+        "bump ratatui",
+    ];
+    for (i, thread) in order.iter().enumerate() {
+        let row = &rows[y + 1 + i];
+        let item = ["New thread", "Resume", "Orchestrate", "Settings"][i];
+        assert!(row.contains(thread) && row.contains(item), "row {i}: {row}\n{all}");
+    }
+    // The thread of another machine carries its tag; the others do not.
+    assert!(rows[y + 3].contains("◇ mikrus") && !rows[y + 2].contains('◇'), "{all}");
+    // The where-chips are on the row above the prompt's box.
+    let chips = format!("◇ {} ▾", a.this_name());
+    let (c, line) = row_with(&rows, "new thread in");
+    assert!(line.contains(&chips) && line.contains("▸ ") && line.contains("⎇ main ▾"), "{all}");
+    assert!(rows[c + 1].contains('╭'), "{all}");
 }
 
 #[test]

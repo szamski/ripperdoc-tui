@@ -91,6 +91,8 @@ const STEP: usize = 3;
 pub(super) enum Act {
     Editor,
     Changes,
+    /// The branch row (this machine's threads): the branch popover, `/branch`.
+    Branch,
     /// The `×` on the card's border: hide it (`Ctrl+Shift+a` or Settings brings it back).
     Hide,
     /// The row `n` of what the keys reach in the list of agents (see `Nav`).
@@ -793,6 +795,7 @@ impl App {
         }
         if let Some(branch) = &git.branch {
             body.push((vec![rule()], None));
+            let st = state_of(&self.panel, self.hover, Act::Branch, false);
             body.push((
                 vec![row(
                     vec![
@@ -800,10 +803,14 @@ impl App {
                         Span::raw(" "),
                         Span::styled(branch.clone(), th::TEXT.fg()),
                     ],
-                    vec![],
-                    RowState::Rest,
+                    if local {
+                        vec![Span::styled(icon(Icon::Caret), th::MUTED.fg())]
+                    } else {
+                        vec![]
+                    },
+                    if local { st } else { RowState::Rest },
                 )],
-                None,
+                local.then_some(Act::Branch),
             ));
             let st = state_of(&self.panel, self.hover, Act::Changes, false);
             body.push((
@@ -1048,6 +1055,7 @@ impl App {
         match act {
             Act::Editor => self.open_editor(),
             Act::Changes => self.open_diff(),
+            Act::Branch => self.open_branch(),
             Act::Hide => self.panel_hide(true),
             Act::Row(i) => {
                 self.panel.sel = i;
@@ -1841,11 +1849,11 @@ mod tests {
         assert!(a.overlay.is_none());
         a.panel_poll();
         assert!(a.panel.view.is_none());
-        // A click on a row does what Enter does: the card's hit areas are the editor, the changes
-        // and then the agents.
+        // A click on a row does what Enter does: the card's hit areas are the hide cross, the
+        // editor, the branch, the changes and then the agents.
         render(&mut a, 120, 40);
         assert!(
-            a.hit_named("panel:3")
+            a.hit_named("panel:4")
                 .is_some_and(|(_, h)| h == Hit::Panel(Act::Row(0)))
         );
         a.panel_act(Act::Row(0));
@@ -1967,7 +1975,7 @@ mod tests {
         );
         // The overflow row is a hit area like an agent: the pointer reaches it, a click opens it.
         let more = row_of(&a, &Nav::More(Group::Running));
-        let (r, hit) = a.hit_named(&format!("panel:{}", more + 3)).expect("a row");
+        let (r, hit) = a.hit_named(&format!("panel:{}", more + 4)).expect("a row");
         assert_eq!(hit, Hit::Panel(Act::Row(more)), "{r:?}");
         a.panel_act(Act::Row(more));
         assert_eq!(a.panel.sel, more);

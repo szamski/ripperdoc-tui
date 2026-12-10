@@ -58,10 +58,16 @@ pub enum Icon {
     ChevronDown,
     /// The energy estimate: a lightning bolt.
     Energy,
+    /// A machine in the where-chips and the host tags: `◇`.
+    Host,
+    /// The folder of the where-chips: `▸`.
+    Folder,
+    /// The `▾` of a chip that opens a popover.
+    Caret,
 }
 
 #[cfg(test)]
-const ALL: [Icon; 24] = [
+const ALL: [Icon; 27] = [
     Icon::Prompt,
     Icon::Branch,
     Icon::Agent,
@@ -86,6 +92,9 @@ const ALL: [Icon; 24] = [
     Icon::Chevron,
     Icon::ChevronDown,
     Icon::Energy,
+    Icon::Host,
+    Icon::Folder,
+    Icon::Caret,
 ];
 
 /// `(nerd, unicode, ascii, width)`. Every variant must be at most `width` columns wide (a test
@@ -117,6 +126,9 @@ fn def(i: Icon) -> (&'static str, &'static str, &'static str, usize) {
         Icon::ChevronDown => ("\u{f078}", "⌄", "v", 1),
         // `↯` is one column in every terminal font; `⚡` is an emoji that takes two in some.
         Icon::Energy => ("\u{f0e7}", "↯", "~", 1),
+        Icon::Host => ("\u{f233}", "◇", "@", 1),
+        Icon::Folder => ("\u{f07b}", "▸", ">", 1),
+        Icon::Caret => ("\u{f0d7}", "▾", "v", 1),
     }
 }
 

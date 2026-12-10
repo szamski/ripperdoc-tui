@@ -231,10 +231,9 @@ fn home_lists_the_recent_threads_finished_ones_too_and_a_click_opens_one() {
     );
 }
 
-/// The pointer's ground on a recent thread is the box a card of it would have: its two lines and
-/// the blank rows above and below, over the width of the row and nothing else.
+/// The pointer's ground on a recent thread is its row, over the width of the row and nothing else.
 #[test]
-fn the_pointer_on_a_recent_thread_lifts_the_box_of_a_card() {
+fn the_pointer_on_a_recent_thread_lifts_its_row() {
     use super::{tests_look::draw, theme as th};
     let (mut a, _l) = app();
     for n in 1..=3 {
@@ -257,7 +256,7 @@ fn the_pointer_on_a_recent_thread_lifts_the_box_of_a_card() {
         let ansi = super::tests_design::ansi(&buf);
         std::fs::write(std::path::Path::new(&dir).join("home-hover.ansi.txt"), ansi).unwrap();
     }
-    assert_eq!(r.height, 4, "{r:?}");
+    assert_eq!(r.height, 1, "{r:?}");
     for y in r.top()..r.bottom() {
         for x in [r.x, r.x + 5, r.right() - 1] {
             assert_eq!(buf[(x, y)].bg, hover, "{x},{y}");
@@ -312,7 +311,7 @@ fn one_grammar_of_key_hints_everywhere() {
     let foot = text.lines().last().unwrap();
     assert!(
         foot.contains(
-            "Enter:open │ Esc:close │ ↑↓:select │ Tab:archived │ Ctrl+a:archive │ Ctrl+d:delete"
+            "Enter:open │ Esc:close │ ↑↓:select │ Tab:machines │ Ctrl+l:archived │ Ctrl+a:archive │ Ctrl+d:delete"
         ),
         "{foot}"
     );

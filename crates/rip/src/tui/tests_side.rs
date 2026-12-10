@@ -1219,7 +1219,7 @@ fn home_lists_a_thread_that_waits_for_its_subagents_as_working() {
         ..thread(P, State::Idle, "refactor parser", NOW)
     });
     let home = render(&mut a, 120, 40);
-    assert!(home.contains("claude · waiting · 2 agents"), "{home}");
+    assert!(home.contains("waiting · 2 agents"), "{home}");
     assert!(!home.contains("done"), "{home}");
     assert!(home.contains("1 running"), "{home}");
     // The clock ticks for the spinner on Home too.

@@ -457,12 +457,14 @@ fn home_has_the_logo_and_tagline_centred_on_top_and_two_columns_under_them() {
     assert!(centre(wide.logo).abs_diff(centre(wide.input)) <= 1);
     assert!(centre(wide.tagline).abs_diff(centre(wide.input)) <= 1);
     // The recent threads are the right column: its title is level with START, the menu rows
-    // start under that label, and the threads take two rows each.
+    // start under that label, and the threads are one row each, level with the menu's.
     assert_eq!((m1.x, m1.y), (m0.x, m0.y + 1));
     assert_eq!(wide.recent_title.y + 1, m0.y);
     assert_eq!(wide.menu_title.y, wide.recent_title.y);
-    assert!(wide.two_row && wide.recent_title.x >= m0.right() && wide.recent[0].height == 2);
-    assert!(wide.recent[0].y > wide.recent_title.y);
+    assert!(wide.recent_title.x >= m0.right() && wide.recent[0].height == 1);
+    for (i, r) in wide.recent.iter().enumerate() {
+        assert_eq!(r.y, wide.menu[i].y, "thread {i} is level with menu row {i}");
+    }
     // The logo is high on the screen, the prompt at the bottom.
     assert!(wide.logo.y <= 10 && wide.input.bottom() == 40);
     let t = render(&mut a, 120, 40);
@@ -478,12 +480,12 @@ fn home_has_the_logo_and_tagline_centred_on_top_and_two_columns_under_them() {
         narrow
             .recent
             .first()
-            .is_none_or(|r| r.y > narrow.menu[3].y && r.x == narrow.menu[0].x)
+            .is_none_or(|r| r.y > narrow.menu[5].y && r.x == narrow.menu[0].x)
     );
     // A short screen drops the big logo for the one-row mark, then for nothing at all.
     let short = a.home_geo(ratatui::layout::Rect::new(0, 2, 120, 10));
-    assert!(short.logo.height <= 1 && short.menu.len() == 4);
-    assert!(short.menu[3].bottom() <= short.tip.y);
+    assert!(short.logo.height <= 1 && short.menu.len() == 6);
+    assert!(short.menu[5].bottom() <= short.tip.y);
 }
 
 /// Writes the screens of this stage to `$RIP_DUMP_DIR` (run with `COLORTERM=truecolor`).

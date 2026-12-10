@@ -231,6 +231,17 @@ pub(super) fn clock(ts: i64) -> Option<String> {
     Some(format!("{:02}:{:02}", tm.tm_hour, tm.tm_min))
 }
 
+/// The local calendar day of a unix-ms timestamp, as a number that grows by one each day.
+pub(super) fn local_day(ts: i64) -> Option<i64> {
+    let t = (ts / 1000) as libc::time_t;
+    // SAFETY: `localtime_r` only writes into the struct it is given.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return None;
+    }
+    Some((t + tm.tm_gmtoff).div_euclid(86_400))
+}
+
 fn chip_names(attachments: &Value) -> Vec<String> {
     attachments
         .as_array()

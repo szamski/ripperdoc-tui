@@ -10,7 +10,7 @@ rip --host mini             # only the host "mini" (see hosts.md)
 
 ## Layout
 
-- **Home**: the logo, a menu (arrows + Enter), the last three threads (finished ones too; a click opens one) and a prompt. The card sits high on the screen: the logo and the tagline centred at its top, under them the menu on the left and the recent threads on the right (stacked under the menu below about 76 columns). A short screen shrinks the logo first, then drops it. Type a prompt and press Enter to start a thread in the current directory. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
+- **Home**: the logo and the tagline, under them one card of two columns on one row grid: `START` (New thread, Resume, Orchestrate, Settings, Help & keys, Quit, each with its key) and `RECENT THREADS` (the newest threads, finished ones too, one line each: the state glyph, the title, a `◇ host` tag for a thread of another machine, and `project · idle 12m`, or `needs you` in the attention colour on a raised row; `Ctrl+r all ›` at the right of the header). Item N of one column is on the line of item N of the other. A click opens a thread; a narrow screen (under about 68 columns) stacks the columns, a short one shrinks the logo first, then drops it. Above the prompt one line, `new thread in`, holds the [where-chips](#where-the-next-thread-goes). With no thread yet the right column says how to start (`NO THREADS YET`, three steps) and lists the machines (`MACHINES`: this one, each saved host, online or not). Type a prompt and press Enter to start a thread where the chips say. On the very first run a one-line tip (`rip setup skill`, `rip doctor`) shows under the logo; `Esc`, a click, or quitting once hides it for good.
 - **Thread view**: the transcript, a status row (`⠋ Waiting for approval · 14s` and, at the right, `↓ 3.2k tok   [esc] stop`) and the prompt; there is no row of key hints (`?` lists the keys, and a list or a message that needs it says its keys under the prompt). The first row of the prompt box is `❯ ` and the cursor, and at its right end `model · mode` (`claude-opus-5-5 · auto`, the effort when one was chosen). Click the mode to pick one from a list (`Shift+Tab` still steps to the next), or click the model to change the agent and model.
 - **Thread sidebar** (`Ctrl+b`): a column of about 30 columns on the left of Home and the thread, like the thread list of a GUI app. See [The thread sidebar](#the-thread-sidebar).
 - **Thread card** (`Ctrl+Shift+a`): on a terminal with 110 columns or more, a card floats at the right of the transcript; `×` on it, `Ctrl+Shift+a` or Settings (`Agent card`) hides it and the transcript gets its width back. See [The thread card](#the-thread-card).
@@ -113,6 +113,7 @@ The letter shortcuts are `Ctrl+Shift+letter`, not `Alt+letter`: with Option (Alt
 | Key | What it does |
 | --- | --- |
 | `↑↓` `Enter` | the menu above the prompt |
+| `Tab` | empty prompt: the where-chips above it (machine, folder, branch): `←→` move, `Enter` or `↓` opens one, `Esc` back; with text in the prompt `Tab` completes as before |
 | `Shift+Tab` | the permission mode of the next thread (a click lists them) |
 | `Ctrl+p` | agent, model, folder (and host) of the next thread |
 | `Ctrl+o` | Orchestrate: start a program or watch one (`/orchestrate`) |
@@ -120,16 +121,27 @@ The letter shortcuts are `Ctrl+Shift+letter`, not `Alt+letter`: with Option (Alt
 | `Ctrl+Shift+i` | import T3 Code threads (`/import`; `Ctrl+t` is the tools key of a thread only) |
 | `F2` | Settings: theme, colours, cleanup (`/settings`) |
 
+### Where the next thread goes
+
+The line above Home's prompt shows `new thread in` and three chips: `◇ This Mac ▾` (the machine), `▸ ~/code/app ▾` (the folder) and `⎇ main ▾` (the branch), and at the right `Tab  change where`. They show and edit the same thing as the folder and host of `Ctrl+p`. Focus them with `Tab` on an empty prompt (`←→` move, `Enter` or `↓` opens a popover, `Esc` back) or click one. A popover is a card above its chip; a click on a row picks it, a click outside closes it.
+
+- **Machine**: this one, each saved host (`online · 2 running`, or `offline`), and `+ link a machine…`, which says to run `rip host link` in a terminal. Picking a machine goes on to its folders.
+- **Folder**: the folders where threads ran on that machine, newest first, and `› type a path…` (a folder that exists here; an absolute path on a host).
+- **Branch**: the local branches of the folder, newest first, the current one marked `current`, and `+ new branch from main…` (a name of letters, digits, `.` `_` `-`). `Enter` on another branch starts the next thread in a [git worktree](worktrees-and-undo.md) based on that branch, a new name in one on a new branch `rip/<name>` from the current one; the chip then says `⎇ feature · worktree`. `c` checks the branch out in the folder instead, only when `git status` shows nothing changed and no thread of this machine is running in that folder; otherwise a line says why and nothing happens. The branches of another machine are not listed: its branch chip says `⎇ default` and is not interactive.
+
+In a thread, `/branch` (or a click on the branch row of the card, for a thread on this machine) opens the same popover for the thread's folder. There `c` also waits while the thread's own turn runs, and `Enter` starts a new thread in a worktree of the branch (the open one stays where it is).
+
 ### Thread picker
 
-`Ctrl+r` opens it. Type to filter; the threads are one flat list, newest first, each row naming its project. The card is as tall as its list (one line says so when there is none).
+`Ctrl+r` opens it. Type to filter; the threads are one flat list, newest first, under muted `TODAY`, `YESTERDAY` and `EARLIER` rows (the cursor skips them), each row naming its project and, for a thread of another machine, a `◇ host` tag. The header reads `THREADS › filter` and, with a saved host, a `◇ all machines ▾` chip (a click or `Tab` goes on: all, this machine, each host). The card is as tall as its list (one line says so when there is none).
 
 | Key | What it does |
 | --- | --- |
 | `Enter` | open the selected thread |
 | `↑↓` | move in the list; typing filters it |
 | `Esc` | close the list |
-| `Tab` | show or hide archived threads |
+| `Tab` | filter by machine: all, this one, each saved host |
+| `Ctrl+l` | show or hide archived threads |
 | `Ctrl+a` | archive or unarchive the selected thread |
 | `Ctrl+d` | delete the selected thread (asks `y` first) |
 
@@ -179,6 +191,7 @@ Type `/` in the prompt to open the list. Commands marked "thread" only work insi
 | `/resume` | | pick a thread (`Ctrl+r`) |
 | `/home` | yes | back to Home (`Esc`) |
 | `/next` | | the next thread that needs you (`Ctrl+Shift+n`) |
+| `/branch` | | the branches of this thread's folder: start a thread in a worktree of one, or check one out |
 | `/model` | | agent, model and effort (`Ctrl+p`) |
 | `/mode` | | pick the permission mode (`Shift+Tab`: the next one) |
 | `/tools` | yes | expand or fold the tool calls (`Ctrl+t`) |

@@ -139,11 +139,11 @@ fn the_picker_is_one_flat_list_that_names_each_threads_project_and_hides_the_arc
 }
 
 #[test]
-fn tab_shows_the_archived_threads_and_tab_again_hides_them() {
+fn ctrl_l_shows_the_archived_threads_and_ctrl_l_again_hides_them() {
     let (mut a, _l) = app();
     four(&mut a);
     picker(&mut a);
-    press(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+    ctrl(&mut a, 'l');
     for w in SIZES {
         let text = render(&mut a, w, 24);
         assert!(text.contains("beta old"), "{w} cols:\n{text}");
@@ -157,7 +157,7 @@ fn tab_shows_the_archived_threads_and_tab_again_hides_them() {
         panic!("closed")
     };
     assert_eq!(a.picked_in(p).len(), 1);
-    press(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+    ctrl(&mut a, 'l');
     let Some(Overlay::Picker(p)) = &a.overlay else {
         panic!("closed")
     };
@@ -187,7 +187,7 @@ fn ctrl_a_archives_or_restores_the_selected_thread() {
         "{text}"
     );
     // With the archive shown the same key restores.
-    press(&mut a, KeyCode::Tab, KeyModifiers::NONE);
+    ctrl(&mut a, 'l');
     let sel = a
         .picked_in(&Picker {
             archived: true,

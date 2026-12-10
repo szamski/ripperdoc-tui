@@ -411,6 +411,12 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
                 "agent, model, folder (and host) of the next thread",
             ),
             Bind(
+                "home_chips",
+                "Tab",
+                "where",
+                "empty prompt: the chips above it, where the next thread goes (machine, folder, branch): ←→ move, Enter or ↓ opens one, Esc back; a click works too. In a popover: Enter picks, c on a branch checks it out (clean tree only)",
+            ),
+            Bind(
                 "home_orch",
                 "Ctrl+o",
                 "orchestrate",
@@ -442,8 +448,14 @@ pub(super) const SECTIONS: &[(&str, &[Bind])] = &[
             ),
             Bind("pick_close", "Esc", "close", "close the list"),
             Bind(
-                "pick_archived",
+                "pick_machines",
                 "Tab",
+                "machines",
+                "filter by machine: all, this one, each saved host (a click on the chip does too)",
+            ),
+            Bind(
+                "pick_archived",
+                "Ctrl+l",
                 "archived",
                 "show or hide archived threads",
             ),
@@ -519,6 +531,7 @@ pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
             "pick_open",
             "pick_close",
             "pick_move",
+            "pick_machines",
             "pick_archived",
             "pick_archive",
             "pick_delete",
@@ -576,6 +589,7 @@ pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
         ],
         Ctx::Home if f.claude => &[
             "home_mode",
+            "home_chips",
             "home_agent",
             "help",
             "home_import",
@@ -584,6 +598,7 @@ pub(super) fn footer_ids(ctx: Ctx, f: Flags) -> &'static [&'static str] {
             "sidebar",
         ],
         Ctx::Home => &[
+            "home_chips",
             "home_agent",
             "help",
             "home_import",
@@ -642,6 +657,12 @@ pub(super) const CMDS: &[Cmd] = &[
         false,
     ),
     Cmd("model", "", "agent, model and effort (Ctrl+p)", false),
+    Cmd(
+        "branch",
+        "",
+        "switch the branch of this folder, or start a thread in a worktree of one",
+        false,
+    ),
     Cmd(
         "mode",
         "",

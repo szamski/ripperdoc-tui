@@ -2,10 +2,10 @@
 //! being cut mid-word.
 
 use super::{
-    App, Choice, Hit, Import, Item, Overlay, Picker, Screen, approval, complete,
+    App, Choice, Hit, Import, Item, Overlay, Picker, Screen, approval, chips, complete,
     icons::{Icon, icon},
     keys,
-    layout::{self, RowState, pad_x, selectable},
+    layout::{self, pad_x},
     logo, theme as th,
 };
 use ratatui::{
@@ -21,19 +21,17 @@ use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// The recent threads Home lists under the menu.
-const RECENT: usize = 3;
-/// Home: the logo and the tagline centred at the top of the card, the menu and the recent threads
-/// side by side under them from this many columns of content (stacked below). Each column is at
-/// most `COL_MAX` wide, `COL_GAP` apart (spacing after grok-build `welcome/hero_box.rs`, Apache-2.0).
+/// Home: the logo and the tagline centred at the top of the card, the menu (START) and the recent
+/// threads side by side under them from this many columns of content (stacked below). The two
+/// columns share one row grid: the header on one row, then one row per item in both (spacing after
+/// grok-build `welcome/hero_box.rs`, Apache-2.0).
 const COLS_MIN: u16 = 68;
-const COL_MAX: u16 = 44;
-/// The menu's own width: its longest row (`❯ Ctrl+Shift+i  Import from T3 Code (1)`).
-const MENU_W: u16 = 40;
-/// Rows the screen above the prompt needs for the recent threads to take two rows each (the title
-/// and `agent · state time`, as in the design); below it they are one row each.
-const TWO_ROW_MIN: u16 = 25;
-const COL_GAP: u16 = 4;
+/// The menu's own width at least, and the recent threads' at most, and what is between them.
+const LEFT_MIN: u16 = 28;
+const RIGHT_MAX: u16 = 64;
+const COL_GAP: u16 = 5;
+/// The recent threads need this much to be side by side at all.
+const RIGHT_MIN: u16 = 30;
 /// The widest the logo gets (`logo::pick` makes 116 columns of it from 120).
 const LOGO_W: u16 = 120;
 
@@ -111,13 +109,15 @@ pub(super) struct HomeGeo {
     pub menu_title: Rect,
     /// One row per menu item, in the order of `App::items`.
     pub menu: Vec<Rect>,
-    /// The title row of the recent threads and one rect per thread of `App::recent` (none when
-    /// there is no room or no thread): two rows of text each (`two_row`) or one.
+    /// The title row of the right column and one one-row rect per thread of `App::recent` (none
+    /// when there is no room or no thread; side by side the title is there for the empty state
+    /// too, which draws under it).
     pub recent_title: Rect,
     pub recent: Vec<Rect>,
-    pub two_row: bool,
     pub tip: Rect,
     pub chips: Rect,
+    /// The row of the where-chips, over the prompt.
+    pub where_row: Rect,
     pub input: Rect,
     pub foot: Rect,
     pub mark: Mark,
@@ -459,6 +459,7 @@ impl App {
                 }
             }
         }
+        self.draw_pop(f);
     }
 
     // ---- home --------------------------------------------------------------------------
@@ -466,8 +467,8 @@ impl App {
     /// Where everything of Home sits in `area`; `menu` has a one-row `Rect` per item, in the order
     /// of `items()`, for whatever needs to know which row a cell belongs to (mouse clicks). The
     /// card sits high on the screen: the logo centred at its top, the tagline under it, then the
-    /// menu with the recent threads beside it (under it when the card is narrow). Short screens
-    /// shrink the logo first, then drop it.
+    /// menu with the recent threads beside it (under it when the card is narrow), both on one grid
+    /// of rows. Short screens shrink the logo first, then drop it.
     pub(super) fn home_geo(&self, area: Rect) -> HomeGeo {
         let m = margin(area.width);
         let inset = Rect::new(
@@ -476,33 +477,43 @@ impl App {
             area.width.saturating_sub(2 * m),
             area.height,
         );
-        let n = self.items().len() as u16;
+        let items = self.items();
+        let n = items.len() as u16;
         let chips = self.chips_line(inset.width as usize).is_some();
         let input_h = self.input_h(inset.width);
         // The design has no tip row and no footer: the tip row is there for the first-run hint, the
         // footer for what has to be said (a message, the link down).
         let tip_h = u16::from(self.hint);
         let foot_h = u16::from(self.foot_has_text() || !self.connected);
-        let fixed = tip_h + u16::from(chips) + input_h + foot_h;
+        let where_h = u16::from(area.height >= 14);
+        let fixed = tip_h + u16::from(chips) + where_h + input_h + foot_h;
         let avail = area.height.saturating_sub(fixed);
         // At 44-45 columns the hand-hinted 44-column logo has no room for margins.
         let flat = (44..=45).contains(&area.width);
         let content_w = if flat { area.width } else { inset.width };
-        let side = !flat && content_w >= COLS_MIN;
-        // Side by side the threads take two rows each (title, `agent · state time`) and two blank
-        // rows before each; a thread that needs you has the one next to it as the top edge of its
-        // card and the one under it as the bottom edge, so a card keeps a blank row from its neighbours.
-        let two_row = side && !self.recent().is_empty() && avail >= TWO_ROW_MIN;
-        let nrec_side = if two_row {
-            self.recent().len()
+        // The menu is as wide as its longest row (`❯ Ctrl+Shift+i  Import from T3 Code (1)`), at
+        // least `LEFT_MIN`; the threads get what is left, up to `RIGHT_MAX`.
+        let left = items
+            .iter()
+            .map(|it| {
+                let (label, key) = item_text(*it);
+                (3 + key.width() + 2 + label.width()) as u16
+            })
+            .max()
+            .unwrap_or(0)
+            .max(LEFT_MIN);
+        let side = !flat
+            && content_w >= COLS_MIN
+            && content_w >= left + COL_GAP + RIGHT_MIN;
+        // Side by side the right column has a row per thread, or, with none, a how-to and the machines.
+        let nrec_side = self.recent().len();
+        let right_rows = if nrec_side > 0 {
+            nrec_side
         } else {
-            self.recent().len().min(usize::from(n) - 1)
-        };
-        let cols_h = if side {
-            1 + if two_row { 4 * nrec_side as u16 + 1 } else { n }
-        } else {
-            n
-        };
+            // Three steps, a blank row, `MACHINES` and a row per machine.
+            3 + 2 + 1 + self.peers.len()
+        } as u16;
+        let cols_h = if side { 1 + n.max(right_rows) } else { n };
         // The biggest logo that leaves room for the tagline and the columns, with a row of air
         // between the parts when there is room for that too.
         let mut h = avail;
@@ -533,12 +544,13 @@ impl App {
             0
         };
         let card_h = base_h + extra;
-        let [_, card, _, tip, chips_a, input, foot] = Layout::vertical([
+        let [_, card, _, tip, chips_a, where_a, input, foot] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(card_h),
             Constraint::Fill(4),
             Constraint::Length(tip_h),
             Constraint::Length(u16::from(chips)),
+            Constraint::Length(where_h),
             Constraint::Length(input_h),
             Constraint::Length(foot_h),
         ])
@@ -560,20 +572,19 @@ impl App {
         }
         let tagline = centred(logo::TAGLINE.width() as u16, y, 1);
         y += 1 + gap;
-        let (menu_title, menu, (recent_title, recent)) = if side {
-            let left = MENU_W.min(card.width);
-            let right = card.width.saturating_sub(left + COL_GAP).min(COL_MAX);
-            // Without threads the menu stands in the middle alone.
-            let block = if nrec > 0 {
-                left + COL_GAP + right
-            } else {
-                left
-            };
-            let x = card.x + (card.width - block) / 2;
+        let (menu_title, menu, (recent_title, recent)): (Rect, Vec<Rect>, (Rect, Vec<Rect>)) = if side {
+            let right = (card.width - left - COL_GAP).min(RIGHT_MAX);
+            let x = card.x + (card.width - (left + COL_GAP + right)) / 2;
+            let rx = x + left + COL_GAP;
             (
                 Rect::new(x, y, left, 1),
                 (0..n).map(|i| Rect::new(x, y + 1 + i, left, 1)).collect(),
-                recent_rects(x + left + COL_GAP, y, right, nrec, two_row),
+                (
+                    Rect::new(rx, y, right, 1),
+                    (0..nrec as u16)
+                        .map(|i| Rect::new(rx, y + 1 + i, right, 1))
+                        .collect(),
+                ),
             )
         } else {
             (
@@ -581,9 +592,14 @@ impl App {
                 (0..n)
                     .map(|i| Rect::new(card.x, y + i, card.width, 1))
                     .collect(),
-                recent_rects(card.x, y + n + 1, card.width, nrec, false),
+                recent_rects(card.x, y + n + 1, card.width, nrec),
             )
         };
+        // A screen too short for all the rows drops the ones that would run into the prompt.
+        let kept = |r: Rect| if r.bottom() > card.bottom() { Rect::default() } else { r };
+        let (menu_title, recent_title) = (kept(menu_title), kept(recent_title));
+        let menu: Vec<Rect> = menu.into_iter().map(kept).collect();
+        let recent: Vec<Rect> = recent.into_iter().map(kept).collect();
         HomeGeo {
             logo,
             tagline,
@@ -591,9 +607,9 @@ impl App {
             menu,
             recent_title,
             recent,
-            two_row,
             tip: Rect::new(inset.x, tip.y, inset.width, tip.height),
             chips: Rect::new(inset.x, chips_a.y, inset.width, chips_a.height),
+            where_row: Rect::new(inset.x, where_a.y, inset.width, where_a.height),
             input: Rect::new(inset.x, input.y, inset.width, input.height),
             foot: Rect::new(inset.x, foot.y, inset.width, foot.height),
             mark,
@@ -606,7 +622,7 @@ impl App {
         self.threads
             .iter()
             .filter(|t| t.archived_at.is_none() && !matches!(t.role, Role::Worker { .. }))
-            .take(RECENT)
+            .take(self.items().len())
             .collect()
     }
 
@@ -632,12 +648,11 @@ impl App {
         self.draw_home_in(f, area);
     }
 
-    /// A recent thread as the design has it, in the two rows `r`: a state glyph and the title, then
-    /// `agent · state time` under it. A thread that needs you is a card (the edges are the blank
-    /// rows above and below it); the one under the pointer has a faint ground.
-    fn draw_recent_two(&self, f: &mut Frame, t: &Thread, r: Rect, hovered: bool) {
+    /// What a recent thread says of its state, and the colour that is not the muted one:
+    /// `needs you`, `running 2m`, `failed`, what it waits for, or `done 3m` / `idle 2h`.
+    fn recent_state(&self, t: &Thread) -> (String, Option<th::Role>) {
         let since = self.ripd_now() - t.updated_at;
-        let (word, tone) = match t.state {
+        match t.state {
             State::AwaitingApproval => ("needs you".to_string(), Some(th::ATTENTION)),
             State::Running => {
                 let time = self
@@ -653,54 +668,102 @@ impl App {
             }
             State::Idle if t.updated_at > 0 => (format!("idle {}", home_age(since)), None),
             State::Idle => ("idle".to_string(), None),
-        };
-        let card = t.state == State::AwaitingApproval;
-        let room = (r.width as usize).saturating_sub(4);
-        let head = vec![
+        }
+    }
+
+    /// A recent thread, one row of `w` columns: `glyph title…… [◇ host] project · state`. A thread
+    /// that needs you is the whole row on the raised surface, its state in the attention colour; the
+    /// host tag is only for a thread of another machine.
+    fn recent_row(&self, t: &Thread, w: usize, hovered: bool) -> Line<'static> {
+        let (word, tone) = self.recent_state(t);
+        let needs = t.state == State::AwaitingApproval;
+        let tag = self
+            .host_of(&t.id)
+            .map(|i| chips::host_tag(&self.peers[i].name, needs))
+            .unwrap_or_default();
+        let tag_w: usize = tag.iter().map(Span::width).sum();
+        let meta = clip(
+            &format!("{} · {word}", crate::activity::folder(&t.project)),
+            (w * 45 / 100).max(12),
+        );
+        let right = tag_w + usize::from(tag_w > 0) + meta.width();
+        // ` ` and the glyph and a blank, then the title; two blanks at least before the right end.
+        let title = clip(&self.label(t), w.saturating_sub(3 + right + 2));
+        let fill = w.saturating_sub(3 + title.width() + right);
+        let mut spans = vec![
+            Span::raw(" "),
             self.dot(if super::side::waits(t) {
                 State::Running
             } else {
                 t.state
             }),
             Span::raw(" "),
-            Span::styled(clip(&self.label(t), room), th::TEXT.fg()),
+            Span::styled(title, th::TEXT.fg()),
+            Span::raw(" ".repeat(fill)),
         ];
-        let sub = vec![
-            Span::raw("  "),
-            Span::styled(
-                clip(&format!("{} · {word}", provider_name(&t.provider)), room),
-                tone.unwrap_or(th::MUTED).fg(),
-            ),
+        if tag_w > 0 {
+            spans.extend(tag);
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(meta, tone.unwrap_or(th::MUTED).fg()));
+        let line = Line::from(spans);
+        if needs {
+            line.style(th::RAISED.bg_style())
+        } else if hovered {
+            th::hover(line)
+        } else {
+            line
+        }
+    }
+
+    /// The right column of a Home with no thread at all: how it starts, then the machines.
+    fn draw_home_empty(&self, f: &mut Frame, title: Rect) {
+        let w = title.width as usize;
+        let at = |i: u16| Rect::new(title.x, title.y + i, title.width, 1);
+        let head = |t: &str| Line::styled(format!(" {t}"), th::MUTED.fg());
+        f.render_widget(head("NO THREADS YET"), at(0));
+        let steps = [
+            "Tab picks where: machine · folder · branch",
+            "type the task below, Enter starts it",
+            "Ctrl+r finds it later, on every machine",
         ];
-        if card {
-            // Faint, as in the design: the state is told by the glyph and the words in it.
-            let color = th::BORDER;
-            let view = super::card::frame(
-                vec![
-                    super::card::pad(color),
-                    super::card::row(color, head),
-                    super::card::row(color, sub),
-                ],
-                r.width as usize,
-                color,
-            );
+        for (i, text) in steps.iter().enumerate() {
             f.render_widget(
-                Paragraph::new(view),
-                Rect::new(r.x, r.y - 1, r.width, 4.min(f.area().bottom() - (r.y - 1))),
+                Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled(format!("{}", i + 1), th::MARK.fg()),
+                    Span::raw("  "),
+                    Span::styled(clip(text, w.saturating_sub(5)), th::SECONDARY.fg()),
+                ]),
+                at(1 + i as u16),
             );
-            return;
         }
-        let lines = [head, sub].map(|mut spans| {
-            spans.insert(0, Span::raw(" "));
-            Line::from(spans)
-        });
-        if hovered && th::theme().has_surfaces() {
-            // The pointer's ground is a card's box: the blank rows above and below included.
-            let top = r.y - 1;
-            let at = Rect::new(r.x, top, r.width, 4.min(f.area().bottom() - top));
-            f.buffer_mut().set_style(at, th::HOVER.bg_style());
+        f.render_widget(head("MACHINES"), at(5));
+        let up = |up: bool| {
+            if up {
+                Span::styled("●", th::OK.fg())
+            } else {
+                Span::styled("○", th::MUTED.fg())
+            }
+        };
+        f.render_widget(
+            Line::from(vec![
+                Span::raw(" "),
+                up(self.connected),
+                Span::styled(format!(" {:<10}", self.this_name()), th::TEXT.fg()),
+                Span::styled("  this machine", th::MUTED.fg()),
+            ]),
+            at(6),
+        );
+        for (i, p) in self.peers.iter().enumerate() {
+            let mut spans = vec![Span::raw(" "), up(p.up)];
+            spans.extend(chips::host_tag(&p.name, false));
+            spans.push(Span::styled(
+                if p.up { " online" } else { " offline" },
+                th::MUTED.fg(),
+            ));
+            f.render_widget(Line::from(spans), at(6 + 1 + i as u16));
         }
-        f.render_widget(Paragraph::new(lines.to_vec()), r);
     }
 
     /// The header of Home, as the thread's: `▍RIPPERDOC · ⎇ main ~/Work/acme-api` and the version at the
@@ -845,61 +908,32 @@ impl App {
             );
         }
 
-        if !g.recent.is_empty() {
-            f.render_widget(
-                Line::styled(
-                    if g.two_row {
-                        " RECENT THREADS"
-                    } else {
-                        "RECENT THREADS"
-                    },
-                    th::MUTED.fg(),
-                ),
-                g.recent_title,
-            );
-            for (i, (t, r)) in self.recent().into_iter().zip(&g.recent).enumerate() {
-                // Two rows of text: a click or the pointer on the blank rows around them (a
-                // card's edges) counts too.
-                let at = if g.two_row {
-                    Rect::new(r.x, r.y - 1, r.width, 4.min(f.area().bottom() - (r.y - 1)))
-                } else {
-                    *r
-                };
-                self.hit(at, Hit::Recent(i));
+        if g.recent_title.width > 0 && g.recent.is_empty() && g.menu_title.height > 0 {
+            self.draw_home_empty(f, g.recent_title);
+        } else if !g.recent.is_empty() {
+            let t = g.recent_title;
+            // Side by side the title is `RECENT THREADS` and, at the right, where all of them are.
+            let side = g.menu_title.height > 0;
+            let all = format!("{} all ›", keys::key("threads"));
+            let room = (t.width as usize).saturating_sub(if side { 1 } else { 0 });
+            let mut head = vec![Span::styled(
+                format!("{}RECENT THREADS", if side { " " } else { "" }),
+                th::MUTED.fg(),
+            )];
+            if side && room > 14 + 1 + all.width() {
+                let pad = room - 14 - all.width();
+                head.push(Span::raw(" ".repeat(pad)));
+                head.push(Span::styled(all.clone(), th::MUTED.fg()));
+                self.hit(
+                    Rect::new(t.right() - all.width() as u16, t.y, all.width() as u16, 1),
+                    Hit::Menu(1),
+                );
+            }
+            f.render_widget(Line::from(head), t);
+            for (i, (th_, r)) in self.recent().into_iter().zip(&g.recent).enumerate() {
+                self.hit(*r, Hit::Recent(i));
                 let hovered = self.hover == Some(Hit::Recent(i));
-                if g.two_row {
-                    self.draw_recent_two(f, t, *r, hovered);
-                    continue;
-                }
-                let waits = super::side::waits(t);
-                let (_, glyph, color) = state_style(if waits { State::Running } else { t.state });
-                let glyph = if t.state == State::Running || waits {
-                    self.spinner().to_string()
-                } else {
-                    glyph
-                };
-                let state = if hovered {
-                    RowState::Hover
-                } else {
-                    RowState::Rest
-                };
-                let (name, when) = (
-                    self.label(t),
-                    self.last_active(t).map_or(String::new(), age),
-                );
-                f.render_widget(
-                    selectable(
-                        vec![
-                            Span::styled(format!("{glyph} "), color.fg()),
-                            Span::styled(name, th::SECONDARY.fg()),
-                        ],
-                        vec![Span::styled(when, th::MUTED.fg())],
-                        r.width as usize,
-                        1,
-                        state,
-                    ),
-                    *r,
-                );
+                f.render_widget(self.recent_row(th_, r.width as usize, hovered), *r);
             }
         }
 
@@ -910,6 +944,7 @@ impl App {
         if let Some(c) = self.chips_line(g.chips.width as usize) {
             f.render_widget(c, g.chips);
         }
+        self.draw_where(f, g.where_row);
         let caption = if self.claude {
             let model = self
                 .new_model
@@ -2010,7 +2045,7 @@ impl App {
             (_, 0) => vec![n],
             (true, _) => vec![format!("{n} · archived shown"), n],
             (false, h) => vec![
-                format!("{n} · {h} archived (tab)"),
+                format!("{n} · {h} archived (Ctrl+l)"),
                 format!("{n} · {h} archived"),
                 n,
             ],
@@ -2034,10 +2069,20 @@ impl App {
             spans.push(Span::raw(" ".repeat(fw.saturating_sub(used))));
             Line::from(spans).style(style)
         };
-        let mut blocks: Vec<(usize, Vec<Line>)> = vec![];
+        // `None` is a day's separator: a row of its own, never the selected one.
+        let mut blocks: Vec<(Option<usize>, Vec<Line>)> = vec![];
+        let mut day = None;
         for (i, t) in rows.iter().enumerate() {
+            let d = self.day_of(t);
+            if day != Some(d) {
+                day = Some(d);
+                blocks.push((
+                    None,
+                    vec![padded(Line::styled(d.word(), th::MUTED.fg()))],
+                ));
+            }
             blocks.push((
-                i,
+                Some(i),
                 self.picker_item(t, i == sel, w, tall)
                     .into_iter()
                     .map(&padded)
@@ -2066,27 +2111,57 @@ impl App {
             Constraint::Fill(1),
         ])
         .areas(inner);
-        // The count gives way on a narrow screen, room for "/ to search" first.
-        let count = fit(&counts, w.saturating_sub(12));
-        let room = w.saturating_sub(count.width() + 3);
+        // `THREADS › filter`, and at the right the machine chip (once there is more than one
+        // machine) and the count; the count gives way on a narrow screen, the filter's room first.
+        let chip = (!self.peers.is_empty()).then(|| {
+            let name = match p.machine {
+                0 => "all machines".to_string(),
+                1 => self.this_name(),
+                m => self.peers[m - 2].name.clone(),
+            };
+            let bg = if self.hover == Some(Hit::PickHost) {
+                th::HOVER
+            } else {
+                th::RAISED
+            }
+            .bg_style();
+            chips::chip(&icon(Icon::Host), th::ACCENT, &name, true, bg, th::TEXT.fg())
+        });
+        let chip_w: usize = chip.iter().flatten().map(Span::width).sum();
+        let narrow = w < 50;
+        let lead = if narrow { "› " } else { "THREADS › " };
+        let count = fit(&counts, w.saturating_sub(lead.width() + 6 + chip_w + 2));
+        let room = w.saturating_sub(lead.width() + count.width() + chip_w + 2);
         let shown = tail(&p.filter, room);
         let field = if p.filter.is_empty() {
-            Span::styled(" to search", th::MUTED.fg())
+            Span::styled(
+                clip(if narrow { "filter" } else { "type to filter" }, room),
+                th::MUTED.fg(),
+            )
         } else {
-            Span::raw(format!(" {shown}"))
+            Span::raw(shown.clone())
         };
-        let used = 1 + field.width() + count.width();
-        f.render_widget(
-            Line::from(vec![
-                Span::styled("/", th::MUTED.fg()),
-                field,
-                Span::raw(" ".repeat(w.saturating_sub(used))),
-                Span::styled(count, th::MUTED.fg()),
-            ]),
-            filter_a,
-        );
+        let used = lead.width() + field.width() + count.width() + chip_w + usize::from(chip_w > 0);
+        let mut head = vec![
+            Span::styled(lead, th::MUTED.fg()),
+            field,
+            Span::raw(" ".repeat(w.saturating_sub(used))),
+            Span::styled(count, th::MUTED.fg()),
+        ];
+        if let Some(c) = chip {
+            head.push(Span::raw(" "));
+            self.hit(
+                Rect::new(filter_a.x + (w - chip_w) as u16, filter_a.y, chip_w as u16, 1),
+                Hit::PickHost,
+            );
+            head.extend(c);
+        }
+        f.render_widget(Line::from(head), filter_a);
         f.render_widget(Line::styled("─".repeat(w), th::BORDER.fg()), rule_a);
-        f.set_cursor_position((filter_a.x + 2 + shown.width() as u16, filter_a.y));
+        f.set_cursor_position((
+            filter_a.x + lead.width() as u16 + shown.width() as u16,
+            filter_a.y,
+        ));
         if rows.is_empty() {
             let none = if self.threads.is_empty() {
                 "no sessions yet"
@@ -2098,7 +2173,10 @@ impl App {
         }
         let h = list_a.height as usize;
         let list_full = Rect::new(frame.x, list_a.y, frame.width, list_a.height);
-        let on = sel;
+        let on = blocks
+            .iter()
+            .position(|(i, _)| *i == Some(sel))
+            .unwrap_or_default();
         let (mut top, mut used) = (on, blocks[on].1.len());
         while top > 0 && used + blocks[top - 1].1.len() <= h {
             top -= 1;
@@ -2111,7 +2189,9 @@ impl App {
             }
             let at = list_a.y + lines.len() as u16;
             let n = l.len().min(h - lines.len()) as u16;
-            self.hit(Rect::new(list_full.x, at, list_full.width, n), Hit::Pick(i));
+            if let Some(i) = i {
+                self.hit(Rect::new(list_full.x, at, list_full.width, n), Hit::Pick(i));
+            }
             lines.extend(l);
         }
         lines.truncate(h);
@@ -2126,6 +2206,16 @@ impl App {
             .collect::<Vec<_>>()
             .join(" ");
         Some(text).filter(|t| !t.is_empty())
+    }
+
+    /// The day a thread was last active on, in local time, for the separators of the picker.
+    fn day_of(&self, t: &Thread) -> Day {
+        let day = |ts| super::chat::local_day(ts);
+        match (day(self.ripd_now()), self.last_active(t).and_then(day)) {
+            (Some(now), Some(d)) if d >= now => Day::Today,
+            (Some(now), Some(d)) if d == now - 1 => Day::Yesterday,
+            _ => Day::Earlier,
+        }
     }
 
     /// One thread of the picker: see `draw_picker`.
@@ -2206,18 +2296,29 @@ impl App {
             meta.push("offline".into());
         }
         if on || tall {
-            // The machine, once there is more than one: `@mini` stands out from `local`.
-            let (at, st) = match (badge, self.host_of(&t.id)) {
-                (Some(h), Some(_)) => (format!(" · @{h}"), th::ACCENT.fg()),
-                (Some(h), None) => (format!(" · {h}"), th::MUTED.fg()),
-                _ => (String::new(), th::MUTED.fg()),
+            // The machine, once there is more than one: another machine is a tag (` ◇ mini `, as on
+            // Home), this one is plain text.
+            let (at, tag) = match (badge, self.host_of(&t.id)) {
+                (Some(h), Some(_)) => {
+                    let tag = chips::host_tag(h, on);
+                    (tag.iter().map(Span::width).sum::<usize>() + 1, tag)
+                }
+                (Some(h), None) => (
+                    format!(" · {h}").width(),
+                    vec![Span::styled(format!(" · {h}"), th::MUTED.fg())],
+                ),
+                _ => (0, vec![]),
             };
-            let room = w.saturating_sub(indent.width() + 1 + at.width());
-            out.push(Line::from(vec![
+            let room = w.saturating_sub(indent.width() + 1 + at);
+            let mut line = vec![
                 Span::raw(indent.clone()),
                 Span::styled(clip(&meta.join(" / "), room), th::MUTED.fg()),
-                Span::styled(at, st),
-            ]));
+            ];
+            if self.host_of(&t.id).is_some() {
+                line.push(Span::raw(" "));
+            }
+            line.extend(tag);
+            out.push(Line::from(line));
         }
         if on && tall {
             if let Some(p) = self.last_text(&t.id, EventKind::UserMsg) {
@@ -2314,11 +2415,31 @@ fn reloading(turns: u64) -> String {
     }
 }
 
+/// The groups of the picker's list.
+#[derive(Clone, Copy, PartialEq)]
+enum Day {
+    Today,
+    Yesterday,
+    Earlier,
+}
+
+impl Day {
+    fn word(self) -> &'static str {
+        match self {
+            Day::Today => "TODAY",
+            Day::Yesterday => "YESTERDAY",
+            Day::Earlier => "EARLIER",
+        }
+    }
+}
+
 fn item_text(it: Item) -> (String, &'static str) {
     match it {
         Item::New => ("New thread".into(), keys::key("new")),
         Item::Resume => ("Resume".into(), keys::key("threads")),
         Item::Orch => ("Orchestrate".into(), keys::key("orch")),
+        Item::Settings => ("Settings".into(), keys::key("settings")),
+        Item::Help => ("Help & keys".into(), keys::key("help")),
         Item::Import(n) => (
             format!("Import from T3 Code ({n})"),
             keys::key("home_import"),
@@ -2327,20 +2448,16 @@ fn item_text(it: Item) -> (String, &'static str) {
     }
 }
 
-/// The title row at `y` and the `n` threads under it, `w` columns from `x` (nothing for `n` = 0):
-/// one row each, or (`two`) two rows each with a blank row before each (a card's top edge).
-fn recent_rects(x: u16, y: u16, w: u16, n: usize, two: bool) -> (Rect, Vec<Rect>) {
+/// The title row at `y` and the `n` threads under it, `w` columns from `x`, one row each (nothing
+/// for `n` = 0).
+fn recent_rects(x: u16, y: u16, w: u16, n: usize) -> (Rect, Vec<Rect>) {
     if n == 0 {
         return (Rect::default(), vec![]);
     }
-    let at = |i: u16| {
-        if two {
-            Rect::new(x, y + 3 + 4 * i, w, 2)
-        } else {
-            Rect::new(x, y + 1 + i, w, 1)
-        }
-    };
-    (Rect::new(x, y, w, 1), (0..n as u16).map(at).collect())
+    (
+        Rect::new(x, y, w, 1),
+        (0..n as u16).map(|i| Rect::new(x, y + 1 + i, w, 1)).collect(),
+    )
 }
 
 /// The longest option that fits in `w` columns; when none does, the last one clipped.

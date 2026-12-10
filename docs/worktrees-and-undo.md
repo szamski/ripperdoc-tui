@@ -12,6 +12,7 @@ rip worktree ls
 ```
 
 - The worktree is `git worktree add -b rip/<name> $RIPPERDOC_HOME/worktrees/<repo>-<hash>/<name>`, created from the repository's `HEAD` (a routine can start from another ref, or from `origin`: `--worktree=BASE --from-origin`, see [routines.md](routines.md)). If `--cwd` is a subdirectory, the thread starts in the same subdirectory of the worktree.
+- From the TUI, the branch chip on Home (or `/branch` in a thread) starts a thread in a worktree based on any local branch: the same `worktree` request with `base` set to that branch (a new name makes `rip/<name>` from the current branch). `c` there checks a branch out in the folder itself, only when the tree is clean and no thread of this machine runs in it.
 - `--cwd` must be inside a git repository. An existing branch or path with that name is an error.
 - Uncommitted files in your checkout are not carried over.
 - Agents can create worktree threads too (`thread_create` with `worktree: true`).

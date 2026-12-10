@@ -3317,11 +3317,13 @@ fn home_is_the_header_the_logo_and_menu_rows_with_the_key_first() {
         assert!(text.contains("default · default"), "{w}x{h}\n{text}");
         // Every menu item has a row of its own, the shortcut first, then the label.
         let geo = a.home_geo(ratatui::layout::Rect::new(0, 2, w, h - 2));
-        assert_eq!(geo.menu.len(), 5);
+        assert_eq!(geo.menu.len(), 7);
         for (r, (label, key)) in geo.menu.iter().zip([
             ("New thread", "Ctrl+n"),
             ("Resume", "Ctrl+r"),
             ("Orchestrate", "Ctrl+o"),
+            ("Settings", "F2"),
+            ("Help & keys", "?"),
             ("Import from T3 Code (1)", "Ctrl+Shift+i"),
             ("Quit", "Ctrl+q"),
         ]) {

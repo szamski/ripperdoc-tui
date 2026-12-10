@@ -106,17 +106,16 @@ fn one_list_newest_first_with_the_host_of_each_row() {
     // One flat list: no project header rows, the host is not a group.
     assert!(!wide.contains('┄'), "{wide}");
     // Every row has a meta line at this width: project, agent, state, then the machine; only
-    // the saved host's row carries `@`.
-    assert!(wide.contains("app / claude / idle · @mini"), "{wide}");
-    assert!(!row(&wide, "app on mini").contains('@'), "{wide}");
-    assert!(!row(&wide, "alpha new").contains('@'), "{wide}");
+    // the saved host's row carries the tag (` ◇ mini `).
+    assert!(row(&wide, "app / claude / idle").contains(" ◇ mini "), "{wide}");
+    assert!(!wide.contains('@'), "{wide}");
     assert!(wide.contains("alpha / claude / idle · local"), "{wide}");
 
     // At 45 columns only the selected row has a meta line, and the host is in it.
     press(&mut a, KeyCode::Down);
     let narrow = render(&mut a, 45, 24);
-    assert!(!row(&narrow, "app on mini").contains("@mini"), "{narrow}");
-    assert!(narrow.contains("app / claude / idle · @mini"), "{narrow}");
+    assert!(!row(&narrow, "app on mini").contains("◇ mini"), "{narrow}");
+    assert!(row(&narrow, "app / claude / idle").contains(" ◇ mini "), "{narrow}");
     assert!(!narrow.contains("· local"), "{narrow}");
     for l in narrow.lines() {
         assert!(l.chars().count() <= 45, "{l}");
@@ -184,7 +183,7 @@ fn a_host_that_goes_away_is_dimmed_and_comes_back_without_a_popup() {
     a.open_picker();
     let wide = render(&mut a, 120, 30);
     assert!(
-        wide.contains("app / claude / idle / offline · @mini"),
+        row(&wide, "app / claude / idle / offline").contains(" ◇ mini "),
         "{wide}"
     );
     assert!(wide.contains("alpha new"), "the other host is untouched");
