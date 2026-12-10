@@ -502,9 +502,7 @@ impl App {
             .max()
             .unwrap_or(0)
             .max(LEFT_MIN);
-        let side = !flat
-            && content_w >= COLS_MIN
-            && content_w >= left + COL_GAP + RIGHT_MIN;
+        let side = !flat && content_w >= COLS_MIN && content_w >= left + COL_GAP + RIGHT_MIN;
         // Side by side the right column has a row per thread, or, with none, a how-to and the machines.
         let nrec_side = self.recent().len();
         let right_rows = if nrec_side > 0 {
@@ -572,31 +570,38 @@ impl App {
         }
         let tagline = centred(logo::TAGLINE.width() as u16, y, 1);
         y += 1 + gap;
-        let (menu_title, menu, (recent_title, recent)): (Rect, Vec<Rect>, (Rect, Vec<Rect>)) = if side {
-            let right = (card.width - left - COL_GAP).min(RIGHT_MAX);
-            let x = card.x + (card.width - (left + COL_GAP + right)) / 2;
-            let rx = x + left + COL_GAP;
-            (
-                Rect::new(x, y, left, 1),
-                (0..n).map(|i| Rect::new(x, y + 1 + i, left, 1)).collect(),
+        let (menu_title, menu, (recent_title, recent)): (Rect, Vec<Rect>, (Rect, Vec<Rect>)) =
+            if side {
+                let right = (card.width - left - COL_GAP).min(RIGHT_MAX);
+                let x = card.x + (card.width - (left + COL_GAP + right)) / 2;
+                let rx = x + left + COL_GAP;
                 (
-                    Rect::new(rx, y, right, 1),
-                    (0..nrec as u16)
-                        .map(|i| Rect::new(rx, y + 1 + i, right, 1))
+                    Rect::new(x, y, left, 1),
+                    (0..n).map(|i| Rect::new(x, y + 1 + i, left, 1)).collect(),
+                    (
+                        Rect::new(rx, y, right, 1),
+                        (0..nrec as u16)
+                            .map(|i| Rect::new(rx, y + 1 + i, right, 1))
+                            .collect(),
+                    ),
+                )
+            } else {
+                (
+                    Rect::default(),
+                    (0..n)
+                        .map(|i| Rect::new(card.x, y + i, card.width, 1))
                         .collect(),
-                ),
-            )
-        } else {
-            (
-                Rect::default(),
-                (0..n)
-                    .map(|i| Rect::new(card.x, y + i, card.width, 1))
-                    .collect(),
-                recent_rects(card.x, y + n + 1, card.width, nrec),
-            )
-        };
+                    recent_rects(card.x, y + n + 1, card.width, nrec),
+                )
+            };
         // A screen too short for all the rows drops the ones that would run into the prompt.
-        let kept = |r: Rect| if r.bottom() > card.bottom() { Rect::default() } else { r };
+        let kept = |r: Rect| {
+            if r.bottom() > card.bottom() {
+                Rect::default()
+            } else {
+                r
+            }
+        };
         let (menu_title, recent_title) = (kept(menu_title), kept(recent_title));
         let menu: Vec<Rect> = menu.into_iter().map(kept).collect();
         let recent: Vec<Rect> = recent.into_iter().map(kept).collect();
@@ -2076,10 +2081,7 @@ impl App {
             let d = self.day_of(t);
             if day != Some(d) {
                 day = Some(d);
-                blocks.push((
-                    None,
-                    vec![padded(Line::styled(d.word(), th::MUTED.fg()))],
-                ));
+                blocks.push((None, vec![padded(Line::styled(d.word(), th::MUTED.fg()))]));
             }
             blocks.push((
                 Some(i),
@@ -2125,7 +2127,14 @@ impl App {
                 th::RAISED
             }
             .bg_style();
-            chips::chip(&icon(Icon::Host), th::ACCENT, &name, true, bg, th::TEXT.fg())
+            chips::chip(
+                &icon(Icon::Host),
+                th::ACCENT,
+                &name,
+                true,
+                bg,
+                th::TEXT.fg(),
+            )
         });
         let chip_w: usize = chip.iter().flatten().map(Span::width).sum();
         let narrow = w < 50;
@@ -2151,7 +2160,12 @@ impl App {
         if let Some(c) = chip {
             head.push(Span::raw(" "));
             self.hit(
-                Rect::new(filter_a.x + (w - chip_w) as u16, filter_a.y, chip_w as u16, 1),
+                Rect::new(
+                    filter_a.x + (w - chip_w) as u16,
+                    filter_a.y,
+                    chip_w as u16,
+                    1,
+                ),
                 Hit::PickHost,
             );
             head.extend(c);
@@ -2456,7 +2470,9 @@ fn recent_rects(x: u16, y: u16, w: u16, n: usize) -> (Rect, Vec<Rect>) {
     }
     (
         Rect::new(x, y, w, 1),
-        (0..n as u16).map(|i| Rect::new(x, y + 1 + i, w, 1)).collect(),
+        (0..n as u16)
+            .map(|i| Rect::new(x, y + 1 + i, w, 1))
+            .collect(),
     )
 }
 

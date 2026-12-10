@@ -47,7 +47,10 @@ fn popover(a: &App) -> &Pop {
 
 /// The open branch popover's (list, current, selected row), copied.
 fn branches(a: &App) -> (Vec<String>, Option<String>, usize) {
-    let Pop::Branch { list, current, sel, .. } = popover(a) else {
+    let Pop::Branch {
+        list, current, sel, ..
+    } = popover(a)
+    else {
         panic!("branches")
     };
     (list.clone(), current.clone(), *sel)
@@ -80,9 +83,18 @@ fn a_home_with_no_thread_says_how_to_start_and_lists_the_machines() {
     }
     assert!(!t.contains("RECENT THREADS"), "{t}");
     // The header of the how-to is level with START.
-    let (y, line) = (at(&t, "START").1, t.lines().nth(at(&t, "START").1 as usize).unwrap());
+    let (y, line) = (
+        at(&t, "START").1,
+        t.lines().nth(at(&t, "START").1 as usize).unwrap(),
+    );
     assert!(line.contains("NO THREADS YET"), "{t}");
-    assert!(t.lines().nth(y as usize + 1).unwrap().contains("1  Tab picks"), "{t}");
+    assert!(
+        t.lines()
+            .nth(y as usize + 1)
+            .unwrap()
+            .contains("1  Tab picks"),
+        "{t}"
+    );
 }
 
 #[test]
@@ -110,7 +122,10 @@ fn the_where_row_fits_a_phone_and_a_wide_terminal() {
         assert!(line.chars().count() <= w as usize, "{w}: {line}");
     }
     let wide = render(&mut a, 140, 30);
-    assert!(wide.contains("new thread in") && wide.contains("Tab  change where"), "{wide}");
+    assert!(
+        wide.contains("new thread in") && wide.contains("Tab  change where"),
+        "{wide}"
+    );
 }
 
 #[test]
@@ -150,7 +165,15 @@ fn the_machine_popover_picks_a_host_and_goes_on_to_its_folders() {
     press(&mut a, KeyCode::Enter);
     assert!(matches!(popover(&a), Pop::Machine { sel: 0 }));
     let screen = render(&mut a, 120, 40);
-    for want in ["MACHINE", "this machine", "◇ mikrus", "online · 0 running", "◇ lab", "offline", "+ link a machine…"] {
+    for want in [
+        "MACHINE",
+        "this machine",
+        "◇ mikrus",
+        "online · 0 running",
+        "◇ lab",
+        "offline",
+        "+ link a machine…",
+    ] {
         assert!(screen.contains(want), "lacks {want:?}\n{screen}");
     }
     // An offline host is refused with the reason, and the popover stays.
@@ -176,10 +199,19 @@ fn the_machine_popover_picks_a_host_and_goes_on_to_its_folders() {
     assert_eq!(*host, Some(0));
     assert_eq!(dirs[0], "/srv/api");
     let screen = render(&mut a, 120, 40);
-    assert!(screen.contains("FOLDER ON MIKRUS") && screen.contains("› type a path…"), "{screen}");
+    assert!(
+        screen.contains("FOLDER ON MIKRUS") && screen.contains("› type a path…"),
+        "{screen}"
+    );
     // The chips show it: the host's name, its folder, no branch to switch there.
-    let row = screen.lines().find(|l| l.contains("new thread in")).unwrap();
-    assert!(row.contains("◇ mikrus ▾") && row.contains("/srv/api") && row.contains("⎇ default"), "{row}");
+    let row = screen
+        .lines()
+        .find(|l| l.contains("new thread in"))
+        .unwrap();
+    assert!(
+        row.contains("◇ mikrus ▾") && row.contains("/srv/api") && row.contains("⎇ default"),
+        "{row}"
+    );
     assert_eq!(a.new_place(), (Some(0), "/srv/api".to_string()));
 }
 
@@ -274,7 +306,10 @@ fn the_branch_popover_lists_the_branches_and_a_pick_is_a_worktree_of_it() {
     }
     typed(&mut a, "fix-login");
     press(&mut a, KeyCode::Enter);
-    assert_eq!(a.new_base, Some(("main".to_string(), Some("fix-login".to_string()))));
+    assert_eq!(
+        a.new_base,
+        Some(("main".to_string(), Some("fix-login".to_string())))
+    );
     assert_eq!(
         a.create_params(&None)["worktree"],
         json!({"base": "main", "name": "fix-login"})
@@ -327,7 +362,11 @@ fn the_branch_of_a_thread_opens_from_its_slash_command_and_its_own_turn_blocks_a
     press(&mut a, KeyCode::Enter);
     assert!(matches!(popover(&a), Pop::Branch { thread: Some(id), .. } if id == "c1"));
     let screen = render(&mut a, 120, 40);
-    assert!(screen.contains("● main  current") && screen.contains("Enter  new thread in a worktree of it"), "{screen}");
+    assert!(
+        screen.contains("● main  current")
+            && screen.contains("Enter  new thread in a worktree of it"),
+        "{screen}"
+    );
     // `c` on the other branch: the thread's own running turn counts.
     go_to(&mut a, "feature");
     typed(&mut a, "c");
@@ -342,7 +381,11 @@ fn the_branch_of_a_thread_opens_from_its_slash_command_and_its_own_turn_blocks_a
     a.open_thread("mikrus/m1".into());
     a.input = "/branch".into();
     press(&mut a, KeyCode::Enter);
-    assert!(a.chips.pop.is_none() && a.status.contains("another machine"), "{}", a.status);
+    assert!(
+        a.chips.pop.is_none() && a.status.contains("another machine"),
+        "{}",
+        a.status
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -360,7 +403,12 @@ fn the_branch_row_of_a_threads_card_opens_the_popover_for_a_local_thread() {
     a.panel.hidden = false;
     a.events.insert(
         "c1".into(),
-        vec![screens::ev("c1", 1, rip_proto::EventKind::UserMsg, json!({"text": "hi"}))],
+        vec![screens::ev(
+            "c1",
+            1,
+            rip_proto::EventKind::UserMsg,
+            json!({"text": "hi"}),
+        )],
     );
     a.panel.git.insert(
         "c1".into(),
@@ -379,7 +427,13 @@ fn the_branch_row_of_a_threads_card_opens_the_popover_for_a_local_thread() {
         .expect("the branch row is a hit area");
     a.panel_act(panel::Act::Branch);
     assert_eq!(hit, Hit::Panel(panel::Act::Branch));
-    assert!(matches!(popover(&a), Pop::Branch { thread: Some(_), .. }));
+    assert!(matches!(
+        popover(&a),
+        Pop::Branch {
+            thread: Some(_),
+            ..
+        }
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -435,7 +489,11 @@ fn days() -> (App, std::os::unix::net::UnixListener) {
 fn the_list_has_day_rows_that_are_never_selected_and_a_tag_for_another_machine() {
     let (mut a, _l) = days();
     let t = render(&mut a, 120, 40);
-    let (today, yday, earlier) = (at(&t, "TODAY").1, at(&t, "YESTERDAY").1, at(&t, "EARLIER").1);
+    let (today, yday, earlier) = (
+        at(&t, "TODAY").1,
+        at(&t, "YESTERDAY").1,
+        at(&t, "EARLIER").1,
+    );
     assert!(today < at(&t, "today one").1 && at(&t, "today far").1 < yday);
     assert!(yday < at(&t, "yesterday one").1 && at(&t, "yesterday one").1 < earlier);
     assert!(at(&t, "older one").1 > earlier);
@@ -511,6 +569,12 @@ fn branch_is_a_command_and_the_chips_are_in_the_help() {
     assert!(keys::command("branch").is_some());
     let help = keys::help_text();
     assert!(help.contains("/branch"), "{help}");
-    assert!(help.contains("  Tab  empty prompt: the chips above it"), "{help}");
-    assert!(help.contains("  Ctrl+l  show or hide archived threads"), "{help}");
+    assert!(
+        help.contains("  Tab  empty prompt: the chips above it"),
+        "{help}"
+    );
+    assert!(
+        help.contains("  Ctrl+l  show or hide archived threads"),
+        "{help}"
+    );
 }

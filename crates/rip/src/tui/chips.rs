@@ -7,8 +7,7 @@
 use super::{
     App, Hit, Screen,
     icons::{Icon, icon},
-    layout,
-    theme as th,
+    layout, theme as th,
     ui::{clip, short_path},
 };
 use ratatui::{
@@ -174,7 +173,10 @@ pub(super) fn chip(
         Span::styled(format!(" {text}"), text_style.patch(bg)),
     ];
     if caret {
-        v.push(Span::styled(format!(" {}", icon(Icon::Caret)), th::MUTED.fg().patch(bg)));
+        v.push(Span::styled(
+            format!(" {}", icon(Icon::Caret)),
+            th::MUTED.fg().patch(bg),
+        ));
     }
     v.push(Span::styled(" ", bg));
     v
@@ -184,7 +186,14 @@ pub(super) fn chip(
 /// when the row itself is on the raised surface).
 pub(super) fn host_tag(name: &str, on_raised: bool) -> Vec<Span<'static>> {
     let bg = if on_raised { th::BAND } else { th::RAISED }.bg_style();
-    chip(&icon(Icon::Host), th::ACCENT, name, false, bg, th::ACCENT.fg())
+    chip(
+        &icon(Icon::Host),
+        th::ACCENT,
+        name,
+        false,
+        bg,
+        th::ACCENT.fg(),
+    )
 }
 
 impl App {
@@ -263,13 +272,17 @@ impl App {
         if lab {
             push(&mut spans, vec![Span::styled(label, dim)]);
         }
-        let mut place = |spans: &mut Vec<Span<'static>>, c: Chip, s: Vec<Span<'static>>, on: bool| {
-            let (at, n) = push(spans, s);
-            if on {
-                self.hit(Rect::new(row.x + at as u16, row.y, n as u16, 1), Hit::Where(c.index()));
-            }
-            push(spans, vec![Span::raw(" ")]);
-        };
+        let mut place =
+            |spans: &mut Vec<Span<'static>>, c: Chip, s: Vec<Span<'static>>, on: bool| {
+                let (at, n) = push(spans, s);
+                if on {
+                    self.hit(
+                        Rect::new(row.x + at as u16, row.y, n as u16, 1),
+                        Hit::Where(c.index()),
+                    );
+                }
+                push(spans, vec![Span::raw(" ")]);
+            };
         let (bg, text) = style_of(Chip::Machine);
         place(
             &mut spans,
@@ -298,7 +311,14 @@ impl App {
         place(
             &mut spans,
             Chip::Branch,
-            chip(&icon(Icon::Branch), th::ATTENTION, &clip(&branch, 28), live, bg, text),
+            chip(
+                &icon(Icon::Branch),
+                th::ATTENTION,
+                &clip(&branch, 28),
+                live,
+                bg,
+                text,
+            ),
             live,
         );
         if hnt {
@@ -351,7 +371,8 @@ impl App {
         let (thread, dir) = match (&self.screen, self.cur()) {
             (Screen::Thread, Some(t)) => {
                 if self.host_of(&t.id).is_some() || crate::conn::current().is_remote() {
-                    self.status = "the branch of a thread on another machine is not listed here".into();
+                    self.status =
+                        "the branch of a thread on another machine is not listed here".into();
                     return;
                 }
                 (Some(t.id.clone()), t.cwd.clone())
@@ -409,7 +430,9 @@ impl App {
         let Some(c) = self.chips.focus.filter(|_| self.screen == Screen::Home) else {
             return false;
         };
-        if k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        if k.modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
             return false;
         }
         let at = c.index();
@@ -430,7 +453,17 @@ impl App {
     fn pop_key(&mut self, pop: Pop, k: KeyEvent) -> Option<Pop> {
         let up = matches!(k.code, KeyCode::Up | KeyCode::BackTab) as isize;
         let step = matches!(k.code, KeyCode::Down | KeyCode::Tab) as isize - up;
-        if k.code == KeyCode::Esc && !matches!(&pop, Pop::Folder { typing: Some(_), .. } | Pop::Branch { typing: Some(_), .. })
+        if k.code == KeyCode::Esc
+            && !matches!(
+                &pop,
+                Pop::Folder {
+                    typing: Some(_),
+                    ..
+                } | Pop::Branch {
+                    typing: Some(_),
+                    ..
+                }
+            )
         {
             return None;
         }
@@ -462,7 +495,12 @@ impl App {
                         }
                         _ => {}
                     }
-                    return Some(Pop::Folder { host, dirs, sel, typing });
+                    return Some(Pop::Folder {
+                        host,
+                        dirs,
+                        sel,
+                        typing,
+                    });
                 }
                 sel = (sel as isize + step).clamp(0, dirs.len() as isize) as usize;
                 if k.code == KeyCode::Enter {
@@ -479,7 +517,12 @@ impl App {
                         }),
                     };
                 }
-                Some(Pop::Folder { host, dirs, sel, typing })
+                Some(Pop::Folder {
+                    host,
+                    dirs,
+                    sel,
+                    typing,
+                })
             }
             Pop::Branch {
                 thread,
@@ -500,7 +543,12 @@ impl App {
                                 self.chips.note = "a name: letters, digits, . _ -".into();
                             } else {
                                 let base = current.clone().unwrap_or_else(|| "HEAD".into());
-                                return self.start_in_branch(&thread, &dir, base, Some(text.clone()));
+                                return self.start_in_branch(
+                                    &thread,
+                                    &dir,
+                                    base,
+                                    Some(text.clone()),
+                                );
                             }
                         }
                         KeyCode::Char(c)
@@ -511,7 +559,14 @@ impl App {
                         }
                         _ => {}
                     }
-                    return Some(Pop::Branch { thread, dir, current, list, sel, typing });
+                    return Some(Pop::Branch {
+                        thread,
+                        dir,
+                        current,
+                        list,
+                        sel,
+                        typing,
+                    });
                 }
                 sel = (sel as isize + step).clamp(0, list.len() as isize) as usize;
                 match k.code {
@@ -537,7 +592,14 @@ impl App {
                     }
                     _ => {}
                 }
-                Some(Pop::Branch { thread, dir, current, list, sel, typing })
+                Some(Pop::Branch {
+                    thread,
+                    dir,
+                    current,
+                    list,
+                    sel,
+                    typing,
+                })
             }
         }
     }
@@ -549,8 +611,12 @@ impl App {
         };
         match &mut pop {
             Pop::Machine { sel }
-            | Pop::Folder { sel, typing: None, .. }
-            | Pop::Branch { sel, typing: None, .. } => *sel = i,
+            | Pop::Folder {
+                sel, typing: None, ..
+            }
+            | Pop::Branch {
+                sel, typing: None, ..
+            } => *sel = i,
             _ => {}
         }
         self.chips.pop = self.pop_key(pop, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -570,7 +636,11 @@ impl App {
                 self.chips.note = format!("{} is offline", self.peers[i].name);
                 return Some(Pop::Machine { sel });
             }
-            let dir = self.dirs_of(Some(i)).into_iter().next().unwrap_or_else(|| self.cwd.clone());
+            let dir = self
+                .dirs_of(Some(i))
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| self.cwd.clone());
             self.set_place(Some(i), dir);
             self.open_folders(Some(i));
         } else {
@@ -580,7 +650,12 @@ impl App {
         self.chips.pop.take()
     }
 
-    fn pick_typed_folder(&mut self, host: Option<usize>, dirs: Vec<String>, text: String) -> Option<Pop> {
+    fn pick_typed_folder(
+        &mut self,
+        host: Option<usize>,
+        dirs: Vec<String>,
+        text: String,
+    ) -> Option<Pop> {
         let path = expand(text.trim());
         let ok = if host.is_some() || crate::conn::current().is_remote() {
             path.starts_with('/')
@@ -670,7 +745,11 @@ impl App {
         if thread.is_none() || self.cwd == dir {
             self.branch = super::git_branch(&self.cwd);
         }
-        if let Some(id) = self.current.clone().filter(|_| self.screen == Screen::Thread) {
+        if let Some(id) = self
+            .current
+            .clone()
+            .filter(|_| self.screen == Screen::Thread)
+        {
             self.panel_git(&id);
         }
         true
@@ -701,7 +780,9 @@ impl App {
                     let running = self
                         .threads
                         .iter()
-                        .filter(|t| self.host_of(&t.id) == Some(i) && t.state == rip_proto::State::Running)
+                        .filter(|t| {
+                            self.host_of(&t.id) == Some(i) && t.state == rip_proto::State::Running
+                        })
                         .count();
                     let mut r = vec![dot(p.up)];
                     r.extend(host_tag(&p.name, false));
@@ -723,7 +804,12 @@ impl App {
                 };
                 ("MACHINE".into(), rows, *sel, vec![hint])
             }
-            Pop::Folder { host, dirs, sel, typing } => {
+            Pop::Folder {
+                host,
+                dirs,
+                sel,
+                typing,
+            } => {
                 let here = self.new_place();
                 let mut rows: Vec<Vec<Span<'static>>> = dirs
                     .iter()
@@ -736,7 +822,10 @@ impl App {
                     })
                     .collect();
                 rows.push(match typing {
-                    Some(t) => vec![Span::styled("› ", muted), Span::styled(format!("{t}▏"), text)],
+                    Some(t) => vec![
+                        Span::styled("› ", muted),
+                        Span::styled(format!("{t}▏"), text),
+                    ],
                     None => vec![Span::styled("› type a path…", muted)],
                 });
                 let name = host.map_or_else(|| self.this_name(), |i| self.peers[i].name.clone());
@@ -752,7 +841,14 @@ impl App {
                     vec![hint.to_string()],
                 )
             }
-            Pop::Branch { dir, current, list, sel, typing, .. } => {
+            Pop::Branch {
+                dir,
+                current,
+                list,
+                sel,
+                typing,
+                ..
+            } => {
                 let mut rows: Vec<Vec<Span<'static>>> = list
                     .iter()
                     .map(|b| {
@@ -768,7 +864,10 @@ impl App {
                     })
                     .collect();
                 rows.push(match typing {
-                    Some(t) => vec![Span::styled("+ ", muted), Span::styled(format!("{t}▏"), text)],
+                    Some(t) => vec![
+                        Span::styled("+ ", muted),
+                        Span::styled(format!("{t}▏"), text),
+                    ],
                     None => vec![Span::styled(
                         format!(
                             "+ new branch from {}…",
@@ -841,11 +940,21 @@ impl App {
             .border_type(BorderType::Rounded)
             .border_style(th::ACCENT.fg());
         let inside = layout::draw_frame(f, area, block, th::ACCENT.fg(), th::RAISED);
-        let body = Rect::new(inside.x + 1, inside.y, inside.width.saturating_sub(2), inside.height);
+        let body = Rect::new(
+            inside.x + 1,
+            inside.y,
+            inside.width.saturating_sub(2),
+            inside.height,
+        );
         let room = body.height as usize;
         let rows_room = room.saturating_sub(1 + hints.len()).max(1);
-        let first = (sel + 1).saturating_sub(rows_room).min(rows.len().saturating_sub(rows_room));
-        f.render_widget(Line::styled(clip(&head, body.width as usize), th::MUTED.fg()), body);
+        let first = (sel + 1)
+            .saturating_sub(rows_room)
+            .min(rows.len().saturating_sub(rows_room));
+        f.render_widget(
+            Line::styled(clip(&head, body.width as usize), th::MUTED.fg()),
+            body,
+        );
         for (n, row) in rows.iter().enumerate().skip(first).take(rows_room) {
             let y = body.y + 1 + (n - first) as u16;
             let r = Rect::new(inside.x, y, inside.width, 1);
@@ -853,7 +962,9 @@ impl App {
             let mut spans = vec![Span::raw(" ")];
             spans.extend(row.iter().cloned());
             let used: usize = spans.iter().map(Span::width).sum();
-            spans.push(Span::raw(" ".repeat((inside.width as usize).saturating_sub(used))));
+            spans.push(Span::raw(
+                " ".repeat((inside.width as usize).saturating_sub(used)),
+            ));
             let line = Line::from(spans);
             let line = if n == sel {
                 th::lift(line)
@@ -868,11 +979,19 @@ impl App {
         let lines: Vec<Line> = hints
             .iter()
             .map(|t| {
-                let (k, rest) = if note { ("", t.as_str()) } else { t.split_once("  ").unwrap_or(("", t)) };
+                let (k, rest) = if note {
+                    ("", t.as_str())
+                } else {
+                    t.split_once("  ").unwrap_or(("", t))
+                };
                 Line::from(vec![
                     Span::styled(k.to_string(), th::SECONDARY.fg().bold()),
                     Span::styled(
-                        format!("{}{}", if k.is_empty() { "" } else { "  " }, clip(rest, body.width as usize)),
+                        format!(
+                            "{}{}",
+                            if k.is_empty() { "" } else { "  " },
+                            clip(rest, body.width as usize)
+                        ),
                         if note { th::ERROR.fg() } else { th::MUTED.fg() },
                     ),
                 ])
@@ -914,11 +1033,19 @@ pub(super) mod tests {
         assert_eq!(branches(&d).len(), 2);
         assert_eq!(checkout_refusal(&d, &[]), None);
         // A thread in a turn in this folder: refused, however clean the tree is.
-        assert!(checkout_refusal(&d, &["/elsewhere", &d]).unwrap().contains("running"));
+        assert!(
+            checkout_refusal(&d, &["/elsewhere", &d])
+                .unwrap()
+                .contains("running")
+        );
         assert_eq!(checkout_refusal(&d, &["/elsewhere"]), None);
         // An untracked file is a change too.
         std::fs::write(format!("{d}/new.txt"), "x").unwrap();
-        assert!(checkout_refusal(&d, &[]).unwrap().contains("1 changed path"));
+        assert!(
+            checkout_refusal(&d, &[])
+                .unwrap()
+                .contains("1 changed path")
+        );
         std::fs::remove_file(format!("{d}/new.txt")).unwrap();
         checkout(&d, "feature").unwrap();
         assert_eq!(git(&d, &["branch", "--show-current"]).unwrap(), "feature");

@@ -96,14 +96,23 @@ fn home_is_the_header_the_logo_the_tagline_start_and_the_recent_threads() {
     for (i, thread) in order.iter().enumerate() {
         let row = &rows[y + 1 + i];
         let item = ["New thread", "Resume", "Orchestrate", "Settings"][i];
-        assert!(row.contains(thread) && row.contains(item), "row {i}: {row}\n{all}");
+        assert!(
+            row.contains(thread) && row.contains(item),
+            "row {i}: {row}\n{all}"
+        );
     }
     // The thread of another machine carries its tag; the others do not.
-    assert!(rows[y + 3].contains("◇ mikrus") && !rows[y + 2].contains('◇'), "{all}");
+    assert!(
+        rows[y + 3].contains("◇ mikrus") && !rows[y + 2].contains('◇'),
+        "{all}"
+    );
     // The where-chips are on the row above the prompt's box.
     let chips = format!("◇ {} ▾", a.this_name());
     let (c, line) = row_with(&rows, "new thread in");
-    assert!(line.contains(&chips) && line.contains("▸ ") && line.contains("⎇ main ▾"), "{all}");
+    assert!(
+        line.contains(&chips) && line.contains("▸ ") && line.contains("⎇ main ▾"),
+        "{all}"
+    );
     assert!(rows[c + 1].contains('╭'), "{all}");
 }
 

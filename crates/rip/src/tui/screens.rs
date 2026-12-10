@@ -471,9 +471,14 @@ pub(super) fn home_branch() -> (App, UnixListener) {
         thread: None,
         dir: "/Users/me/Work/acme-api".into(),
         current: Some("main".into()),
-        list: ["main", "fix/login-redirect", "feat/routines", "docs/landing"]
-            .map(String::from)
-            .to_vec(),
+        list: [
+            "main",
+            "fix/login-redirect",
+            "feat/routines",
+            "docs/landing",
+        ]
+        .map(String::from)
+        .to_vec(),
         sel: 1,
         typing: None,
     });
