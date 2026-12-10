@@ -1743,7 +1743,7 @@ dependencies = [
 
 [[package]]
 name = "rip"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -1766,7 +1766,7 @@ dependencies = [
 
 [[package]]
 name = "rip-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1774,7 +1774,7 @@ dependencies = [
 
 [[package]]
 name = "ripd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64",
