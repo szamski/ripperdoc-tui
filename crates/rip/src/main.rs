@@ -29,7 +29,10 @@ use serde_json::json;
 use std::{io::Write, os::unix::process::CommandExt, path::PathBuf};
 
 #[derive(Parser)]
-#[command(about = "Client for the ripd agent orchestrator; without a command it opens the TUI")]
+#[command(
+    version,
+    about = "Client for the ripd agent orchestrator; without a command it opens the TUI"
+)]
 struct Args {
     /// Use a remote ripd over WebSocket (ws://host[:port] or wss://host[:port]) instead of the
     /// local socket; the daemon is never auto-started.
@@ -828,6 +831,20 @@ fn render(ev: &Event) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_flags_report_the_rip_crate_version() {
+        for flag in ["--version", "-V"] {
+            let version = Args::try_parse_from(["rip", flag])
+                .err()
+                .expect("version output");
+            assert_eq!(version.kind(), clap::error::ErrorKind::DisplayVersion);
+            assert_eq!(
+                version.to_string().trim_end(),
+                format!("rip {}", env!("CARGO_PKG_VERSION"))
+            );
+        }
+    }
 
     #[test]
     fn a_new_claude_thread_takes_its_model_effort_and_mode_on_the_command_line() {

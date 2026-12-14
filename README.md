@@ -72,6 +72,7 @@ This also puts `ripd` and `rip` in `~/.cargo/bin`.
 rip doctor                                   # check the install; prints a fix for each problem
 cd ~/code/app && rip                         # open the TUI here; type a prompt, press Enter
 rip thread new --provider claude "explain the build"   # or start a thread from the shell
+rip --version                                # print the rip client version
 rip ls                                       # list threads
 rip tail <thread-id>                         # follow one thread's events live
 rip demo                                     # review mode: an autopilot plays the real TUI on scripted agents (touches none of your threads); see docs/review-mode.md
